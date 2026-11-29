@@ -1,4 +1,4 @@
-﻿# NInfer documentation
+# NInfer documentation
 
 Start with the [project README](../README.md) to download the prebuilt Windows binaries or build
 NInfer, download a model, and run the CLI or HTTP server. This fork targets one NVIDIA card at a

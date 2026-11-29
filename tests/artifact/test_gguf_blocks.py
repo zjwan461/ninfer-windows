@@ -1,4 +1,4 @@
-﻿"""gguf_blocks_v1: the container's ggml block layout and its format registry."""
+"""gguf_blocks_v1: the container's ggml block layout and its format registry."""
 
 from __future__ import annotations
 

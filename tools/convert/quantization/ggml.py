@@ -1,4 +1,4 @@
-﻿"""ggml block dequantization, in numpy, as ggml-quants.c defines it.
+"""ggml block dequantization, in numpy, as ggml-quants.c defines it.
 
 Reference decoder for the block formats a ``gguf_*`` artifact keeps byte for byte: the per-block and
 per-sub-block scales, the i-quants grids and sign encodings, and the IQ1 offsets, as ggml-common.h

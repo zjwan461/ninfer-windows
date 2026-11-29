@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly nine persistent numeric tensor formats in four categories.
+NInfer has exactly twenty persistent numeric tensor formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -38,6 +38,12 @@ The row-scaled floating-point weight format is:
 | Canonical name | Code | Scale granularity | Scale |
 |---|---|---|---|
 | `fp8_e4m3fn_row_bf16` | E4M3FN, 8 bits/weight | one multiplier per logical row | BF16 |
+
+The GGUF block formats keep a ggml tensor's blocks as the source stored them: `gguf_q8_0`,
+`gguf_q2_k`, `gguf_q4_k`, `gguf_q6_k`, `gguf_iq1_m`, `gguf_iq2_xxs`, `gguf_iq2_xs`, `gguf_iq2_s`,
+`gguf_iq3_xxs`, `gguf_iq3_s` and `gguf_iq4_xs`. Their block bit layout belongs to ggml, not to a
+NInfer codec: the engine never encodes or decodes them outside the multiplication kernels and the
+converter's numpy oracle. [GGUF block formats](gguf-blocks.md) is their reference.
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and

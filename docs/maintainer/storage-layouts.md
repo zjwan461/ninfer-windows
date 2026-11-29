@@ -15,10 +15,11 @@ The storage registry contains exactly these identities:
 | `row_split_k128_v1` | tensor layout | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
+| `gguf_blocks_v1` | tensor layout | the `gguf_*` block formats | rank 2 `[N,K]`, `K % block elements == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
-covered separately in Section 8.
+covered separately in Section 9.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -321,7 +322,27 @@ encoded by concatenating the selected code rows, recomputing the scale-plane ali
 row count, and appending the selected scale words in the same row order. It does not decode or
 requantize either plane.
 
-## 6. `raw_bytes_v1`
+## 6. `gguf_blocks_v1`
+
+A row of a GGUF-stored matrix is its `K / block elements` ggml blocks packed back to back:
+
+```text
+blocks_per_row     = ceil_div(K, block elements)
+code_bytes_per_row = blocks_per_row * block_bytes
+row_bytes          = code_bytes_per_row
+offset(row, block) = row * code_bytes_per_row + block * block_bytes
+```
+
+There is no padding, no plane split, no added scale plane and no per-group alignment: the object
+payload is the source tensor's data byte for byte, which is what lets the converter copy a
+mixed-format GGUF without requantizing it. A row slice of such a parent keeps the geometry (the view
+starts at `row_begin * code_bytes_per_row`), so a part projection needs no repacking.
+
+`K % block elements` must be zero; a tensor that would need a padded row is rejected at conversion,
+not at load. Block bit layouts are ggml's and are documented in
+[GGUF block formats](gguf-blocks.md).
+
+## 7. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -336,7 +357,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 7. Decode boundary
+## 8. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -353,7 +374,7 @@ Dequantized values follow the reconstruction rule in `tensor-formats.md`. This d
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,
 or model consumer.
 
-## 8. Logical views and native operands
+## 9. Logical views and native operands
 
 Bindings address C-order logical element ranges of a parent object. The parent retains its full
 geometry and backing allocation, so a view can locate code and scale planes using the original

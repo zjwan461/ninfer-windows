@@ -67,6 +67,7 @@ other references own narrower contracts:
 | [Artifact container](maintainer/artifact-container.md) | v3 directory, objects, logical bindings, Uses, resources and file framing/sharding |
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |
+| [GGUF block formats](maintainer/gguf-blocks.md) | ggml block matrices kept in place: formats, kernels, the GSQ-RCO recipe, mapping directions and the draft head |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [DSpine draft](maintainer/dspine.md) | code-bridge rounding contract, block-causal draft block, last-write refinement and backend state |

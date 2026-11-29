@@ -231,10 +231,44 @@ only tensor is not ternary.
 
 This was the only compatibility defect found across both packings.
 
+## 4e. The published artifacts omit the proposal head
+
+`zjwan461/bonsai2.5-27b-ninfer` ships `bonsai25-VL-MTP.ninfer` and `bonsai25-MTP.ninfer`
+without a `text/proposal` section, so the optimized proposal head that `--lm-head-draft`
+selects is absent and the engine refuses the option at load:
+
+    error: startup failed | planning runtime | 475 ms
+    error: selected proposal head is absent from artifact
+
+`--spec mtp` alone still works (169.6 tok/s, 66.7 % acceptance on the 4080 SUPER), and the
+launcher's artifact probe reports the mismatch instead of launching, which is why its Bonsai 2.5
+preset asks for `--lm-head-draft` while `capability_errors` rejects it.
+
+Reconverting the same GGUF with `--proposal` closes the gap. The head is a 131072-row gather of
+the output head over the repository's frequency ranking, the same shape the Qwen artifacts carry:
+
+    python3 -m tools.convert.bonsai_base --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf \
+        --reference qwen3_8_27b_a8.ninfer --out <model dir> \
+        --mmproj Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf
+    python3 -m tools.convert --model <model dir> --recipe bonsai2_27b \
+        --components text,mtp,vision \
+        --source gguf=Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+        --source mmproj=Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf \
+        --proposal --name bonsai25 --out bonsai25-VL-MTP.ninfer
+
+Measured on the RTX 4080 SUPER: 1063 objects, 6.56 GB in 301.6 s (CPU conversion); plain decode
+is bit-identical to the published artifact (24 greedy ids on the shared regression prompt), and
+`--spec mtp --draft-tokens 2 --lm-head-draft` reaches 180.3 tok/s at 82.4 % acceptance with the
+same tokens. The text+MTP variant converts from the same inputs with `--components text,mtp` into
+728 objects / 6.29 GB and behaves the same. `verify-batch`, `verify-batch-draft2`,
+`prefix-concurrent`, `score`, `ngram-lossless` and `loading` pass on both regenerated variants,
+including the two that abort on the published artifacts because their option builders hardcode
+`ProposalHead::Optimized`.
+
 ## 5. What is not verified
 
-- **No conversion has been run.** Everything above is inventory- and source-level. The first
-  deliverable should be a real conversion of `PTQ1_0` (5.99 GB) with the recipe unchanged.
+- **Conversion.** Sections 4c and 4e record the two conversions that have been run since this note
+  was written; everything else below is inventory- and source-level.
 - **The chat template was not compared.** My range-request parser tripped over the bulk tokenizer
   arrays before reaching `tokenizer.chat_template`, so whether 2.5's template differs (reasoning
   efforts, control tokens) is unmeasured. The card says `xhigh` is the default and `low` is not

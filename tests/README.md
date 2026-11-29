@@ -239,12 +239,13 @@ only one artifact is resident at a time.
 
 The current manifest covers the Qwen3.8-27B int8 artifact with `mtp`, `dflash2` and `dspine` draft
 backends, the Bonsai 2.5 VL-MTP and MTP artifacts, and the Bonsai 2 Q4/Q5 VL-MTP artifact. The two
-Bonsai 2.5 entries carry `expectFailure` for `prefix-concurrent` and `ngram-lossless`: those tests
-request `ProposalHead::Optimized` unconditionally, the Bonsai 2.5 artifacts do not carry that head,
-so the Engine constructor throws and `main` terminates without a message. The pre-change branch tip
-reproduces both aborts unchanged and the Bonsai 2 artifact passes both checks, so this is incomplete
-Bonsai 2.5 integration rather than a regression of a shipped format. Remove the `expectFailure`
-entries once those tests select their proposal head from the artifact.
+Bonsai 2.5 entries point at artifacts reconverted with `--proposal` (`E:/models/bonsai25-27b/`): the
+published `zjwan461/bonsai2.5-27b-ninfer` files have no `text/proposal` section, which makes
+`--lm-head-draft` fail at load and makes `prefix-concurrent`/`ngram-lossless` abort, because those
+tests request `ProposalHead::Optimized` unconditionally and their `main` has no handler for the
+constructor throw. Replaying the published files therefore needs `expectFailure` for both checks;
+the reconverted ones pass all nine. `docs/maintainer/bonsai2.5-compatibility.md` records the
+conversion command and the measured bit-identical output.
 
 ## DFlash2 Engine integration
 

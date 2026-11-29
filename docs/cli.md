@@ -20,6 +20,11 @@ The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
 Exactly one of `--prompt` and `--messages` is required. The CLI normally omits `--kv-capacity`, so
 the shared Main Text KV pool follows the example's 32,768-token `--max-context`.
 
+Arguments are UTF-8. On Windows the executable rebuilds them from the wide command line, so a
+`--prompt` in any language reaches the chat template unchanged. Filesystem paths passed to options
+(`--messages`, `--chat-template`, and the artifact path) are still interpreted with the ANSI code
+page, so keep model, message, media, and template paths ASCII.
+
 Answer content is streamed to stdout. Human-readable startup milestones and runtime errors are
 written to stderr without service timestamps. Reasoning and the CLI result report (timings,
 throughput, GPU memory, token IDs when requested, and speculative-decoding statistics) also use

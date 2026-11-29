@@ -70,7 +70,7 @@ perplexity rather than guessed; their defaults are the directions measured best 
 ## Status
 
 `Qwen3.8-27B-GSQ-RCO-IQ3_S` converts in ~160 s to an 11.8 GiB artifact that loads on a 16 GiB card
-(2.4 GiB left after startup) and answers correctly: "The capital of France is" →**Paris**, 17 × 23 →**391**, gold →**Au**.
+(2.4 GiB left after startup) and answers correctly: "The capital of France is" →*Paris**, 17 × 23 →*391**, gold →*Au**.
 
 Perplexity against llama.cpp on the same file, same windowing (RTX 5060 Ti, `--kv-dtype fp8`):
 
@@ -83,6 +83,30 @@ Speed on the 16 GiB card, 550-token prompt, 8 new tokens: prefill **546 tok/s**,
 tok/s**, against llama.cpp's 385 and 16.1 on the same file, card and prompt. CUDA Graphs are what
 make the prefill competitive: the same run with `--no-cuda-graph` gives 164 tok/s, because the parts
 path launches several small products per layer where the graph removes their launch overhead.
+
+### Batched serving and speculation
+
+Every GDN input projection of these artifacts is split into parts, so a fused projection+conv+
+snapshot Op cannot consume it. `src/ops/wrapper/gdn_input_proj.cpp` composes the same mathematics
+from parts instead, at the same seam the fused forms use: `gdn_input_proj_conv_snapshot(... ,
+const PartProjectionWeights&, ...)` materialises `project_parts` over all `width * batch` columns
+into the private packed plane and hands it to the registered `gdn_projected_conv_snapshot` schedule,
+and `gdn_input_proj_conv_record(... , const PartProjectionWeights&, ...)` does the same through
+`compose_record` for the replay-record round a speculative verify needs.
+
+The model side follows the same rule: `TextContext::gdn_mix` routes *every* verify step through the
+device-side slot selectors, single-sequence included, and keeps the host-slot form for prefill only.
+That is what makes the capture valid — a captured graph holds the selector tensors, not the pointer
+of the slot one sequence happened to own — and it is also what made speculation and cached-prefix
+reuse agree with a cold run.
+
+Verified on the RTX 4080 SUPER with the IQ3_S artifact: two lanes reach the batched verify at
+`width=1, batch=2` on every decode step, and the same greedy prompt yields the same tokens alone,
+alone on a two-lane engine, and sharing a round with a second request; prefix reuse (92 % of the
+prompt restored) returns the identical 41-token answer, and `--spec mtp --draft-tokens 2` runs at
+~90 tok/s against 48 tok/s plain with 72 % acceptance over two lanes. Perplexity is unchanged
+(8.53237 on the same sample). `tests/models/qwen3_5/test_engine_verify_batch_real.cpp` asserts the
+equivalence for plain decode and, under `NINFER_TEST_DRAFT`, for the MTP draft widths.
 
 ### Mapping directions, and how they were found
 
@@ -126,7 +150,7 @@ setting (both runs agreed to 0.1 tok/s):
 token count.) Both peaks land at two drafts and within a tok/s of each other; plain decode is 1.7×
 faster here, so the draft head buys llama.cpp 2.5× and NInfer 1.5×. `--draft-tokens 2` is the best
 setting for prose; text with a predictable continuation (counting, lists) accepts far more and keeps
-gaining at 3→ drafts, so the setting follows the workload.
+gaining at 3→drafts, so the setting follows the workload.
 
 **Note on equivalence:** `--spec mtp` can emit a different token sequence than the plain path (it
 diverges after a handful of tokens, most visibly at rejections). This is a property of the engine's
@@ -135,9 +159,36 @@ prompts at 41 % and 67 % acceptance, and zeroing this artifact's draft `fc` (acc
 0 %) does not remove the divergence. The target stack itself is unaffected →its perplexity is
 identical with and without the draft head.
 
+On the RTX 4080 SUPER, with the same artifact and `--kv-dtype bf16`, the draft head keeps the profile
+`start-qwen38-rtx4080s.bat` uses: `--spec mtp --draft-tokens 2` decodes at ~90 tok/s against 48 tok/s
+plain at 72 % acceptance, and it also works with `--max-concurrency 2`: two lanes verify together
+through the parts record route and each returns its own sequence. The divergence above is a difference
+from *plain* decode only -- a two-lane speculative round matches a one-lane speculative round token for
+token.
+
+### Vision tower
+
+The release keeps the Vision tower in its own file, `mmproj-Qwen3.8-27B-BF16.gguf` (llama.cpp's
+`qwen3vl_merger` mmproj: 27 blocks, hidden 1152, patch 16, temporal 2, merge 2, 2304 position
+embeddings). It is the same tower the HF checkpoint describes in `vision_config`, so an artifact
+becomes multimodal by selecting the component and pointing the recipe at that file:
+
+```bat
+python -m tools.convert --model BASE --recipe qwen3_8_27b_gguf --components text,mtp,vision ^
+  --source gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf ^
+  --source mmproj=mmproj-Qwen3.8-27B-BF16.gguf --out Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp-vl.ninfer
+```
+
+`_mmproj_vision` answers every `vision/*` operand from the mmproj while `_optional` keeps the
+Q4/Q5/Q6/Q8 formats a Qwen3.5 Vision artifact uses; the mmproj's `clip.vision.*` metadata must agree
+with the model's `vision_config`, which `MmprojCheckpoint` checks while opening it. The result is
+1214 objects and 12.1 GiB of weights (the tower adds 0.3 GiB), and `--vision --messages` runs it:
+the tower took 18 ms and 291 prompt tokens for a 448x448 image, and the answer followed the
+pixels — the same question about a recoloured copy returned the new arrangement, at 48 tok/s decode.
+
 ## Open issues
 
-The unfinished items — concurrent serving, speculative equivalence, non-ASCII prompts, long context,
+The unfinished items — speculative equivalence, non-ASCII prompts, long-context quality,
 MoE, the three requantized tensors and the bisection switches — are tracked in
 [GSQ-RCO open issues](gsq-rco-open-issues.md).
 

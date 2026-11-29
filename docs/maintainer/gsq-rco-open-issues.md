@@ -6,34 +6,18 @@ repacking and runs at llama.cpp parity (perplexity 4.01 against 4.14 on the same
 below are what is **not** finished, ordered by impact. Format, kernel and conversion references are
 in [GGUF block formats](gguf-blocks.md).
 
-## 1. A GGUF artifact runs one sequence at a time — blocks concurrent serving
-
-**What** A model whose fused projections are split into parts (every GGUF block artifact) cannot
-take a batched verify: `TextContext::gdn_mix` falls into the multi-sequence branch, whose conv
-snapshot Op requires one fused parent, and throws
-`GDN conv snapshot needs one fused parent; mixed-format (GGUF) parts are not wired here yet`.
-
-**Impact** `--max-concurrency` above 1 fails on the first batched step. Single-request CLI use, the
-perplexity tool and speculative decoding all work. Official fused-parent artifacts (a8, Bonsai) are
-unaffected — they never take the parts path.
-
-**Reproduce** `ninfer-serve.exe Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer ... --max-concurrency 2` and send
-two overlapping requests.
-
-**Fix** In the multi-sequence verify branch, when the projection is `PartProjectionWeights`, loop the
-sequences: project each one with the parts path, then convolve each sequence's column slice through
-`causal_conv1d_silu_split` with its own state slot. Needs (a) the per-sequence slot indices on the
-host — today `active_linear_state_source_slots_` is a device `int32` tensor, so the loop needs one
-small D2H copy or a host copy maintained by the caller — and (b) honoring `active_valid_columns_`
-for the padded tail of a partial batch. Add a two-request serving test as the acceptance check.
-
-## 2. `--spec mtp` is not bit-identical to plain decode
+## 1. `--spec mtp` does not emit the same tokens as plain decode
 
 **What** With the draft head enabled the emitted token sequence can differ from the same prompt run
-without it, diverging after a few tokens, usually where a draft is rejected.
+without it. The difference is deterministic — three identical runs agree token for token — and it
+appears late rather than immediately: on a 48-token greedy answer it showed up at token 32, where a
+verification batch selected one token that single-token decode did not.
 
-**Impact** A run that must reproduce exactly (regression, golden output, benchmark) has to pass
-`--spec mtp` off. Ordinary generation is unaffected in quality.
+**Impact** A run that must reproduce plain decode exactly (golden output, benchmark comparison) has
+to leave `--spec mtp` off. Quality per token is unaffected, and speculative decode is self-consistent:
+one sequence alone, the same sequence on a two-lane engine, and two sequences sharing a round all
+produce the same tokens. `tests/models/qwen3_5/test_engine_verify_batch_real.cpp` asserts that for
+plain decode and, under `NINFER_TEST_DRAFT`, for the MTP draft widths as well.
 
 **Evidence it is the engine, not these weights** The official Bonsai artifact — a fused-parent model
 built by this engine — diverges the same way on 2 of 5 prompts at 41 % and 67 % acceptance, and
@@ -45,33 +29,32 @@ batches compute slightly different logits than single-token decode.
 attention/GDN kernels, or verify with the decode-width kernels one step at a time), then assert
 token-for-token equality in a test.
 
-## 3. A non-ASCII prompt fails before inference
+**Also** `--lm-head-draft` fails on a converted GGUF artifact with
+`selected proposal head is absent from artifact`: the GGUF recipe emits the draft layers but no
+indexed proposal head, so only the full-vocabulary draft (`--spec mtp --draft-tokens N`) applies.
 
-**What** A prompt containing CJK or any multi-byte text aborts with
-`artifact:chat_template.jinja: ... Error: invalid UTF-8 in Jinja string: Invalid UTF-8 string` at the
-template's `|trim` filter.
+## 2. Long-context quality is measured only to 64 k
 
-**Impact** Chinese prompts are unusable with the shipped chat templates. Unrelated to the GGUF path.
+**What** The full 262144-token context runs: `--max-context 262144 --kv-capacity 262144 --kv-dtype
+rk8v4` pins 6.7 GiB of text KV, an 8004-token prompt prefills at ~2.05 k tok/s and returns a
+passphrase placed at the top exactly, and two 78 062-token requests sent together on a
+`--max-concurrency 2` server each returned their own passphrase (`7391-KAPPA`, `8264-SIGMA`) on
+their own lane after ~41 s of prefill apiece.
 
-**Evidence** Reproduces with the official Bonsai artifact and the same engine build, so it is the
-Jinja layer (llama.cpp's `minja` port), not the conversion: template rendering, not weights.
+Perplexity on the documentation corpus (RTX 4080 SUPER, `--kv-dtype fp8`, because `nvfp4` and
+`k8v4` need compute capability 12.0): 8 k context 4.2498 over 116 517 tokens, 32 k 3.8323, 64 k
+5.1591 over 178 852 tokens, at 1.5-2.0 k tok/s. The window sets differ between the three runs, so
+they show that depth does not collapse the stack rather than forming one comparable curve.
 
-**Fix** Fix byte handling in the Jinja string/filter implementation (the `trim`/slice path that
-splits on a byte boundary), then add a template-rendering test with a CJK message.
+**Impact** Quality past 64 k is unmeasured, and there is no llama.cpp drift comparison for the same
+windows. Prefills run one at a time, so a long prompt needs `--pending-timeout-ms` above the
+expected prefill time before a queued request is admitted (the default is 30 s, and a 78 k-token
+prefill takes ~41 s).
 
-## 4. Long context is unmeasured
+**Next step** Run both engines over identical 8 k / 32 k / 64 k / 128 k windows and compare
+per-window NLL, not just the corpus mean.
 
-**What** Everything here was measured at 512 to 2 048 tokens. The model's 262 144-token context fits
-the card only at a compressed KV dtype (`rk8v4` gives roughly 24 KiB/token, so ~125 k tokens in the
-2.4 GiB left after weights).
-
-**Impact** Unknown quality and speed beyond a few thousand tokens; no prefill or decode numbers, no
-perplexity curve, and the GDN state path is untested at depth.
-
-**Next step** Run the perplexity corpus at 8 k / 32 k / 64 k with `--kv-dtype rk8v4`, record
-tokens-per-second and perplexity drift, and compare the same windows against llama.cpp.
-
-## 5. The MoE architecture path is unexercised
+## 3. The MoE architecture path is unexercised
 
 **What** `weight_input.cpp` gained a GGUF branch for the shared expert of
 `Qwen3_5MoeForCausalLM`, but no MoE GGUF has been converted or run.
@@ -82,7 +65,7 @@ exercised. The dense path is the verified one.
 **Next step** Convert a small MoE GGUF and run the recipe end to end; the mixed-format parts mapping
 for the shared expert is the only new code.
 
-## 6. Three tensors are requantized, so the artifact is not byte-identical everywhere
+## 4. Three tensors are requantized, so the artifact is not byte-identical everywhere
 
 **What** The conversion keeps every block-quantized tensor byte for byte except the token table
 (`q6_g64_fp16`), the GDN output projection (`q5_g64_fp16`, because its input columns are reordered)
@@ -96,7 +79,7 @@ measurable at this scale.
 **Next step** Add a dense `IQ1_M` MMQ shape for `K = 5120`, after which the gate can stay in place and
 the pair no longer needs folding.
 
-## 7. The converter keeps four bisection switches
+## 5. The converter keeps four bisection switches
 
 **What** `PrismCheckpoint.VALUE_HEAD_ORDER`, `VECTOR_HEAD_ORDER`, `CONV_ORDER`,
 `official_recipes.COLUMN_ORDER` and `PrismCheckpoint.NORM_OFFSET` select each permutation's

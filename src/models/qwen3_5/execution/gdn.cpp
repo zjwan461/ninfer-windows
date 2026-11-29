@@ -2,6 +2,7 @@
 
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ops/linear/part_projection.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -12,6 +13,9 @@ std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters, std:
                                            std::int32_t last) {
     if (first <= 0 || last < first) {
         throw std::invalid_argument("GDN projection: invalid column interval");
+    }
+    if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
+        return ops::detail::project_parts_workspace_bytes(*parts, first, last);
     }
     if (const auto* single = std::get_if<LinearParameters>(&parameters.projection)) {
         const auto& w = single->weight;
@@ -62,6 +66,11 @@ std::size_t gdn_record_workspace_bytes(const GdnParameters& parameters, const Gd
 
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
                     WorkspaceArena& workspace, cudaStream_t stream) {
+    if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
+        std::array<Tensor*, 2> outputs{&qkv, &z};
+        ops::detail::project_parts(hidden, *parts, outputs, workspace, stream);
+        return;
+    }
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj(hidden, pair->first, pair->second, qkv, z, pair->policy, workspace,
                             stream);
@@ -94,6 +103,11 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
     auto scope = workspace.scope();
     WorkspaceArena scratch(workspace.alloc_bytes(gdn_snapshot_workspace_bytes(
         parameters, config, hidden.ne[2], hidden.ne[1], hidden.ne[1])));
+    if (std::holds_alternative<ops::PartProjectionWeights>(parameters.projection)) {
+        throw std::logic_error(
+            "GDN conv snapshot needs one fused parent; mixed-format (GGUF) parts are not wired here "
+            "yet");
+    }
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_snapshot(hidden, pair->first, pair->second, parameters.convolution,
                                           conv_states, valid_columns, initial_slots,

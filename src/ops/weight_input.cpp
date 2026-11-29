@@ -1,5 +1,7 @@
 #include "ninfer/ops/weight_input.h"
 
+#include "core/qtype.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -112,6 +114,28 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
     return {native_weight(view, divisor), policy};
 }
 
+bool gguf_parent(const WeightInput& input) {
+    return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+           is_gguf(input.weight.parts.front().parent->geometry.format);
+}
+
+// One part per input, multiplied on its own: GGUF block formats give every tensor its own type, so
+// a fused parent's rows cannot share one stored format.
+PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
+                                      std::span<const std::int32_t> outputs,
+                                      std::span<const std::int32_t> rows) {
+    require(inputs.size() == outputs.size() && inputs.size() == rows.size(),
+            "part projection needs one output and row per input");
+    PartProjectionWeights result;
+    result.policy = common_policy(inputs);
+    result.parts.reserve(inputs.size());
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto one = single({&inputs[i], 1});
+        result.parts.push_back(ProjectionPart{one.weight, outputs[i], rows[i]});
+    }
+    return result;
+}
+
 ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool attention) {
     const auto& q      = matrix(inputs[0]);
     const auto& k      = matrix(inputs[1]);
@@ -128,6 +152,23 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                   : q == std::vector<std::uint64_t>{2048, 2048} && k == q &&
                         third == std::vector<std::uint64_t>{4096, 2048} && fourth == third;
     require(dense || moe, "input projection: unsupported logical projection geometry");
+    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent)) {
+        // GGUF block parts: each tensor carries its own ggml type, so the four parts are multiplied
+        // one by one into the outputs the fused op would have written.
+        require(dense, "input projection: GGUF parts need the dense geometry");
+        const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
+        const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
+        if (attention) {
+            // inputs are (query, key, gate, value); outputs are (q, gate, k, v)
+            const std::array<std::int32_t, 4> outputs{0, 2, 1, 3};
+            const std::array<std::int32_t, 4> rows{0, 0, 0, 0};
+            return part_projection(inputs, outputs, rows);
+        }
+        // inputs are (query, key, value, z); outputs are (qkv, z)
+        const std::array<std::int32_t, 4> outputs{0, 0, 0, 1};
+        const std::array<std::int32_t, 4> rows{0, q, q + k, 0};
+        return part_projection(inputs, outputs, rows);
+    }
     const auto joined = concatenate_rows(inputs);
     if (contiguous(joined)) {
         auto result       = single(inputs);
@@ -205,10 +246,18 @@ ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const We
     return PairedProjectionWeights{first.weight, second.weight, common_policy(inputs)};
 }
 
-SingleProjectionWeight prepare_linear_swiglu_weight(const WeightInput& gate,
-                                                    const WeightInput& up) {
+ProjectionWeights prepare_linear_swiglu_weight(const WeightInput& gate,
+                                               const WeightInput& up) {
     require(matrix(gate) == matrix(up), "SwiGLU gate and up geometry differs");
     const std::array inputs{gate, up};
+    const auto joined = concatenate_rows(inputs);
+    if (!contiguous(joined) || gguf_parent(gate) || gguf_parent(up)) {
+        // Gate and up have no fused GGUF product: each is multiplied by its own Linear (mixed types,
+        // or a native tensor the GGUF path requantized) and combined by silu_mul.
+        const std::array<std::int32_t, 2> outputs{0, 1};
+        const std::array<std::int32_t, 2> rows{0, 0};
+        return part_projection(inputs, outputs, rows);
+    }
     return single(inputs);
 }
 
@@ -238,7 +287,9 @@ prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_
     const auto router_bank  = single(router_inputs);
     const auto gate_up_bank = single(expert_gate_up);
     const auto down_bank    = single(expert_down);
-    const auto shared       = prepare_linear_swiglu_weight(shared_gate, shared_up);
+    // A SparseMoe bank is native formats only: gate and up share one parent, as they always do here.
+    const auto& shared = std::get<SingleProjectionWeight>(
+        prepare_linear_swiglu_weight(shared_gate, shared_up));
     const auto down         = prepare_linear_weight(shared_down);
     const auto gate_format  = gate_up_bank.weight.qtype;
     const auto down_format  = down_bank.weight.qtype;

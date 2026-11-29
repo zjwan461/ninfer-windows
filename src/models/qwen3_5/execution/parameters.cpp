@@ -70,12 +70,16 @@ public:
     }
 
     DenseParameters dense(const DenseWeights& w) const {
-        DenseParameters out{with_context(model_.weight(w.gate).name,
-                                         [&] {
-                                             return ops::prepare_linear_swiglu_weight(
-                                                 model_.input(w.gate), model_.input(w.up));
-                                         }),
-                            linear(w.down)};
+        DenseParameters out;
+        auto gate_up = with_context(model_.weight(w.gate).name, [&] {
+            return ops::prepare_linear_swiglu_weight(model_.input(w.gate), model_.input(w.up));
+        });
+        if (auto* single = std::get_if<ops::SingleProjectionWeight>(&gate_up)) {
+            out.gate_up = *single;
+        } else {
+            out.gate_up_parts = std::get<ops::PartProjectionWeights>(gate_up);
+        }
+        out.down = linear(w.down);
         rotate(out.gate_up.weight);
         rotate(out.down.weight);
         return out;
@@ -138,14 +142,23 @@ public:
     }
 
     ops::SparseMoeHints prefetch(const ops::ProjectionWeights& projection, WeightId query) const {
-        const auto* single = std::get_if<LinearParameters>(&projection);
-        const auto& weight =
-            single ? single->weight : std::get<ops::PairedProjectionWeights>(projection).first;
+        const Weight* weight = nullptr;
+        if (const auto* single = std::get_if<LinearParameters>(&projection)) {
+            weight = &single->weight;
+        } else if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection)) {
+            weight = &pair->first;
+        } else {
+            // Mixed-format parts: hint the first part's rows; the rest are read by their own
+            // products, and a prefetch hint only decides what the runtime warms first.
+            const auto& parts = std::get<ops::PartProjectionWeights>(projection);
+            if (parts.parts.empty()) { return {}; }
+            weight = &parts.parts.front().weight;
+        }
         const auto& geometry = model_.weight(query).view.parts.front().parent->geometry;
         const auto row_bytes = geometry.layout == QuantLayout::Contiguous
-                                   ? std::uint64_t(weight.k) * dtype_size(DType::BF16)
+                                   ? std::uint64_t(weight->k) * dtype_size(DType::BF16)
                                    : geometry.code_bytes_per_row;
-        return {weight.qdata, static_cast<std::size_t>(row_bytes * weight.n)};
+        return {weight->qdata, static_cast<std::size_t>(row_bytes * weight->n)};
     }
 
     MtpParameters mtp(const MtpWeights& w) const {

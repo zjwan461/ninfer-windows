@@ -1,23 +1,11 @@
 #pragma once
 
 #include "core/dtype.h"
+#include "core/qtype.h"
 
 #include <cstdint>
 
 namespace ninfer {
-
-enum class QType : std::uint16_t {
-    Q4_G64_FP16         = 0,
-    Q5_G64_FP16         = 1,
-    Q6_G64_FP16         = 2,
-    Q8_G32_FP16         = 3,
-    BF16                = 4,
-    FP32                = 5,
-    INT32               = 6,
-    NVFP4               = 7,
-    FP8_E4M3FN_ROW_BF16 = 8,
-    T5_G128_FP16        = 10, // Prism ternary codes, scaled base-3 (TernaryRowK128)
-};
 
 enum class QuantLayout : std::uint16_t {
     RowSplit            = 0,
@@ -25,6 +13,9 @@ enum class QuantLayout : std::uint16_t {
     BlockScaleK16M128x4 = 2,
     RowScale            = 3,
     TernaryRowK128      = 4,
+    // Rows of whole ggml blocks, as a GGUF stores them: row_bytes = (K / block elements) * block
+    // bytes, no padding, no plane split, no added scales.
+    GgufBlocks = 5,
 };
 
 struct Weight {
@@ -49,6 +40,9 @@ struct Weight {
     std::int64_t scale_nb[4]   = {0, 0, 0, 0};
     float weight_scale_divisor = 0.0F;
     float input_scale_divisor  = 0.0F;
+    // INT32 [K] input gather of a GGUF matrix whose stored columns are a permutation of its input's:
+    // column c multiplies input element input_columns[c]. Null for every other matrix.
+    const std::int32_t* input_columns = nullptr;
     // Ternary (T2/T5) only: BF16 +-1 [k] Prism sign vector of a weight stored in the rotated basis.
     // The logical weight is W' H S: a projection multiplies W' by the 1024-block normalized
     // Walsh-Hadamard rotation (1/32) H (signs * x) of its input (ninfer/ops/hadamard.h); an

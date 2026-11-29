@@ -27,6 +27,9 @@ using LinearParameters = ops::SingleProjectionWeight;
 struct DenseParameters {
     LinearParameters gate_up;
     LinearParameters down;
+    // Gate and up cannot share one stored parent when their formats differ (GGUF block formats give
+    // every tensor its own type); each is then multiplied on its own and combined by silu_mul.
+    std::optional<ops::PartProjectionWeights> gate_up_parts;
 };
 
 using FfnParameters = std::variant<DenseParameters, ops::SparseMoeWeights>;

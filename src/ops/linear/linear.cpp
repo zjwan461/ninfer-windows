@@ -1,8 +1,10 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
+#include "core/qtype.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q5/q5_dispatch.h"
@@ -77,6 +79,15 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream) {
+    if (is_gguf(w.qtype)) {
+        // A GGUF block matrix's product sizes an activation plane per column width, so it needs the
+        // workspace the caller sized through linear_workspace_capacity_bytes.
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: a GGUF weight needs the workspace overload");
+        }
+        detail::gguf_linear(x, w, out, *workspace, stream);
+        return;
+    }
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);
@@ -119,6 +130,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     validate_linear_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("linear workspace: invalid token interval");
+    }
+    if (is_gguf(qtype)) {
+        const detail::GgufShape shape{qtype, output_rows, input_rows};
+        return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
     }
 
     switch (qtype) {

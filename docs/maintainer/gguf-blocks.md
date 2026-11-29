@@ -1,8 +1,8 @@
-# GGUF block formats
+﻿# GGUF block formats
 
-NInfer reads a GGUF that gives every tensor its own ggml quantization type — ISTA-DASLab's
+NInfer reads a GGUF that gives every tensor its own ggml quantization type 鈥?ISTA-DASLab's
 [GSQ-RCO releases](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) are the motivating
-one — without converting those weights to another format. The converter copies each quantized
+one 鈥?without converting those weights to another format. The converter copies each quantized
 tensor's blocks unchanged, and the runtime multiplies them in place.
 
 ## Formats
@@ -15,16 +15,16 @@ The registered formats are the ones a Qwen3.8-27B GSQ-RCO allocation uses:
 
 | format | ggml type | block | bits/value |
 |---|---|---:|---:|
-| `gguf_q8_0` | 8 | 32 × 34 B | 8.50 |
-| `gguf_q2_k` | 10 | 256 × 84 B | 2.63 |
-| `gguf_q4_k` | 12 | 256 × 144 B | 4.50 |
-| `gguf_iq1_m` | 29 | 256 × 56 B | 1.75 |
-| `gguf_iq2_xxs` | 16 | 256 × 66 B | 2.06 |
-| `gguf_iq2_xs` | 17 | 256 × 74 B | 2.31 |
-| `gguf_iq2_s` | 22 | 256 × 82 B | 2.56 |
-| `gguf_iq3_xxs` | 18 | 256 × 98 B | 3.06 |
-| `gguf_iq3_s` | 21 | 256 × 110 B | 3.44 |
-| `gguf_iq4_xs` | 23 | 256 × 136 B | 4.25 |
+| `gguf_q8_0` | 8 | 32 脳 34 B | 8.50 |
+| `gguf_q2_k` | 10 | 256 脳 84 B | 2.63 |
+| `gguf_q4_k` | 12 | 256 脳 144 B | 4.50 |
+| `gguf_iq1_m` | 29 | 256 脳 56 B | 1.75 |
+| `gguf_iq2_xxs` | 16 | 256 脳 66 B | 2.06 |
+| `gguf_iq2_xs` | 17 | 256 脳 74 B | 2.31 |
+| `gguf_iq2_s` | 22 | 256 脳 82 B | 2.56 |
+| `gguf_iq3_xxs` | 18 | 256 脳 98 B | 3.06 |
+| `gguf_iq3_s` | 21 | 256 脳 110 B | 3.44 |
+| `gguf_iq4_xs` | 23 | 256 脳 136 B | 4.25 |
 
 `tools/convert/quantization/ggml.py` decodes all of them in numpy (validated bit for bit against
 gguf-py) and is the oracle for the CUDA path.
@@ -38,7 +38,7 @@ llama.cpp does and accumulating in FP32. Products that need cuBLAS in the upstre
 `IQ1_M`) are refused here; the converter requantizes such a tensor instead.
 
 `tests`-independent qualification: a standalone harness multiplies real GGUF tensors through
-`ops::linear` and compares against the numpy oracle — relative error ~6e-3 at 1, 4, 16 and 64 columns,
+`ops::linear` and compares against the numpy oracle 鈥?relative error ~6e-3 at 1, 4, 16 and 64 columns,
 which is the q8_1 activation quantization's own error.
 
 ## Conversion
@@ -70,8 +70,7 @@ perplexity rather than guessed; their defaults are the directions measured best 
 ## Status
 
 `Qwen3.8-27B-GSQ-RCO-IQ3_S` converts in ~160 s to an 11.8 GiB artifact that loads on a 16 GiB card
-(2.4 GiB left after startup) and answers correctly: "The capital of France is" → **Paris**, 17 × 23 →
-**391**, gold → **Au**.
+(2.4 GiB left after startup) and answers correctly: "The capital of France is" 鈫?**Paris**, 17 脳 23 鈫?**391**, gold 鈫?**Au**.
 
 Perplexity against llama.cpp on the same file, same windowing (RTX 5060 Ti, `--kv-dtype fp8`):
 
@@ -91,13 +90,13 @@ The permutations above are not guesses. A wrong direction costs two to three ord
 perplexity, so each combination was measured against llama.cpp's perplexity on the same corpus. The
 winning configuration is the *forward* direction for all four (`tiled -> grouped` rows, `w - 1` norms,
 grouped columns for `ssm_out`, value-ordered conv channels): 3.84 against 4.14, while any single
-inverted axis costs at least 3× (inverse columns alone: 13.9 PPL). The knobs stay in the converter so
+inverted axis costs at least 3脳 (inverse columns alone: 13.9 PPL). The knobs stay in the converter so
 a future release with a different exporter convention can be bisected the same way.
 
 ### Draft head (MTP)
 
 ISTA-DASLab also ship `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf`, the same stack plus one NextN block that
-llama.cpp stores as `blk.64.*`. Its projections are `Q6_K` (`gguf_q6_k`, 256 × 210 B), which this
+llama.cpp stores as `blk.64.*`. Its projections are `Q6_K` (`gguf_q6_k`, 256 脳 210 B), which this
 fork registers alongside the other block formats; the draft block's `nextn.eh_proj`,
 `enorm`/`hnorm`/`shared_head_norm` and its attention/FFN map onto the `mtp/` parameters the builder
 already expects. The converter halves are `_map`'s nextn section (`block_count - nextn` layers, draft
@@ -124,17 +123,23 @@ setting (both runs agreed to 0.1 tok/s):
 | `4` drafts | 35.1 tok/s | 31.3 tok/s |
 
 (llama.cpp measured with `--spec-type draft-mtp --spec-draft-n-max N` on the same GGUF, prompt and
-token count.) Both peaks land at two drafts and within a tok/s of each other; plain decode is 1.7×
-faster here, so the draft head buys llama.cpp 2.5× and NInfer 1.5×. `--draft-tokens 2` is the best
+token count.) Both peaks land at two drafts and within a tok/s of each other; plain decode is 1.7脳
+faster here, so the draft head buys llama.cpp 2.5脳 and NInfer 1.5脳. `--draft-tokens 2` is the best
 setting for prose; text with a predictable continuation (counting, lists) accepts far more and keeps
-gaining at 3–4 drafts, so the setting follows the workload.
+gaining at 3鈥? drafts, so the setting follows the workload.
 
 **Note on equivalence:** `--spec mtp` can emit a different token sequence than the plain path (it
 diverges after a handful of tokens, most visibly at rejections). This is a property of the engine's
 batched verify route rather than of these weights: the official Bonsai artifact diverges on 2 of 5
 prompts at 41 % and 67 % acceptance, and zeroing this artifact's draft `fc` (acceptance forced to
-0 %) does not remove the divergence. The target stack itself is unaffected — its perplexity is
+0 %) does not remove the divergence. The target stack itself is unaffected 鈥?its perplexity is
 identical with and without the draft head.
+
+## Open issues
+
+The unfinished items — concurrent serving, speculative equivalence, non-ASCII prompts, long context,
+MoE, the three requantized tensors and the bisection switches — are tracked in
+[GSQ-RCO open issues](gsq-rco-open-issues.md).
 
 ## Known issues
 

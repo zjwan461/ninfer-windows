@@ -1,4 +1,4 @@
-# NInfer documentation
+﻿# NInfer documentation
 
 Start with the [project README](../README.md) to download the prebuilt Windows binaries or build
 NInfer, download a model, and run the CLI or HTTP server. This fork targets one NVIDIA card at a
@@ -68,6 +68,7 @@ other references own narrower contracts:
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |
 | [GGUF block formats](maintainer/gguf-blocks.md) | ggml block matrices kept in place: formats, kernels, the GSQ-RCO recipe, mapping directions and the draft head |
+| [GSQ-RCO open issues](maintainer/gsq-rco-open-issues.md) | unfinished items of the GGUF block support: concurrency, speculation equivalence, long context, MoE |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [DSpine draft](maintainer/dspine.md) | code-bridge rounding contract, block-causal draft block, last-write refinement and backend state |
@@ -84,3 +85,4 @@ Model cards contain official artifact facts and source provenance. The
 [conversion guide](weight-conversion.md) is the entry point for making an artifact. Exact config
 fields, parameter expansion and native supported domains are maintained by the code linked from
 these references.
+

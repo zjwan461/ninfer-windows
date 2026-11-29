@@ -1,8 +1,13 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import pytest
 
-from tools.convert.sources.gguf_reader import GgufStore, block_layout
+from tools.artifact.formats import get_format
+from tools.convert.sources.gguf_reader import (
+    GgufStore,
+    artifact_format,
+    block_layout,
+)
 
 from .gguf_fixtures import build_gguf
 
@@ -80,3 +85,47 @@ def test_row_bytes_requires_matrix_and_block_aligned_k(tmp_path):
             store.row_bytes("vector")
         with pytest.raises(ValueError):
             store.row_bytes("odd")
+
+# The ggml block formats an artifact may hold byte for byte (gguf_blocks_v1): the reader must give
+# their rows back unchanged, and name the artifact format that keeps them.
+GGML_BLOCK_SHAPES = {
+    8: (32, 34),
+    10: (256, 84),
+    12: (256, 144),
+    14: (256, 210),
+    16: (256, 66),
+    17: (256, 74),
+    18: (256, 98),
+    21: (256, 110),
+    22: (256, 82),
+    23: (256, 136),
+    29: (256, 56),
+}
+
+
+@pytest.mark.parametrize("ggml_type", sorted(GGML_BLOCK_SHAPES))
+def test_every_block_format_reads_its_rows_unchanged(tmp_path, ggml_type):
+    elements, block_bytes = GGML_BLOCK_SHAPES[ggml_type]
+    k, n = elements * 2, 3
+    row_bytes = k // elements * block_bytes
+    raw = bytes((i * 37 + 11) & 0xFF for i in range(n * row_bytes))
+    path = tmp_path / "blocks.gguf"
+    path.write_bytes(build_gguf({}, [("blk.0.test.weight", (k, n), ggml_type, raw)]))
+    with GgufStore(path) as store:
+        assert store.row_bytes("blk.0.test.weight") == row_bytes
+        assert store.read_rows_raw("blk.0.test.weight", 0, n) == raw
+        assert store.read_rows_raw("blk.0.test.weight", 1, 3) == raw[row_bytes:]
+
+
+def test_every_block_format_names_its_artifact_format():
+    for ggml_type, (elements, block_bytes) in GGML_BLOCK_SHAPES.items():
+        name = artifact_format(ggml_type)
+        spec = get_format(name)
+        assert (spec.ggml_type, spec.block_elements, spec.block_bytes) == (
+            ggml_type,
+            elements,
+            block_bytes,
+        )
+    with pytest.raises(ValueError):
+        artifact_format(2)  # Q4_0 is readable as a source, not storable as blocks
+

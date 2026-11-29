@@ -9,7 +9,7 @@ import torch
 from tools.artifact.formats import DirectFormat, get_format
 from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
 from .model import Parameter
-from .sources.logical import array_source
+from .sources.logical import LogicalSource, array_source
 from .sources.ninfer_artifact import NInferArtifactStore
 from .sources.mmproj import MmprojCheckpoint
 from .sources.prism_checkpoint import PrismCheckpoint
@@ -99,6 +99,147 @@ def _dense_groupwise(model, recipe, vocabulary):
             recipe.separate(name)
             continue
         _assign(recipe, name, _mixed_format(name))
+
+
+def _permuted_columns(source: LogicalSource, columns: torch.Tensor) -> LogicalSource:
+    """`source` with its stored columns reordered: column j takes the source's column `columns[j]`.
+
+    Used where the file stores a projection's columns in llama.cpp's tiled value-head order and the
+    engine multiplies it against a grouped activation: reordering the weight at conversion time is
+    the same product without a runtime gather.
+    """
+
+    def read_values(begin: int, end: int) -> torch.Tensor:
+        k = source.shape[1]
+        index = torch.arange(begin, end)
+        row, column = torch.div(index, k, rounding_mode="floor"), index % k
+        stored = row * k + columns[column]
+        low, high = int(stored.min()), int(stored.max()) + 1
+        return source.values(low, high).index_select(0, stored - low)
+
+    return LogicalSource(source.shape, f"{source.label} columns grouped", read_values)
+
+
+def _tiled_to_grouped_columns(value_heads: int, key_heads: int, head_dim: int) -> torch.Tensor:
+    """The stored column each grouped column must take.
+
+    llama.cpp stores value heads tiled: grouped value head h sits at tiled position
+    ``h % per_key * key_heads + h // per_key``. ``COLUMN_ORDER`` selects which direction a converted
+    weight uses, so a wrong one can be bisected against a reference perplexity.
+    """
+    per_key = value_heads // key_heads
+    head = torch.arange(value_heads)
+    perm = (head % per_key) * key_heads + torch.div(head, per_key, rounding_mode="floor")
+    if COLUMN_ORDER == "identity":
+        inverse = head
+    elif COLUMN_ORDER == "forward":
+        inverse = perm
+    else:
+        inverse = torch.argsort(perm)
+    lane = torch.arange(head_dim)
+    return (inverse[:, None] * head_dim + lane[None, :]).reshape(-1)
+
+
+# Direction of the GDN output projection's column reorder: inverse (grouped), forward, identity.
+COLUMN_ORDER = "forward"
+
+
+def qwen3_8_27b_gguf(model, recipe, sources):
+    """A Qwen3.8-27B GGUF in its own ggml block formats (ISTA-DASLab's GSQ-RCO releases).
+
+    Every projection keeps its tensor's block type byte for byte (``import_encoded``), so nothing
+    is decoded and the file's per-tensor allocation survives. Two exceptions: the token table is
+    decoded and requantized because the embedding gather reads native grouped codes, and the
+    non-projection vectors keep their direct format from the GGUF's F32/BF16 words.
+    """
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
+    gguf = sources["gguf"]
+    if not isinstance(gguf, PrismCheckpoint):
+        raise ValueError("qwen3_8_27b_gguf requires --source gguf=PATH.gguf")
+    _optional(model, recipe)
+    assigned: set[str] = set()
+    for name, parameter in list(model.parameters.items()):
+        if name in assigned:
+            continue
+        # The draft (MTP) block is a full transformer block in the same GGUF, so it takes its own
+        # tensors' block formats exactly like the main stack.
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            recipe.separate(name)
+        if name == "text/token_embedding":
+            source = model.source(name, gguf)
+            model.parameters[name] = replace(parameter, source=source)
+            recipe.assign(
+                name,
+                format=Q6,
+                method=grouped_absmax,
+                source=source,
+            )
+            assigned.add(name)
+            continue
+        if name.endswith("/gdn/output"):
+            # The stored columns are in llama.cpp's tiled value-head order while the engine feeds a
+            # grouped activation: reorder the weight's columns here and keep it on the Q5 kernel
+            # (n5120_k6144), instead of gathering the activation at every step. The permutation has
+            # to wrap the parameter's source factory: a job re-resolves its source through it, so a
+            # source swapped in only on the parameter would never be read.
+            columns = _tiled_to_grouped_columns(
+                int(model.config["linear_num_value_heads"]),
+                int(model.config["linear_num_key_heads"]),
+                int(model.config["linear_value_head_dim"]),
+            )
+            factory = parameter.source_factory
+
+            def permuted(store, format=None, _factory=factory, _columns=columns):
+                return _permuted_columns(_factory(store, format), _columns)
+
+            model.parameters[name] = replace(
+                parameter, source=permuted(gguf), source_factory=permuted
+            )
+            recipe.assign(
+                name,
+                format=Q5,
+                method=grouped_absmax,
+                source=model.parameters[name].source,
+            )
+            assigned.add(name)
+            continue
+        format = (
+            gguf.block_format(parameter.source_name)
+            if parameter.projection and parameter.source_name
+            else None
+        )
+        if format == "gguf_iq1_m":
+            # The one format no product reads: ggml multiplies IQ1_M on its vector kernels only and
+            # this engine has no cuBLAS fallback. It is a single gate matrix, and the engine has no
+            # single-matrix kernel for [intermediate, 5120] either -- only the fused
+            # [2 * intermediate, 5120] -- so this layer's gate and up are both requantized to Q4 and
+            # share one parent (0.5 GiB of the model, requantized at higher precision).
+            prefix = name.rsplit("/", 1)[0]
+            for member in (prefix + "/gate", prefix + "/up"):
+                if member in model.parameters:
+                    recipe.assign(
+                        member,
+                        format=Q4,
+                        method=grouped_absmax,
+                        source=model.source(member, gguf),
+                    )
+                    assigned.add(member)
+            continue
+        if format is None:
+            model.parameters[name] = replace(parameter, source=model.source(name, gguf))
+            recipe.assign(name, source=model.parameters[name].source)
+            continue
+        model.parameters[name] = replace(parameter, source=model.source(name, gguf, format))
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            source=model.parameters[name].source,
+            activation_policy="AllowA8",
+        )
 
 
 def qwen3_6_27b(model, recipe, sources):
@@ -502,7 +643,9 @@ RECIPES = {
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_a8": qwen3_8_27b_a8,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
+    "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "bonsai2_27b": bonsai2_27b,
     **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
 }
+

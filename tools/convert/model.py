@@ -20,6 +20,9 @@ class Parameter:
     inputs: tuple[str, ...] = ()
     direct_format: str = "bf16"
     residency: str = "text"
+    # The checkpoint-facing name the builder bound this parameter to (``lm_head.weight`` for
+    # ``text/output_head``), so a recipe can ask a GGUF source what its tensor stores.
+    source_name: str | None = None
 
     @property
     def projection(self) -> bool:

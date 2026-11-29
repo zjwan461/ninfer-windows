@@ -17,6 +17,7 @@ import torch
 
 from tools.artifact.formats import (
     DirectFormat,
+    GgufFormat,
     QuantFormat,
     get_format,
     valid_positive_fp32_word,
@@ -244,7 +245,9 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     """Preserve the source's exact codes, scales and, for NVFP4, weight divisor.
 
     Accepts every encoded matrix format: NVFP4, row-scaled FP8, grouped integers
-    (for example Q8 rows copied from an existing artifact) and ternary.
+    (for example Q8 rows copied from an existing artifact) and ternary. A ggml block target takes
+    the source's whole block rows (``EncodedRows.codes`` as uint8 ``[rows, row_bytes]``), which are
+    written unchanged -- such a source supplies no separate scales.
     """
     if (
         isinstance(get_format(request.target.format), DirectFormat)
@@ -292,7 +295,10 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     def produce(output):
         for begin in range(0, n, chunk):
             words = request.encoded_rows(begin, min(n, begin + chunk))
-            output.write_codes(begin, words.codes, words.scales, words.weight_divisor)
+            if isinstance(get_format(request.target.format), GgufFormat):
+                output.write_blocks(begin, words.codes)
+            else:
+                output.write_codes(begin, words.codes, words.scales, words.weight_divisor)
 
     return request.job(produce=produce, auxiliaries=auxiliaries)
 

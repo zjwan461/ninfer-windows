@@ -240,6 +240,25 @@ def qwen3_8_27b_gguf(model, recipe, sources):
             source=model.parameters[name].source,
             activation_policy="AllowA8",
         )
+    if "vision" in model.components:
+        _mmproj_vision(model, recipe, sources.get("mmproj"))
+
+
+def _mmproj_vision(model, recipe, mmproj):
+    """Read every Vision parameter from a llama.cpp Qwen3-VL mmproj.
+
+    The GGUF release keeps its text stack and its Vision tower in separate files, so the tower's
+    operands come from the mmproj while their formats stay the ones `_optional` selected for a
+    Qwen3.5 Vision artifact.
+    """
+    if not isinstance(mmproj, MmprojCheckpoint):
+        raise ValueError("a vision component requires --source mmproj=PATH-mmproj.gguf")
+    for name, parameter in list(model.parameters.items()):
+        if not name.startswith("vision/"):
+            continue
+        source = model.source(name, mmproj)
+        model.parameters[name] = replace(parameter, source=source)
+        recipe.assign(name, source=source)
 
 
 def qwen3_6_27b(model, recipe, sources):

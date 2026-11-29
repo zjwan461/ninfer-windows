@@ -7,19 +7,19 @@ benchmark-report, and external protocol behavior. Repository verification princi
 
 ## Organization
 
-- `artifact/` â€?v3 framing, directory/binding records, codecs, sharding, selected-object
+- `artifact/` â€” v3 framing, directory/binding records, codecs, sharding, selected-object
   materialization and Python-writer/C++-reader interoperability;
-- `convert/` â€?source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
+- `convert/` â€” source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/` â€?config/binding, frontend, state/context stores, workspace, MTP alignment and
+- `models/qwen3_5/` â€” config/binding, frontend, state/context stores, workspace, MTP alignment and
   opt-in real Engine integration;
-- `ops/` â€?semantic Op qualification with independent mathematical or state-transition oracles;
+- `ops/` â€” semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
-- root C++ tests â€?core storage, runtime admission/resource policy, public API, serving protocols,
+- root C++ tests â€” core storage, runtime admission/resource policy, public API, serving protocols,
   logging, benchmark reports and causal-scoring evaluation;
-- `test_serve_corpus.py` â€?agreement between the serving request-log schema and its measurement
+- `test_serve_corpus.py` â€” agreement between the serving request-log schema and its measurement
   consumer;
-- `test_eval.py` â€?the task-level quality suite (`tools/eval`): checkers, tasks and the
+- `test_eval.py` â€” the task-level quality suite (`tools/eval`): checkers, tasks and the
   run/compare flow against a mock OpenAI-compatible server.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.

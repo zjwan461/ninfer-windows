@@ -5,6 +5,7 @@
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
+#include "product/utf8_arguments.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -439,6 +440,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
 } // namespace
 
 int main(int argc, char** argv) {
+    ninfer::product::Utf8CommandLine command_line(argc, argv);
+    argc = command_line.size();
+    argv = command_line.data();
+
     Options options;
     try {
         options = parse_options(argc, argv);

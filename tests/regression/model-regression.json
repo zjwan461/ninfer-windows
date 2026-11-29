@@ -1,0 +1,84 @@
+[
+  {
+      "name": "qwen3.8-27b-int8",
+      "artifact": "E:/models/qwen3_8_27b_a8.ninfer/qwen3_8_27b_a8.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 3
+          }
+      ],
+      "dflash2Matrix": false
+  },
+  {
+      "name": "qwen3.8-27b-int8-dflash2",
+      "artifact": "E:/models/hf_qwen3_8_27b_a8_dflash2/qwen3_8_27b_a8.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 3
+          },
+          {
+              "backend": "dflash2",
+              "tokens": 6
+          }
+      ],
+      "dflash2Matrix": true
+  },
+  {
+      "name": "qwen3.8-27b-int8-dspine",
+      "artifact": "E:/models/hf_qwen3_8_27b_a8_dspine/qwen3_8_27b_dspine.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 3
+          },
+          {
+              "backend": "dspine",
+              "tokens": 15
+          }
+      ],
+      "dflash2Matrix": false
+  },
+  {
+      "name": "bonsai2.5-27b-vl-mtp",
+      "artifact": "E:/models/models--zjwan461--bonsai2.5-27b-ninfer/snapshots/b9347efafdaa13cbeb38979eac8208c7741cfdb0/bonsai25-VL-MTP.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 2
+          }
+      ],
+      "dflash2Matrix": false,
+      "expectFailure": [
+          "prefix-concurrent",
+          "ngram-lossless"
+      ]
+  },
+  {
+      "name": "bonsai2.5-27b-mtp",
+      "artifact": "E:/models/models--zjwan461--bonsai2.5-27b-ninfer/snapshots/dfc818d9638916b787effd600f00ef2d1c390817/bonsai25-MTP.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 2
+          }
+      ],
+      "dflash2Matrix": false,
+      "expectFailure": [
+          "prefix-concurrent",
+          "ngram-lossless"
+      ]
+  },
+  {
+      "name": "bonsai2-27b-vl-mtp",
+      "artifact": "E:/models/bonsai2_27b_vl_mtp_q4q5_ninfer/bonsai2_27b_vl_mtp_q4q5.ninfer",
+      "draft": [
+          {
+              "backend": "mtp",
+              "tokens": 2
+          }
+      ],
+      "dflash2Matrix": false
+  }
+]

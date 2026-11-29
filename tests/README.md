@@ -7,19 +7,19 @@ benchmark-report, and external protocol behavior. Repository verification princi
 
 ## Organization
 
-- `artifact/` â€” v3 framing, directory/binding records, codecs, sharding, selected-object
+- `artifact/` â€?v3 framing, directory/binding records, codecs, sharding, selected-object
   materialization and Python-writer/C++-reader interoperability;
-- `convert/` â€” source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
+- `convert/` â€?source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/` â€” config/binding, frontend, state/context stores, workspace, MTP alignment and
+- `models/qwen3_5/` â€?config/binding, frontend, state/context stores, workspace, MTP alignment and
   opt-in real Engine integration;
-- `ops/` â€” semantic Op qualification with independent mathematical or state-transition oracles;
+- `ops/` â€?semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
-- root C++ tests â€” core storage, runtime admission/resource policy, public API, serving protocols,
+- root C++ tests â€?core storage, runtime admission/resource policy, public API, serving protocols,
   logging, benchmark reports and causal-scoring evaluation;
-- `test_serve_corpus.py` â€” agreement between the serving request-log schema and its measurement
+- `test_serve_corpus.py` â€?agreement between the serving request-log schema and its measurement
   consumer;
-- `test_eval.py` â€” the task-level quality suite (`tools/eval`): checkers, tasks and the
+- `test_eval.py` â€?the task-level quality suite (`tools/eval`): checkers, tasks and the
   run/compare flow against a mock OpenAI-compatible server.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
@@ -201,6 +201,50 @@ A permanent test should protect one current risk, such as:
 Performance-only assertions belong in benchmarks and profiler review. Source scans,
 implementation-shape assertions, trivial getters/configuration, retired command surfaces, and
 broad additions without a concrete regression risk do not belong in the permanent suite.
+
+## Cross-model regression
+
+`tests/regression/run-model-regression.ps1` replays one artifact list across the supported weight formats and
+speculation backends, and fails when any of them changes the decoded tokens. It exists because a
+format addition can reach shared execution code: the check is that bit-identical greedy output and
+the artifact-gated Engine tests still hold for the formats supported before the addition.
+
+```powershell
+tests\regression\run-model-regression.ps1 -BuildDirectory build-4080s
+```
+
+The manifest (`tests/regression/model-regression.json`) lists one entry per artifact:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Label used in the report and the log names. |
+| `artifact` | Explicit artifact path. |
+| `draft` | Speculation backends to replay, each `{ "backend": "mtp" \| "dflash2" \| "dspine", "tokens": N }`. |
+| `dflash2Matrix` | Also run the width/graph matrix of the DFlash2 target test. |
+| `expectFailure` | Checks known to fail for this artifact, reported as `XFAIL` instead of failing the run. |
+
+For each entry the runner executes, in order, a greedy CLI probe with `--print-token-ids` that
+becomes the reference sequence, one probe per `draft` backend requiring the identical sequence, and
+the artifact-gated Engine tests: `verify-batch` (batched decode equals single-request decode),
+`verify-batch-draft2` (the same at draft width two), `prefix-concurrent` (two overlapping requests
+on one engine), `score` (causal scoring), `ngram-lossless` (the n-gram pool never diverges on a
+licensed tie), and `loading` (binding and upload of the native parameters).
+
+Every check prints `PASS`, `SKIP`, `XFAIL` or `FAIL` with its duration, and the run exits non-zero
+when a check fails. The runner redirects `TEMP`/`TMP` into the log directory because the artifact
+tests create scratch files through the C runtime, and it terminates leftover test processes before
+each check so a crashed run cannot hold the executable or the device. Requirements: a
+`BUILD_TESTING=ON` build tree and the artifacts on local disk; the probes each load the model, so
+only one artifact is resident at a time.
+
+The current manifest covers the Qwen3.8-27B int8 artifact with `mtp`, `dflash2` and `dspine` draft
+backends, the Bonsai 2.5 VL-MTP and MTP artifacts, and the Bonsai 2 Q4/Q5 VL-MTP artifact. The two
+Bonsai 2.5 entries carry `expectFailure` for `prefix-concurrent` and `ngram-lossless`: those tests
+request `ProposalHead::Optimized` unconditionally, the Bonsai 2.5 artifacts do not carry that head,
+so the Engine constructor throws and `main` terminates without a message. The pre-change branch tip
+reproduces both aborts unchanged and the Bonsai 2 artifact passes both checks, so this is incomplete
+Bonsai 2.5 integration rather than a regression of a shipped format. Remove the `expectFailure`
+entries once those tests select their proposal head from the artifact.
 
 ## DFlash2 Engine integration
 

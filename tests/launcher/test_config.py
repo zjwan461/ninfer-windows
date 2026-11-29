@@ -550,3 +550,44 @@ def test_catalog_lists_bonsai25_and_its_preset() -> None:
         preset = item["preset"]
         if preset and preset not in conditional:
             assert preset in names, item["filename"]
+
+
+def test_preset_matches_gsq_rco_5060ti_script() -> None:
+    presets = {preset["name"]: preset["values"] for preset in config.builtin_presets()}
+    values = presets["GSQ-RCO IQ3_S · 5060Ti"]
+    # 与 start-gsqrco-rtx5060ti.bat 的固定参数逐项对照（顺序不敏感，内容必须一致）。
+    expected = {
+        "model_id": "qwen3.8-27b-gsq-rco",
+        "max_context": 49152,
+        "kv_capacity": 49152,
+        "kv_dtype": "rk4v4-e8",
+        "max_concurrency": 2,
+        "prefill_chunk": 768,
+        "default_max_tokens": 32768,
+        "spec": "mtp",
+        "draft_tokens": 2,
+        "host": "127.0.0.1",
+        "port": 8080,
+    }
+    for key, want in expected.items():
+        assert values[key] == want, key
+    # GGUF 产物没有 indexed proposal head：预设不传 --lm-head-draft。
+    assert values["lm_head_draft"] is None
+    assert values["artifact"].endswith("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer")
+    assert values["engine_binary"].endswith("ninfer-serve.exe")
+
+
+def test_preset_gsq_rco_contexts_follow_card_memory() -> None:
+    presets = {preset["name"]: preset["values"] for preset in config.builtin_presets()}
+    small = presets["GSQ-RCO IQ3_S · 5060Ti"]
+    medium = presets["GSQ-RCO IQ3_S · 4090"]
+    large = presets["GSQ-RCO IQ3_S · 4080s"]
+    # 16 GB 卡必须写死容量：auto 会多留 1 GiB 余量，实测起不来。
+    assert small["kv_capacity"] == 49152
+    assert medium["kv_capacity"] == "auto"
+    assert large["kv_capacity"] == "auto"
+    assert small["max_context"] < medium["max_context"] < large["max_context"]
+    for values in (small, medium, large):
+        assert values["spec"] == "mtp"
+        assert values["draft_tokens"] == 2
+        assert values["lm_head_draft"] is None

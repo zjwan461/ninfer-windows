@@ -107,6 +107,32 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "UkisAI 微调，形状与 Qwen3.8 相同；载入 Qwen3.8 预设后换 artifact（建议 --model-id swift-1.5）",
     },
     {
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，文本+MTP，推荐）",
+        "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
+        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer",
+        "size_gib": 12.13,
+        "preset": "GSQ-RCO IQ3_S · 5060Ti",
+        "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw），带 MTP；"
+                "需要含 GGUF 块支持的引擎构建（feat/gsq-rco）；同一仓库另有纯文本与文本+视觉两个产物",
+    },
+    {
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（纯文本，最小）",
+        "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
+        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
+        "size_gib": 11.8,
+        "preset": "",
+        "note": "无 mtp 组件：载入 GSQ-RCO 预设后把 --spec 清空、profile 换成这个文件即可",
+    },
+    {
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（文本+视觉+MTP）",
+        "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
+        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S-vl.ninfer",
+        "size_gib": 12.4,
+        "preset": "",
+        "note": "视觉塔来自发布包的 mmproj；16 GB 卡上只能开小上下文（实测 32768 可启动），"
+                "载入 GSQ-RCO 预设后换 artifact 并加 --vision",
+    },
+    {
         "label": "Qwen3.6-35B-A3B（MoE，带 DFlash）",
         "repo": "neroued/Qwen3.6-35B-A3B-NInfer",
         "filename": "qwen3_6_35b_a3b.ninfer",
@@ -1153,6 +1179,7 @@ def builtin_presets() -> list[dict[str, Any]]:
     bonsai = resolve_artifact("bonsai2_27b_vl_mtp_q4q5.ninfer", roots)
     bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
     dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
+    gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer", roots)
     # 容器目录布局（<name>/<name>.ninfer）在 .bat 里是靠目录参数解析的，这里直接指向文件。
     qwen = qwen if qwen.lower().endswith(".ninfer") else str(Path(qwen) / "qwen3_8_27b_a8.ninfer")
     bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2_27b_vl_mtp_q4q5.ninfer")
@@ -1285,6 +1312,32 @@ def builtin_presets() -> list[dict[str, Any]]:
                 ngram="chain",
                 vision=True,
                 **card_overrides,
+            )
+        )
+    for card, engine, card_overrides in (
+        ("4080s", engine_4080s,
+         {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
+        ("4090", engine_4090,
+         {"max_context": 131072, "max_concurrency": 2, "prefill_chunk": 1408}),
+        # 16 GB: 49152 tokens at concurrency 2 with --spec mtp is the largest pairing measured to
+        # start (65536 needs 2.80 GiB of runtime reservation against 2.60 GiB free after the 12.13
+        # GiB artifact). Without speculation 81920 fits, and the automatic capacity mode reserves an
+        # extra 1 GiB of headroom that does not, so the token count is explicit here.
+        ("5060Ti", engine_5060ti,
+         {"max_context": 49152, "max_concurrency": 2, "prefill_chunk": 768,
+          "kv_capacity": 49152}),
+    ):
+        # A GGUF block artifact has no indexed proposal head, so --lm-head-draft is left off; the
+        # draft is the full-vocabulary MTP head and two drafts measure best on prose.
+        presets.append(
+            profile(
+                f"GSQ-RCO IQ3_S · {card}", engine, gsq,
+                model_id="qwen3.8-27b-gsq-rco",
+                kv_capacity=card_overrides.get("kv_capacity", "auto"),
+                spec="mtp",
+                draft_tokens=2,
+                default_max_tokens=32768,
+                **{k: v for k, v in card_overrides.items() if k != "kv_capacity"},
             )
         )
     if Path(dspine).is_file():

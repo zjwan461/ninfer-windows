@@ -60,8 +60,19 @@ start-launcher.bat
 ## 下载模型
 
 「下载」页把 README 里的产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
-Bonsai 2 27B、Qwen3.8-27B int8 prefill、Qwen3.8-27B 官方、Swift 1.5、Qwen3.6-35B-A3B；也可以选
-「自定义」填任意 `owner/name` + 仓库内文件名。
+Bonsai 2 27B、Qwen3.8-27B int8 prefill、Qwen3.8-27B GSQ-RCO（文本+MTP / 纯文本 / 文本+视觉+MTP）、
+Qwen3.8-27B 官方、Swift 1.5、Qwen3.6-35B-A3B；也可以选「自定义」填任意 `owner/name` + 仓库内文件名。
+
+GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
+（IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw）：`...-IQ3_S-mtp.ninfer`（12.13 GiB，文本+MTP，下载页默认项，
+带内置预设）、`...-IQ3_S.ninfer`（11.80 GiB，纯文本）、`...-IQ3_S-vl.ninfer`（12.40 GiB，文本+视觉+MTP，
+视觉塔来自发布包的 mmproj）。它们需要含 GGUF 块支持的引擎构建（分支 `feat/gsq-rco`），上游构建载入
+即报未知格式。
+
+16 GB 卡上这几个产物的实测上限（`--kv-dtype rk4v4-e8`）：文本+MTP 加 `--spec mtp` 时 49152 token
+× 并发 2 是能启动的最大组合；不开投机可以到 81920；文本+视觉+MTP 加 `--spec mtp --vision` 时
+32768 × 并发 1 可启动。`--kv-capacity auto` 会多留 1 GiB 余量，在这种紧配置下反而起不来，
+所以预设和脚本都写了显式的 token 数。
 
 Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四个尺寸：`bonsai25-VL-MTP.ninfer`
 （6.23 GiB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（5.81 GiB）、`bonsai25-MTP.ninfer`

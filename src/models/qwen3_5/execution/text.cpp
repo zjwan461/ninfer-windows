@@ -946,12 +946,10 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
-    // Mixed-format (GGUF) parts have no fused conv-snapshot Op. For one sequence the verify step is
-    // the prefill step: project each part, then convolve through the single-slot route below.
-    const bool parts_single_sequence =
-        std::holds_alternative<ops::PartProjectionWeights>(p.projection) &&
-        active_sequence_batch_ <= 1;
-    if (ph == Phase::Verify && !parts_single_sequence) {
+    // Every verify step binds its linear-attention state through the device-side slot selectors,
+    // whatever the projection is: mixed-format (GGUF) parts compose their projection inside the
+    // snapshot Op, and a captured decode graph must not bake in the slot a sequence owns.
+    if (ph == Phase::Verify) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
             throw std::logic_error(
                 "Verify GDN requires an explicit sequence batch and state slots");
@@ -1011,7 +1009,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor o  = workspace::gdn_recurrent_output(work_, config_, T)
                    .view({dimension(config_.gdn->linear_value_head_dim),
                           dimension(config_.gdn->linear_num_value_heads), T});
-    if (ph == Phase::Verify && !parts_single_sequence) {
+    if (ph == Phase::Verify) {
         Tensor recurrent_states  = state_.layer_view(static_cast<std::uint32_t>(gidx)).recurrent;
         const std::int32_t width = active_sequence_width_;
         Tensor q_batch           = q_recurrent.view({dimension(config_.gdn->linear_key_head_dim),

@@ -354,6 +354,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                         dimension(config.hidden_size), first, last));
                     (void)workspace::gdn_projection(layout, config, last);
                     if (path == GdnWorkspacePath::Snapshot) {
+                        // `gdn_snapshot_workspace_bytes` already reports the parts route's packed
+                        // projection plane and projection scratch, so the fused Op's scratch and the
+                        // separate projection scratch are not reserved here.
                         scratch(layout, execution::gdn_snapshot_workspace_bytes(
                                             gdn, *config.gdn, batch_size, min_width, max_width));
                     } else if (path == GdnWorkspacePath::ReplayRecord) {

@@ -129,8 +129,23 @@ wide drafts pointless. The GSQ-RCO artifact, which has no proposal head, peaks a
 `output.weight` and re-encoded (about 0.35 GiB) plus the recipe assigning the `proposal/` component;
 the loader and the model already accept an artifact that carries one.
 
-**Status** Not scheduled and not part of this branch's work - left for whoever picks the GGUF path
-up next.
+**Status** Not worth doing as it stands, and the experiment is already run. `--proposal` needs no
+GGUF-specific code: the CLI path is generic and gathers the shortlist from `text/output_head`'s
+source, so
+`python -m tools.convert ... --proposal` produced `proposal/head` (131072 x 5120, `q4_g64_fp16`) and
+`proposal/token_ids` on the first attempt, and `--lm-head-draft` then runs. Measured on that
+artifact, 96 tokens of prose, 2 k context, two runs each:
+
+| setting | full-vocabulary draft | `--lm-head-draft` |
+|---|---:|---:|
+| 1 draft | 45.8 / 45.8 tok/s | 46.1 / 46.2 tok/s |
+| 2 drafts | 52.3 / 52.2 tok/s | 54.7 / 52.9 tok/s |
+
+No gain, against +17 % on the Bonsai artifact above. The reason is scale: for a 12 GiB trunk at
+~50 tok/s the draft head is a small share of a round, while for the 6.3 GiB Bonsai artifact at
+93 tok/s it is not. If this is revisited, store `proposal/head` in a gguf block format so the
+shortlist uses the same MMQ path as the full head instead of the native `q4_g64` kernels - that is
+the only version where the 131072 rows could plausibly pay for themselves.
 
 ## 6. The converter keeps four bisection switches
 

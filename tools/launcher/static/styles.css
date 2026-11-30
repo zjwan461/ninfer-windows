@@ -267,7 +267,26 @@ body::before {
   border-radius: 2px;
   background: linear-gradient(180deg, var(--accent), #1f8f6b);
 }
-.actions { display: flex; gap: 8px; margin-left: auto; }
+.actions { display: flex; gap: 8px; margin-left: auto; align-items: center; }
+
+/* 启动前的显存预检：估算值，不是引擎的精确规划 */
+.preflight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #0d1117;
+  color: var(--text-dim);
+  font: 500 11px/24px var(--mono);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.preflight.ok { border-color: #1f4d3b; color: var(--green); }
+.preflight.warn { border-color: #5a3f1c; color: var(--amber); }
+.preflight.bad { border-color: #532a31; color: var(--red); }
 
 main {
   padding: 20px 26px 40px;

@@ -617,3 +617,53 @@ def test_card_info_marks_guessed_cards_and_low_memory() -> None:
     unknown = config.card_info({"ok": False, "name": None, "total_mib": None})
     assert unknown["card"] is None
     assert unknown["note"] and "nvidia-smi" in unknown["note"]
+
+
+def test_runtime_need_grows_with_context_and_lanes() -> None:
+    base = config.runtime_need_mib(32768, 2)
+    assert config.runtime_need_mib(65536, 2) > base
+    assert config.runtime_need_mib(32768, 4) > base
+    assert config.runtime_need_mib(32768, 2, spec=True) > base
+
+
+def test_suggest_context_matches_the_measured_16gb_ceiling() -> None:
+    # 16 GB 卡、12.13 GiB 权重：扣掉 --kv-capacity auto 的 1 GiB 与 512 MiB 安全余量后，
+    # 运行时大约剩 2.3 GiB；实测这一档 81920×2 能起、98304×2 报显存不足。
+    available = 16311 - 12410 - 1024 - 512
+    suggested = config.suggest_context(available, 2, limit=262144)
+    assert suggested is not None
+    assert 32768 <= suggested <= 81920
+    assert suggested % 4096 == 0
+    # 同一块余量下，并发 4 只能拿到一半左右的上下文。
+    assert config.suggest_context(available, 4, limit=262144) < suggested
+    # 上限必须遵守 artifact 自己声明的上下文。
+    assert config.suggest_context(999999, 1, limit=32768) == 32768
+    # 余量不足时不给建议。
+    assert config.suggest_context(600, 1, limit=262144) is None
+
+
+def test_estimate_fit_flags_shortfall_and_suggests_context() -> None:
+    values = {"max_context": 131072, "max_concurrency": 2, "spec": "", "kv_capacity": "auto"}
+    tight = config.estimate_fit(4200, values, limit=262144)
+    assert tight["ok"] is False
+    assert tight["note"] and "显存" in tight["note"]
+    assert tight["suggested"] and tight["suggested"] < 131072
+
+    loose = config.estimate_fit(12000, values, limit=262144)
+    assert loose["ok"] is True
+    assert loose["note"] is None
+
+    spec = config.estimate_fit(4200, {**values, "spec": "mtp"}, limit=262144)
+    assert spec["need_mib"] > tight["need_mib"]
+
+    # 显式给了 KV 容量时引擎不再留 auto 余量，估算也不该扣。
+    explicit = config.estimate_fit(4200, {**values, "kv_capacity": 32768}, limit=262144)
+    assert explicit["free_mib"] > tight["free_mib"]
+
+
+def test_artifact_info_carries_the_file_size_for_the_preflight() -> None:
+    info = config.inspect_artifact(config.resolve_artifact("bonsai25.ninfer"))
+    if not info.ok:
+        pytest.skip("no local bonsai25 artifact to inspect")
+    assert info.size_bytes > 0
+    assert info.to_json()["size_bytes"] == info.size_bytes

@@ -248,6 +248,22 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             "warnings": warnings,
         }
 
+    @app.post("/api/estimate")
+    async def estimate(body: ValuesBody) -> dict[str, Any]:
+        """启动前预检：按当前空闲显存估算运行时预留够不够，并给出可用的上下文上限。"""
+
+        values, _ = config.normalize(body.values)
+        gpu = app.state.gpu.snapshot() if app.state.gpu else {}
+        info = await asyncio.to_thread(config.inspect_artifact, values.get("artifact") or "")
+        free_now = gpu.get("free_mib") if gpu.get("ok") else None
+        weights_mib = (info.size_bytes / (1024 * 1024)) if info.size_bytes else 0.0
+        free_after = None if free_now is None else float(free_now) - weights_mib
+        result = config.estimate_fit(free_after, values, limit=info.max_context)
+        result["weights_mib"] = round(weights_mib)
+        result["free_now_mib"] = None if free_now is None else round(float(free_now))
+        result["artifact_ok"] = info.ok
+        return result
+
     # ------------------------------------------------------------- 进程
     @app.get("/api/status")
     async def status() -> dict[str, Any]:

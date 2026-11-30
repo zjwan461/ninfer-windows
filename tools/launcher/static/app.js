@@ -138,6 +138,7 @@
       await refreshModels();
       await refreshStatus();
       await renderPreview();
+      scheduleEstimate();
       connectLogs();
       setInterval(refreshStatus, 1000);
       setInterval(refreshMonitor, 2000);
@@ -359,6 +360,7 @@
       scheduleArtifactInfo();
     }
     schedulePreview();
+    scheduleEstimate();
   }
 
   function updateVisibility() {
@@ -393,6 +395,86 @@
     updateVisibility();
     scheduleArtifactInfo();
     schedulePreview();
+    scheduleEstimate();
+  }
+
+  /* -------------------------------------------------- 显存预检与上下文推荐 */
+
+  let estimateTimer = null;
+
+  function scheduleEstimate() {
+    if (estimateTimer) clearTimeout(estimateTimer);
+    estimateTimer = setTimeout(refreshEstimate, 500);
+  }
+
+  async function refreshEstimate() {
+    const badge = $("#preflight");
+    const fit = $("#btn-fit");
+    if (!badge || !state.values.artifact) {
+      if (badge) badge.hidden = true;
+      if (fit) fit.hidden = true;
+      return;
+    }
+    let result;
+    try {
+      result = await api("/api/estimate", {
+        method: "POST",
+        body: JSON.stringify({ values: state.values }),
+      });
+    } catch (error) {
+      badge.hidden = true;
+      if (fit) fit.hidden = true;
+      return;
+    }
+    state.estimate = result;
+    badge.hidden = false;
+    if (!result.artifact_ok) {
+      badge.textContent = "预检不可用";
+      badge.className = "preflight warn";
+      badge.title = "读不到 artifact 大小，无法估算权重占用";
+      if (fit) fit.hidden = true;
+      return;
+    }
+    const need = result.need_mib;
+    const free = result.free_mib;
+    if (free === null || free === undefined) {
+      badge.textContent = `预检 ${(need / 1024).toFixed(1)} GiB`;
+      badge.className = "preflight";
+      badge.title = "读不到显卡余量，只显示估算需求";
+    } else {
+      badge.textContent = `预检 ${(need / 1024).toFixed(1)}/${(free / 1024).toFixed(1)} GiB`;
+      badge.className = "preflight " + (result.ok ? "ok" : "bad");
+      badge.title = result.ok
+        ? `估算运行时显存够用（权重 ${(result.weights_mib / 1024).toFixed(1)} GiB，当前空闲 ${(result.free_now_mib / 1024).toFixed(1)} GiB）`
+        : result.note || "估算显存不足";
+      if (!result.ok && result.note) badge.title = result.note;
+    }
+    if (fit) {
+      const suggested = result.suggested;
+      const current = Number(state.values.max_context) || 0;
+      fit.hidden = !suggested || suggested === current;
+      if (!fit.hidden) {
+        fit.textContent = `推荐上下文 ${suggested}`;
+        fit.title = `按当前空闲显存与并发反推：${suggested} token`;
+      }
+    }
+    if (!result.ok && result.note) {
+      // 启动按钮旁只放一行，细节留到 title；状态行同步一份，免得用户只看日志区。
+      $("#profile-status") &&
+        $("#profile-status").classList.toggle("warn", Boolean(result.note) && !state.cardNote);
+    }
+  }
+
+  function applySuggestedContext() {
+    const suggested = state.estimate && state.estimate.suggested;
+    if (!suggested) return;
+    state.values.max_context = suggested;
+    // 字段 id 用下划线（``f-max_context``），别写成连字符。
+    const node = document.getElementById("f-max_context");
+    if (node) node.value = String(suggested);
+    schedulePreview();
+    scheduleEstimate();
+    toast(`已把 --max-context 设为 ${suggested}`, "ok");
   }
 
   /* -------------------------------------------------- 自定义参数（UI 未收录） */
@@ -1412,6 +1494,7 @@
     $("#btn-profile-bat").addEventListener("click", exportBat);
     $("#btn-profile-presets").addEventListener("click", restorePresets);
     $("#btn-profile-scope").addEventListener("click", toggleProfileScope);
+    $("#btn-fit").addEventListener("click", applySuggestedContext);
 
     $("#btn-dl-start").addEventListener("click", startDownload);
     $("#dl-jobs").addEventListener("click", onDownloadAction);

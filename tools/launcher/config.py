@@ -1099,6 +1099,13 @@ _RUNTIME_PER_TOKEN_SEQUENCE_MIB = 0.0083
 _RUNTIME_SPEC_EXTRA_MIB = 210.0
 #: 估算「可用」时留给驱动/碎片的安全余量。
 _FIT_SAFETY_MIB = 512.0
+#: ``--kv-capacity auto``（预设默认）会自己再留 1 GiB 余量，估算时必须扣掉，否则会高估。
+_AUTO_HEADROOM_MIB = 1024.0
+
+
+def _headroom_mib(values: dict[str, Any]) -> float:
+    capacity = values.get("kv_capacity")
+    return 0.0 if capacity not in (None, "", "auto") else _AUTO_HEADROOM_MIB
 
 
 def runtime_need_mib(context_tokens: int, concurrency: int, spec: bool = False) -> float:
@@ -1113,19 +1120,20 @@ def runtime_need_mib(context_tokens: int, concurrency: int, spec: bool = False) 
 
 
 def suggest_context(
-    free_mib: float | None,
+    available_mib: float | None,
     concurrency: int,
     limit: int | None,
     spec: bool = False,
 ) -> int | None:
-    """按当前可用显存反推一个「能启动且尽量大」的上下文，按 4096 向下取整。
+    """按可用的运行时显存反推一个「能启动且尽量大」的上下文，按 4096 向下取整。
 
-    ``free_mib`` 传权重加载之后剩下的显存（启动前后台读数）。返回 None 表示连最小档都放不下。
+    ``available_mib`` 是**已经扣掉**权重、auto 余量与安全余量之后、留给运行时的那部分。
+    返回 None 表示连最小档都放不下。
     """
 
-    if free_mib is None or free_mib <= 0:
+    if available_mib is None or available_mib <= 0:
         return None
-    budget = free_mib - _FIT_SAFETY_MIB - _RUNTIME_BASE_MIB
+    budget = available_mib - _RUNTIME_BASE_MIB
     if spec:
         budget -= _RUNTIME_SPEC_EXTRA_MIB
     if budget <= 0:
@@ -1145,20 +1153,26 @@ def estimate_fit(
     values: dict[str, Any],
     limit: int | None = None,
 ) -> dict[str, Any]:
-    """给界面用的预检：这次启动大概要多少运行时显存、现在够不够。"""
+    """给界面用的预检：这次启动大概要多少运行时显存、现在够不够。
+
+    ``free_mib`` 传权重加载之后剩下的显存；这里会再扣掉 ``--kv-capacity auto`` 的余量与
+    安全余量，然后与运行时预留比较。
+    """
 
     context = values.get("max_context") or 0
     concurrency = values.get("max_concurrency") or 1
     spec = bool(values.get("spec"))
     need = runtime_need_mib(int(context), int(concurrency), spec)
-    free = None if free_mib is None else float(free_mib) - _FIT_SAFETY_MIB
+    free = None
+    if free_mib is not None:
+        free = max(0.0, float(free_mib) - _headroom_mib(values) - _FIT_SAFETY_MIB)
     result: dict[str, Any] = {
         "need_mib": round(need),
-        "free_mib": None if free is None else round(max(0.0, free)),
+        "free_mib": None if free is None else round(free),
         "ok": None,
         "context": int(context),
         "concurrency": int(concurrency),
-        "suggested": suggest_context(free_mib, int(concurrency), limit, spec),
+        "suggested": suggest_context(free, int(concurrency), limit, spec),
         "note": None,
     }
     if free is not None:

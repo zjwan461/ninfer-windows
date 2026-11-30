@@ -29,9 +29,7 @@ batches compute slightly different logits than single-token decode.
 attention/GDN kernels, or verify with the decode-width kernels one step at a time), then assert
 token-for-token equality in a test.
 
-**Also** `--lm-head-draft` fails on a converted GGUF artifact with
-`selected proposal head is absent from artifact`: the GGUF recipe emits the draft layers but no
-indexed proposal head, so only the full-vocabulary draft (`--spec mtp --draft-tokens N`) applies.
+**Also** `--lm-head-draft` is unavailable on a converted GGUF artifact - see item 5.
 
 ## 2. Long context: about two points of perplexity behind llama.cpp at 1-16 k
 
@@ -105,7 +103,36 @@ measurable at this scale.
 **Next step** Add a dense `IQ1_M` MMQ shape for `K = 5120`, after which the gate can stay in place and
 the pair no longer needs folding.
 
-## 5. The converter keeps four bisection switches
+## 5. No proposal head, so `--lm-head-draft` is unavailable
+
+**What** The recipe emits the draft layers but no indexed proposal head, so `--lm-head-draft` fails
+at startup with `selected proposal head is absent from artifact`. A converted GGUF only supports the
+full-vocabulary draft (`--spec mtp --draft-tokens N`).
+
+**Why it is worth doing** The proposal head is an indexed vocabulary subset (131,072 rows) used for
+draft prediction only; the target still verifies with the full 248,320-row head. Measured here on an
+artifact that does carry one (`bonsai25-MTP.ninfer`, same 27B backbone, 96 tokens of prose, greedy,
+2 k context, RTX 5060 Ti):
+
+| setting | without the head | with `--lm-head-draft` |
+|---|---:|---:|
+| 1 draft | 80.0 tok/s | **93.8 tok/s** |
+| 2 drafts | 80.7 tok/s | 87.6 tok/s |
+| 3 drafts | 79.6 tok/s | 80.3 tok/s |
+
+That is +17 % at the best width, and the optimum moves from two drafts to one: a cheaper head makes
+wide drafts pointless. The GSQ-RCO artifact, which has no proposal head, peaks at two drafts
+(47.4 tok/s), so the expected gain there is about 10 %.
+
+**What it takes** The converter's `--proposal` path already derives the head for checkpoint sources
+(top-k rows of the output head plus the row map). A GGUF source needs the same rows sliced out of
+`output.weight` and re-encoded (about 0.35 GiB) plus the recipe assigning the `proposal/` component;
+the loader and the model already accept an artifact that carries one.
+
+**Status** Not scheduled and not part of this branch's work - left for whoever picks the GGUF path
+up next.
+
+## 6. The converter keeps four bisection switches
 
 **What** `PrismCheckpoint.VALUE_HEAD_ORDER`, `VECTOR_HEAD_ORDER`, `CONV_ORDER`,
 `official_recipes.COLUMN_ORDER` and `PrismCheckpoint.NORM_OFFSET` select each permutation's

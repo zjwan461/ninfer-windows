@@ -2,9 +2,28 @@
 
 The `feat/gsq-rco` branch adds `QuantLayout::GgufBlocks` and the `qwen3_8_27b_gguf` recipe, so a
 [GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) converts without
-repacking and runs at llama.cpp parity (perplexity 4.01 against 4.14 on the same file). The items
-below are what is **not** finished, ordered by impact. Format, kernel and conversion references are
-in [GGUF block formats](gguf-blocks.md).
+repacking: every quantized tensor keeps its stored ggml blocks, the engine multiplies them in place,
+and the vision tower comes from the release's `mmproj`. The items below are what is **not**
+finished, ordered by impact. Format, kernel and conversion references are in
+[GGUF block formats](gguf-blocks.md).
+
+## Status
+
+Shipped on the branch and verified on an RTX 5060 Ti 16 GB (36-SM `sm_120a` build):
+
+| Area | State |
+|---|---|
+| Formats and kernels | ten ggml block formats plus `Q6_K` for the draft head; llama.cpp's MMQ stack vendored under `third_party/ggml-quants`, qualified against a numpy oracle at 1-64 columns (relative error ~6e-3, the q8_1 activation's own error) |
+| Conversion | `qwen3_8_27b_gguf` with `text`, `vision` and `mtp`: 867 objects for the trunk, 879 with the draft head, 1214 with the tower, ~190 s on CPU |
+| Artifacts | `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer` on Hugging Face - trunk 11.80 GiB, `-mtp` 12.13 GiB, `-vl` 12.40 GiB, model card and conversion report |
+| Generation | correct answers (Paris, 391, Au), Chinese prompts, and the vision path checked on `examples/cli/media/natural_scene.png` |
+| Serving | two concurrent lanes verified; `--max-concurrency 2` with `--spec mtp` starts at 49 152 tokens on the 16 GB card |
+| Speed | prefill 545 tok/s; decode 31.8 tok/s, 51.4 tok/s with `--spec mtp --draft-tokens 2` |
+| Launcher | three catalog entries, a preset per card, `start-gsqrco-rtx{4080s,4090,5060ti}.bat`, and the script-versus-preset tests |
+
+Not verified: the 4080s and 4090 launcher presets are derived from VRAM, not measured on those
+cards (see item 7). Item 5, the indexed proposal head, needs no code and buys nothing on this
+artifact - it is recorded so nobody spends a day rediscovering that.
 
 ## 1. `--spec mtp` does not emit the same tokens as plain decode
 
@@ -158,3 +177,38 @@ exactly why they exist — a new exporter convention has to be bisected, not gue
 
 **Next step** Keep them while GSQ-RCO releases keep arriving; collapse them into constants once a
 second, differently-exported GGUF confirms the directions are stable.
+
+## 7. Verification gaps on this machine
+
+**C++ suite does not run clean here.** Four of the model tests were built and run against this
+branch on the RTX 5060 Ti build:
+
+| test | result |
+|---|---|
+| `ninfer_qwen3_5_verify_batch_real_test` with `NINFER_TEST_ARTIFACT` set to the GGUF artifact | passes |
+| `ninfer_gdn_replay_records_test` | passes |
+| `ninfer_qwen3_5_loading_test` | fails: `create_directory: Access is denied` on the temporary artifact directory, in both `D:\TEMP` and a freshly created directory on `F:` |
+| `ninfer_qwen3_5_frontend_test` | exits `0xC0000409` (fail fast) with no message |
+
+The first two are evidence the parts path and the batched verify route work; the last two are not
+diagnosed. The loading failure looks environmental (a directory the process cannot create although
+the shell can), and the frontend crash may be a real defect - both need one session to separate.
+
+**Launcher presets for other cards are unverified.** The 5060 Ti preset is measured (49 152 tokens
+with `--spec mtp`, two lanes, script end to end); the 4080s and 4090 contexts are derived from VRAM
+and should be checked the first time those machines run the branch.
+
+**Nothing above 32 k has a second opinion.** 64 k scores 8.32 nvfp4 on the long corpus, and
+llama.cpp cannot reach that depth on a 16 GB card, so 64-262 k quality rests on this engine alone.
+
+## Harness notes
+
+Two traps that cost time here and will cost it again:
+
+- **Write corpora with LF.** A CRLF corpus makes the GGUF tokenizer keep the carriage returns while
+  the artifact's folds them into the newline, so the two engines score different token streams. Check
+  that both tokenizers agree (id for id) before trusting a drift number.
+- **`ninfer-perplexity` exposes no `--prefill-chunk` and no per-token NLL**, and only accepts
+  `bf16`, `int8`, `fp8`, `nvfp4` or `k8v4` for `--kv-dtype` - the 4-bit `rk*` family that serving
+  uses cannot be measured with it. Reaching 64 k on a 16 GB card needs `nvfp4`; `fp8` runs out of
+  runtime reservation at that depth.

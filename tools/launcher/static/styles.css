@@ -24,11 +24,11 @@
   --text-dim: #9ba3b2;
   --text-faint: #6f7788;
 
-  --accent: #3ddc97;      /* 春绿：连接、运行、主操作 */
+  --accent: #6d7afb;      /* 长春花蓝：交互、选中、主操作 */
   --accent-2: #72b5e6;    /* 天蓝：次要高亮与数据 */
-  --accent-soft: rgba(61, 220, 151, .10);
+  --accent-soft: rgba(109, 122, 251, .12);
 
-  --green: #3ddc97;
+  --green: #3ddc97;       /* 只留给“健康/运行中”状态 */
   --amber: #e8c07a;
   --red: #ff8f95;
   --violet: #a78bfa;
@@ -121,7 +121,7 @@ body::before {
   right: -1px;
   bottom: 0;
   width: 1px;
-  background: linear-gradient(180deg, transparent, rgba(61, 220, 151, .16) 16%, rgba(114, 181, 230, .08) 72%, transparent);
+  background: linear-gradient(180deg, transparent, rgba(109, 122, 251, .22) 16%, rgba(114, 181, 230, .08) 72%, transparent);
   pointer-events: none;
 }
 
@@ -215,8 +215,8 @@ body::before {
 
 .tab-btn:hover { background: #14151f; border-color: var(--line-soft); color: var(--text); }
 .tab-btn.active {
-  background: linear-gradient(180deg, #1a1c2b, #171926);
-  border-color: #262940;
+  background: #1a1d33;
+  border-color: #3a3f70;
   color: #eef0f7;
 }
 .tab-btn.active svg { opacity: 1; color: var(--accent); }
@@ -298,12 +298,12 @@ main {
 .btn:active { transform: translateY(1px); }
 
 .btn-primary {
-  background: #1d7f5f;
-  border-color: #2c9c76;
-  color: #eafff6;
+  background: #5e6cf6;
+  border-color: #7b87ff;
+  color: #ffffff;
   font-weight: 600;
 }
-.btn-primary:hover { background: #239271; border-color: #3ddc97; color: #ffffff; }
+.btn-primary:hover { background: #7581fd; border-color: #9aa3ff; color: #ffffff; }
 
 .btn-danger { border-color: #3d2a32; background: #2a1d23; color: #ffb6b6; }
 .btn-danger:hover { border-color: #6b414d; background: #32232a; color: #ffd0d0; }
@@ -316,7 +316,7 @@ summary:focus-visible,
 .input:focus-visible,
 .select:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(52, 211, 153, .45);
+  box-shadow: 0 0 0 2px rgba(109, 122, 251, .5);
 }
 
 .btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
@@ -347,7 +347,7 @@ summary:focus-visible,
 .pill-ready    { background: #0d2019; color: var(--green); border-color: #1f4d3b; }
 .pill-crashed  { background: #271518; color: var(--red); border-color: #532a31; }
 .pill-paused   { background: #201a10; color: var(--amber); border-color: #433720; }
-.pill-external { background: #0d1a24; color: var(--accent-2); border-color: #23405a; }
+.pill-external { background: #1a1d33; color: var(--accent); border-color: #3a3f70; }
 
 /* ------------------------------------------------------------- 卡片 */
 .card {
@@ -433,7 +433,7 @@ summary:focus-visible,
 .bar-fill {
   height: 100%;
   border-radius: 3px;
-  background: linear-gradient(90deg, #1d7f5f, var(--accent));
+  background: linear-gradient(90deg, #4a56c8, #6d7afb);
   transition: width .3s ease;
 }
 
@@ -452,7 +452,7 @@ summary:focus-visible,
   text-decoration: none;
   transition: color .12s ease, border-color .12s ease, background .12s ease;
 }
-.links a:hover { color: #d8f6ea; border-color: #2e6b55; background: #10201a; }
+.links a:hover { color: #e6e9ff; border-color: #3a3f70; background: #1a1d33; }
 
 .code {
   background: #0b0d13;
@@ -609,8 +609,8 @@ details.advanced > summary:hover { color: var(--text); }
 .input:hover, .select:hover { border-color: #3a3e4c; }
 .input:focus, .select:focus {
   outline: none;
-  border-color: #2c9c76;
-  box-shadow: 0 0 0 3px rgba(61, 220, 151, .12);
+  border-color: #6d7afb;
+  box-shadow: 0 0 0 3px rgba(109, 122, 251, .16);
   background: #0f1118;
 }
 .input.mono { font-family: var(--mono); font-size: 12px; }

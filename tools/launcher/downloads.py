@@ -2,27 +2,28 @@
 
 要点：
 
-- 传输交给官方 ``huggingface_hub``（配合 ``hf_xet``）：分块多连接、断点续传、鉴权都由它负责，
-  本模块不再自己拼 Range 请求；
+- 传输交给官方 ``huggingface_hub``（配合 ``hf_xet``）：分块多连接、断点续传、鉴权都由它负责；
+- 传输跑在**子进程**里（``tools/launcher/transfer.py``）：暂停/取消直接结束进程，已下载的块
+  留在目标目录的缓存里，续传接着用。放在本进程线程里做不到——Xet 的进度回调跑在它自己的
+  后台线程上，从回调里抛异常只会打死上报线程，传输照旧往下跑；
 - 只接受 ``owner/name`` 形式的仓库与裸文件名，拒绝路径穿越；
-- 单进程内存作业表，最多两个并发；进度以字节计数 + EMA 速度暴露，前端轮询；
-- 暂停 = 在进度回调里抛出中止异常，``hf_xet`` 会保留已下载的块，下次调用自动续传。
+- 单进程内存作业表，最多两个并发；进度以字节计数 + EMA 速度暴露，前端轮询。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
-
-from huggingface_hub import hf_hub_download
-from tqdm.auto import tqdm
+from typing import Any, Callable
 
 MAX_CONCURRENT = 2
 
@@ -31,16 +32,17 @@ _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 TERMINAL = ("done", "failed", "cancelled")
 
-#: hf_xet 的高性能传输（多连接 + 分块并行）；用户在环境里显式关掉时不覆盖。
-os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+
+#: 进度回调：(已下载字节, 总字节或 None)。
+ProgressSink = Callable[[int, "int | None"], None]
+#: 是否应当立刻停下（暂停或取消）。
+StopCheck = Callable[[], bool]
 
 
-class _Aborted(Exception):
-    """暂停/取消：从 tqdm 回调里抛出，让 hf_xet 停下并保留已下载的块。"""
-
-    def __init__(self, state: str) -> None:
-        super().__init__(state)
-        self.state = state
+class TransferError(RuntimeError):
+    """子进程传输失败（网络错误、鉴权失败、磁盘写满都走这里）。"""
 
 
 @dataclass
@@ -61,7 +63,7 @@ class DownloadJob:
     finished_at: float | None = None
     speed_bps: float = 0.0
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
-    #: 暂停与取消分离：暂停让传输自己收尾，之后可原地续传。
+    #: 暂停与取消分离：暂停让传输停下并保留已下载的块，之后可原地续传。
     pause_requested: asyncio.Event = field(default_factory=asyncio.Event)
     _last_ts: float = 0.0
     _last_done: int = 0
@@ -100,58 +102,121 @@ class DownloadJob:
         }
 
 
-@contextmanager
-def _proxy_env(proxy: str) -> Iterator[None]:
-    """把启动器里设置的代理临时交给 huggingface_hub（它只认环境变量）。
+class SubprocessTransfer:
+    """在子进程里跑一次 ``hf_hub_download``，进度从 JSON 文件读回来。
 
-    作业的代理值来自同一份设置，所以并发作业拿到的值相同；仍按作业设置一次，行为最直观。
+    暂停/取消＝结束子进程。Xet 的块缓存已经落盘，下一次调用会从缺口处继续。
     """
 
-    keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    previous = {key: os.environ.get(key) for key in keys}
-    try:
-        if proxy:
-            for key in keys:
-                os.environ[key] = proxy
-        yield
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    #: 轮询进度文件的间隔；太密没必要，太疏会让暂停看着迟钝。
+    POLL_SECONDS = 0.2
 
+    async def run(self, job: DownloadJob, on_progress: ProgressSink, should_stop: StopCheck) -> str:
+        """返回 ``"done"`` 或 ``"stopped"``。"""
 
-def _progress_bar(job: DownloadJob) -> type[tqdm]:
-    """按作业生成 tqdm 子类：把字节数喂给作业，并在暂停/取消时抛异常收尾。"""
+        progress_path = Path(tempfile.gettempdir()) / f"ninfer-dl-{job.id}.json"
+        out_path = progress_path.with_suffix(".out")
+        err_path = progress_path.with_suffix(".err")
+        for stale in (progress_path, out_path, err_path):
+            stale.unlink(missing_ok=True)
 
-    class JobProgress(tqdm):  # type: ignore[misc, valid-type]
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            kwargs["disable"] = True  # 服务端不需要往控制台画进度条
-            super().__init__(*args, **kwargs)
-            if self.total:
-                job.total = int(self.total)
-            # 续传时 hub 会用 initial 告诉进度条已完成的字节；把它并进作业计数。
-            job.done = max(job.done, int(getattr(self, "initial", 0) or 0))
+        command = [
+            sys.executable,
+            "-m",
+            "tools.launcher.transfer",
+            "--repo", job.repo,
+            "--filename", job.filename,
+            "--dest", str(job.dest.parent),
+            "--endpoint", job.endpoint,
+            "--progress", str(progress_path),
+            "--initial", str(job.done),
+        ]
+        if job.proxy:
+            command += ["--proxy", job.proxy]
 
-        def update(self, n: int | float = 1) -> bool:
-            if job.cancel.is_set():
-                raise _Aborted("cancelled")
-            if job.pause_requested.is_set():
-                raise _Aborted("paused")
-            # 不能用 tqdm 自己的计数：disable=True 时它的 update 直接返回，n 不会累加。
-            job.done += int(n)
-            job.sample()
-            return True
+        env = os.environ.copy()
+        if job.proxy:
+            for key in _PROXY_KEYS:
+                env[key] = job.proxy
 
-    return JobProgress
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            process = subprocess.Popen(
+                command, cwd=str(_REPO_ROOT), env=env, stdout=out, stderr=err,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+        try:
+            while True:
+                if should_stop():
+                    await asyncio.to_thread(self._terminate, process)
+                    return "stopped"
+                self._read_progress(progress_path, on_progress)
+                code = process.poll()
+                if code is not None:
+                    if code != 0:
+                        raise TransferError(self._tail(err_path) or f"传输进程退出码 {code}")
+                    self._read_progress(progress_path, on_progress)
+                    return "done"
+                await asyncio.sleep(self.POLL_SECONDS)
+        finally:
+            if process.poll() is None:  # 被取消的作业也要收尾，别留孤儿进程
+                await asyncio.to_thread(self._terminate, process)
+            self._read_progress(progress_path, on_progress)
+            self._cleanup(progress_path, out_path, err_path)
+
+    @staticmethod
+    def _terminate(process: subprocess.Popen) -> None:
+        try:
+            process.terminate()
+        except OSError:
+            return
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+    @staticmethod
+    def _cleanup(*paths: Path) -> None:
+        """删掉进度与日志文件；Windows 上子进程刚退出时句柄可能还没释放，重试几次。"""
+
+        for path in paths:
+            for _ in range(10):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    time.sleep(0.05)
+                else:
+                    break
+
+    @staticmethod
+    def _read_progress(path: Path, on_progress: ProgressSink) -> None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        done = payload.get("done")
+        total = payload.get("total")
+        if isinstance(done, int):
+            on_progress(done, total if isinstance(total, int) else None)
+
+    @staticmethod
+    def _tail(path: Path, limit: int = 400) -> str:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        return text[-limit:] if text else ""
 
 
 class DownloadManager:
-    def __init__(self) -> None:
+    def __init__(self, transfer: Any | None = None) -> None:
         self._jobs: dict[str, DownloadJob] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._sem = asyncio.Semaphore(MAX_CONCURRENT)
+        self._transfer = transfer or SubprocessTransfer()
 
     # -- 查询 --------------------------------------------------------------
     def snapshot(self) -> list[dict[str, Any]]:
@@ -227,29 +292,26 @@ class DownloadManager:
     async def _download(self, job: DownloadJob) -> bool:
         """返回是否完整下完；暂停/取消时返回 False（已下载的块保留，供续传）。"""
 
-        bar = _progress_bar(job)
-        try:
-            with _proxy_env(job.proxy):
-                path = await asyncio.to_thread(
-                    hf_hub_download,
-                    job.repo,
-                    job.filename,
-                    revision="main",
-                    local_dir=str(job.dest.parent),
-                    endpoint=job.endpoint,
-                    tqdm_class=bar,
-                )
-        except _Aborted as aborted:
-            job.state = aborted.state
-            return False
+        def on_progress(done: int, total: int | None) -> None:
+            job.done = max(job.done, done)
+            if total:
+                job.total = total
+            job.sample()
 
-        size = Path(path).stat().st_size if Path(path).is_file() else job.done
-        job.total = job.done = int(size)
+        def should_stop() -> bool:
+            return job.pause_requested.is_set() or job.cancel.is_set()
+
+        outcome = await self._transfer.run(job, on_progress, should_stop)
+        if outcome == "stopped":
+            job.state = "paused" if job.pause_requested.is_set() else "cancelled"
+            return False
+        if job.dest.is_file():
+            job.total = job.done = job.dest.stat().st_size
         return True
 
     # -- 控制 --------------------------------------------------------------
     def pause(self, job_id: str) -> bool:
-        """请求暂停：传输在下个分块处收尾，已下载的块保留用于续传。"""
+        """请求暂停：结束传输子进程，已下载的块保留用于续传。"""
 
         job = self._jobs.get(job_id)
         if job is None or job.state not in ("running", "queued"):
@@ -258,10 +320,7 @@ class DownloadManager:
         return True
 
     async def resume(self, job_id: str) -> bool:
-        """继续（暂停/失败/取消后都可用）：hf_xet 会从已下载的块接着传。
-
-        先等旧的传输任务退出，避免两个任务同时写同一批块。
-        """
+        """继续（暂停/失败/取消后都可用）：hf_xet 会从已下载的块接着传。"""
 
         job = self._jobs.get(job_id)
         if job is None or job.state not in ("paused", "failed", "cancelled"):
@@ -270,7 +329,7 @@ class DownloadManager:
         previous = self._tasks.get(job_id)
         if previous is not None and not previous.done():
             try:
-                await asyncio.wait_for(asyncio.shield(previous), timeout=5.0)
+                await asyncio.wait_for(asyncio.shield(previous), timeout=15.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
             except Exception:  # noqa: BLE001 - 旧任务的失败不影响续传

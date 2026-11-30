@@ -118,10 +118,11 @@ above GitHub's 2 GiB release-asset cap:
 | | `sm80-rtx4080s/` | RTX 4080 SUPER |
 | `ninfer-sm120-windows-x64-0.7.0.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
 
-The archive names above are the 0.7.0 assets as published. From the next release the product is
-`ninfer-windows-<arch>-x64-<version>.zip` (`ninfer-windows-sm89-x64-*.zip`,
-`ninfer-windows-sm120-x64-*.zip`): the repository is no longer scoped to one compute
-capability, so the architecture moved out of the product name and into the asset name.
+The archive names above are the 0.7.0 assets as published. From the next release each card ships
+its own archive, `ninfer-windows-<arch>-<card>-x64-<version>.zip`:
+`ninfer-windows-sm89-rtx4090-x64-*.zip`, `ninfer-windows-sm89-rtx4080s-x64-*.zip` and
+`ninfer-windows-sm120-rtx5060ti-x64-*.zip` — the architecture and the card both moved into the asset
+name, so the two `sm_89` binaries are no longer one download.
 
 A binary only runs on the architecture it was built for, so take the archive that matches your
 card. The 16 GB card is qualified on Bonsai only: the Qwen3.8-27B weights alone are 15.9 GiB, so

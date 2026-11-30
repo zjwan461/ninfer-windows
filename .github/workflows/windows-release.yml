@@ -1,8 +1,9 @@
 name: Windows release
 
 # Builds the three qualified compile-time profiles on a v* tag or on demand, and assembles one
-# release archive per target architecture (sm_89: 4090 + 4080 SUPER, sm_120a: 5060 Ti). A push to main deliberately does not build: the two paths would queue in
-# the same concurrency group and double the wait, so a manual dispatch is the way to check main.
+# release archive per card (sm_89: RTX 4090 and RTX 4080 SUPER, sm_120a: RTX 5060 Ti). A push to
+# main deliberately does not build: the two paths would queue in the same concurrency group and
+# double the wait, so a manual dispatch is the way to check main.
 # The hosted runner has no GPU, so this job proves the tree configures, compiles and links for
 # sm_89 (128/80 SMs) and sm_120a (36 SMs); kernel correctness still comes from `ctest` on a
 # machine with a card.
@@ -109,30 +110,32 @@ jobs:
             Write-Host "::endgroup::"
           }
 
-      - name: Package the release archive
+      - name: Package the release archives
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # One archive per architecture: the three profiles together exceed GitHub's 2 GiB
-          # release-asset cap. The sm_89 pair is `ninfer-windows-sm89-x64-<version>.zip`; the
-          # RTX 5060 Ti ships as its own `ninfer-windows-sm120-x64-<version>.zip`.
-          & .\scripts\package-release.ps1 -Cards @('rtx4090', 'rtx4080s')
-          & .\scripts\package-release.ps1 -Cards @('rtx5060ti')
+          # One archive per card: the profiles together exceed GitHub's 2 GiB release-asset cap, and
+          # an owner should not download the two sm_89 binaries of the other card. Each run produces
+          # `ninfer-windows-<arch>-<card>-x64-<version>.zip` plus its own checksum file.
+          foreach ($card in @('rtx4090', 'rtx4080s', 'rtx5060ti')) {
+            & .\scripts\package-release.ps1 -Cards $card
+            if ($LASTEXITCODE -ne 0) { throw "packaging failed for $card" }
+          }
           Get-ChildItem dist -File | Select-Object Name, Length
 
-      - name: Upload the archive
+      - name: Upload the archives
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
         uses: actions/upload-artifact@v4
         with:
           name: ninfer-windows-${{ github.sha }}
           path: |
             dist/*.zip
-            dist/SHA256SUMS-v*-sm89.txt
+            dist/SHA256SUMS-v*-*.txt
           if-no-files-found: error
           retention-days: 14
 
-      - name: Attach the archive to the tagged release
+      - name: Attach the archives to the tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:

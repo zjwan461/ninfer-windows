@@ -506,9 +506,10 @@ def _preset_names() -> list[str]:
         ({"ok": True, "name": "NVIDIA GeForce RTX 4080 SUPER", "total_mib": 24564}, "4080s"),
         ({"ok": True, "name": "NVIDIA GeForce RTX 4090", "total_mib": 24564}, "4090"),
         ({"ok": True, "name": "NVIDIA GeForce RTX 5060 Ti", "total_mib": 16311}, "5060Ti"),
-        # 型号认不出就按显存分档：16 GB 归 5060Ti，24 GB 归 4080s 档。
+        # 型号认不出就按显存分档，且只会往更保守的一档归：16 GB → 5060Ti，24 GB → 4090。
         ({"ok": True, "name": "Tesla V100", "total_mib": 16384}, "5060Ti"),
-        ({"ok": True, "name": "Tesla A10", "total_mib": 24576}, "4080s"),
+        ({"ok": True, "name": "Tesla A10", "total_mib": 24576}, "4090"),
+        ({"ok": True, "name": "NVIDIA RTX 6000 Ada", "total_mib": 49140}, "4080s"),
         # 型号和显存都拿不到（MIG 切片）时不猜，保持界面原样。
         ({"ok": False, "name": "NVIDIA H20-3e", "total_mib": None}, None),
         ({"ok": False}, None),
@@ -591,3 +592,28 @@ def test_preset_gsq_rco_contexts_follow_card_memory() -> None:
         assert values["spec"] == "mtp"
         assert values["draft_tokens"] == 2
         assert values["lm_head_draft"] is None
+
+
+def test_card_info_marks_guessed_cards_and_low_memory() -> None:
+    # 精确型号：不提示。
+    known = config.card_info({"ok": True, "name": "NVIDIA GeForce RTX 5060 Ti", "total_mib": 16311})
+    assert known["card"] == "5060Ti"
+    assert known["exact"] is True
+    assert known["note"] is None
+
+    # 型号认不出、按显存归类：给出 card 但标注是猜的，界面据此提示核对。
+    guessed = config.card_info({"ok": True, "name": "Tesla A10", "total_mib": 24576})
+    assert guessed["card"] == "4090"
+    assert guessed["exact"] is False
+    assert guessed["note"] and "Tesla A10" in guessed["note"]
+
+    # 显存低于预设覆盖范围：标记 low_memory，界面不自动套用预设。
+    small = config.card_info({"ok": True, "name": "NVIDIA GeForce RTX 4060", "total_mib": 8188})
+    assert small["card"] == "5060Ti"
+    assert small["low_memory"] is True
+    assert "低于预设覆盖范围" in small["note"]
+
+    # 读不到显卡：没有卡型，也不显示过滤提示之外的猜测。
+    unknown = config.card_info({"ok": False, "name": None, "total_mib": None})
+    assert unknown["card"] is None
+    assert unknown["note"] and "nvidia-smi" in unknown["note"]

@@ -1118,8 +1118,9 @@ _PRESET_FAMILIES: tuple[str, ...] = ("Bonsai2.5-27B VL", "Bonsai2-27B VL")
 def card_bucket(gpu: dict[str, Any] | None) -> str | None:
     """从 nvidia-smi 的读数判断该用哪一档卡型预设。
 
-    先按型号名认（4080/4090/5060 的 SM 数与显存差异是预设的全部依据），名字认不出再按显存分档：
-    ≤20 GiB 当作 16 GB 档，≥40 GiB 当作大卡旗舰，其余按 24 GiB 档处理。
+    先按型号名精确认（4080/4090/5060 的 SM 数与显存差异是预设的全部依据）；名字认不出时按显存
+    归到**最接近且更保守**的一档：≤20 GiB 当作 16 GB 档，20-40 GiB 当作 24 GB 档，≥40 GiB 才用
+    32 GB 档——预设里上下文×并发是按显存算的，往上归类只会在启动时报显存不足。
     """
 
     if not gpu:
@@ -1141,7 +1142,47 @@ def card_bucket(gpu: dict[str, Any] | None) -> str | None:
     if total <= 20480:
         return "5060Ti"
     if total >= 40960:
-        return "4090"
+        return "4080s"
+    return "4090"
+
+
+#: 低于这个显存就不在预设的覆盖范围内（最小的一档按 16 GB 卡调的上下文×并发）。
+_PRESET_MEMORY_FLOOR_MIB = 12288.0
+
+
+def card_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
+    """把 ``card_bucket`` 的判断结果连同「是精确型号还是按显存猜的」一起交给界面。
+
+    界面据此决定要不要提示用户：预设是按卡型写死上下文/并发的，型号没认出来时那些值只是近似。
+    """
+
+    card = card_bucket(gpu)
+    info: dict[str, Any] = {"card": card, "exact": False, "note": None, "low_memory": False}
+    if not card:
+        if gpu and gpu.get("ok") is False:
+            info["note"] = "读不到显卡信息（nvidia-smi 不可用），内置预设全部显示"
+        return info
+    name = str((gpu or {}).get("name") or "").strip()
+    lowered = name.lower()
+    exact = any(needle in lowered for needle, _ in _GPU_CARD_HINTS)
+    info["exact"] = exact
+    try:
+        total_mib = float((gpu or {}).get("total_mib"))
+    except (TypeError, ValueError):
+        total_mib = None
+    if total_mib is not None and total_mib < _PRESET_MEMORY_FLOOR_MIB:
+        info["low_memory"] = True
+        info["note"] = (
+            f"{name or '本机显卡'} 只有 {total_mib / 1024:.0f} GiB 显存，低于预设覆盖范围"
+            f"（最小一档按 16 GB 卡设定），载入预设后需要自己调小 --max-context / --max-concurrency"
+        )
+    elif not exact:
+        shown = name or "未知型号"
+        info["note"] = (
+            f"{shown} 不在预设覆盖范围内，已按显存归到 {card} 档；"
+            "上下文与并发可以先用，启动前建议核对"
+        )
+    return info
     return "4080s"
 
 

@@ -84,6 +84,7 @@ body::before {
 
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .muted { color: var(--text-dim); }
+.muted.warn { color: var(--amber); }
 .small { font-size: 12px; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 

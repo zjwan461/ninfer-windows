@@ -400,11 +400,13 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         # 首次运行（还没有「上次使用」）时按显卡推荐一个已导入的预设；用户选过之后就不再干预。
         gpu = await asyncio.to_thread(process.read_gpu)
         suggested = config.suggest_preset(gpu, [entry["name"] for entry in entries])
+        card = config.card_info(gpu)
         # 上次「载入」过的档案优先；没有记录时退回按显卡推荐的预设，再退回内置导入时的默认项。
         last_used = store.settings.get("last_profile") or None
         auto = False
         if not last_used:
-            if suggested:
+            # 显存低于预设覆盖范围时不要自动套用：那套上下文/并发按 16 GB 卡算，套上去只会启动失败。
+            if suggested and not card.get("low_memory"):
                 last_used = suggested
                 auto = True
             else:
@@ -415,8 +417,12 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             #: 这个默认选择是「按显卡推荐」的，界面应当顺手载入它。
             "auto": auto,
             "suggested": suggested,
-            # 本机卡型（4080s / 4090 / 5060Ti）：界面据此收起别的卡型的内置预设。
-            "card": config.card_bucket(gpu),
+            #: 本机卡型（4080s / 4090 / 5060Ti）：界面据此收起别的卡型的内置预设。
+            "card": card.get("card"),
+            #: 卡型是精确认出来的，还是只按显存归的档；后者要提示用户核对参数。
+            "card_exact": card.get("exact"),
+            "card_note": card.get("note"),
+            "card_low_memory": card.get("low_memory"),
             "gpu": {"name": gpu.get("name"), "total_mib": gpu.get("total_mib"),
                     "ok": gpu.get("ok")},
         }

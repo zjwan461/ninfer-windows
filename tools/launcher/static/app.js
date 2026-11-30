@@ -18,6 +18,9 @@
     profiles: [],
     //: 本机卡型（4080s / 4090 / 5060Ti）与「只看本机」开关：内置预设按卡型过滤，自己存的档案始终显示。
     card: null,
+    //: 卡型是精确认出来的还是按显存归的档；不是精确型号时界面会提示核对参数。
+    cardNote: null,
+    cardLowMemory: false,
     showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
     profileName: null,
     status: null,
@@ -825,6 +828,8 @@
       const result = await api("/api/profiles");
       state.profiles = result.profiles;
       state.card = result.card || null;
+      state.cardNote = result.card_note || null;
+      state.cardLowMemory = Boolean(result.card_low_memory);
       // 上次用过的档案优先；首次运行没有记录时用按显卡推荐的预设。
       const desired = result.last || result.suggested || "";
       renderProfileOptions(desired);
@@ -900,8 +905,10 @@
     const shown = state.profilesShown ?? total;
     let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
     if (shown < total) text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
+    if (state.cardNote) text += ` · ${state.cardNote}`;
     if (extra) text += ` · ${extra}`;
     $("#profile-status").textContent = text;
+    $("#profile-status").classList.toggle("warn", Boolean(state.cardNote));
   }
 
   function toggleProfileScope() {

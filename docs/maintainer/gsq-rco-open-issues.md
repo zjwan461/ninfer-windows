@@ -33,26 +33,44 @@ token-for-token equality in a test.
 `selected proposal head is absent from artifact`: the GGUF recipe emits the draft layers but no
 indexed proposal head, so only the full-vocabulary draft (`--spec mtp --draft-tokens N`) applies.
 
-## 2. Long-context quality is measured only to 64 k
+## 2. Long context: parity at 512 tokens, about one point of perplexity behind at 16-32 k
 
 **What** The full 262144-token context runs: `--max-context 262144 --kv-capacity 262144 --kv-dtype
 rk8v4` pins 6.7 GiB of text KV, an 8004-token prompt prefills at ~2.05 k tok/s and returns a
 passphrase placed at the top exactly, and two 78 062-token requests sent together on a
 `--max-concurrency 2` server each returned their own passphrase (`7391-KAPPA`, `8264-SIGMA`) on
-their own lane after ~41 s of prefill apiece.
+their own lane after ~41 s of prefill apiece. On a 32 GB RTX 4080 SUPER the documentation corpus
+scored 4.2498 at 8 k, 3.8323 at 32 k and 5.1591 at 64 k over 116-179 k tokens, at 1.5-2.0 k tok/s
+(those three window sets differ, so they show depth does not collapse the stack rather than forming
+one curve).
 
-Perplexity on the documentation corpus (RTX 4080 SUPER, `--kv-dtype fp8`, because `nvfp4` and
-`k8v4` need compute capability 12.0): 8 k context 4.2498 over 116 517 tokens, 32 k 3.8323, 64 k
-5.1591 over 178 852 tokens, at 1.5-2.0 k tok/s. The window sets differ between the three runs, so
-they show that depth does not collapse the stack rather than forming one comparable curve.
+The drift comparison against llama.cpp `b11104` on the RTX 5060 Ti 16 GB, same GGUF, same 535 KB
+documentation corpus (154 209 tokens of prose, code fences and tables stripped) and the same window
+sizes:
 
-**Impact** Quality past 64 k is unmeasured, and there is no llama.cpp drift comparison for the same
-windows. Prefills run one at a time, so a long prompt needs `--pending-timeout-ms` above the
-expected prefill time before a queued request is admitted (the default is 30 s, and a 78 k-token
+| context | NInfer | llama.cpp | gap |
+|---|---:|---:|---:|
+| 512 (the repository-docs corpus) | 4.01 | 4.14 | -0.13 |
+| 16 k, `--kv-dtype bf16` | 10.25 | 9.14 | +1.11 |
+| 32 k, `--kv-dtype fp8` | 9.40 | 8.55 | +0.85 |
+| 64 k, `--kv-dtype nvfp4` | 8.32 | out of memory | - |
+
+Two controls narrow it. KV precision is not the cause: at 16 k the same run gives 10.249 with bf16,
+10.324 with fp8 and 10.441 with nvfp4 - a 0.08 spread against a 1.1 gap. And it is not uniform depth
+drift: at 16 k two windows score *better* than llama.cpp (10.58 against 11.90, 6.56 against 7.53)
+while five score worse, the worst 13.82 against 8.58. The worse windows sit in dense technical prose,
+and scoring that region on its own at 8 k reproduces the gap (14.03 against 12.08), so it follows the
+content rather than the depth or the window carry.
+
+**Impact** On this card llama.cpp cannot evaluate 64 k at all - 11 GiB of weights plus 64 k of KV
+exceeds 16 GB - so NInfer is the only engine that reaches that depth here. Quality past 64 k is
+still unmeasured, and prefills run one at a time, so a long prompt needs `--pending-timeout-ms`
+above the expected prefill time before a queued request is admitted (the default is 30 s and a 78 k
 prefill takes ~41 s).
 
-**Next step** Run both engines over identical 8 k / 32 k / 64 k / 128 k windows and compare
-per-window NLL, not just the corpus mean.
+**Next step** Identify which property of the divergent regions drives the gap - score a homogeneous
+English corpus at the same depths and diff per-token NLL against llama.cpp's logits - then decide
+whether it is a kernel, RoPE or state issue rather than a conversion one.
 
 ## 3. The MoE architecture path is unexercised
 

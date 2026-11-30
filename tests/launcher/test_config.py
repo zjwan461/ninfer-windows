@@ -173,7 +173,7 @@ def test_preset_matches_bonsai_5060ti_script() -> None:
     }
     for key, want in expected.items():
         assert values[key] == want, key
-    assert values["artifact"].endswith("bonsai2_27b_vl_mtp_q4q5.ninfer")
+    assert values["artifact"].endswith("bonsai2-27b.ninfer")
 
 
 # ------------------------------------------------------------------ 校验
@@ -409,7 +409,7 @@ def test_normalize_keeps_custom_args() -> None:
 @pytest.mark.parametrize(
     "filename, required, forbidden",
     [
-        ("bonsai2_27b_vl_mtp_q4q5.ninfer", ("mtp", "vision"), ("dflash", "dflash2")),
+        ("bonsai2-27b.ninfer", ("mtp", "vision"), ("dflash", "dflash2")),
         ("qwen3_8_27b_a8.ninfer", ("mtp", "dflash2"), ("dflash",)),
     ],
 )

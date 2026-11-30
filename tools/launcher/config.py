@@ -44,10 +44,10 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Ternary Bonsai 2.5 27B（文本+视觉+MTP，推荐）",
         "repo": "zjwan461/bonsai2.5-27b-ninfer",
         "filename": "bonsai25-VL-MTP.ninfer",
-        "size_gib": 6.23,
+        "size_gib": 6.56,
         "preset": "Bonsai2.5-27B VL · 4080s",
         "note": "2.5 同上代一样只支持 --spec mtp；同一仓库另有纯文本 bonsai25.ninfer（5.54 GiB）、"
-                "文本+MTP、文本+视觉三个更小的产物",
+                "文本+MTP、文本+视觉两个更小的产物",
     },
     {
         "label": "Ternary Bonsai 2.5 27B（纯文本，最小）",
@@ -59,15 +59,15 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "label": "Ternary Bonsai 2 27B（文本+视觉+MTP）",
-        "repo": "jgamboa/Ternary-Bonsai-2-27B-NInfer-4090",
-        "filename": "bonsai2_27b_vl_mtp_q4q5.ninfer",
-        "size_gib": 6.4,
+        "repo": "zjwan461/bonsai2-27b-ninfer",
+        "filename": "bonsai2-27b.ninfer",
+        "size_gib": 6.23,
         "preset": "Bonsai2-27B VL · 4080s",
         "note": "Q4/Q5 三元权重 + vision + MTP；只支持 --spec mtp（24/32 GB 用 4080s/4090 预设，16 GB 的 5060 Ti 用 5060Ti 预设）",
     },
     {
-        "label": "Qwen3.8-27B int8 prefill（推荐）",
-        "repo": "jgamboa/Qwen3.8-27B-NInfer-4090",
+        "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",
+        "repo": "zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer",
         "filename": "qwen3_8_27b_a8.ninfer",
         "size_gib": 19.03,
         "preset": "Qwen3.8-27B int8 · 4080s",
@@ -81,22 +81,6 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "preset": "Qwen3.8-27B int8 + DSpine · 4080s",
         "note": "int8 权重 + MTP + DSpine 草稿（--spec dspine --draft-tokens 15）；"
                 "需要含 dspine Ops 的引擎构建（feat/dspine-draft）",
-    },
-    {
-        "label": "Qwen3.8-27B + DFlash2 int8（社区构建）",
-        "repo": "zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer",
-        "filename": "qwen3_8_27b_a8.ninfer",
-        "size_gib": 19.03,
-        "preset": "Qwen3.8-27B int8 · 4080s",
-        "note": "与 DSpine 版同一套 text/vision/mtp 权重，带 MTP 与 DFlash2；可直接用内置预设",
-    },
-    {
-        "label": "Qwen3.8-27B 官方产物（BF16 prefill）",
-        "repo": "neroued/Qwen3.8-27B-NInfer",
-        "filename": "qwen3_8_27b.ninfer",
-        "size_gib": 19.03,
-        "preset": "",
-        "note": "与 a8 版同一份权重，prefill 走 BF16（更慢）；载入 Qwen3.8 预设后换 artifact 即可",
     },
     {
         "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，文本+MTP，推荐）",
@@ -669,6 +653,8 @@ class ArtifactInfo:
     components: tuple[str, ...] = ()
     architecture: str = ""
     max_context: int | None = None
+    #: artifact 文件大小（字节）；显存预检要从「当前空闲」里再扣掉这块权重。
+    size_bytes: int = 0
     #: ``--lm-head-draft`` 用的是 text 组件里的 proposal 成员，不是顶层组件。
     proposal: bool = False
     error: str = ""
@@ -688,6 +674,7 @@ class ArtifactInfo:
             "speculative_backends": list(self.speculative_backends),
             "architecture": self.architecture,
             "max_context": self.max_context,
+            "size_bytes": self.size_bytes,
             "proposal": self.proposal,
             "error": self.error,
         }
@@ -748,6 +735,7 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         components=components,
         architecture=architecture,
         max_context=max_context,
+        size_bytes=int(stat.st_size),
         proposal=proposal,
     )
     _ARTIFACT_CACHE[key] = info
@@ -1099,6 +1087,92 @@ _GPU_CARD_HINTS: tuple[tuple[str, str], ...] = (
 _PRESET_FAMILIES: tuple[str, ...] = ("Bonsai2.5-27B VL", "Bonsai2-27B VL")
 
 
+# ---------------------------------------------------------------- 显存估算
+
+#: 运行时预留的经验模型：固定开销约 1.36 GiB（CUDA 图、staging、日志缓冲），再按
+#: 「每个 token × 每个并发序列」8.7 KiB 增长。系数是在 Qwen3.5/3.8 27B 混合架构
+#: （48 GDN + 16 全注意力、KV 4 头）上用 `--kv-capacity auto` 的实测反推出来的：
+#:   32 k×2 = 1.86 GiB、98 k×2 = 2.93 GiB、131 k×2 = 3.46 GiB，三点共线。
+_RUNTIME_BASE_MIB = 1364.0
+_RUNTIME_PER_TOKEN_SEQUENCE_MIB = 0.0083
+#: 带投机后端时草稿头自己的状态（实测 64 k×2 比无投机多约 0.2 GiB）。
+_RUNTIME_SPEC_EXTRA_MIB = 210.0
+#: 估算「可用」时留给驱动/碎片的安全余量。
+_FIT_SAFETY_MIB = 512.0
+
+
+def runtime_need_mib(context_tokens: int, concurrency: int, spec: bool = False) -> float:
+    """估一次启动要预留多少运行时显存（不含权重本身）。"""
+
+    tokens = max(0, int(context_tokens))
+    lanes = max(1, int(concurrency))
+    need = _RUNTIME_BASE_MIB + tokens * lanes * _RUNTIME_PER_TOKEN_SEQUENCE_MIB
+    if spec:
+        need += _RUNTIME_SPEC_EXTRA_MIB
+    return need
+
+
+def suggest_context(
+    free_mib: float | None,
+    concurrency: int,
+    limit: int | None,
+    spec: bool = False,
+) -> int | None:
+    """按当前可用显存反推一个「能启动且尽量大」的上下文，按 4096 向下取整。
+
+    ``free_mib`` 传权重加载之后剩下的显存（启动前后台读数）。返回 None 表示连最小档都放不下。
+    """
+
+    if free_mib is None or free_mib <= 0:
+        return None
+    budget = free_mib - _FIT_SAFETY_MIB - _RUNTIME_BASE_MIB
+    if spec:
+        budget -= _RUNTIME_SPEC_EXTRA_MIB
+    if budget <= 0:
+        return None
+    lanes = max(1, int(concurrency))
+    tokens = int(budget / (_RUNTIME_PER_TOKEN_SEQUENCE_MIB * lanes))
+    tokens = (tokens // 4096) * 4096
+    if tokens < 8192:
+        return None
+    if limit:
+        tokens = min(tokens, int(limit))
+    return tokens
+
+
+def estimate_fit(
+    free_mib: float | None,
+    values: dict[str, Any],
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """给界面用的预检：这次启动大概要多少运行时显存、现在够不够。"""
+
+    context = values.get("max_context") or 0
+    concurrency = values.get("max_concurrency") or 1
+    spec = bool(values.get("spec"))
+    need = runtime_need_mib(int(context), int(concurrency), spec)
+    free = None if free_mib is None else float(free_mib) - _FIT_SAFETY_MIB
+    result: dict[str, Any] = {
+        "need_mib": round(need),
+        "free_mib": None if free is None else round(max(0.0, free)),
+        "ok": None,
+        "context": int(context),
+        "concurrency": int(concurrency),
+        "suggested": suggest_context(free_mib, int(concurrency), limit, spec),
+        "note": None,
+    }
+    if free is not None:
+        result["ok"] = need <= free
+        if not result["ok"]:
+            short = need - free
+            result["note"] = (
+                f"估算需要 {need / 1024:.1f} GiB 运行时显存，当前只剩 {free / 1024:.1f} GiB"
+                f"（差 {short / 1024:.1f} GiB）；调小 --max-context / --max-concurrency，"
+                "或换更小的 KV 类型"
+            )
+    return result
+
+
 def card_bucket(gpu: dict[str, Any] | None) -> str | None:
     """从 nvidia-smi 的读数判断该用哪一档卡型预设。
 
@@ -1201,13 +1275,13 @@ def builtin_presets() -> list[dict[str, Any]]:
         engine_5060ti = default_engine_binary()
 
     qwen = resolve_artifact("qwen3_8_27b_a8.ninfer", roots)
-    bonsai = resolve_artifact("bonsai2_27b_vl_mtp_q4q5.ninfer", roots)
+    bonsai = resolve_artifact("bonsai2-27b.ninfer", roots)
     bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
     dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
     gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer", roots)
     # 容器目录布局（<name>/<name>.ninfer）在 .bat 里是靠目录参数解析的，这里直接指向文件。
     qwen = qwen if qwen.lower().endswith(".ninfer") else str(Path(qwen) / "qwen3_8_27b_a8.ninfer")
-    bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2_27b_vl_mtp_q4q5.ninfer")
+    bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2-27b.ninfer")
     bonsai25 = (
         bonsai25
         if bonsai25.lower().endswith(".ninfer")

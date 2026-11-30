@@ -104,7 +104,7 @@ class DownloadManager:
         filename = (filename or "").strip().strip("/")
         proxy = (proxy or "").strip()
         if not _REPO_PATTERN.match(repo):
-            raise ValueError("仓库要写成 owner/name，例如 jgamboa/Qwen3.8-27B-NInfer-4090")
+            raise ValueError("仓库要写成 owner/name，例如 zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer")
         if not _NAME_PATTERN.match(filename):
             raise ValueError("文件名只能是裸文件名（不能带路径分隔符或 ..）")
         if not endpoint.startswith(("http://", "https://")):

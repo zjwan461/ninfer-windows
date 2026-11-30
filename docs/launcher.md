@@ -59,9 +59,10 @@ start-launcher.bat
 
 ## 下载模型
 
-「下载」页把 README 里的产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
-Bonsai 2 27B、Qwen3.8-27B int8 prefill、Qwen3.8-27B GSQ-RCO（文本+MTP / 纯文本 / 文本+视觉+MTP）、
-Qwen3.8-27B 官方；也可以选「自定义」填任意 `owner/name` + 仓库内文件名。
+「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
+Bonsai 2 27B、Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2）、Qwen3.8-27B + DSpine、
+Qwen3.8-27B GSQ-RCO（文本+MTP / 纯文本 / 文本+视觉+MTP）；也可以选「自定义」填任意
+`owner/name` + 仓库内文件名。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw）：`...-IQ3_S-mtp.ninfer`（12.13 GiB，文本+MTP，下载页默认项，
@@ -91,9 +92,11 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四�
 如果启动器进程本身带着 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量，httpx 会自动沿用。选择和地址
 记进 `settings.json` 的 `hf_proxy`，下次打开保持。
 
-清单里前两项有配套的内置预设（Bonsai、Qwen3.8 int8）；「官方 BF16 prefill」与 Qwen3.8 同架构同形状，
-载入 Qwen3.8 预设后换个 artifact 即可。启动器只覆盖 Bonsai 与 Qwen3.8 这两条线——Swift 微调和
-Qwen3.6-35B-A3B（MoE）不在支持范围内，需要它们请用「自定义」填仓库与文件名，参数自行配置。
+清单里的产物全部来自 `zjwan461/*` 这一组自建仓库，不再引用上游作者的仓库：Bonsai 2.5 / Bonsai 2 /
+Qwen3.8 int8（带 MTP 与 DFlash2）/ Qwen3.8 + DSpine / GSQ-RCO 三个量化。前四项有配套的内置预设；
+其余产物载入对应家族的预设后换个 artifact 即可。启动器只覆盖 Bonsai 与 Qwen3.8 这两条线——Swift
+微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物都不在清单里，需要它们请用「自定义」
+填仓库与文件名，参数自行配置。
 
 ## 参数分组
 
@@ -136,7 +139,7 @@ Qwen3.6-35B-A3B（MoE）不在支持范围内，需要它们请用「自定义�
 | `--vision` | `vision` |
 | `--lm-head-draft` | `text` 组件里的 `proposal` 段（不是顶层组件） |
 
-形状示例：`bonsai2_27b_vl_mtp_q4q5.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
+形状示例：`bonsai2-27b.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
 `--spec mtp`；`qwen3_8_27b_a8.ninfer` 带 `mtp` 与 `dflash2`，可用 `--spec dflash2`，但
 `--spec dflash` 会被拒绝。`--max-context` 也会对照产物声明的 `max_position_embeddings` 校验，
 超过直接报错而不是等 serve 拒绝。

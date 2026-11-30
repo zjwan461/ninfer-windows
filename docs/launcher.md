@@ -61,7 +61,7 @@ start-launcher.bat
 
 「下载」页把 README 里的产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
 Bonsai 2 27B、Qwen3.8-27B int8 prefill、Qwen3.8-27B GSQ-RCO（文本+MTP / 纯文本 / 文本+视觉+MTP）、
-Qwen3.8-27B 官方、Swift 1.5、Qwen3.6-35B-A3B；也可以选「自定义」填任意 `owner/name` + 仓库内文件名。
+Qwen3.8-27B 官方；也可以选「自定义」填任意 `owner/name` + 仓库内文件名。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw）：`...-IQ3_S-mtp.ninfer`（12.13 GiB，文本+MTP，下载页默认项，
@@ -91,10 +91,9 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四�
 如果启动器进程本身带着 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量，httpx 会自动沿用。选择和地址
 记进 `settings.json` 的 `hf_proxy`，下次打开保持。
 
-清单里前两项有配套的内置预设（Bonsai、Qwen3.8 int8）；「官方 BF16 prefill」和「Swift 1.5」
-与 Qwen3.8 同架构同形状，载入 Qwen3.8 预设后换个 artifact 即可；「Qwen3.6-35B-A3B」是 MoE，
-投机要用 `--spec dflash --draft-tokens 7`（没有 MTP），32 GB 卡上还要压小上下文——这三项没有
-开箱预设，页面里的说明会写清楚。
+清单里前两项有配套的内置预设（Bonsai、Qwen3.8 int8）；「官方 BF16 prefill」与 Qwen3.8 同架构同形状，
+载入 Qwen3.8 预设后换个 artifact 即可。启动器只覆盖 Bonsai 与 Qwen3.8 这两条线——Swift 微调和
+Qwen3.6-35B-A3B（MoE）不在支持范围内，需要它们请用「自定义」填仓库与文件名，参数自行配置。
 
 ## 参数分组
 

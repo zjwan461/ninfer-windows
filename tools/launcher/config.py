@@ -99,14 +99,6 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "与 a8 版同一份权重，prefill 走 BF16（更慢）；载入 Qwen3.8 预设后换 artifact 即可",
     },
     {
-        "label": "Swift 1.5 Qwen3.8-27B（少思考微调）",
-        "repo": "jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090",
-        "filename": "swift15_27b_a8.ninfer",
-        "size_gib": 19.03,
-        "preset": "",
-        "note": "UkisAI 微调，形状与 Qwen3.8 相同；载入 Qwen3.8 预设后换 artifact（建议 --model-id swift-1.5）",
-    },
-    {
         "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，文本+MTP，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer",
@@ -131,14 +123,6 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "preset": "",
         "note": "视觉塔来自发布包的 mmproj；16 GB 卡上只能开小上下文（实测 32768 可启动），"
                 "载入 GSQ-RCO 预设后换 artifact 并加 --vision",
-    },
-    {
-        "label": "Qwen3.6-35B-A3B（MoE，带 DFlash）",
-        "repo": "neroued/Qwen3.6-35B-A3B-NInfer",
-        "filename": "qwen3_6_35b_a3b.ninfer",
-        "size_gib": 21.22,
-        "preset": "",
-        "note": "MoE 产物：投机要用 --spec dflash --draft-tokens 7（没有 MTP）；本机 32 GB 需压小上下文",
     },
 )
 

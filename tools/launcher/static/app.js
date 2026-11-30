@@ -16,6 +16,9 @@
     visionAutoArmed: false,
     values: {},
     profiles: [],
+    //: 本机卡型（4080s / 4090 / 5060Ti）与「只看本机」开关：内置预设按卡型过滤，自己存的档案始终显示。
+    card: null,
+    showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
     profileName: null,
     status: null,
     monitor: null,
@@ -821,32 +824,91 @@
     try {
       const result = await api("/api/profiles");
       state.profiles = result.profiles;
-      const select = $("#profile-select");
-      select.innerHTML = '<option value="">（未命名配置）</option>';
-      for (const profile of state.profiles) {
-        const option = document.createElement("option");
-        option.value = profile.name;
-        option.textContent = profile.builtin ? `${profile.name}` : profile.name;
-        select.appendChild(option);
-      }
+      state.card = result.card || null;
+      renderProfileOptions();
       if (result.last) {
-        select.value = result.last;
+        $("#profile-select").value = result.last;
         state.profileName = result.last;
-        $("#profile-status").textContent = `${state.profiles.length} 个档案`;
+        updateProfileStatus();
       } else if (result.suggested) {
         // 首次运行：没有「上次使用」时按显卡挑一个预设，用户之后自己选就不再干预。
-        select.value = result.suggested;
+        $("#profile-select").value = result.suggested;
         loadProfile();
         const card = result.gpu && result.gpu.name ? `（${result.gpu.name}）` : "";
-        $("#profile-status").textContent =
-          `${state.profiles.length} 个档案 · 已按显卡自动选择${card}`;
+        updateProfileStatus(`已按显卡自动选择${card}`);
         toast(`已按显卡自动载入档案「${result.suggested}」${card}`);
       } else {
-        $("#profile-status").textContent = `${state.profiles.length} 个档案`;
+        updateProfileStatus();
       }
     } catch (error) {
       $("#profile-status").textContent = "读取档案失败：" + error.message;
     }
+  }
+
+  //: 内置预设的名字以「· <卡型>」结尾；自己保存的档案没有卡型，永远显示。
+  function presetCard(name) {
+    const at = name.lastIndexOf("·");
+    return at < 0 ? null : name.slice(at + 1).trim();
+  }
+
+  function visibleProfiles() {
+    const current = $("#profile-select") ? $("#profile-select").value : "";
+    const card = state.card;
+    return state.profiles.filter((profile) => {
+      // 用户自己保存的档案：一律显示。
+      if (!profile.builtin) return true;
+      if (state.showAllProfiles || !card) return true;
+      if (profile.name === current || profile.name === state.profileName) return true;
+      const preset = presetCard(profile.name);
+      // 不带卡型的内置预设（通用预设）也保留。
+      return preset === null || preset.toLowerCase() === String(card).toLowerCase();
+    });
+  }
+
+  function renderProfileOptions() {
+    const select = $("#profile-select");
+    const keep = select.value || state.profileName || "";
+    select.innerHTML = '<option value="">（未命名配置）</option>';
+    for (const profile of visibleProfiles()) {
+      const option = document.createElement("option");
+      option.value = profile.name;
+      option.textContent = profile.name;
+      select.appendChild(option);
+    }
+    // 当前选中的档案即使被过滤掉也要留在列表里，否则会悄悄丢掉选择。
+    if (keep && ![...select.options].some((option) => option.value === keep)) {
+      const option = document.createElement("option");
+      option.value = keep;
+      option.textContent = `${keep}（其他卡）`;
+      select.appendChild(option);
+    }
+    if (keep) select.value = keep;
+    state.profilesShown = select.options.length - 1;
+
+    const scope = $("#btn-profile-scope");
+    if (scope) {
+      scope.textContent = state.showAllProfiles ? "只看本机" : "显示全部";
+      scope.disabled = !state.card;
+      scope.title = state.card
+        ? `内置预设按本机卡型（${state.card}）过滤，自己保存的档案始终显示`
+        : "未识别本机显卡，内置预设全部显示";
+    }
+  }
+
+  function updateProfileStatus(extra) {
+    const total = state.profiles.length;
+    const shown = state.profilesShown ?? total;
+    let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
+    if (shown < total) text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
+    if (extra) text += ` · ${extra}`;
+    $("#profile-status").textContent = text;
+  }
+
+  function toggleProfileScope() {
+    state.showAllProfiles = !state.showAllProfiles;
+    localStorage.setItem("ninfer.showAllProfiles", state.showAllProfiles ? "1" : "0");
+    renderProfileOptions();
+    updateProfileStatus();
   }
 
   function loadProfile() {
@@ -1337,6 +1399,7 @@
     $("#btn-profile-delete").addEventListener("click", deleteProfile);
     $("#btn-profile-bat").addEventListener("click", exportBat);
     $("#btn-profile-presets").addEventListener("click", restorePresets);
+    $("#btn-profile-scope").addEventListener("click", toggleProfileScope);
 
     $("#btn-dl-start").addEventListener("click", startDownload);
     $("#dl-jobs").addEventListener("click", onDownloadAction);

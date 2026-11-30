@@ -403,6 +403,8 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             "profiles": entries,
             "last": store.last_profile,
             "suggested": suggested,
+            # 本机卡型（4080s / 4090 / 5060Ti）：界面据此收起别的卡型的内置预设。
+            "card": config.card_bucket(gpu),
             "gpu": {"name": gpu.get("name"), "total_mib": gpu.get("total_mib"),
                     "ok": gpu.get("ok")},
         }

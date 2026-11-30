@@ -1425,13 +1425,15 @@ class Store:
         settings.setdefault("engine_binary", default_engine_binary())
         settings.setdefault("models_roots", default_models_roots())
         settings.setdefault("last_values", {})
+        settings.setdefault("last_profile", None)
         settings.setdefault("hf_endpoint", DEFAULT_HF_ENDPOINT)
         settings.setdefault("hf_proxy", "")
         return settings
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         settings = self.settings
-        for key in ("ui_port", "engine_binary", "models_roots", "last_values", "hf_endpoint", "hf_proxy"):
+        for key in ("ui_port", "engine_binary", "models_roots", "last_values", "last_profile",
+                    "hf_endpoint", "hf_proxy"):
             if key in patch:
                 settings[key] = patch[key]
         self._settings = settings

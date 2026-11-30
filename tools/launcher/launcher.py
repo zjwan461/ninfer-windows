@@ -52,6 +52,7 @@ class SettingsBody(BaseModel):
     ui_port: int | None = None
     engine_binary: str | None = None
     models_roots: list[str] | None = None
+    last_profile: str | None = None
     hf_endpoint: str | None = None
     hf_proxy: str | None = None
 
@@ -399,9 +400,20 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         # 首次运行（还没有「上次使用」）时按显卡推荐一个已导入的预设；用户选过之后就不再干预。
         gpu = await asyncio.to_thread(process.read_gpu)
         suggested = config.suggest_preset(gpu, [entry["name"] for entry in entries])
+        # 上次「载入」过的档案优先；没有记录时退回按显卡推荐的预设，再退回内置导入时的默认项。
+        last_used = store.settings.get("last_profile") or None
+        auto = False
+        if not last_used:
+            if suggested:
+                last_used = suggested
+                auto = True
+            else:
+                last_used = store.last_profile
         return {
             "profiles": entries,
-            "last": store.last_profile,
+            "last": last_used,
+            #: 这个默认选择是「按显卡推荐」的，界面应当顺手载入它。
+            "auto": auto,
             "suggested": suggested,
             # 本机卡型（4080s / 4090 / 5060Ti）：界面据此收起别的卡型的内置预设。
             "card": config.card_bucket(gpu),

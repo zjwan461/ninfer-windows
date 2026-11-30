@@ -825,18 +825,19 @@
       const result = await api("/api/profiles");
       state.profiles = result.profiles;
       state.card = result.card || null;
-      renderProfileOptions();
-      if (result.last) {
-        $("#profile-select").value = result.last;
-        state.profileName = result.last;
-        updateProfileStatus();
-      } else if (result.suggested) {
-        // 首次运行：没有「上次使用」时按显卡挑一个预设，用户之后自己选就不再干预。
-        $("#profile-select").value = result.suggested;
+      // 上次用过的档案优先；首次运行没有记录时用按显卡推荐的预设。
+      const desired = result.last || result.suggested || "";
+      renderProfileOptions(desired);
+      if (desired) {
+        $("#profile-select").value = desired;
+        state.profileName = desired;
+      }
+      if (result.auto) {
+        // 首次运行（或还没手动选过）：按显卡推荐一个预设并顺手载入。
         loadProfile();
         const card = result.gpu && result.gpu.name ? `（${result.gpu.name}）` : "";
         updateProfileStatus(`已按显卡自动选择${card}`);
-        toast(`已按显卡自动载入档案「${result.suggested}」${card}`);
+        toast(`已按显卡自动载入档案「${desired}」${card}`);
       } else {
         updateProfileStatus();
       }
@@ -851,31 +852,30 @@
     return at < 0 ? null : name.slice(at + 1).trim();
   }
 
-  function visibleProfiles() {
-    const current = $("#profile-select") ? $("#profile-select").value : "";
+  function visibleProfiles(keep = "") {
     const card = state.card;
     return state.profiles.filter((profile) => {
       // 用户自己保存的档案：一律显示。
       if (!profile.builtin) return true;
       if (state.showAllProfiles || !card) return true;
-      if (profile.name === current || profile.name === state.profileName) return true;
+      if (profile.name === keep || profile.name === state.profileName) return true;
       const preset = presetCard(profile.name);
       // 不带卡型的内置预设（通用预设）也保留。
       return preset === null || preset.toLowerCase() === String(card).toLowerCase();
     });
   }
 
-  function renderProfileOptions() {
+  function renderProfileOptions(desired) {
     const select = $("#profile-select");
-    const keep = select.value || state.profileName || "";
+    const keep = desired || select.value || state.profileName || "";
     select.innerHTML = '<option value="">（未命名配置）</option>';
-    for (const profile of visibleProfiles()) {
+    for (const profile of visibleProfiles(keep)) {
       const option = document.createElement("option");
       option.value = profile.name;
       option.textContent = profile.name;
       select.appendChild(option);
     }
-    // 当前选中的档案即使被过滤掉也要留在列表里，否则会悄悄丢掉选择。
+    // 当前/上次使用的档案即使被过滤掉也要留在列表里，否则会悄悄丢掉选择。
     if (keep && ![...select.options].some((option) => option.value === keep)) {
       const option = document.createElement("option");
       option.value = keep;
@@ -913,6 +913,11 @@
 
   function loadProfile() {
     const name = $("#profile-select").value;
+    // 记住这次选择：下次打开界面自动选回同一个档案。
+    api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ last_profile: name || "" }),
+    }).catch(() => {});
     if (!name) {
       state.profileName = null;
       $("#profile-status").textContent = "未载入档案";

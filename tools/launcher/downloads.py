@@ -2,28 +2,45 @@
 
 要点：
 
-- HTTP Range 断点续传，等价于仓库 ``scripts/download-*.bat`` 里的 ``curl -C -``；
+- 传输交给官方 ``huggingface_hub``（配合 ``hf_xet``）：分块多连接、断点续传、鉴权都由它负责，
+  本模块不再自己拼 Range 请求；
 - 只接受 ``owner/name`` 形式的仓库与裸文件名，拒绝路径穿越；
-- 单进程内存作业表，最多两个并发；进度以字节计数 + EMA 速度暴露，前端轮询。
+- 单进程内存作业表，最多两个并发；进度以字节计数 + EMA 速度暴露，前端轮询；
+- 暂停 = 在进度回调里抛出中止异常，``hf_xet`` 会保留已下载的块，下次调用自动续传。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-CHUNK_BYTES = 1 << 20
+from huggingface_hub import hf_hub_download
+from tqdm.auto import tqdm
+
 MAX_CONCURRENT = 2
 
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 TERMINAL = ("done", "failed", "cancelled")
+
+#: hf_xet 的高性能传输（多连接 + 分块并行）；用户在环境里显式关掉时不覆盖。
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+
+
+class _Aborted(Exception):
+    """暂停/取消：从 tqdm 回调里抛出，让 hf_xet 停下并保留已下载的块。"""
+
+    def __init__(self, state: str) -> None:
+        super().__init__(state)
+        self.state = state
 
 
 @dataclass
@@ -33,6 +50,7 @@ class DownloadJob:
     filename: str
     dest: Path
     url: str
+    endpoint: str = ""
     state: str = "queued"
     total: int | None = None
     done: int = 0
@@ -43,7 +61,7 @@ class DownloadJob:
     finished_at: float | None = None
     speed_bps: float = 0.0
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
-    #: 暂停与取消分离：暂停让读取循环自己收尾（文件句柄正常关闭），之后可原地续传。
+    #: 暂停与取消分离：暂停让传输自己收尾，之后可原地续传。
     pause_requested: asyncio.Event = field(default_factory=asyncio.Event)
     _last_ts: float = 0.0
     _last_done: int = 0
@@ -82,6 +100,53 @@ class DownloadJob:
         }
 
 
+@contextmanager
+def _proxy_env(proxy: str) -> Iterator[None]:
+    """把启动器里设置的代理临时交给 huggingface_hub（它只认环境变量）。
+
+    作业的代理值来自同一份设置，所以并发作业拿到的值相同；仍按作业设置一次，行为最直观。
+    """
+
+    keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        if proxy:
+            for key in keys:
+                os.environ[key] = proxy
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _progress_bar(job: DownloadJob) -> type[tqdm]:
+    """按作业生成 tqdm 子类：把字节数喂给作业，并在暂停/取消时抛异常收尾。"""
+
+    class JobProgress(tqdm):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["disable"] = True  # 服务端不需要往控制台画进度条
+            super().__init__(*args, **kwargs)
+            if self.total:
+                job.total = int(self.total)
+            # 续传时 hub 会用 initial 告诉进度条已完成的字节；把它并进作业计数。
+            job.done = max(job.done, int(getattr(self, "initial", 0) or 0))
+
+        def update(self, n: int | float = 1) -> bool:
+            if job.cancel.is_set():
+                raise _Aborted("cancelled")
+            if job.pause_requested.is_set():
+                raise _Aborted("paused")
+            # 不能用 tqdm 自己的计数：disable=True 时它的 update 直接返回，n 不会累加。
+            job.done += int(n)
+            job.sample()
+            return True
+
+    return JobProgress
+
+
 class DownloadManager:
     def __init__(self) -> None:
         self._jobs: dict[str, DownloadJob] = {}
@@ -118,12 +183,14 @@ class DownloadManager:
         except OSError as exc:
             raise ValueError(f"无法创建保存目录：{exc}") from exc
 
+        endpoint = endpoint.rstrip("/")
         job = DownloadJob(
             id=uuid.uuid4().hex[:12],
             repo=repo,
             filename=filename,
             dest=root / filename,
-            url=f"{endpoint.rstrip('/')}/{repo}/resolve/main/{filename}",
+            url=f"{endpoint}/{repo}/resolve/main/{filename}",
+            endpoint=endpoint,
             proxy=proxy,
         )
         self._jobs[job.id] = job
@@ -158,57 +225,31 @@ class DownloadManager:
                     job.finished_at = time.time()
 
     async def _download(self, job: DownloadJob) -> bool:
-        """返回是否完整下完；暂停/取消时返回 False（文件保留，供续传）。"""
+        """返回是否完整下完；暂停/取消时返回 False（已下载的块保留，供续传）。"""
 
-        import httpx
+        bar = _progress_bar(job)
+        try:
+            with _proxy_env(job.proxy):
+                path = await asyncio.to_thread(
+                    hf_hub_download,
+                    job.repo,
+                    job.filename,
+                    revision="main",
+                    local_dir=str(job.dest.parent),
+                    endpoint=job.endpoint,
+                    tqdm_class=bar,
+                )
+        except _Aborted as aborted:
+            job.state = aborted.state
+            return False
 
-        existing = job.dest.stat().st_size if job.dest.is_file() else 0
-        headers = {"Range": f"bytes={existing}-"} if existing else {}
-        timeout = httpx.Timeout(connect=20.0, read=120.0, write=60.0, pool=20.0)
-
-        # proxy 为空时不显式设置：httpx 默认 trust_env=True，会沿用进程里的
-        # HTTPS_PROXY/HTTP_PROXY（与 bootstrap 下载 Python 时的行为一致）。
-        client_kwargs: dict[str, Any] = {"follow_redirects": True, "timeout": timeout}
-        if job.proxy:
-            client_kwargs["proxy"] = job.proxy
-
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            async with client.stream("GET", job.url, headers=headers) as response:
-                if response.status_code == 416:  # 已完整：服务器拒绝越界 Range
-                    job.done = job.total = existing
-                    return True
-                response.raise_for_status()
-
-                if response.status_code == 206 and existing:
-                    mode = "ab"
-                else:  # 200：服务器不支持续传，从头写
-                    mode = "wb"
-                    existing = 0
-                length = response.headers.get("Content-Length")
-                job.total = existing + int(length) if length and length.isdigit() else None
-                job.done = existing
-                job._last_ts = time.time()
-                job._last_done = existing
-
-                with job.dest.open(mode) as handle:
-                    async for chunk in response.aiter_bytes(CHUNK_BYTES):
-                        if job.cancel.is_set():
-                            job.state = "cancelled"
-                            return False
-                        if job.pause_requested.is_set():
-                            job.state = "paused"
-                            return False
-                        await asyncio.to_thread(handle.write, chunk)
-                        job.done += len(chunk)
-                        job.sample()
-
-        if job.total is not None and job.done < job.total:
-            raise RuntimeError(f"下载不完整：{job.done}/{job.total} 字节，可继续续传")
+        size = Path(path).stat().st_size if Path(path).is_file() else job.done
+        job.total = job.done = int(size)
         return True
 
     # -- 控制 --------------------------------------------------------------
     def pause(self, job_id: str) -> bool:
-        """请求暂停：读循环在下个分块处自行收尾，已下载字节保留用于续传。"""
+        """请求暂停：传输在下个分块处收尾，已下载的块保留用于续传。"""
 
         job = self._jobs.get(job_id)
         if job is None or job.state not in ("running", "queued"):
@@ -217,9 +258,9 @@ class DownloadManager:
         return True
 
     async def resume(self, job_id: str) -> bool:
-        """继续（暂停/失败/取消后都可用）：从磁盘上已有的字节处接着 Range 下载。
+        """继续（暂停/失败/取消后都可用）：hf_xet 会从已下载的块接着传。
 
-        先等旧的读取任务退出，避免两个任务同时写同一个文件。
+        先等旧的传输任务退出，避免两个任务同时写同一批块。
         """
 
         job = self._jobs.get(job_id)

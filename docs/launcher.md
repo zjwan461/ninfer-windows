@@ -81,16 +81,20 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四�
 
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
-- 用 HTTP Range **断点续传**，与 `scripts/download-*.bat` 的 `curl -C -` 等价；
-- **暂停/继续**：`下载中` 点「暂停」会在当前分块处停下（文件句柄正常关闭，已下载字节保留），
-  状态变为 `已暂停`；点「继续」从磁盘上已有的字节处发 `Range` 接着下载。失败或取消的任务同样
-  可以「继续续传」，不会重新从 0 开始；
+- 传输交给官方 `huggingface_hub` + `hf_xet` 后端（分块多连接）：下载、续传、鉴权都由它负责，
+  启动器只维护作业状态。实测同一代理下比单连接 `curl` 快约一倍（30 s 平均 5.0 MiB/s，单连接 2.6 MiB/s）；
+- **暂停/继续**：`下载中` 点「暂停」会在下一个分块处抛出中止信号，已下载的块保留，状态变为
+  `已暂停`；点「继续」由 `hf_xet` 从已有块接着传。失败或取消的任务同样可以续传，不会从 0 开始；
 - 进度条显示 已下载/总量、EMA 速度与剩余时间；任务最多两个并发，可取消（保留已下载部分）或清除；
 - 下载完成点「设为当前模型」会把文件路径写进配置页的模型字段并刷新能力提示。
 
 **代理**：页面提供「使用代理」开关 + 地址输入（例如 `http://127.0.0.1:7897`）。留空表示直连；
-如果启动器进程本身带着 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量，httpx 会自动沿用。选择和地址
-记进 `settings.json` 的 `hf_proxy`，下次打开保持。
+填了就写进 `HTTPS_PROXY`/`HTTP_PROXY`（`huggingface_hub` 只认环境变量），传输结束后恢复原值。
+选择和地址记进 `settings.json` 的 `hf_proxy`，下次打开保持。
+
+首次运行 `start-launcher.bat` 时 bootstrap 会安装 `fastapi`/`uvicorn`/`httpx` 与
+`huggingface_hub[hf_xet]`；已有环境里缺 `huggingface_hub` 时也会自动补装（import 探测会失败，
+走一次 pip install）。
 
 清单里的产物全部来自 `zjwan461/*` 这一组自建仓库，不再引用上游作者的仓库：Bonsai 2.5 / Bonsai 2 /
 Qwen3.8 int8（带 MTP 与 DFlash2）/ Qwen3.8 + DSpine / GSQ-RCO 三个量化。前四项有配套的内置预设；

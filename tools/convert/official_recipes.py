@@ -212,14 +212,20 @@ def qwen3_8_27b_gguf(model, recipe, sources):
             else None
         )
         if format == "gguf_iq1_m":
-            # The one format no product reads: ggml multiplies IQ1_M on its vector kernels only and
-            # this engine has no cuBLAS fallback. It is a single gate matrix, and the engine has no
-            # single-matrix kernel for [intermediate, 5120] either -- only the fused
-            # [2 * intermediate, 5120] -- so this layer's gate and up are both requantized to Q4 and
-            # share one parent (0.5 GiB of the model, requantized at higher precision).
+            # ggml multiplies IQ1_M on its vector-kernel range only; a wide product dequantizes and
+            # takes a BF16 GEMM, and a fused parent is not available unless both halves share one
+            # format. The MLP gate/up pair is therefore requantized to Q4 and shares one parent
+            # (0.5 GiB of the model, requantized at higher precision). Every other IQ1_M tensor -
+            # an attention gate, a fused qkv, an output projection, a lone up - is imported as it
+            # stands: those are single matrices whose wide calls keep the dequantize-and-GEMM route.
             prefix = name.rsplit("/", 1)[0]
-            for member in (prefix + "/gate", prefix + "/up"):
-                if member in model.parameters:
+            pair = [
+                member
+                for member in (prefix + "/gate", prefix + "/up")
+                if member in model.parameters
+            ]
+            if len(pair) == 2:
+                for member in pair:
                     recipe.assign(
                         member,
                         format=Q4,
@@ -227,7 +233,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
                         source=model.source(member, gguf),
                     )
                     assigned.add(member)
-            continue
+                continue
         if format is None:
             model.parameters[name] = replace(parameter, source=model.source(name, gguf))
             recipe.assign(name, source=model.parameters[name].source)

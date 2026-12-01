@@ -295,3 +295,7 @@ $archiveHash = Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256
 
 Get-Item -LiteralPath $ArchivePath, $ChecksumPath |
     Select-Object Name, @{ Name = 'SizeMB'; Expression = { [math]::Round($_.Length / 1MB, 2) } }
+
+# A .ps1 invoked from another script does not set the caller's $LASTEXITCODE; exit explicitly so a
+# guard on it works for callers that still use the old convention.
+exit 0

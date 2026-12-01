@@ -119,10 +119,13 @@ jobs:
           # an owner should not download the two sm_89 binaries of the other card. Each run produces
           # `ninfer-windows-<arch>-<card>-x64-<version>.zip` plus its own checksum file.
           foreach ($card in @('rtx4090', 'rtx4080s', 'rtx5060ti')) {
+            # $LASTEXITCODE is only set by native executables: a .ps1 invoked with & leaves it
+            # $null, and $null -ne 0 is true, so guarding on it fails every card. $? reports the
+            # script call itself.
             & .\scripts\package-release.ps1 -Cards $card
-            if ($LASTEXITCODE -ne 0) { throw "packaging failed for $card" }
+            if (-not $?) { throw "packaging failed for $card" }
+            Get-ChildItem dist -File | Select-Object Name, Length
           }
-          Get-ChildItem dist -File | Select-Object Name, Length
 
       - name: Upload the archives
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)

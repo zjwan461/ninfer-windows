@@ -244,8 +244,9 @@ void native_uses() {
     const WeightParent parent{geometry, bytes.data(), 8.0F};
     const WeightView gate{{64, 64}, {{&parent, 0, 4096}}};
     const WeightView up{{64, 64}, {{&parent, 4096, 8192}}};
-    const auto joined = ops::prepare_linear_swiglu_weight({gate, ops::LinearPolicy::AllowA4, 2.0F},
-                                                          {up, ops::LinearPolicy::AllowA8, 2.0F});
+    const auto joined = std::get<ops::SingleProjectionWeight>(
+        ops::prepare_linear_swiglu_weight({gate, ops::LinearPolicy::AllowA4, 2.0F},
+                                          {up, ops::LinearPolicy::AllowA8, 2.0F}));
     require(joined.policy == ops::LinearPolicy::AllowA8 && joined.weight.payload == bytes.data() &&
                 joined.weight.n == 128 && joined.weight.weight_scale_divisor == 8.0F &&
                 joined.weight.input_scale_divisor == 2.0F,
@@ -255,8 +256,8 @@ void native_uses() {
         const auto no_aux = ops::prepare_linear_weight({full, policy});
         require(no_aux.policy == policy && no_aux.weight.payload == bytes.data(),
                 "non-A4 NVFP4 use required an unused activation divisor");
-        const auto mixed = ops::prepare_linear_swiglu_weight(
-            {gate, ops::LinearPolicy::AllowA4, 2.0F}, {up, policy});
+        const auto mixed = std::get<ops::SingleProjectionWeight>(ops::prepare_linear_swiglu_weight(
+            {gate, ops::LinearPolicy::AllowA4, 2.0F}, {up, policy}));
         require(mixed.policy == policy, "combined use required an unused child auxiliary");
         rejects<std::invalid_argument>(
             [&] { (void)ops::prepare_linear_weight({full, policy, 0.0F}); },
@@ -265,8 +266,8 @@ void native_uses() {
     rejects<std::invalid_argument>(
         [&] { (void)ops::prepare_linear_weight({full, ops::LinearPolicy::AllowA4}); },
         "A4 NVFP4 use accepted a missing activation divisor");
-    const auto a16 = ops::prepare_linear_swiglu_weight({gate, ops::LinearPolicy::A16Only, 2.0F},
-                                                       {up, ops::LinearPolicy::AllowA4, 3.0F});
+    const auto a16 = std::get<ops::SingleProjectionWeight>(ops::prepare_linear_swiglu_weight(
+        {gate, ops::LinearPolicy::A16Only, 2.0F}, {up, ops::LinearPolicy::AllowA4, 3.0F}));
     require(a16.policy == ops::LinearPolicy::A16Only && a16.weight.input_scale_divisor == 2.0F,
             "A16-only use intersection rejected independent unused activation divisors");
     const auto second = ops::prepare_linear_weight({full, ops::LinearPolicy::A16Only, 3.0F});

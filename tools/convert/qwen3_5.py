@@ -579,6 +579,7 @@ class _Builder:
                 tuple(inputs),
                 direct,
                 residency=name.split("/", 1)[0],
+                source_name=source_name,
             )
         )
 

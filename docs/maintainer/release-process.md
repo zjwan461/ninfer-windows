@@ -6,16 +6,17 @@ the packaging itself is [scripts/package-release.ps1](../../scripts/package-rele
 
 ## What a release contains
 
-One archive per target architecture, because the three compile-time profiles together are about
-2.3 GiB and GitHub caps a release asset at 2 GiB:
+One archive per card, because the three compile-time profiles together are about 2.3 GiB and GitHub
+caps a release asset at 2 GiB — and because the two `sm_89` binaries do not belong in one download:
 
-| Archive | Profiles |
+| Archive | Profile |
 |---|---|
-| `ninfer-windows-sm89-x64-<version>.zip` | `sm128-rtx4090/`, `sm80-rtx4080s/` |
-| `ninfer-sm120-windows-x64-<version>.zip` | `sm36-rtx5060ti/` (Bonsai only) |
+| `ninfer-windows-sm89-rtx4090-x64-<version>.zip` | `sm128-rtx4090/` |
+| `ninfer-windows-sm89-rtx4080s-x64-<version>.zip` | `sm80-rtx4080s/` |
+| `ninfer-windows-sm120-rtx5060ti-x64-<version>.zip` | `sm36-rtx5060ti/` (Bonsai only) |
 
-Plus one `SHA256SUMS-v<version>-<arch>.txt` per archive. The `sm89` token in the first name is
-historical and means the two `sm_89` cards; it is kept so published links stay valid.
+Plus one `SHA256SUMS-v<version>-<arch>-<card>.txt` per archive. The `sm89` token still names the
+compute capability; the card token after it picks the profile.
 
 ## Cutting a release
 
@@ -23,17 +24,17 @@ historical and means the two `sm_89` cards; it is kept so published links stay v
    green. It covers the Python tooling, the launcher tests, script parsing and documentation
    links -- everything the release build does not exercise.
 2. **Validate the three-profile build** before tagging. Run *Windows release* from the Actions tab
-   on `main` with `package` enabled. It builds the three presets, runs the packager twice and
-   uploads both archives as a build artifact (kept 14 days). Nothing is published yet.
+   on `main` with `package` enabled. It builds the three presets, runs the packager once per card and
+   uploads the three archives as a build artifact (kept 14 days). Nothing is published yet.
 3. **Tag the commit the validation ran on.** The tag rebuilds from that exact commit, creates the
-   release and attaches both archives plus their checksum files:
+   release and attaches the three archives plus their checksum files:
 
    ```bash
    git tag -a v0.8.0 -m "..." <commit>
    git push origin v0.8.0
    ```
 
-4. **Verify the assets** before announcing anything: both archives are present, their sizes are
+4. **Verify the assets** before announcing anything: all three archives are present, their sizes are
    plausible (about 1.5 GiB and 0.7 GiB), and each `SHA256SUMS` line matches the archive digest
    GitHub reports for the asset.
 5. **Smoke-test on a real card.** The hosted runner has no GPU: the release proves that the tree

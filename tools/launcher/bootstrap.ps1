@@ -340,7 +340,7 @@ function Install-PortablePython {
 }
 
 function Ensure-Dependencies([string]$Python) {
-    $check = Invoke-NativeCapture $Python @('-c', 'import fastapi, uvicorn, httpx')
+    $check = Invoke-NativeCapture $Python @('-c', 'import fastapi, uvicorn, httpx, huggingface_hub')
     if ($check.Code -eq 0) { return }
 
     $pip = Invoke-NativeCapture $Python @('-m', 'pip', '--version')
@@ -353,7 +353,7 @@ function Ensure-Dependencies([string]$Python) {
         }
     }
 
-    Write-Step 'Installing launcher dependencies (fastapi, uvicorn, httpx).'
+    Write-Step 'Installing launcher dependencies (fastapi, uvicorn, httpx, huggingface_hub).'
     $arguments = @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', $Requirements)
     $proxy = Get-Proxy
     if ($proxy) { $arguments += @('--proxy', $proxy) }
@@ -361,7 +361,7 @@ function Ensure-Dependencies([string]$Python) {
     if ($code -ne 0) {
         throw "Dependency installation failed. Check the network (or HTTPS_PROXY) and retry, or run manually:`n  $Python -m pip install -r $Requirements"
     }
-    $check = Invoke-NativeCapture $Python @('-c', 'import fastapi, uvicorn, httpx')
+    $check = Invoke-NativeCapture $Python @('-c', 'import fastapi, uvicorn, httpx, huggingface_hub')
     if ($check.Code -ne 0) { throw 'Dependencies still cannot be imported after installation.' }
 }
 

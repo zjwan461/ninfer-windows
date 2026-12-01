@@ -59,26 +59,69 @@ start-launcher.bat
 
 ## 下载模型
 
-「下载」页把 README 里的产物清单做成了下拉：Bonsai 2 27B、Qwen3.8-27B int8 prefill、Qwen3.8-27B 官方、
-Swift 1.5、Qwen3.6-35B-A3B；也可以选「自定义」填任意 `owner/name` + 仓库内文件名。
+「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
+Bonsai 2 27B、Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2）、Qwen3.8-27B + DSpine、
+Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）；也可以选「自定义」填任意
+`owner/name` + 仓库内文件名。
+
+GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
+（IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：
+文本、视觉塔（来自发布包的 mmproj）、MTP 草稿和 indexed proposal head 同在，所以不再有 `-mtp`
+或 `-vl` 后缀：`...-IQ3_S.ninfer`（12.73 GiB，下载页默认项，带内置预设）、
+`...-IQ3_XXS.ninfer`（11.24 GiB）、`...-IQ2_S.ninfer`（10.86 GiB）。它们需要含 GGUF 块支持的
+引擎构建（0.8.0 起合并进 `main`，此前在分支 `feat/gsq-rco`），上游构建载入即报未知格式。
+
+16 GB 卡上 IQ3_S 的实测上限（`--kv-dtype rk4v4-e8`）：加 `--spec mtp` 时 49152 token × 并发 2
+是能启动的最大组合；不开投机可以到 81920；加 `--spec mtp --vision` 时 32768 × 并发 1 可启动。
+两档更小的产物会多腾出 1.5–1.9 GiB，可以把 `--max-context` 往上抬，具体值在目标卡上实测。
+`--kv-capacity auto` 会多留 1 GiB 余量，在这种紧配置下反而起不来，所以预设和脚本都写了显式的
+token 数。
+
+Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四个尺寸：`bonsai25-VL-MTP.ninfer`
+（6.23 GiB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（5.81 GiB）、`bonsai25-MTP.ninfer`
+（6.29 GiB）、`bonsai25.ninfer`（5.54 GiB，纯文本）。
 
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
-- 用 HTTP Range **断点续传**，与 `scripts/download-*.bat` 的 `curl -C -` 等价；
-- **暂停/继续**：`下载中` 点「暂停」会在当前分块处停下（文件句柄正常关闭，已下载字节保留），
-  状态变为 `已暂停`；点「继续」从磁盘上已有的字节处发 `Range` 接着下载。失败或取消的任务同样
-  可以「继续续传」，不会重新从 0 开始；
+- 传输交给官方 `huggingface_hub` + `hf_xet` 后端（分块多连接）：下载、续传、鉴权都由它负责，
+  启动器只维护作业状态。实测同一代理下比单连接 `curl` 快约一倍（30 s 平均 5.0 MiB/s，单连接 2.6 MiB/s）；
+- 传输跑在**子进程**里（`tools/launcher/transfer.py`），进度通过 JSON 文件回传。这样做是为了让
+  暂停立刻生效：Xet 的进度回调跑在它自己的后台线程上，从回调里抛异常只会打死上报线程，
+  传输照旧往下跑；
+- **暂停/继续**：`下载中` 点「暂停」会结束传输子进程，已下载的块留在目标目录的缓存里，状态变为
+  `已暂停`（实测 1 秒内生效，字节数冻结）；点「继续」起一个新的子进程，从缺口处接着传，
+  进度不会归零。失败或取消的任务同样可以续传；
 - 进度条显示 已下载/总量、EMA 速度与剩余时间；任务最多两个并发，可取消（保留已下载部分）或清除；
 - 下载完成点「设为当前模型」会把文件路径写进配置页的模型字段并刷新能力提示。
 
 **代理**：页面提供「使用代理」开关 + 地址输入（例如 `http://127.0.0.1:7897`）。留空表示直连；
-如果启动器进程本身带着 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量，httpx 会自动沿用。选择和地址
-记进 `settings.json` 的 `hf_proxy`，下次打开保持。
+填了就写进 `HTTPS_PROXY`/`HTTP_PROXY`（`huggingface_hub` 只认环境变量），传输结束后恢复原值。
+选择和地址记进 `settings.json` 的 `hf_proxy`，下次打开保持。
 
-清单里前两项有配套的内置预设（Bonsai、Qwen3.8 int8）；「官方 BF16 prefill」和「Swift 1.5」
-与 Qwen3.8 同架构同形状，载入 Qwen3.8 预设后换个 artifact 即可；「Qwen3.6-35B-A3B」是 MoE，
-投机要用 `--spec dflash --draft-tokens 7`（没有 MTP），32 GB 卡上还要压小上下文——这三项没有
-开箱预设，页面里的说明会写清楚。
+首次运行 `start-launcher.bat` 时 bootstrap 会安装 `fastapi`/`uvicorn`/`httpx` 与
+`huggingface_hub[hf_xet]`；已有环境里缺 `huggingface_hub` 时也会自动补装（import 探测会失败，
+走一次 pip install）。
+
+清单里的产物全部来自 `zjwan461/*` 这一组自建仓库，不再引用上游作者的仓库：Bonsai 2.5 / Bonsai 2 /
+Qwen3.8 int8（带 MTP 与 DFlash2）/ Qwen3.8 + DSpine / GSQ-RCO 三个量化。前四项有配套的内置预设；
+其余产物载入对应家族的预设后换个 artifact 即可。启动器只覆盖 Bonsai 与 Qwen3.8 这两条线——Swift
+微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物都不在清单里，需要它们请用「自定义」
+填仓库与文件名，参数自行配置。
+
+## 启动前预检
+
+顶栏「启动」左边会显示一条估算：`预检 5.6/6.6 GiB` —— 左边是这次启动大概要预留的**运行时**显存
+（不含权重），右边是扣掉权重、`--kv-capacity auto` 的 1 GiB 余量和 512 MiB 安全余量之后还剩多少。
+绿色表示够、红色表示不够（鼠标悬停给出差多少以及调小哪些参数的建议）；读不到 artifact 大小时显示
+「预检不可用」，不猜。
+
+旁边的 **推荐上下文** 按钮按同一套估算反推出「能启动且尽量大」的 `--max-context`（4096 对齐，
+上限取 artifact 声明的 `max_position_embeddings`），点一下就写进表单。
+
+估算用的是一组实测反推的系数，不是引擎的精确规划：固定开销 ~1.36 GiB，再按「每 token × 每序列
+8.7 KiB」增长；系数由 27B 混合架构（48 GDN + 16 全注意力）上 32 k×2 = 1.86 GiB、98 k×2 =
+2.93 GiB、131 k×2 = 3.46 GiB 三点拟合而来，带投机后端再加 ~0.2 GiB。换架构（MoE、别的 KV 头数）
+时它会偏保守或偏乐观，界面始终只当提示、不阻止启动。
 
 ## 参数分组
 
@@ -121,10 +164,14 @@ Swift 1.5、Qwen3.6-35B-A3B；也可以选「自定义」填任意 `owner/name` 
 | `--vision` | `vision` |
 | `--lm-head-draft` | `text` 组件里的 `proposal` 段（不是顶层组件） |
 
-形状示例：`bonsai2_27b_vl_mtp_q4q5.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
+形状示例：`bonsai2-27b.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
 `--spec mtp`；`qwen3_8_27b_a8.ninfer` 带 `mtp` 与 `dflash2`，可用 `--spec dflash2`，但
 `--spec dflash` 会被拒绝。`--max-context` 也会对照产物声明的 `max_position_embeddings` 校验，
 超过直接报错而不是等 serve 拒绝。
+
+**视觉默认打开**：用户自己换到一个带 vision 组件的产物时，`--vision` 会自动勾上并提示（并从此刻起
+让 `--vision-max-tokens` 显现）；用户手动取消过的那一个产物会被记住（按路径），再选回来不会又勾上。
+载入预设属于程序改值，不触发这个自动勾选——预设想关就得关。
 
 不支持的能力不是"灰一下"就算：**切换模型时表单会自动纠正**已选的值（例如从 Qwen 的
 `--spec dflash2` 切到 Bonsai 会自动改成 `--spec mtp`，并提示原因；`--vision`/`--lm-head-draft`
@@ -134,10 +181,30 @@ Swift 1.5、Qwen3.6-35B-A3B；也可以选「自定义」填任意 `owner/name` 
 
 - 档案 = 一整套参数（含引擎路径与模型文件），保存在
   `%LOCALAPPDATA%\NInfer-Launcher\profiles.json`；
-- 首次运行自动导入五个内置预设，对应仓库的 `start-*.bat`：
-  `Qwen3.8-27B int8 · 4080s/4090`、`Bonsai2-27B VL · 4080s/4090`、`Bonsai2-27B VL · 5060Ti`；
+- 首次运行自动导入内置预设，对应仓库的 `start-*.bat`：
+  `Qwen3.8-27B int8 · 4080s/4090`、`Bonsai2.5-27B VL · 4080s/4090/5060Ti`、
+  `Bonsai2-27B VL · 4080s/4090/5060Ti`（DSpine 的两个预设只在装了对应 artifact 时出现）；
+- **按卡型过滤预设**：下拉里默认只列本机卡型的内置预设（名字里 `·` 后面那段与
+  `/api/profiles` 返回的 `card` 比对），旁边的 **显示全部 / 只看本机** 按钮切换；选择记在浏览器
+  localStorage。**自己保存的档案永远显示**，当前选中的档案即使属于别的卡型也会保留（标注「其他卡」）；
+  识别不出显卡时按钮禁用、预设全列；状态行会写 `4/12 个档案 · 已隐藏 8 个其他卡型的预设`；
+- **默认有选择**：从没手动选过时，按显卡推荐一个预设并顺手载入（状态行注明「已按显卡自动选择」）；
+  之后每次「载入」都会把选择写进 `settings.json` 的 `last_profile`，下次打开界面自动选回同一个档案——
+  即使它属于别的卡型，也会作为「其他卡」留在列表里被选中，不会退化成一个空的「（未命名配置）」；
+- **卡不在覆盖范围内**：型号没认出来时按显存归到**最接近且更保守**的一档（≤20 GiB → 16 GB 档、
+  20–40 GiB → 24 GB 档、≥40 GiB → 32 GB 档；往上归类只会在启动时报显存不足），状态行用琥珀色提示
+  「已按显存归到 X 档，启动前建议核对」；显存低于 12 GiB 时改为提示「低于预设覆盖范围」并且
+  **不自动套用**预设（那套上下文/并发是按 16 GB 卡算的），由用户自己调 `--max-context` /
+  `--max-concurrency`；`nvidia-smi` 读不到时不猜、预设全列、过滤按钮禁用；
+- **按显卡自动选预设**：第一次打开（还没有「上次使用」）时读 `nvidia-smi`，先按型号认
+  （4080/4090/5060），认不出再按显存分档（≤20 GiB → 16 GB 档，≥40 GiB → 旗舰档，其余按 24 GiB 档），
+  然后载入对应的 2.5 预设并提示原因。型号与显存都读不到时不猜，保持原样；用户手动选过之后
+  就不再自动切换。
 - 支持另存为、删除、恢复内置预设；「导出 .bat」会生成与 `start-*.bat` 同形的脚本，
-  可继续用 `NINFER_SERVER` / `%*` 覆盖。
+  可继续用 `NINFER_SERVER` / `%*` 覆盖；
+- `start-*.bat` **仍然是独立可用的**：不装 Python、不开 launcher 也能直接起 serve。为了不让
+  这两份参数各写各的，`tests/launcher/test_config.py` 里有一条测试把每个脚本的固定参数与对应预设
+  逐项比对（顺序不敏感，内容必须一致）——改了一边而忘了另一边会直接测试失败。
 
 ## 进程生命周期
 

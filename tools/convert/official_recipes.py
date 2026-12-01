@@ -9,7 +9,7 @@ import torch
 from tools.artifact.formats import DirectFormat, get_format
 from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
 from .model import Parameter
-from .sources.logical import array_source
+from .sources.logical import LogicalSource, array_source
 from .sources.ninfer_artifact import NInferArtifactStore
 from .sources.mmproj import MmprojCheckpoint
 from .sources.prism_checkpoint import PrismCheckpoint
@@ -99,6 +99,172 @@ def _dense_groupwise(model, recipe, vocabulary):
             recipe.separate(name)
             continue
         _assign(recipe, name, _mixed_format(name))
+
+
+def _permuted_columns(source: LogicalSource, columns: torch.Tensor) -> LogicalSource:
+    """`source` with its stored columns reordered: column j takes the source's column `columns[j]`.
+
+    Used where the file stores a projection's columns in llama.cpp's tiled value-head order and the
+    engine multiplies it against a grouped activation: reordering the weight at conversion time is
+    the same product without a runtime gather.
+    """
+
+    def read_values(begin: int, end: int) -> torch.Tensor:
+        k = source.shape[1]
+        index = torch.arange(begin, end)
+        row, column = torch.div(index, k, rounding_mode="floor"), index % k
+        stored = row * k + columns[column]
+        low, high = int(stored.min()), int(stored.max()) + 1
+        return source.values(low, high).index_select(0, stored - low)
+
+    return LogicalSource(source.shape, f"{source.label} columns grouped", read_values)
+
+
+def _tiled_to_grouped_columns(value_heads: int, key_heads: int, head_dim: int) -> torch.Tensor:
+    """The stored column each grouped column must take.
+
+    llama.cpp stores value heads tiled: grouped value head h sits at tiled position
+    ``h % per_key * key_heads + h // per_key``. ``COLUMN_ORDER`` selects which direction a converted
+    weight uses, so a wrong one can be bisected against a reference perplexity.
+    """
+    per_key = value_heads // key_heads
+    head = torch.arange(value_heads)
+    perm = (head % per_key) * key_heads + torch.div(head, per_key, rounding_mode="floor")
+    if COLUMN_ORDER == "identity":
+        inverse = head
+    elif COLUMN_ORDER == "forward":
+        inverse = perm
+    else:
+        inverse = torch.argsort(perm)
+    lane = torch.arange(head_dim)
+    return (inverse[:, None] * head_dim + lane[None, :]).reshape(-1)
+
+
+# Direction of the GDN output projection's column reorder: inverse (grouped), forward, identity.
+COLUMN_ORDER = "forward"
+
+
+def qwen3_8_27b_gguf(model, recipe, sources):
+    """A Qwen3.8-27B GGUF in its own ggml block formats (ISTA-DASLab's GSQ-RCO releases).
+
+    Every projection keeps its tensor's block type byte for byte (``import_encoded``), so nothing
+    is decoded and the file's per-tensor allocation survives. Two exceptions: the token table is
+    decoded and requantized because the embedding gather reads native grouped codes, and the
+    non-projection vectors keep their direct format from the GGUF's F32/BF16 words.
+    """
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
+    gguf = sources["gguf"]
+    if not isinstance(gguf, PrismCheckpoint):
+        raise ValueError("qwen3_8_27b_gguf requires --source gguf=PATH.gguf")
+    _optional(model, recipe)
+    assigned: set[str] = set()
+    for name, parameter in list(model.parameters.items()):
+        if name in assigned:
+            continue
+        # The draft (MTP) block is a full transformer block in the same GGUF, so it takes its own
+        # tensors' block formats exactly like the main stack.
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            recipe.separate(name)
+        if name == "text/token_embedding":
+            source = model.source(name, gguf)
+            model.parameters[name] = replace(parameter, source=source)
+            recipe.assign(
+                name,
+                format=Q6,
+                method=grouped_absmax,
+                source=source,
+            )
+            assigned.add(name)
+            continue
+        if name.endswith("/gdn/output"):
+            # The stored columns are in llama.cpp's tiled value-head order while the engine feeds a
+            # grouped activation: reorder the weight's columns here and keep it on the Q5 kernel
+            # (n5120_k6144), instead of gathering the activation at every step. The permutation has
+            # to wrap the parameter's source factory: a job re-resolves its source through it, so a
+            # source swapped in only on the parameter would never be read.
+            columns = _tiled_to_grouped_columns(
+                int(model.config["linear_num_value_heads"]),
+                int(model.config["linear_num_key_heads"]),
+                int(model.config["linear_value_head_dim"]),
+            )
+            factory = parameter.source_factory
+
+            def permuted(store, format=None, _factory=factory, _columns=columns):
+                return _permuted_columns(_factory(store, format), _columns)
+
+            model.parameters[name] = replace(
+                parameter, source=permuted(gguf), source_factory=permuted
+            )
+            recipe.assign(
+                name,
+                format=Q5,
+                method=grouped_absmax,
+                source=model.parameters[name].source,
+            )
+            assigned.add(name)
+            continue
+        format = (
+            gguf.block_format(parameter.source_name)
+            if parameter.projection and parameter.source_name
+            else None
+        )
+        if format == "gguf_iq1_m":
+            # ggml multiplies IQ1_M on its vector-kernel range only; a wide product dequantizes and
+            # takes a BF16 GEMM, and a fused parent is not available unless both halves share one
+            # format. The MLP gate/up pair is therefore requantized to Q4 and shares one parent
+            # (0.5 GiB of the model, requantized at higher precision). Every other IQ1_M tensor -
+            # an attention gate, a fused qkv, an output projection, a lone up - is imported as it
+            # stands: those are single matrices whose wide calls keep the dequantize-and-GEMM route.
+            prefix = name.rsplit("/", 1)[0]
+            pair = [
+                member
+                for member in (prefix + "/gate", prefix + "/up")
+                if member in model.parameters
+            ]
+            if len(pair) == 2:
+                for member in pair:
+                    recipe.assign(
+                        member,
+                        format=Q4,
+                        method=grouped_absmax,
+                        source=model.source(member, gguf),
+                    )
+                    assigned.add(member)
+                continue
+        if format is None:
+            model.parameters[name] = replace(parameter, source=model.source(name, gguf))
+            recipe.assign(name, source=model.parameters[name].source)
+            continue
+        model.parameters[name] = replace(parameter, source=model.source(name, gguf, format))
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            source=model.parameters[name].source,
+            activation_policy="AllowA8",
+        )
+    if "vision" in model.components:
+        _mmproj_vision(model, recipe, sources.get("mmproj"))
+
+
+def _mmproj_vision(model, recipe, mmproj):
+    """Read every Vision parameter from a llama.cpp Qwen3-VL mmproj.
+
+    The GGUF release keeps its text stack and its Vision tower in separate files, so the tower's
+    operands come from the mmproj while their formats stay the ones `_optional` selected for a
+    Qwen3.5 Vision artifact.
+    """
+    if not isinstance(mmproj, MmprojCheckpoint):
+        raise ValueError("a vision component requires --source mmproj=PATH-mmproj.gguf")
+    for name, parameter in list(model.parameters.items()):
+        if not name.startswith("vision/"):
+            continue
+        source = model.source(name, mmproj)
+        model.parameters[name] = replace(parameter, source=source)
+        recipe.assign(name, source=source)
 
 
 def qwen3_6_27b(model, recipe, sources):
@@ -311,9 +477,12 @@ _MTP_CONFIG_FIELDS = (
 def _bonsai_geometry(model, gguf: PrismCheckpoint) -> None:
     config = model.config
     meta = gguf.metadata
+    # A -mtp GGUF counts its nextn block in block_count, so the transformer stack is that minus the
+    # nextn layers; the draft block after it is not part of the text model.
+    nextn = meta.get("qwen35.nextn_predict_layers") or 0
     expected = {
         "hidden_size": meta.get("qwen35.embedding_length"),
-        "num_hidden_layers": meta.get("qwen35.block_count"),
+        "num_hidden_layers": meta.get("qwen35.block_count") - nextn,
         "intermediate_size": meta.get("qwen35.feed_forward_length"),
         "num_attention_heads": meta.get("qwen35.attention.head_count"),
         "num_key_value_heads": meta.get("qwen35.attention.head_count_kv"),
@@ -386,6 +555,20 @@ def bonsai2_27b(model, recipe, sources, mtp_layer=None):
         raise ValueError("bonsai2_27b requires --source gguf=PATH.gguf")
     _bonsai_geometry(model, gguf)
     _optional(model, recipe)
+    if "mtp" in model.components and "mtp" not in sources:
+        # Route B: the draft head is in the -mtp GGUF. _optional bound its formats with the default
+        # (model directory) source, so re-assign them with the checkpoint as an explicit source.
+        for name, parameter in list(model.parameters.items()):
+            if not name.startswith("mtp/"):
+                continue
+            # Every draft parameter takes an explicit source: a bare parameter rebind does not
+            # reach the assignment _optional already made, which is why the norms kept reading the
+            # model directory.
+            source = model.source(name, gguf)
+            if parameter.projection:
+                _assign(recipe, name, Q8, source=source)
+            else:
+                recipe.assign(name, method=cast_direct, source=source)
     rotated = set()
     for name, parameter in list(model.parameters.items()):
         if not name.startswith("text/"):
@@ -448,7 +631,12 @@ def bonsai2_27b(model, recipe, sources, mtp_layer=None):
     }
     if "mtp" in model.components:
         layer_format = None if mtp_layer is None else BONSAI_MTP_LAYER_FORMATS[mtp_layer]
-        _bonsai_mtp(model, recipe, sources["mtp"], layer_format)
+        if "mtp" in sources:
+            _bonsai_mtp(model, recipe, sources["mtp"], layer_format)
+        elif layer_format is not None:
+            raise ValueError(
+                f"bonsai2_27b_mtp_{mtp_layer} requantizes a reference MTP layer and needs "
+                "--source mtp=<reference>.ninfer")
     elif mtp_layer is not None:
         raise ValueError(f"bonsai2_27b_mtp_{mtp_layer} requires the mtp component")
     if "vision" in model.components:
@@ -480,7 +668,9 @@ RECIPES = {
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_a8": qwen3_8_27b_a8,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
+    "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "bonsai2_27b": bonsai2_27b,
     **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
 }
+

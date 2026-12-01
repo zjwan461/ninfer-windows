@@ -16,6 +16,7 @@
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/part_projection.h"
 
 #include <algorithm>
 #include <array>
@@ -1150,6 +1151,125 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
     dispatch_single_parent_record(x, query_key_value_z_weight, conv_weight, conv_states,
                                   valid_columns, initial_state_slots, conv_record, query, key,
                                   value, z, LinearPolicy::A16Only, workspace, stream);
+}
+
+std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t query_rows, std::int32_t key_rows,
+    std::int32_t value_rows, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width) {
+    if (query_rows <= 0 || key_rows <= 0 || value_rows <= 0 || batch_size <= 0 ||
+        min_width <= 0 || min_width > max_width) {
+        throw std::invalid_argument("gdn_input_proj_conv_snapshot: invalid query geometry");
+    }
+    if (weights.parts.empty()) {
+        throw std::invalid_argument("gdn_input_proj_conv_snapshot: no projection parts");
+    }
+    const std::int32_t channels = query_rows + key_rows + value_rows;
+    const std::size_t projection =
+        detail::project_parts_workspace_bytes(weights, batch_size * min_width,
+                                              batch_size * max_width);
+    return composed_snapshot_capacity(channels, batch_size * max_width, projection);
+}
+
+void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
+                                  const Tensor& conv_weight, Tensor& conv_states,
+                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream) {
+    if (weights.parts.empty()) {
+        throw std::invalid_argument("gdn_input_proj_conv_snapshot: no projection parts");
+    }
+    const ConvGeometry geometry  = require_snapshot_input(x, x.ne[0]);
+    const std::int32_t channels  = query.ne[0] + key.ne[0] + value.ne[0];
+    const std::int32_t z_rows    = z.ne[0];
+    require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
+                              snapshot_base_slots, channels, geometry);
+    require_conv_tensor(query, query.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_snapshot", "query");
+    require_conv_tensor(key, key.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_snapshot", "key");
+    require_conv_tensor(value, value.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_snapshot", "value");
+    require_conv_tensor(z, z_rows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
+                        "z");
+    for (const ProjectionPart& part : weights.parts) {
+        const std::int32_t rows = part.output == 0 ? channels : (part.output == 1 ? z_rows : -1);
+        if (rows < 0 || part.row < 0 || part.row + part.weight.n > rows ||
+            part.weight.k != x.ne[0]) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_snapshot: projection part does not fit its output");
+        }
+    }
+
+    // The projection is materialized for the whole batch and consumed by the same convolution,
+    // channel-split, and snapshot schedule the paired and single-parent batched forms register.
+    compose_batched_snapshot(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                             snapshot_base_slots, query, key, value, z, query.ne[0], key.ne[0],
+                             value.ne[0], geometry, ws, stream,
+                             [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                                 std::array<Tensor*, 2> outputs{&projected, &z_flat};
+                                 detail::project_parts(x_flat, weights, outputs, ws, stream);
+                             });
+}
+
+std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width) {
+    if (batch_size <= 0 || min_width <= 0 || min_width > max_width) {
+        throw std::invalid_argument("gdn_input_proj_conv_record: invalid batch geometry");
+    }
+    if (weights.parts.empty()) {
+        throw std::invalid_argument("gdn_input_proj_conv_record: no projection parts");
+    }
+    // The record plane belongs to the caller, so a parts round stages only the projection it
+    // materializes; the convolution, SiLU, and split read that plane in place.
+    return detail::project_parts_workspace_bytes(weights, batch_size * min_width,
+                                                 batch_size * max_width);
+}
+
+void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& weights,
+                                const Tensor& conv_weight, const Tensor& conv_states,
+                                const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+                                Tensor& z, WorkspaceArena& ws, cudaStream_t stream) {
+    if (weights.parts.empty()) {
+        throw std::invalid_argument("gdn_input_proj_conv_record: no projection parts");
+    }
+    const ConvGeometry geometry = require_record_input(x, x.ne[0]);
+    const std::int32_t channels = query.ne[0] + key.ne[0] + value.ne[0];
+    const std::int32_t z_rows   = z.ne[0];
+    require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, channels,
+                            geometry);
+    require_conv_tensor(conv_record, channels, geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_record", "conv record");
+    require_conv_tensor(query, query.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_record", "query");
+    require_conv_tensor(key, key.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_record", "key");
+    require_conv_tensor(value, value.ne[0], geometry.width, geometry.batch,
+                        "gdn_input_proj_conv_record", "value");
+    require_conv_tensor(z, z_rows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
+                        "z");
+    require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                              conv_record, query, key, value, z, ws);
+    for (const ProjectionPart& part : weights.parts) {
+        const std::int32_t rows = part.output == 0 ? channels : (part.output == 1 ? z_rows : -1);
+        if (rows < 0 || part.row < 0 || part.row + part.weight.n > rows ||
+            part.weight.k != x.ne[0]) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_record: projection part does not fit its output");
+        }
+    }
+
+    // ReplaySSM keeps every projected column this round, so the projection is materialized into the
+    // caller-owned record plane and the registered record schedule consumes it in place.
+    compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
+                   query, key, value, z, geometry, ws, stream,
+                   [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+                       std::array<Tensor*, 2> outputs{&record_flat, &z_flat};
+                       detail::project_parts(x_flat, weights, outputs, ws, stream);
+                   });
 }
 
 } // namespace ninfer::ops

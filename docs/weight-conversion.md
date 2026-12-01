@@ -58,6 +58,23 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
+| `qwen3_8_27b_gguf` | Each tensor keeps the GGUF's own ggml block type | `gguf` |
+
+For a GSQ-RCO GGUF, whose tensors each carry their own block type:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B-config \
+  --recipe qwen3_8_27b_gguf \
+  --components text,mtp \
+  --source gguf=/path/to/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
+  --name qwen3.8-27b-gsq-rco \
+  --out models/qwen3_8_27b_gsq_rco.ninfer
+```
+
+The recipe copies every quantized tensor's blocks unchanged and undoes llama.cpp's exporter
+conventions on the way through. [GGUF block formats](maintainer/gguf-blocks.md) records the formats,
+the mapping directions, the draft head and the measurements behind them.
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;

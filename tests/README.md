@@ -202,6 +202,51 @@ Performance-only assertions belong in benchmarks and profiler review. Source sca
 implementation-shape assertions, trivial getters/configuration, retired command surfaces, and
 broad additions without a concrete regression risk do not belong in the permanent suite.
 
+## Cross-model regression
+
+`tests/regression/run-model-regression.ps1` replays one artifact list across the supported weight formats and
+speculation backends, and fails when any of them changes the decoded tokens. It exists because a
+format addition can reach shared execution code: the check is that bit-identical greedy output and
+the artifact-gated Engine tests still hold for the formats supported before the addition.
+
+```powershell
+tests\regression\run-model-regression.ps1 -BuildDirectory build-4080s
+```
+
+The manifest (`tests/regression/model-regression.json`) lists one entry per artifact:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Label used in the report and the log names. |
+| `artifact` | Explicit artifact path. |
+| `draft` | Speculation backends to replay, each `{ "backend": "mtp" \| "dflash2" \| "dspine", "tokens": N }`. |
+| `dflash2Matrix` | Also run the width/graph matrix of the DFlash2 target test. |
+| `expectFailure` | Checks known to fail for this artifact, reported as `XFAIL` instead of failing the run. |
+
+For each entry the runner executes, in order, a greedy CLI probe with `--print-token-ids` that
+becomes the reference sequence, one probe per `draft` backend requiring the identical sequence, and
+the artifact-gated Engine tests: `verify-batch` (batched decode equals single-request decode),
+`verify-batch-draft2` (the same at draft width two), `prefix-concurrent` (two overlapping requests
+on one engine), `score` (causal scoring), `ngram-lossless` (the n-gram pool never diverges on a
+licensed tie), and `loading` (binding and upload of the native parameters).
+
+Every check prints `PASS`, `SKIP`, `XFAIL` or `FAIL` with its duration, and the run exits non-zero
+when a check fails. The runner redirects `TEMP`/`TMP` into the log directory because the artifact
+tests create scratch files through the C runtime, and it terminates leftover test processes before
+each check so a crashed run cannot hold the executable or the device. Requirements: a
+`BUILD_TESTING=ON` build tree and the artifacts on local disk; the probes each load the model, so
+only one artifact is resident at a time.
+
+The current manifest covers the Qwen3.8-27B int8 artifact with `mtp`, `dflash2` and `dspine` draft
+backends, the Bonsai 2.5 VL-MTP and MTP artifacts, and the Bonsai 2 Q4/Q5 VL-MTP artifact. The two
+Bonsai 2.5 entries point at artifacts reconverted with `--proposal` (`E:/models/bonsai25-27b/`): the
+published `zjwan461/bonsai2.5-27b-ninfer` files have no `text/proposal` section, which makes
+`--lm-head-draft` fail at load and makes `prefix-concurrent`/`ngram-lossless` abort, because those
+tests request `ProposalHead::Optimized` unconditionally and their `main` has no handler for the
+constructor throw. Replaying the published files therefore needs `expectFailure` for both checks;
+the reconverted ones pass all nine. `docs/maintainer/bonsai2.5-compatibility.md` records the
+conversion command and the measured bit-identical output.
+
 ## DFlash2 Engine integration
 
 The real test uses an artifact containing DFlash2 and checks output budgets, speculative activity,

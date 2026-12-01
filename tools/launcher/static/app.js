@@ -10,8 +10,18 @@
     fields: [],
     fieldByKey: {},
     artifactInfo: null,
+    //: 用户手动取消 --vision 的 artifact 路径；换回来时不再自动勾上。
+    visionOptOut: new Set(),
+    //: 用户主动换了模型文件（而不是载入预设）时置位，用于决定要不要自动开视觉。
+    visionAutoArmed: false,
     values: {},
     profiles: [],
+    //: 本机卡型（4080s / 4090 / 5060Ti）与「只看本机」开关：内置预设按卡型过滤，自己存的档案始终显示。
+    card: null,
+    //: 卡型是精确认出来的还是按显存归的档；不是精确型号时界面会提示核对参数。
+    cardNote: null,
+    cardLowMemory: false,
+    showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
     profileName: null,
     status: null,
     monitor: null,
@@ -128,6 +138,7 @@
       await refreshModels();
       await refreshStatus();
       await renderPreview();
+      scheduleEstimate();
       connectLogs();
       setInterval(refreshStatus, 1000);
       setInterval(refreshMonitor, 2000);
@@ -339,11 +350,17 @@
     if (!field) return;
     const previous = key === "spec" ? String(state.values.spec || "") : "";
     state.values[key] = readControl(field);
+    if (key === "vision") rememberVisionChoice(Boolean(state.values.vision));
     if (key === "spec") applySpecDefaults(previous);
     updateVisibility();
     refreshSpecConstraints();
-    if (key === "artifact") scheduleArtifactInfo();
+    if (key === "artifact") {
+      // 只有「用户自己换模型」才自动开视觉；载入预设是程序改值，预设想关就得关。
+      state.visionAutoArmed = true;
+      scheduleArtifactInfo();
+    }
     schedulePreview();
+    scheduleEstimate();
   }
 
   function updateVisibility() {
@@ -378,6 +395,86 @@
     updateVisibility();
     scheduleArtifactInfo();
     schedulePreview();
+    scheduleEstimate();
+  }
+
+  /* -------------------------------------------------- 显存预检与上下文推荐 */
+
+  let estimateTimer = null;
+
+  function scheduleEstimate() {
+    if (estimateTimer) clearTimeout(estimateTimer);
+    estimateTimer = setTimeout(refreshEstimate, 500);
+  }
+
+  async function refreshEstimate() {
+    const badge = $("#preflight");
+    const fit = $("#btn-fit");
+    if (!badge || !state.values.artifact) {
+      if (badge) badge.hidden = true;
+      if (fit) fit.hidden = true;
+      return;
+    }
+    let result;
+    try {
+      result = await api("/api/estimate", {
+        method: "POST",
+        body: JSON.stringify({ values: state.values }),
+      });
+    } catch (error) {
+      badge.hidden = true;
+      if (fit) fit.hidden = true;
+      return;
+    }
+    state.estimate = result;
+    badge.hidden = false;
+    if (!result.artifact_ok) {
+      badge.textContent = "预检不可用";
+      badge.className = "preflight warn";
+      badge.title = "读不到 artifact 大小，无法估算权重占用";
+      if (fit) fit.hidden = true;
+      return;
+    }
+    const need = result.need_mib;
+    const free = result.free_mib;
+    if (free === null || free === undefined) {
+      badge.textContent = `预检 ${(need / 1024).toFixed(1)} GiB`;
+      badge.className = "preflight";
+      badge.title = "读不到显卡余量，只显示估算需求";
+    } else {
+      badge.textContent = `预检 ${(need / 1024).toFixed(1)}/${(free / 1024).toFixed(1)} GiB`;
+      badge.className = "preflight " + (result.ok ? "ok" : "bad");
+      badge.title = result.ok
+        ? `估算运行时显存够用（权重 ${(result.weights_mib / 1024).toFixed(1)} GiB，当前空闲 ${(result.free_now_mib / 1024).toFixed(1)} GiB）`
+        : result.note || "估算显存不足";
+      if (!result.ok && result.note) badge.title = result.note;
+    }
+    if (fit) {
+      const suggested = result.suggested;
+      const current = Number(state.values.max_context) || 0;
+      fit.hidden = !suggested || suggested === current;
+      if (!fit.hidden) {
+        fit.textContent = `推荐上下文 ${suggested}`;
+        fit.title = `按当前空闲显存与并发反推：${suggested} token`;
+      }
+    }
+    if (!result.ok && result.note) {
+      // 启动按钮旁只放一行，细节留到 title；状态行同步一份，免得用户只看日志区。
+      $("#profile-status") &&
+        $("#profile-status").classList.toggle("warn", Boolean(result.note) && !state.cardNote);
+    }
+  }
+
+  function applySuggestedContext() {
+    const suggested = state.estimate && state.estimate.suggested;
+    if (!suggested) return;
+    state.values.max_context = suggested;
+    // 字段 id 用下划线（``f-max_context``），别写成连字符。
+    const node = document.getElementById("f-max_context");
+    if (node) node.value = String(suggested);
+    schedulePreview();
+    scheduleEstimate();
+    toast(`已把 --max-context 设为 ${suggested}`, "ok");
   }
 
   /* -------------------------------------------------- 自定义参数（UI 未收录） */
@@ -469,6 +566,17 @@
     }
   }
 
+  // 用户手动取消过 --vision 的 artifact：再选中它时不要自动勾回来。
+  function rememberVisionChoice(enabled) {
+    const info = state.artifactInfo;
+    if (!info || !info.ok || !info.path) return;
+    if (enabled) {
+      state.visionOptOut.delete(info.path);
+    } else {
+      state.visionOptOut.add(info.path);
+    }
+  }
+
   // 把当前配置收敛到该 artifact 真正支持的能力：不支持就自动纠正并说明原因，
   // 而不是留一个"能选但启动必失败"的状态（引擎会 FATAL: missing component）。
   function applyArtifactCapabilities(info) {
@@ -516,6 +624,22 @@
         node.checked = false;
         state.values[key] = false;
         toast(`该 artifact 不含 ${label} 组件，已关闭对应选项`, "err");
+        schedulePreview();
+      } else if (
+        key === "vision" &&
+        known &&
+        supported &&
+        !node.checked &&
+        state.visionAutoArmed &&
+        !state.visionOptOut.has(info.path)
+      ) {
+        // 产物自带视觉就默认打开：勾掉一个模型明明支持的能力没有意义，
+        // 用户主动取消过的（visionOptOut）除外。
+        node.checked = true;
+        state.values.vision = true;
+        state.visionAutoArmed = false;
+        updateVisibility();  // --vision-max-tokens 依赖 vision=true 才显示
+        toast("该 artifact 含 vision 组件，已自动启用 --vision");
         schedulePreview();
       }
     }
@@ -785,26 +909,104 @@
     try {
       const result = await api("/api/profiles");
       state.profiles = result.profiles;
-      const select = $("#profile-select");
-      select.innerHTML = '<option value="">（未命名配置）</option>';
-      for (const profile of state.profiles) {
-        const option = document.createElement("option");
-        option.value = profile.name;
-        option.textContent = profile.builtin ? `${profile.name}` : profile.name;
-        select.appendChild(option);
+      state.card = result.card || null;
+      state.cardNote = result.card_note || null;
+      state.cardLowMemory = Boolean(result.card_low_memory);
+      // 上次用过的档案优先；首次运行没有记录时用按显卡推荐的预设。
+      const desired = result.last || result.suggested || "";
+      renderProfileOptions(desired);
+      if (desired) {
+        $("#profile-select").value = desired;
+        state.profileName = desired;
       }
-      if (result.last) {
-        select.value = result.last;
-        state.profileName = result.last;
+      if (result.auto) {
+        // 首次运行（或还没手动选过）：按显卡推荐一个预设并顺手载入。
+        loadProfile();
+        const card = result.gpu && result.gpu.name ? `（${result.gpu.name}）` : "";
+        updateProfileStatus(`已按显卡自动选择${card}`);
+        toast(`已按显卡自动载入档案「${desired}」${card}`);
+      } else {
+        updateProfileStatus();
       }
-      $("#profile-status").textContent = `${state.profiles.length} 个档案`;
     } catch (error) {
       $("#profile-status").textContent = "读取档案失败：" + error.message;
     }
   }
 
+  //: 内置预设的名字以「· <卡型>」结尾；自己保存的档案没有卡型，永远显示。
+  function presetCard(name) {
+    const at = name.lastIndexOf("·");
+    return at < 0 ? null : name.slice(at + 1).trim();
+  }
+
+  function visibleProfiles(keep = "") {
+    const card = state.card;
+    return state.profiles.filter((profile) => {
+      // 用户自己保存的档案：一律显示。
+      if (!profile.builtin) return true;
+      if (state.showAllProfiles || !card) return true;
+      if (profile.name === keep || profile.name === state.profileName) return true;
+      const preset = presetCard(profile.name);
+      // 不带卡型的内置预设（通用预设）也保留。
+      return preset === null || preset.toLowerCase() === String(card).toLowerCase();
+    });
+  }
+
+  function renderProfileOptions(desired) {
+    const select = $("#profile-select");
+    const keep = desired || select.value || state.profileName || "";
+    select.innerHTML = '<option value="">（未命名配置）</option>';
+    for (const profile of visibleProfiles(keep)) {
+      const option = document.createElement("option");
+      option.value = profile.name;
+      option.textContent = profile.name;
+      select.appendChild(option);
+    }
+    // 当前/上次使用的档案即使被过滤掉也要留在列表里，否则会悄悄丢掉选择。
+    if (keep && ![...select.options].some((option) => option.value === keep)) {
+      const option = document.createElement("option");
+      option.value = keep;
+      option.textContent = `${keep}（其他卡）`;
+      select.appendChild(option);
+    }
+    if (keep) select.value = keep;
+    state.profilesShown = select.options.length - 1;
+
+    const scope = $("#btn-profile-scope");
+    if (scope) {
+      scope.textContent = state.showAllProfiles ? "只看本机" : "显示全部";
+      scope.disabled = !state.card;
+      scope.title = state.card
+        ? `内置预设按本机卡型（${state.card}）过滤，自己保存的档案始终显示`
+        : "未识别本机显卡，内置预设全部显示";
+    }
+  }
+
+  function updateProfileStatus(extra) {
+    const total = state.profiles.length;
+    const shown = state.profilesShown ?? total;
+    let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
+    if (shown < total) text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
+    if (state.cardNote) text += ` · ${state.cardNote}`;
+    if (extra) text += ` · ${extra}`;
+    $("#profile-status").textContent = text;
+    $("#profile-status").classList.toggle("warn", Boolean(state.cardNote));
+  }
+
+  function toggleProfileScope() {
+    state.showAllProfiles = !state.showAllProfiles;
+    localStorage.setItem("ninfer.showAllProfiles", state.showAllProfiles ? "1" : "0");
+    renderProfileOptions();
+    updateProfileStatus();
+  }
+
   function loadProfile() {
     const name = $("#profile-select").value;
+    // 记住这次选择：下次打开界面自动选回同一个档案。
+    api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ last_profile: name || "" }),
+    }).catch(() => {});
     if (!name) {
       state.profileName = null;
       $("#profile-status").textContent = "未载入档案";
@@ -1248,6 +1450,9 @@
 
   function switchTab(name) {
     for (const button of $$(".tab-btn")) button.classList.toggle("active", button.dataset.tab === name);
+    const active = $$(".tab-btn").find((button) => button.dataset.tab === name);
+    const title = $("#page-title");
+    if (title && active) title.textContent = active.textContent.trim();
     for (const tab of $$(".tab")) tab.classList.toggle("active", tab.id === "tab-" + name);
     if (name === "config") renderPreview();
     if (name === "download") refreshDownloads(true);
@@ -1288,6 +1493,8 @@
     $("#btn-profile-delete").addEventListener("click", deleteProfile);
     $("#btn-profile-bat").addEventListener("click", exportBat);
     $("#btn-profile-presets").addEventListener("click", restorePresets);
+    $("#btn-profile-scope").addEventListener("click", toggleProfileScope);
+    $("#btn-fit").addEventListener("click", applySuggestedContext);
 
     $("#btn-dl-start").addEventListener("click", startDownload);
     $("#dl-jobs").addEventListener("click", onDownloadAction);

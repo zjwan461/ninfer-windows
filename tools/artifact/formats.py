@@ -62,8 +62,34 @@ class TernaryFormat:
         return k // 64 * 13
 
 
+@dataclass(frozen=True, slots=True)
+class GgufFormat:
+    """A GGUF tensor's rows as whole ggml blocks, kept byte for byte.
+
+    ``ggml_type`` is the block type's id in the GGUF tensor directory. A row of K elements is
+    ``K // block_elements`` consecutive blocks of ``block_bytes`` bytes: the scales, grids and sign
+    encodings of ggml-common.h live inside those bytes, so nothing here encodes or decodes them.
+    """
+
+    name: str
+    ggml_type: int
+    block_elements: int
+    block_bytes: int
+
+    @property
+    def bits(self) -> float:
+        return 8.0 * self.block_bytes / self.block_elements
+
+    def row_bytes(self, k: int) -> int:
+        if type(k) is not int or k <= 0 or k % self.block_elements:
+            raise ValueError(
+                f"{self.name}: K must be a positive multiple of {self.block_elements}, got {k}"
+            )
+        return k // self.block_elements * self.block_bytes
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | TernaryFormat
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | TernaryFormat | GgufFormat
 )
 
 
@@ -79,6 +105,22 @@ NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 T5_G128_FP16 = TernaryFormat("t5_g128_fp16", 128)
 
+# ggml block formats (the types a GSQ-RCO / llama.cpp GGUF assigns per tensor). The ids are the
+# `ggml_type` numbers of the GGUF tensor directory; the block shapes are ggml-common.h's. Only the
+# formats an artifact may declare are registered here.
+GGUF_Q8_0 = GgufFormat("gguf_q8_0", 8, 32, 34)
+GGUF_Q2_K = GgufFormat("gguf_q2_k", 10, 256, 84)
+GGUF_Q4_K = GgufFormat("gguf_q4_k", 12, 256, 144)
+GGUF_Q6_K = GgufFormat("gguf_q6_k", 14, 256, 210)
+GGUF_IQ1_S = GgufFormat("gguf_iq1_s", 19, 256, 50)
+GGUF_IQ1_M = GgufFormat("gguf_iq1_m", 29, 256, 56)
+GGUF_IQ2_XXS = GgufFormat("gguf_iq2_xxs", 16, 256, 66)
+GGUF_IQ2_XS = GgufFormat("gguf_iq2_xs", 17, 256, 74)
+GGUF_IQ2_S = GgufFormat("gguf_iq2_s", 22, 256, 82)
+GGUF_IQ3_XXS = GgufFormat("gguf_iq3_xxs", 18, 256, 98)
+GGUF_IQ3_S = GgufFormat("gguf_iq3_s", 21, 256, 110)
+GGUF_IQ4_XS = GgufFormat("gguf_iq4_xs", 23, 256, 136)
+
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
 QUANT_FORMATS = MappingProxyType(
@@ -89,6 +131,25 @@ FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF1
 TERNARY_FORMATS = MappingProxyType(
     {item.name: item for item in (T5_G128_FP16,)}
 )
+GGUF_FORMATS = MappingProxyType(
+    {
+        item.name: item
+        for item in (
+            GGUF_Q8_0,
+            GGUF_Q2_K,
+            GGUF_Q4_K,
+            GGUF_Q6_K,
+            GGUF_IQ1_S,
+            GGUF_IQ1_M,
+            GGUF_IQ2_XXS,
+            GGUF_IQ2_XS,
+            GGUF_IQ2_S,
+            GGUF_IQ3_XXS,
+            GGUF_IQ3_S,
+            GGUF_IQ4_XS,
+        )
+    }
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -96,6 +157,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **TERNARY_FORMATS,
+        **GGUF_FORMATS,
     }
 )
 
@@ -179,6 +241,19 @@ __all__ = [
     "NVFP4",
     "FP8_E4M3FN_ROW_BF16",
     "T5_G128_FP16",
+    "GGUF_Q8_0",
+    "GGUF_Q2_K",
+    "GGUF_Q4_K",
+    "GGUF_Q6_K",
+    "GGUF_IQ1_S",
+    "GGUF_IQ1_M",
+    "GGUF_IQ2_XXS",
+    "GGUF_IQ2_XS",
+    "GGUF_IQ2_S",
+    "GGUF_IQ3_XXS",
+    "GGUF_IQ3_S",
+    "GGUF_IQ4_XS",
+    "GGUF_FORMATS",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
@@ -190,6 +265,7 @@ __all__ = [
     "Nvfp4Format",
     "Fp8RowFormat",
     "TernaryFormat",
+    "GgufFormat",
     "NumericFormat",
     "get_format",
     "decode_e2m1_word",

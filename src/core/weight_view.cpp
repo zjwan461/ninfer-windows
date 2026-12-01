@@ -1,5 +1,7 @@
 #include "core/weight_view.h"
 
+#include "core/qtype.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -153,6 +155,22 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 128 * 2;
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::GgufBlocks) {
+        // Rows of whole ggml blocks, as a GGUF stores them: no padding, no plane split and no added
+        // scales, so the payload is exactly the row bytes the GGUF holds for the tensor.
+        const auto block = gguf_block_shape(format);
+        if (block.elements == 0) {
+            throw std::invalid_argument("GgufBlocks requires a ggml block format");
+        }
+        if (k % block.elements) {
+            throw std::invalid_argument("GgufBlocks requires K to be a whole number of blocks");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
+        out.bytes              = out.code_bytes;
+        return out;
     } else {
         throw std::invalid_argument("unknown quantized weight layout");
     }

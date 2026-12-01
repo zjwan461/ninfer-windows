@@ -47,10 +47,49 @@ _BLOCK_LAYOUT = {
     0: (1, 4),      # F32
     1: (1, 2),      # F16
     30: (1, 2),     # BF16
+    2: (32, 18),    # Q4_0:   ggml_half d (2) + qs[16], 4-bit nibbles (Bonsai 2.5 MTP head)
     8: (32, 34),    # Q8_0:   ggml_half d (2) + qs[32] (vision mmproj)
     142: (128, 34),  # PQ2_0:  ggml_half d (2) + qs[32]
     143: (128, 28),  # PTQ1_0: qs[24] + qh[2] + ggml_half d (2)
+    # The ggml block formats an artifact may hold byte for byte (gguf_blocks_v1).
+    10: (256, 84),   # Q2_K
+    12: (256, 144),  # Q4_K
+    14: (256, 210),  # Q6_K (the -mtp release's draft block)
+    16: (256, 66),   # IQ2_XXS
+    17: (256, 74),   # IQ2_XS
+    18: (256, 98),   # IQ3_XXS
+    21: (256, 110),  # IQ3_S
+    22: (256, 82),   # IQ2_S
+    23: (256, 136),  # IQ4_XS
+    19: (256, 50),   # IQ1_S
+    29: (256, 56),   # IQ1_M
 }
+
+# ggml_type id -> the artifact format name that keeps that block byte for byte.
+GGUF_ARTIFACT_FORMATS = {
+    8: "gguf_q8_0",
+    10: "gguf_q2_k",
+    12: "gguf_q4_k",
+    14: "gguf_q6_k",
+    16: "gguf_iq2_xxs",
+    17: "gguf_iq2_xs",
+    18: "gguf_iq3_xxs",
+    21: "gguf_iq3_s",
+    22: "gguf_iq2_s",
+    23: "gguf_iq4_xs",
+    19: "gguf_iq1_s",
+    29: "gguf_iq1_m",
+}
+
+
+def artifact_format(ggml_type: int) -> str:
+    """Return the artifact format name that stores *ggml_type*'s blocks unchanged."""
+    try:
+        return GGUF_ARTIFACT_FORMATS[ggml_type]
+    except KeyError:
+        raise ValueError(
+            f"ggml type id {ggml_type} has no byte-preserving artifact format"
+        ) from None
 
 _SCALAR_READERS = {
     0: "u8", 1: "i8", 2: "u16", 3: "i16", 4: "u32", 5: "i32",

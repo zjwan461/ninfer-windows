@@ -30,6 +30,7 @@ if __package__ in (None, ""):
 
 from tools.launcher import config  # noqa: E402
 from tools.launcher.downloads import DownloadManager  # noqa: E402
+from tools.launcher import process  # noqa: E402
 from tools.launcher.process import GpuMonitor, LogBus, ServeManager, kill_pid, port_in_use  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -51,6 +52,7 @@ class SettingsBody(BaseModel):
     ui_port: int | None = None
     engine_binary: str | None = None
     models_roots: list[str] | None = None
+    last_profile: str | None = None
     hf_endpoint: str | None = None
     hf_proxy: str | None = None
 
@@ -246,6 +248,22 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             "warnings": warnings,
         }
 
+    @app.post("/api/estimate")
+    async def estimate(body: ValuesBody) -> dict[str, Any]:
+        """启动前预检：按当前空闲显存估算运行时预留够不够，并给出可用的上下文上限。"""
+
+        values, _ = config.normalize(body.values)
+        gpu = app.state.gpu.snapshot() if app.state.gpu else {}
+        info = await asyncio.to_thread(config.inspect_artifact, values.get("artifact") or "")
+        free_now = gpu.get("free_mib") if gpu.get("ok") else None
+        weights_mib = (info.size_bytes / (1024 * 1024)) if info.size_bytes else 0.0
+        free_after = None if free_now is None else float(free_now) - weights_mib
+        result = config.estimate_fit(free_after, values, limit=info.max_context)
+        result["weights_mib"] = round(weights_mib)
+        result["free_now_mib"] = None if free_now is None else round(float(free_now))
+        result["artifact_ok"] = info.ok
+        return result
+
     # ------------------------------------------------------------- 进程
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
@@ -394,7 +412,40 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     # ------------------------------------------------------------- 档案
     @app.get("/api/profiles")
     async def profiles() -> dict[str, Any]:
-        return {"profiles": store.list_profiles(), "last": store.last_profile}
+        entries = store.list_profiles()
+        # 首次运行（还没有「上次使用」）时按显卡推荐一个已导入的预设；用户选过之后就不再干预。
+        gpu = await asyncio.to_thread(process.read_gpu)
+        suggested = config.suggest_preset(gpu, [entry["name"] for entry in entries])
+        card = config.card_info(gpu)
+        # 上次「载入」过的档案优先；没有记录时退回按显卡推荐的预设，再退回内置导入时的默认项。
+        last_used = store.settings.get("last_profile") or None
+        auto = False
+        if not last_used:
+            # 显存低于预设覆盖范围时不要自动套用：那套上下文/并发按 16 GB 卡算，套上去只会启动失败。
+            if suggested and not card.get("low_memory"):
+                last_used = suggested
+                auto = True
+            else:
+                last_used = store.last_profile
+        return {
+            "profiles": entries,
+            "last": last_used,
+            #: 这个默认选择是「按显卡推荐」的，界面应当顺手载入它。
+            "auto": auto,
+            "suggested": suggested,
+            #: 本机卡型（4080s / 4090 / 5060Ti）：界面据此收起别的卡型的内置预设。
+            "card": card.get("card"),
+            #: 卡型是精确认出来的，还是只按显存归的档；后者要提示用户核对参数。
+            "card_exact": card.get("exact"),
+            "card_note": card.get("note"),
+            "card_low_memory": card.get("low_memory"),
+            "gpu": {"name": gpu.get("name"), "total_mib": gpu.get("total_mib"),
+                    "ok": gpu.get("ok")},
+        }
+
+    @app.get("/api/gpu")
+    async def gpu_info() -> dict[str, Any]:
+        return await asyncio.to_thread(process.read_gpu)
 
     @app.post("/api/profiles")
     async def save_profile(body: ProfileBody) -> dict[str, Any]:

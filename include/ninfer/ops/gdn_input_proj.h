@@ -6,6 +6,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/weight_input.h"
 
 #include <cuda_runtime.h>
 
@@ -184,6 +185,46 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
                                   cudaStream_t stream);
+
+/**
+ * Part form of gdn_input_proj_conv_snapshot for a projection whose tensors do not share one stored
+ * format (GGUF block matrices). Every part is multiplied on its own, exactly as
+ * project_parts() does for the unfused projection, writing rows [row, row + n) of its named output:
+ * output 0 is the packed projection plane [C,W*B] holding q rows first, output 1 is z.
+ *
+ * The packed plane is the same private staging tensor the paired and single-parent forms use at
+ * B>=2, so the convolution, SiLU, channel split, and snapshot publication are the registered
+ * gdn_projected_conv_snapshot schedule; only the projection differs. Every sequence still selects
+ * its own state history and destination, so a padded row cannot influence another row.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t query_rows, std::int32_t key_rows,
+    std::int32_t value_rows, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
+                                  const Tensor& conv_weight, Tensor& conv_states,
+                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream);
+
+/**
+ * Part form of gdn_input_proj_conv_record. The projection is materialized once for the whole batch
+ * into the caller-owned conv_record plane [C,W*B] and then consumed by the registered
+ * gdn_projected_conv_record schedule, so a replay-record round needs no fused parent weight.
+ * ReplaySSM keeps the projected columns for every sequence, which is what a mixed-format artifact
+ * cannot express through a single stored parent.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& weights,
+                                const Tensor& conv_weight, const Tensor& conv_states,
+                                const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+                                Tensor& z, WorkspaceArena& ws, cudaStream_t stream);
 
 /**
  * Returns the transient capacity for the registered Q4/Q5 or Q8 record-producing profile.

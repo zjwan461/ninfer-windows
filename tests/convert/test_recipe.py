@@ -357,3 +357,38 @@ def test_q8_rows_import_exactly_from_encoded_source(tmp_path):
             artifact.read_object(obj_id), "q8_g32_fp16", (4, 128)
         )
     assert torch.equal(decoded_codes, codes) and torch.equal(decoded_scales, scales)
+
+def _block_source(name, rows, k, blocks):
+    values = torch.zeros(rows, k, dtype=torch.bfloat16)
+    return LogicalSource(
+        shape=(rows, k),
+        label=name,
+        read_values=lambda begin, end: values[begin:end],
+        read_encoded=lambda begin, end: EncodedRows(
+            "gguf_iq3_s", blocks[begin:end].contiguous(), torch.empty(0, dtype=torch.uint8)
+        ),
+    )
+
+
+def test_gguf_block_rows_are_stored_byte_for_byte(tmp_path):
+    """A ggml block tensor keeps the GGUF's own bytes: nothing is decoded or re-encoded."""
+    k, row_bytes = 512, 2 * 110  # IQ3_S: two 256-value blocks of 110 bytes
+    blocks = torch.tensor(
+        [(i * 37 + 11) & 0xFF for i in range(3 * row_bytes)], dtype=torch.uint8
+    ).reshape(3, row_bytes)
+    source = _block_source("down", 3, k, blocks)
+    model = Model({"text": {"config": {}}})
+    model.add(Parameter("down", source.shape, source, inputs=("input",)))
+    recipe = Recipe(model)
+    recipe.assign("*", format="gguf_iq3_s", method=import_encoded)
+    prepared = recipe.prepare(device="cpu", rows_per_chunk=2)
+    spec = prepared.weights[0].spec
+    assert (spec.shape, spec.layout, spec.format) == (
+        (3, k),
+        "gguf_blocks_v1",
+        "gguf_iq3_s",
+    )
+    path = tmp_path / "gguf.ninfer"
+    _write(path, model, prepared)
+    with Artifact(path) as artifact:
+        assert artifact.read_object(spec.id) == blocks.numpy().tobytes()

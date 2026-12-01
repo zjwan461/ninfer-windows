@@ -946,6 +946,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
+    // Every verify step binds its linear-attention state through the device-side slot selectors,
+    // whatever the projection is: mixed-format (GGUF) parts compose their projection inside the
+    // snapshot Op, and a captured decode graph must not bake in the slot a sequence owns.
     if (ph == Phase::Verify) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
             throw std::logic_error(

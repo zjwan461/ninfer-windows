@@ -1,6 +1,10 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
 
+#include "core/qtype.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/residual_add.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
@@ -142,6 +146,11 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
         if (output_rows <= 0) { throw std::invalid_argument("linear_add workspace: t5 rows"); }
         return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
     }
+    if (is_gguf(qtype)) {
+        // The fused accumulate epilogue's transient: no BF16 product plane plus a residual pass.
+        const detail::GgufShape shape{qtype, output_rows, input_rows};
+        return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
+    }
     throw std::invalid_argument("linear_add workspace: unsupported weight format");
 }
 
@@ -159,6 +168,13 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     require_tensor(residual_out, DType::BF16, w.n, t, "residual_out");
     if (overlaps(x, residual_out)) {
         throw std::invalid_argument("linear_add: x and residual_out must not overlap");
+    }
+
+    if (is_gguf(w.qtype)) {
+        // A block matrix has its own fused accumulate epilogue: one product, no BF16 plane plus a
+        // separate residual pass.
+        detail::gguf_linear_add(x, w, residual_out, ws, stream);
+        return;
     }
 
     if (w.qtype == QType::BF16) {

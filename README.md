@@ -11,8 +11,10 @@
 A C++20/CUDA inference engine specialized for **one NVIDIA card** -- RTX 4090 (`sm_89`, 128 SMs),
 RTX 4080 SUPER (`sm_89`, 80 SMs) or RTX 5060 Ti 16 GB (`sm_120a`, 36 SMs), selected at build time
 with `CMAKE_CUDA_ARCHITECTURES` and `NINFER_TARGET_SM_COUNT` -- built
-and run natively on **Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves two 27B models of
-the same architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP server:
+and run natively on **Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves three models of the
+same 27B architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP server -- the
+native `.ninfer` artifacts, and (since 0.8.0) llama.cpp GGUF blocks multiplied in place, so a
+mixed 3.5-bit GSQ-RCO release runs on a 16 GB card:
 
 | Model | Artifact | Size | Decode (MTP) | Best decode | Prefill (`pp2048`) |
 |---|---|---:|---:|---:|---:|
@@ -20,6 +22,10 @@ the same architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP
 | **Qwen3.8-27B, int8 prefill** (recommended) | [jgamboa/Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Qwen3.8-27B-NInfer-4090) | 19.0 GiB | **120 tok/s** | **289 tok/s** (MTP + n-gram) | **5,790 tok/s** |
 | **Qwen3.8-27B**, official artifact | [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | 19.0 GiB | 120 tok/s | 289 tok/s; 211 tok/s (DFlash2, code) | 2,762 tok/s |
 | **Swift 1.5 Qwen3.8-27B** (UkisAI fine-tune that thinks less), int8 prefill | [jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090) | 19.0 GiB | same as Qwen3.8 | 27 % fewer tokens per answer on hard problems, same accuracy | same as Qwen3.8 int8 |
+| **Qwen3.8-27B GSQ-RCO** (llama.cpp GGUF blocks, 3.5 bpw, text + vision + MTP + proposal head)¹ | [zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer](https://huggingface.co/zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer) | 12.7 GiB | 51.4 tok/s | 51.4 tok/s (MTP 2) | 545 tok/s |
+
+¹ Measured on the 16 GB RTX 5060 Ti, not the 4090: the artifact exists so that a 27B model fits a
+16 GB card at all. Every other row in this table is the 4090 reference.
 
 The figures above are the RTX 4090 (128 SM) reference. The RTX 4080 SUPER (80 SM) profile is
 measured separately: see [Performance -> RTX 4080 SUPER](#rtx-4080-super-80-sms-32-gb) for the
@@ -118,10 +124,11 @@ above GitHub's 2 GiB release-asset cap:
 | | `sm80-rtx4080s/` | RTX 4080 SUPER |
 | `ninfer-sm120-windows-x64-0.7.0.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
 
-The archive names above are the 0.7.0 assets as published. From the next release the product is
-`ninfer-windows-<arch>-x64-<version>.zip` (`ninfer-windows-sm89-x64-*.zip`,
-`ninfer-windows-sm120-x64-*.zip`): the repository is no longer scoped to one compute
-capability, so the architecture moved out of the product name and into the asset name.
+The archive names above are the 0.7.0 assets as published. From the next release each card ships
+its own archive, `ninfer-windows-<arch>-<card>-x64-<version>.zip`:
+`ninfer-windows-sm89-rtx4090-x64-*.zip`, `ninfer-windows-sm89-rtx4080s-x64-*.zip` and
+`ninfer-windows-sm120-rtx5060ti-x64-*.zip` — the architecture and the card both moved into the asset
+name, so the two `sm_89` binaries are no longer one download.
 
 A binary only runs on the architecture it was built for, so take the archive that matches your
 card. The 16 GB card is qualified on Bonsai only: the Qwen3.8-27B weights alone are 15.9 GiB, so
@@ -163,6 +170,9 @@ hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir E:
 
 :: or the official Qwen3.8-27B artifact (same weights, BF16 prefill)
 hf download neroued/Qwen3.8-27B-NInfer qwen3_8_27b.ninfer --local-dir E:\LLM
+
+:: Qwen3.8-27B GSQ-RCO: 3.5 bpw GGUF blocks, text + vision + MTP + proposal head (12.7 GiB)
+hf download zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer --local-dir E:\LLM
 ```
 
 Any folder works; the examples below use `E:\LLM`. The Bonsai repository also has
@@ -371,6 +381,60 @@ session, which was about 10 % slower in absolute terms than a cool, idle card: r
 the NInfer build measured `pp512` / `pp2048` 5,339 / 5,790 tok/s, `tg128` 54.7 tok/s and the 64K
 prompt in 14.8 s. Full method, per-prompt figures and the earlier comparisons:
 [docs/llamacpp-comparison.md](docs/llamacpp-comparison.md).
+
+### Qwen3.8-27B GSQ-RCO: 16 GB, 3.5 bits per weight
+
+A 27B model needs 12-19 GiB at the formats above, which does not fit a 16 GB card together with a
+usable context. [ISTA-DASLab's GSQ-RCO releases](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF)
+solve that with a mixed 3.5-bit llama.cpp quantization. This engine reads those GGUF blocks
+**in place** -- every quantized tensor keeps the block type the file gave it (IQ3_S, IQ4_XS,
+IQ3_XXS, Q4_K, IQ2_S, Q2_K, IQ2_XS, IQ2_XXS, IQ1_S, IQ6_K ...) and the runtime multiplies the
+stored bytes with llama.cpp's integer MMQ kernels -- so nothing is repacked into a second
+quantization:
+
+| Artifact | Size | What it is |
+|---|---:|---|
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer` | 12.73 GiB | the default: best of the three |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer` | 11.24 GiB | ~1.5 GiB smaller, small quality cost |
+| `Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer` | 10.86 GiB | smallest, visible quality cost |
+
+Each file is one artifact: text backbone, the release's Vision tower, the NextN draft head and the
+indexed proposal head, so `--spec mtp`, `--lm-head-draft` and `--vision` all work from it.
+
+RTX 5060 Ti 16 GB (36 SM, `sm_120a`), greedy, thinking off, 2048-token context:
+
+| Measurement | IQ3_S |
+|---|---:|
+| Decode, no speculation | 31.8 tok/s |
+| Decode, `--spec mtp --draft-tokens 2` | **51.4 tok/s** |
+| Prefill | 545 tok/s |
+| Weights resident | 12.73 GiB |
+| Context that starts, two lanes, `--spec mtp`, `rk4v4-e8` | 49 152 tokens |
+| Context that starts, no speculation | 81 920 tokens |
+
+Decode is bandwidth bound here -- 12.7 GiB per round at ~31.8 tok/s is 414 GB/s of a 448 GB/s card
+-- so the smaller files decode proportionally faster and leave more room for context. `--ngram
+chain` costs no weights and pays on repetitive work: a verbatim-copy task went from 148.8 to
+178.2 tok/s on the verification machine, while prose moved by nothing. `--lm-head-draft` runs, but
+on a 12 GiB trunk it measured inside the noise (45.8 -> 46.1 tok/s at one draft), so it is off in
+the presets.
+
+Quality is the honest trade: against llama.cpp on the same GGUF and card, this path sits 1.3-2.3
+points of perplexity behind from 1k to 16k tokens, though above 32k llama.cpp cannot run at all on
+a 16 GB card with this model. The gap, the KV-precision controls and the harness traps are in
+[GSQ-RCO open issues](docs/maintainer/gsq-rco-open-issues.md); the block formats and kernels are in
+[GGUF block formats](docs/maintainer/gguf-blocks.md).
+
+These artifacts need this fork's engine (0.8.0 or newer) -- upstream NInfer has no GGUF block
+path, and no other runtime can read a `.ninfer` container. Convert another quantization of the
+same release with:
+
+```bat
+python -m tools.convert --model <Qwen3.8 config dir> --recipe qwen3_8_27b_gguf ^
+  --components text,vision,mtp --proposal ^
+  --source gguf=<release>.gguf --source mmproj=<release>-mmproj.gguf ^
+  --out <name>.ninfer
+```
 
 ### Speculative decoding by workload
 

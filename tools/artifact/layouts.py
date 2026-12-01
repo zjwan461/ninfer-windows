@@ -17,6 +17,8 @@ from typing import Sequence
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    GGUF_FORMATS,
+    GgufFormat,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -91,6 +93,15 @@ class TernaryGeometry:
     payload_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class GgufBlocksGeometry:
+    n: int
+    k: int
+    blocks_per_row: int
+    row_bytes: int
+    payload_bytes: int
+
+
 CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32")))
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
@@ -112,6 +123,7 @@ TERNARY_ROW_K128_V1 = Layout(
     256,
     frozenset(("t5_g128_fp16",)),
 )
+GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
 
 LAYOUTS = MappingProxyType(
     {
@@ -122,6 +134,7 @@ LAYOUTS = MappingProxyType(
             BLOCK_SCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
             TERNARY_ROW_K128_V1,
+            GGUF_BLOCKS_V1,
         )
     }
 )
@@ -297,6 +310,24 @@ def ternary_geometry(
     )
 
 
+def gguf_blocks_geometry(
+    format: str | GgufFormat, shape: Sequence[int]
+) -> GgufBlocksGeometry:
+    """Rows of whole ggml blocks: no padding, no plane split, no added scales."""
+    spec = _format(format)
+    if not isinstance(spec, GgufFormat):
+        raise ValueError("gguf_blocks_v1 requires a ggml block format")
+    n, k = _shape(shape, rank=2)
+    row_bytes = spec.row_bytes(k)
+    return GgufBlocksGeometry(
+        n=n,
+        k=k,
+        blocks_per_row=k // spec.block_elements,
+        row_bytes=row_bytes,
+        payload_bytes=n * row_bytes,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -331,4 +362,8 @@ def encoded_size(
         if not isinstance(numeric_spec, TernaryFormat):
             raise ValueError("ternary_row_k128_v1 requires a ternary format")
         return ternary_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is GGUF_BLOCKS_V1:
+        if not isinstance(numeric_spec, GgufFormat):
+            raise ValueError("gguf_blocks_v1 requires a ggml block format")
+        return gguf_blocks_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

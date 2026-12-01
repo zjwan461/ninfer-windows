@@ -12,24 +12,26 @@ $ErrorActionPreference = 'Stop'
 # Fork-local release packager for the native Windows port.
 # Targets this fork's Ninja build trees (build/, build-4080s/, build-5060ti/) and bundles the three
 # qualified compile-time profiles: RTX 4090 and RTX 4080 SUPER (sm_89), RTX 5060 Ti (sm_120a).
-# One run packs one architecture: the sm_89 pair is the `sm89` product, the sm_120a card is the
-# `sm120` one. Mixing them is rejected because the combined archive is over
-# GitHub's 2 GiB release-asset cap.
+#
+# One run packs one card. Every card ships its own archive so an RTX 4090 owner does not download
+# the 4080 SUPER binaries and the reverse, and because the profiles together are over GitHub's
+# 2 GiB release-asset cap:
+#
+#   ninfer-windows-sm89-rtx4090-x64-<tag>.zip   (sm128-rtx4090/)
+#   ninfer-windows-sm89-rtx4080s-x64-<tag>.zip  (sm80-rtx4080s/)
+#   ninfer-windows-sm120-rtx5060ti-x64-<tag>.zip (sm36-rtx5060ti/)
 #
 # This fork is an sm_89 port: the attention wave geometry is a compile-time constant
 # (NINFER_TARGET_SM_COUNT, see CMakeLists.txt), so the RTX 4090 (128 SMs) and the RTX 4080 SUPER
-# (80 SMs) need their own binaries. The two profiles differ only in that constant, so they ship as
-# two subdirectories of one archive instead of two look-alike downloads.
+# (80 SMs) need their own binaries. The two profiles differ only in that constant, which is why
+# each archive still keeps its profile in a named subdirectory.
 #
 # Pack-only, exactly like v040/v050/v060: it assembles an existing verified build and throws when a
-# build directory or product is missing. Build both profiles first (see
-# ninfer-windows-build-manual.md for the 80-SM tree), then run from the repository root:
+# build directory or product is missing. Build the profiles first (see
+# ninfer-windows-build-manual.md for the 80-SM tree), then run from the repository root once per
+# card:
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
-#
-# To ship only the profiles whose build trees exist, restrict the set with -Cards, for example on a
-# machine that only carries the 80-SM tree:
-#
+#   powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx4090
 #   powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx4080s
 #
 # A Bash counterpart (package-release.sh) packages the Linux sm_89 builds so the
@@ -60,22 +62,26 @@ if ($Variants.Count -eq 0) {
     throw "None of -Cards ($($Cards -join ', ')) is a known card"
 }
 
-# GitHub caps a release asset at 2 GiB and the three profiles together are above that, so one
-# archive carries one target architecture. The sm_89 archive keeps its historical name; the
-# sm_120a one is its own product.
+# GitHub caps a release asset at 2 GiB, so one archive carries one card (and therefore one
+# architecture). The card token keeps the two sm_89 profiles apart.
 $ArchSet = ($Variants | ForEach-Object { $_.Arch } | Sort-Object -Unique) -join ','
 switch ($ArchSet) {
     '89'   { $ArchToken = 'sm89' }
     '120a' { $ArchToken = 'sm120' }
     default {
         throw "Cards of different architectures cannot share one archive (got $ArchSet); " +
-              "run the script once per architecture, e.g. -Cards rtx4090,rtx4080s and -Cards rtx5060ti"
+              "run the script once per card, e.g. -Cards rtx4090 and -Cards rtx4080s"
     }
 }
-$ProductName = "ninfer-windows-$ArchToken-x64-$ReleaseTag"
+if ($Variants.Count -ne 1) {
+    throw "One archive carries exactly one card, got $($Variants.Count) ($($Cards -join ', ')); " +
+          "run the packager once per card, e.g. -Cards rtx4090 and -Cards rtx4080s"
+}
+$CardToken = $Variants[0].Card
+$ProductName = "ninfer-windows-$ArchToken-$CardToken-x64-$ReleaseTag"
 $ProductRoot = Join-Path $DistRoot $ProductName
 $ArchivePath = Join-Path $DistRoot "$ProductName.zip"
-$ChecksumPath = Join-Path $DistRoot "SHA256SUMS-v$ReleaseTag-$ArchToken.txt"
+$ChecksumPath = Join-Path $DistRoot "SHA256SUMS-v$ReleaseTag-$ArchToken-$CardToken.txt"
 
 # Ninja (single config) puts the products directly in apps\; the apps\Release\ candidates keep the
 # script working under a multi-config generator. ninfer-perplexity.exe replaces the 3090 bundle's

@@ -16,6 +16,7 @@ from .codecs.ternary import encode_ternary
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    GgufFormat,
     Nvfp4Format,
     QuantFormat,
     TernaryFormat,
@@ -23,6 +24,7 @@ from .formats import (
 )
 from .layouts import (
     block_scale_geometry,
+    gguf_blocks_geometry,
     row_scale_geometry,
     row_split_geometry,
     ternary_geometry,
@@ -53,6 +55,31 @@ class TensorOutput:
         self.write_bytes(
             element_begin * self.format.word_bytes, encode_direct(values, self.format)
         )
+
+    def write_blocks(self, row_begin: int, blocks: torch.Tensor) -> None:
+        """Write GGUF block rows exactly as the GGUF stored them.
+
+        ``blocks`` is uint8 ``[rows, row_bytes]``: each row its ``K // block_elements`` whole ggml
+        blocks. Nothing is decoded, re-encoded or repadded here -- the block's own scales, grids and
+        sign encodings are the stored values.
+        """
+        obj = self.object
+        if not isinstance(self.format, GgufFormat):
+            raise TypeError(f"{obj.id}: choose the ggml block layout before writing blocks")
+        if len(obj.shape) != 2 or not 0 <= row_begin < obj.shape[0]:
+            raise ValueError(f"{obj.id}: invalid block row origin {row_begin}")
+        g = gguf_blocks_geometry(self.format, obj.shape)
+        if blocks.dtype != torch.uint8 or blocks.ndim != 2:
+            raise ValueError(f"{obj.id}: expected uint8 block rows, got {blocks.dtype}")
+        rows = blocks.shape[0]
+        if rows <= 0 or tuple(blocks.shape) != (rows, g.row_bytes):
+            raise ValueError(
+                f"{obj.id}: expected uint8 block rows [rows, {g.row_bytes}], "
+                f"got {tuple(blocks.shape)}"
+            )
+        if row_begin + rows > obj.shape[0]:
+            raise ValueError(f"{obj.id}: block rows exceed parent")
+        self.write_bytes(row_begin * g.row_bytes, blocks.contiguous().numpy().tobytes())
 
     def _padding(self) -> None:
         if self._padding_initialized:

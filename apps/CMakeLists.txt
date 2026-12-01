@@ -49,3 +49,13 @@ add_executable(ninfer-perplexity
 ninfer_internal_includes(ninfer-perplexity)
 target_link_libraries(ninfer-perplexity PRIVATE
   ninfer_engine ninfer_product_logging ninfer::json)
+
+# The product entry points rebuild their UTF-8 argv from the wide command line so non-ASCII
+# arguments survive ingress; `CommandLineToArgvW` comes from shell32.
+if(WIN32)
+  foreach(ninfer_cli_target IN ITEMS ninfer ninfer-serve ninfer-perplexity)
+    if(TARGET ${ninfer_cli_target})
+      target_link_libraries(${ninfer_cli_target} PRIVATE shell32)
+    endif()
+  endforeach()
+endif()

@@ -7,7 +7,10 @@
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm_swiglu_mlp.h"
 #include "ninfer/ops/silu_mul.h"
+#include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/part_projection.h"
 
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::execution {
@@ -20,8 +23,34 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
                                                         moe->routed_down.qtype, first, last);
     }
     const auto& p    = std::get<DenseParameters>(parameters);
-    const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
+    if (p.gate_up_parts) {
+        // Gate and up are separate parents (mixed GGUF types): one fused product with the
+        // silu(gate) * up epilogue when both are block matrices, otherwise two products and silu_mul.
+        const auto& parts = *p.gate_up_parts;
+        const auto& gate  = parts.parts[0].weight;
+        const auto& up    = parts.parts[1].weight;
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {gate.n, last});
+        (void)layout.alloc(DType::BF16, {down.n, last});
+        {
+            auto scope = layout.scope();
+            if (is_gguf(gate.qtype) && is_gguf(up.qtype)) {
+                const ops::detail::GgufShape gate_shape{gate.qtype, gate.n, gate.k};
+                const ops::detail::GgufShape up_shape{up.qtype, up.n, up.k};
+                (void)layout.alloc_bytes(ops::detail::gguf_swiglu_workspace_bytes(
+                    gate_shape, &up_shape, first, last));
+            } else {
+                (void)layout.alloc(DType::BF16, {gate.n, last});
+                (void)layout.alloc_bytes(ops::detail::project_parts_workspace_bytes(parts, first,
+                                                                                   last));
+            }
+            (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
+                down.qtype, down.n, down.k, p.down.policy, first, last));
+        }
+        return layout.peak_bytes(1);
+    }
+    const auto& gu = p.gate_up.weight;
     WorkspaceLayoutBuilder layout;
     if (mtp) {
         (void)layout.alloc(DType::BF16, {gu.n, last});
@@ -55,7 +84,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
 
 bool ffn_fuses_rmsnorm(const FfnParameters& parameters) {
     const auto* p = std::get_if<DenseParameters>(&parameters);
-    return p != nullptr &&
+    return p != nullptr && !p->gate_up_parts &&
            ops::rmsnorm_swiglu_mlp_accepts(p->gate_up.weight.qtype, p->gate_up.policy,
                                            p->down.weight.qtype, p->down.policy);
 }
@@ -81,8 +110,31 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         return;
     }
     const auto& p    = std::get<DenseParameters>(parameters);
-    const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
+    if (p.gate_up_parts) {
+        const auto& parts = *p.gate_up_parts;
+        const auto& gate  = parts.parts[0].weight;
+        const auto& up    = parts.parts[1].weight;
+        Tensor activation = workspace.alloc(DType::BF16, {gate.n, columns});
+        if (is_gguf(gate.qtype) && is_gguf(up.qtype)) {
+            // One fused product with the silu(self) * up epilogue: the activation is quantized once
+            // and no BF16 intermediate of either projection is written.
+            auto call = workspace.scope();
+            ops::detail::gguf_swiglu(hidden, gate, &up, activation, workspace, stream);
+        } else {
+            Tensor gate_out = workspace.alloc(DType::BF16, {gate.n, columns});
+            Tensor up_out   = workspace.alloc(DType::BF16, {up.n, columns});
+            {
+                auto call        = workspace.scope();
+                std::array<Tensor*, 2> outs{&gate_out, &up_out};
+                ops::detail::project_parts(hidden, parts, outs, workspace, stream);
+            }
+            ops::silu_mul(gate_out, up_out, activation, stream);
+        }
+        ops::linear_add(activation, down, residual, p.down.policy, workspace, stream);
+        return;
+    }
+    const auto& gu = p.gate_up.weight;
     if (mtp) {
         Tensor gate_up = workspace.alloc(DType::BF16, {gu.n, columns});
         {

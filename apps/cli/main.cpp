@@ -4,6 +4,7 @@
 #include "product/logging/startup_log.h"
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
+#include "product/utf8_arguments.h"
 
 #include "ninfer/engine.h"
 
@@ -259,6 +260,10 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 } // namespace
 
 int main(int argc, char** argv) {
+    ninfer::product::Utf8CommandLine command_line(argc, argv);
+    argc = command_line.size();
+    argv = command_line.data();
+
     ninfer::cli::Options cli;
     try {
         cli = ninfer::cli::parse_options(argc, argv);

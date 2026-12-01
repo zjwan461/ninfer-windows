@@ -1449,8 +1449,10 @@ def builtin_presets() -> list[dict[str, Any]]:
          {"max_context": 49152, "max_concurrency": 2, "prefill_chunk": 768,
           "kv_capacity": 49152}),
     ):
-        # A GGUF block artifact has no indexed proposal head, so --lm-head-draft is left off; the
-        # draft is the full-vocabulary MTP head and two drafts measure best on prose.
+        # The artifact does carry the indexed proposal head, but on this 12 GiB trunk
+        # --lm-head-draft measured inside the run-to-run noise (45.8 -> 46.1 tok/s at one draft),
+        # so the preset leaves it off and spends the 0.33 GiB on context instead. Two drafts of the
+        # full-vocabulary MTP head measure best on prose.
         presets.append(
             profile(
                 f"GSQ-RCO IQ3_S · {card}", engine, gsq,

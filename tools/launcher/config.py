@@ -58,12 +58,21 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "无 vision、无 mtp 组件：载入 Bonsai2.5 预设后取消「启用视觉」并清空 --spec 即可",
     },
     {
-        "label": "Ternary Bonsai 2 27B（文本+视觉+MTP）",
+        "label": "Ternary Bonsai 2 27B（文本+视觉+MTP+proposal，推荐）",
+        "repo": "zjwan461/bonsai2-27b-ninfer",
+        "filename": "bonsai2-27b-vl-mtp.ninfer",
+        "size_gib": 6.56,
+        "preset": "Bonsai2-27B VL · 4080s",
+        "note": "Q4/Q5 三元权重 + vision + MTP + indexed proposal head（预设的 --lm-head-draft 需要它）；"
+                "只支持 --spec mtp（24/32 GB 用 4080s/4090 预设，16 GB 的 5060 Ti 用 5060Ti 预设）",
+    },
+    {
+        "label": "Ternary Bonsai 2 27B（文本+视觉+MTP，无 proposal）",
         "repo": "zjwan461/bonsai2-27b-ninfer",
         "filename": "bonsai2-27b.ninfer",
         "size_gib": 6.23,
-        "preset": "Bonsai2-27B VL · 4080s",
-        "note": "Q4/Q5 三元权重 + vision + MTP；只支持 --spec mtp（24/32 GB 用 4080s/4090 预设，16 GB 的 5060 Ti 用 5060Ti 预设）",
+        "preset": "",
+        "note": "同一份权重的旧文件，没有 indexed proposal head：载入预设后必须去掉 --lm-head-draft",
     },
     {
         "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",

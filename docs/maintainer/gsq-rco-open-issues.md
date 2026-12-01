@@ -1,6 +1,6 @@
 # GSQ-RCO GGUF support: open issues
 
-The `feat/gsq-rco` branch adds `QuantLayout::GgufBlocks` and the `qwen3_8_27b_gguf` recipe, so a
+The GGUF block support (branch `feat/gsq-rco`, merged for 0.8.0) adds `QuantLayout::GgufBlocks` and the `qwen3_8_27b_gguf` recipe, so a
 [GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) converts without
 repacking: every quantized tensor keeps its stored ggml blocks, the engine multiplies them in place,
 and the vision tower comes from the release's `mmproj`. The items below are what is **not**

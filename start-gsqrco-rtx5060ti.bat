@@ -4,7 +4,8 @@ rem NInfer: OpenAI + Anthropic compatible server for Qwen3.8-27B GSQ-RCO IQ3_S (
 rem Tuned for the RTX 5060 Ti profile (16 GB, 36-SM build, sm_120a).
 rem
 rem The artifact keeps llama.cpp's own ggml blocks (IQ3_S/IQ4_XS/IQ3_XXS/Q4_K/... mixed, 3.5 bpw) and
-rem needs an engine built with the GGUF block path (branch feat/gsq-rco). Upstream builds cannot load
+rem needs an engine built with the GGUF block path (0.8.0 or newer; the work landed from branch
+rem feat/gsq-rco). Upstream builds cannot load
 rem it, and no other runtime can read a .ninfer container.
 rem
 rem Measured on a 16 GB RTX 5060 Ti with the text+MTP weights (12.13 GiB; the published file adds

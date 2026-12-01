@@ -90,7 +90,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "preset": "GSQ-RCO IQ3_S · 5060Ti",
         "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw）；"
                 "一个文件同时带文本、视觉塔、MTP 草稿和 indexed proposal head；"
-                "需要含 GGUF 块支持的引擎构建（feat/gsq-rco）",
+                "需要含 GGUF 块支持的引擎构建（0.8.0 起；更早的构建要切 feat/gsq-rco 分支）",
     },
     {
         "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 1.5 GiB）",

@@ -112,6 +112,7 @@ GGUF_Q8_0 = GgufFormat("gguf_q8_0", 8, 32, 34)
 GGUF_Q2_K = GgufFormat("gguf_q2_k", 10, 256, 84)
 GGUF_Q4_K = GgufFormat("gguf_q4_k", 12, 256, 144)
 GGUF_Q6_K = GgufFormat("gguf_q6_k", 14, 256, 210)
+GGUF_IQ1_S = GgufFormat("gguf_iq1_s", 19, 256, 50)
 GGUF_IQ1_M = GgufFormat("gguf_iq1_m", 29, 256, 56)
 GGUF_IQ2_XXS = GgufFormat("gguf_iq2_xxs", 16, 256, 66)
 GGUF_IQ2_XS = GgufFormat("gguf_iq2_xs", 17, 256, 74)
@@ -138,6 +139,7 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_Q2_K,
             GGUF_Q4_K,
             GGUF_Q6_K,
+            GGUF_IQ1_S,
             GGUF_IQ1_M,
             GGUF_IQ2_XXS,
             GGUF_IQ2_XS,
@@ -243,6 +245,7 @@ __all__ = [
     "GGUF_Q2_K",
     "GGUF_Q4_K",
     "GGUF_Q6_K",
+    "GGUF_IQ1_S",
     "GGUF_IQ1_M",
     "GGUF_IQ2_XXS",
     "GGUF_IQ2_XS",

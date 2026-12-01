@@ -15,6 +15,7 @@ import numpy as np
 
 QK_K = 256
 IQ1M_DELTA = 0.125
+IQ1S_DELTA = 0.125
 
 # =====================================================================================
 # 常量表（逐字节摘自 ggml/src/ggml-common.h）
@@ -513,6 +514,32 @@ def dequant_iq4_xs(b: np.ndarray) -> np.ndarray:
     return (dl[:, :, None] * vals).reshape(n, QK_K)
 
 
+def dequant_iq1_s(b: np.ndarray) -> np.ndarray:
+    """IQ1_S: 11 bit 码本索引（8 bit qs + 3 bit qh）+ 每 32 元素 3 bit 子块尺度，
+    外加每 32 元素一个 ±1/8 的偏移符号（qh 的最高位）。
+
+    dequantize.cuh:366-382 / vecdotq.cuh:1254-1282；块布局是 d(2) + qs[32] + qh[8*2]。
+    """
+    n = b.shape[0]
+    d = _f16(b, 0)
+    qs = b[:, 2:34].reshape(n, 8, 4)             # 每 32 元素 4 个索引低字节
+    qh = _u16(b, 34, 8)                          # 每 32 元素一个 uint16
+
+    il = np.arange(4, dtype=np.uint16).reshape(1, 1, 4)
+    hi = ((qh[:, :, None] >> (3 * il)) & np.uint16(7)).astype(np.uint16)
+    idx = (qs.astype(np.uint16) | (hi << np.uint16(8))).astype(np.int64)
+
+    delta = np.where(
+        (qh & np.uint16(0x8000))[:, :, None] != 0,
+        np.float32(-1.0 - IQ1S_DELTA),
+        np.float32(-1.0 + IQ1S_DELTA),
+    )
+    dl = d[:, None] * (2 * ((qh >> np.uint16(12)) & np.uint16(7)).astype(np.float32) + 1)
+
+    grid = IQ1S_GRID[idx]                        # (n,8,4,8)
+    return (dl[:, :, None, None] * (grid + delta[:, :, :, None])).reshape(n, QK_K)
+
+
 def dequant_iq1_m(b: np.ndarray) -> np.ndarray:
     """IQ1_M: 11 bit 码本索引（8 bit + 3 bit qh）+ 3 bit 子块尺度 + 每 8 元素 +-1/8 偏移。
 
@@ -564,6 +591,7 @@ TYPE_SPEC: Dict[str, Tuple[int, callable]] = {
     "IQ3_XXS": (98, dequant_iq3_xxs),
     "IQ3_S": (110, dequant_iq3_s),
     "IQ4_XS": (136, dequant_iq4_xs),
+    "IQ1_S": (50, dequant_iq1_s),
     "IQ1_M": (56, dequant_iq1_m),
 }
 

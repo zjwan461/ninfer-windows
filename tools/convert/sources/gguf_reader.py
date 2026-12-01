@@ -61,6 +61,7 @@ _BLOCK_LAYOUT = {
     21: (256, 110),  # IQ3_S
     22: (256, 82),   # IQ2_S
     23: (256, 136),  # IQ4_XS
+    19: (256, 50),   # IQ1_S
     29: (256, 56),   # IQ1_M
 }
 
@@ -76,6 +77,7 @@ GGUF_ARTIFACT_FORMATS = {
     21: "gguf_iq3_s",
     22: "gguf_iq2_s",
     23: "gguf_iq4_xs",
+    19: "gguf_iq1_s",
     29: "gguf_iq1_m",
 }
 

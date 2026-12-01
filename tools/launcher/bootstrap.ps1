@@ -365,6 +365,294 @@ function Ensure-Dependencies([string]$Python) {
     if ($check.Code -ne 0) { throw 'Dependencies still cannot be imported after installation.' }
 }
 
+# ------------------------------------------------- engine onboarding
+
+# First run asks how to obtain ninfer-serve.exe: download the latest GitHub
+# release (the card is detected from nvidia-smi) or point at a local build.
+# The answer is handed to launcher.py with --engine, which persists it in
+# settings.json; the marker file keeps a deliberate "skip" from asking again.
+$EngineMarker = Join-Path $HomeDir 'engine-choice.json'
+$ReleaseRepo = 'zjwan461/ninfer-windows'
+# 20 MiB/s: large model and release downloads are capped, not the network.
+$DownloadBytesPerSecond = 20 * 1024 * 1024
+
+function Get-SavedEngine {
+    $path = Join-Path $HomeDir 'settings.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $settings = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $engine = $settings.engine_binary
+    if ($engine -and (Test-Path -LiteralPath $engine -PathType Leaf)) { return "$engine" }
+    return $null
+}
+
+function Get-EngineCandidates {
+    $candidates = @()
+    if ($env:NINFER_SERVER) { $candidates += $env:NINFER_SERVER }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path (Join-Path $env:LOCALAPPDATA 'NInfer-Launcher') 'engine\*\*\ninfer-serve.exe')
+    }
+    $candidates += (Join-Path $RepoRoot 'ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'dist\*\*\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'build\apps\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'build-5060ti\apps\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'build-4080s\apps\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'build-4090\apps\ninfer-serve.exe')
+    return $candidates
+}
+
+function Find-ExistingEngine {
+    $saved = Get-SavedEngine
+    if ($saved) { return $saved }
+    foreach ($candidate in Get-EngineCandidates) {
+        try {
+            $found = Get-ChildItem -Path $candidate -ErrorAction SilentlyContinue | Select-Object -First 1
+        } catch {
+            continue
+        }
+        if ($found -and $found.PSIsContainer -eq $false) { return $found.FullName }
+    }
+    return $null
+}
+
+function Get-GpuCard {
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if (-not $smi) { return $null }
+    $result = Invoke-NativeCapture $smi.Source @('--query-gpu=name,compute_cap', '--format=csv,noheader')
+    if ($result.Code -ne 0 -or -not $result.Output) { return $null }
+    $line = @($result.Output | Where-Object { "$_".Trim() } | Select-Object -First 1)
+    if (-not $line) { return $null }
+    $fields = "$line".Split(',')
+    if ($fields.Count -lt 2) { return $null }
+    $name = $fields[0].Trim()
+    if ($name -match '4090') { return @{ Card = 'rtx4090'; Arch = 'sm89'; Name = $name } }
+    if ($name -match '4080') { return @{ Card = 'rtx4080s'; Arch = 'sm89'; Name = $name } }
+    if ($name -match '5060') { return @{ Card = 'rtx5060ti'; Arch = 'sm120'; Name = $name } }
+    return $null
+}
+
+function Get-ReleaseHeaders {
+    return @{ 'User-Agent' = 'ninfer-launcher'; 'Accept' = 'application/vnd.github+json' }
+}
+
+function Invoke-DownloadLimited([string]$Uri, [string]$OutFile, [int64]$BytesPerSecond = $DownloadBytesPerSecond) {
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $proxy = Get-Proxy
+    if ($proxy) {
+        $handler.Proxy = New-Object System.Net.WebProxy($proxy)
+        $handler.UseProxy = $true
+    }
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromHours(2)
+    foreach ($pair in (Get-ReleaseHeaders).GetEnumerator()) {
+        [void]$client.DefaultRequestHeaders.TryAddWithoutValidation($pair.Key, $pair.Value)
+    }
+    $response = $null
+    $input = $null
+    $output = $null
+    try {
+        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+        $response.EnsureSuccessStatusCode() | Out-Null
+        $total = $response.Content.Headers.ContentLength
+        $input = $response.Content.ReadAsStreamAsync().Result
+        $output = [System.IO.File]::Create($OutFile)
+        $buffer = New-Object byte[] (1048576)
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        [int64]$done = 0
+        [int64]$nextReport = 0
+        while (($read = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $output.Write($buffer, 0, $read)
+            $done += $read
+            $expected = $done / $BytesPerSecond
+            if ($expected -gt $watch.Elapsed.TotalSeconds) {
+                Start-Sleep -Milliseconds ([int](($expected - $watch.Elapsed.TotalSeconds) * 1000))
+            }
+            if ($done -ge $nextReport) {
+                $mib = [math]::Round($done / 1MB, 1)
+                if ($total -gt 0) {
+                    $percent = [math]::Round(100 * $done / $total)
+                    Write-Step ("downloading {0} MiB / {1} MiB ({2}%)" -f $mib, [math]::Round($total / 1MB, 1), $percent)
+                } else {
+                    Write-Step ("downloading {0} MiB" -f $mib)
+                }
+                $nextReport = $done + (128 * 1MB)
+            }
+        }
+    } finally {
+        if ($output) { $output.Close() }
+        if ($input) { $input.Close() }
+        if ($response) { $response.Dispose() }
+        $client.Dispose()
+    }
+}
+
+function Expand-ArchiveTool([string]$Archive, [string]$Destination) {
+    $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if ($tar) {
+        $code = Invoke-Native $tar.Source @('-xf', $Archive, '-C', $Destination)
+        if ($code -eq 0) { return }
+        Write-Warning "tar failed with exit code $code; falling back to Expand-Archive."
+    }
+    Expand-Archive -Path $Archive -DestinationPath $Destination -Force
+}
+
+function Find-EngineUnder([string]$Root) {
+    try {
+        $found = Get-ChildItem -LiteralPath $Root -Recurse -Filter 'ninfer-serve.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+    } catch {
+        return $null
+    }
+    if ($found) { return $found.FullName }
+    return $null
+}
+
+function Install-ReleaseEngine {
+    $card = Get-GpuCard
+    if (-not $card) {
+        Write-Host '[launcher] No RTX 4090 / 4080 SUPER / 5060 Ti detected.' -ForegroundColor Yellow
+        Write-Host '           The published archives only cover those three cards;' -ForegroundColor Yellow
+        Write-Host '           build the engine from source for anything else.' -ForegroundColor Yellow
+        return $null
+    }
+    Write-Step "Detected $($card.Name) - release profile $($card.Card) ($($card.Arch))."
+
+    $proxy = Get-Proxy
+    $arguments = @{
+        Uri = "https://api.github.com/repos/$ReleaseRepo/releases/latest"
+        Headers = Get-ReleaseHeaders
+        UseBasicParsing = $true
+    }
+    if ($proxy) { $arguments['Proxy'] = $proxy }
+    try {
+        $release = Invoke-RestMethod @arguments
+    } catch {
+        Write-Host "[launcher] Cannot reach GitHub: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $null
+    }
+
+    $asset = @($release.assets | Where-Object { $_.name -like '*.zip' -and $_.name -like "*$($card.Card)*" }) |
+        Select-Object -First 1
+    if (-not $asset) {
+        Write-Host "[launcher] Release $($release.tag_name) has no archive for $($card.Card)." -ForegroundColor Yellow
+        return $null
+    }
+    Write-Step "Release $($release.tag_name): $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MiB)"
+
+    $target = Join-Path (Join-Path $HomeDir 'engine') $release.tag_name
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $archive = Join-Path $target $asset.name
+    if ((Test-Path -LiteralPath $archive) -and ((Get-Item -LiteralPath $archive).Length -eq $asset.size)) {
+        Write-Step "Using the archive already downloaded at $archive"
+    } else {
+        if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+        Invoke-DownloadLimited -Uri $asset.browser_download_url -OutFile $archive
+        $digest = "$($asset.digest)"
+        if ($digest -like 'sha256:*') {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
+            if ($actual -ne $digest.Substring(7).ToLower()) {
+                Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+                Write-Host '[launcher] The downloaded archive does not match its published SHA-256; deleted.' -ForegroundColor Red
+                return $null
+            }
+            Write-Step 'SHA-256 matches the release digest.'
+        }
+    }
+
+    Write-Step "Extracting into $target"
+    Expand-ArchiveTool -Archive $archive -Destination $target
+    $engine = Find-EngineUnder $target
+    if (-not $engine) {
+        Write-Host "[launcher] No ninfer-serve.exe inside $archive" -ForegroundColor Red
+        return $null
+    }
+    Write-Step "Engine: $engine"
+    return $engine
+}
+
+function Resolve-LocalEngine([string]$Path) {
+    if (-not $Path) { return $null }
+    $Path = $Path.Trim('"').Trim()
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Write-Host "[launcher] Not found: $Path" -ForegroundColor Yellow
+        return $null
+    }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        if ((Split-Path -Leaf $Path) -eq 'ninfer-serve.exe') { return (Resolve-Path -LiteralPath $Path).Path }
+        Write-Host "[launcher] That file is not ninfer-serve.exe." -ForegroundColor Yellow
+        return $null
+    }
+    foreach ($relative in @('ninfer-serve.exe', 'apps\ninfer-serve.exe', 'build\apps\ninfer-serve.exe', 'bin\ninfer-serve.exe')) {
+        $candidate = Join-Path $Path $relative
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+    $found = Find-EngineUnder $Path
+    if ($found) { return $found }
+    Write-Host "[launcher] No ninfer-serve.exe under $Path" -ForegroundColor Yellow
+    return $null
+}
+
+function Save-EngineChoice([string]$Choice, [string]$Engine) {
+    $payload = [ordered]@{
+        choice = $Choice
+        engine = $Engine
+        at = (Get-Date).ToString('o')
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path $HomeDir | Out-Null
+        $payload | ConvertTo-Json | Set-Content -LiteralPath $EngineMarker -Encoding Ascii
+    } catch {
+        # The marker only suppresses the prompt; failing to write it is not fatal.
+    }
+}
+
+function Invoke-EngineOnboarding {
+    if ($env:NINFER_LAUNCHER_NO_PROMPT) { return $null }
+    $existing = Find-ExistingEngine
+    if ($existing) { return $existing }
+    if (Test-Path -LiteralPath $EngineMarker) {
+        Write-Host '[launcher] No engine configured; set one in the WebUI, or delete' -ForegroundColor Yellow
+        Write-Host "           $EngineMarker to see the first-run choices again." -ForegroundColor Yellow
+        return $null
+    }
+
+    Write-Host ''
+    Write-Host '[launcher] No ninfer-serve.exe found yet.' -ForegroundColor Cyan
+    Write-Host '           1) Download the latest release from GitHub (recommended; matches your card)'
+    Write-Host '           2) Point at a local build (ninfer-serve.exe or the build folder)'
+    Write-Host '           3) Skip for now (set it later in the WebUI)'
+    $answer = Read-Host '[launcher] Choose 1-3'
+    if (-not $answer) { $answer = '1' }
+
+    if ($answer -eq '1') {
+        $engine = Install-ReleaseEngine
+        if ($engine) {
+            Save-EngineChoice -Choice 'release' -Engine $engine
+            return $engine
+        }
+        Write-Host '[launcher] Falling back to a local build path.' -ForegroundColor Yellow
+        $answer = '2'
+    }
+    if ($answer -eq '2') {
+        $path = Read-Host '[launcher] Path to ninfer-serve.exe or to the build/release folder'
+        $engine = Resolve-LocalEngine $path
+        if ($engine) {
+            Save-EngineChoice -Choice 'local' -Engine $engine
+            return $engine
+        }
+        Write-Host '[launcher] Keeping the prompt for next time.' -ForegroundColor Yellow
+        return $null
+    }
+
+    Save-EngineChoice -Choice 'skip' -Engine ''
+    Write-Host '[launcher] Skipped; the WebUI still starts.' -ForegroundColor Yellow
+    return $null
+}
+
 # ------------------------------------------------------------------ main
 
 $python = Find-Python
@@ -377,6 +665,11 @@ Ensure-Dependencies $python
 
 if (-not (Test-Path -LiteralPath $LauncherScript)) {
     throw "Launcher entry point not found: $LauncherScript"
+}
+
+$engine = Invoke-EngineOnboarding
+if ($engine) {
+    $LauncherArgs = @($LauncherArgs) + @('--engine', $engine)
 }
 
 & $python $LauncherScript @LauncherArgs

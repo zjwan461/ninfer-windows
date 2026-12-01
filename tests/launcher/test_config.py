@@ -668,3 +668,12 @@ def test_artifact_info_carries_the_file_size_for_the_preflight() -> None:
         pytest.skip("no local bonsai25 artifact to inspect")
     assert info.size_bytes > 0
     assert info.to_json()["size_bytes"] == info.size_bytes
+
+
+def test_launcher_accepts_an_engine_path_from_the_bootstrap() -> None:
+    from tools.launcher.launcher import build_parser
+
+    # bootstrap.ps1 的引导流程用 --engine 交付用户的选择；launcher 再把它写进设置。
+    args = build_parser().parse_args(["--engine", r"D:\NInfer\sm128-rtx4090\ninfer-serve.exe"])
+    assert args.engine == r"D:\NInfer\sm128-rtx4090\ninfer-serve.exe"
+    assert build_parser().parse_args([]).engine is None

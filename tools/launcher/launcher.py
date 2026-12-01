@@ -574,14 +574,25 @@ def render_bat(name: str, values: dict[str, Any]) -> str:
 # --------------------------------------------------------------------- 入口
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="NInfer Launcher（本地 WebUI 启动器）")
     parser.add_argument("--port", type=int, default=None, help=f"UI 端口（默认 {config.UI_PORT}）")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--home", default=None, help="launcher 数据目录（默认 %%LOCALAPPDATA%%\\NInfer-Launcher）")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--engine",
+        default=None,
+        help="ninfer-serve.exe 的路径；写入设置后再启动（bootstrap 的引导流程用它交付选择）",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     store = config.Store(Path(args.home) if args.home else None)
+    if args.engine:
+        store.update_settings({"engine_binary": str(Path(args.engine))})
     settings = store.settings
     port = args.port or int(settings.get("ui_port") or config.UI_PORT)
 

@@ -14,6 +14,33 @@ start-launcher.bat --no-browser     :: 不自动开浏览器
 
 打开界面后：选一个档案（首次运行会自动导入五个内置预设）→ 确认模型文件 → 点「启动」。
 
+### 第一次运行：引擎从哪来
+
+启动器只负责编排，真正跑推理的是 `ninfer-serve.exe`。`bootstrap.ps1` 在启动界面前会先找
+引擎，顺序是：`NINFER_SERVER` → 上次保存的设置 → 下载过的 release（`%LOCALAPPDATA%\NInfer-Launcher\engine\`）
+→ 脚本旁边的 `ninfer-serve.exe` / `dist\**` / `build*\apps\`。
+
+**一个都没找到时**，控制台会问一次：
+
+```
+[launcher] No ninfer-serve.exe found yet.
+           1) Download the latest release from GitHub (recommended; matches your card)
+           2) Point at a local build (ninfer-serve.exe or the build folder)
+           3) Skip for now (set it later in the WebUI)
+```
+
+- **选 1**：读 `nvidia-smi` 认卡（4090 / 4080 SUPER / 5060 Ti），从
+  `zjwan461/ninfer-windows` 的 latest release 下对应的
+  `ninfer-windows-<arch>-<card>-x64-<ver>.zip`，**限速 20 MiB/s**，校验 release 公布的
+  SHA-256，解压到 `%LOCALAPPDATA%\NInfer-Launcher\engine\<tag>\`，再把 `--engine` 交给
+  启动器写入设置。5090 等本仓库不发的档位会提示自行编译。
+- **选 2**：输入 `ninfer-serve.exe` 的路径，或者直接给构建目录 / release 解压目录
+  （会在 `apps\`、`build\apps\`、`bin\` 和其子目录里找）。
+- **选 3**：跳过，界面照常起，之后在「模型 / 引擎」里填路径。
+
+选择记在 `%LOCALAPPDATA%\NInfer-Launcher\engine-choice.json`，下次不再问；删掉这个文件
+就能让引导重来。非交互场景（脚本、CI）设 `NINFER_LAUNCHER_NO_PROMPT=1` 直接跳过提问。
+
 ## Python 从哪来
 
 启动器需要 Python 3.10+（依赖 fastapi / uvicorn / httpx）。`tools/launcher/bootstrap.ps1`

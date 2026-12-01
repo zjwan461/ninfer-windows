@@ -12,6 +12,10 @@ rem py launcher, PATH, common install dirs, conda). When none exists it download
 rem Python once into %LOCALAPPDATA%\NInfer-Launcher\runtime and installs the launcher
 rem dependencies there, so the system Python is never touched.
 rem
+rem First run: bootstrap asks how to get ninfer-serve.exe - download the latest
+rem GitHub release for this card (20 MiB/s cap) or point at a local build - and
+rem remembers the answer. NINFER_LAUNCHER_NO_PROMPT=1 skips the question.
+rem
 rem The launcher only listens on 127.0.0.1 and never modifies the engine.
 
 set "BIN=%~dp0"

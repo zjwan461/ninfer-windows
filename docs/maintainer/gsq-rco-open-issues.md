@@ -15,11 +15,21 @@ Shipped on the branch and verified on an RTX 5060 Ti 16 GB (36-SM `sm_120a` buil
 |---|---|
 | Formats and kernels | ten ggml block formats plus `Q6_K` for the draft head; llama.cpp's MMQ stack vendored under `third_party/ggml-quants`, qualified against a numpy oracle at 1-64 columns (relative error ~6e-3, the q8_1 activation's own error) |
 | Conversion | `qwen3_8_27b_gguf` with `text`, `vision` and `mtp`: 867 objects for the trunk, 879 with the draft head, 1214 with the tower, ~190 s on CPU |
-| Artifacts | `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer` on Hugging Face - trunk 11.80 GiB, `-mtp` 12.13 GiB, `-vl` 12.40 GiB, model card and conversion report |
+| Artifacts | `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer` on Hugging Face - one full-featured file per quantization (text, vision tower, MTP head and indexed proposal head): IQ3_S 12.73 GiB, IQ3_XXS 11.24 GiB, IQ2_S 10.86 GiB, with model card and conversion reports |
 | Generation | correct answers (Paris, 391, Au), Chinese prompts, and the vision path checked on `examples/cli/media/natural_scene.png` |
 | Serving | two concurrent lanes verified; `--max-concurrency 2` with `--spec mtp` starts at 49 152 tokens on the 16 GB card |
 | Speed | prefill 545 tok/s; decode 31.8 tok/s, 51.4 tok/s with `--spec mtp --draft-tokens 2` |
 | Launcher | three catalog entries, a preset per card, `start-gsqrco-rtx{4080s,4090,5060ti}.bat`, and the script-versus-preset tests |
+
+`--ngram chain` (host n-gram drafts after the MTP proposal, `--spec mtp` required) measured on the
+IQ3_S artifact on the sm_90 verification machine, two runs each: a verbatim-copy task went 148.8 ->
+178.2 tok/s (+20 %; 28 ngram tokens accepted, acceptance length 2.76 -> 3.54 tokens per round),
+while ordinary prose moved by less than the run-to-run noise and accepted no ngram token at all. It
+costs no weights, so it is worth trying per workload rather than enabling globally.
+
+`IQ3_XXS` and `IQ2_S` convert through the same recipe: their source GGUFs also use `IQ1_S` (now a
+registered block format with a dense integer tensor-core kernel) and lone `IQ1_M` matrices (imported
+as they stand; only an MLP gate/up pair is still requantized to share a fused parent).
 
 Not verified: the 4080s and 4090 launcher presets are derived from VRAM, not measured on those
 cards (see item 7). Item 5, the indexed proposal head, needs no code and buys nothing on this
@@ -122,49 +132,32 @@ measurable at this scale.
 **Next step** Add a dense `IQ1_M` MMQ shape for `K = 5120`, after which the gate can stay in place and
 the pair no longer needs folding.
 
-## 5. No proposal head, so `--lm-head-draft` is unavailable
+## 5. Proposal head: shipped, and it does not pay at this size
 
-**What** The recipe emits the draft layers but no indexed proposal head, so `--lm-head-draft` fails
-at startup with `selected proposal head is absent from artifact`. A converted GGUF only supports the
-full-vocabulary draft (`--spec mtp --draft-tokens N`).
+**What** Every published artifact carries the indexed proposal head, so `--lm-head-draft` runs. The
+recipe assigns the `proposal/` component, `proposal/head` is a `q4_g64_fp16` shortlist of 131 072
+vocabulary rows and `proposal/token_ids` is its row map; the target still verifies against the full
+248 320-row head. `--proposal` needed no GGUF-specific code - it gathers the shortlist from
+`text/output_head`'s source and re-encodes it (about 0.35 GiB).
 
-**Why it is worth doing** The proposal head is an indexed vocabulary subset (131,072 rows) used for
-draft prediction only; the target still verifies with the full 248,320-row head. Measured here on an
-artifact that does carry one (`bonsai25-MTP.ninfer`, same 27B backbone, 96 tokens of prose, greedy,
-2 k context, RTX 5060 Ti):
+**Measured, and why it is off by default** 96 tokens of prose, 2 k context, two runs each:
 
-| setting | without the head | with `--lm-head-draft` |
-|---|---:|---:|
-| 1 draft | 80.0 tok/s | **93.8 tok/s** |
-| 2 drafts | 80.7 tok/s | 87.6 tok/s |
-| 3 drafts | 79.6 tok/s | 80.3 tok/s |
+| artifact | setting | full-vocabulary draft | `--lm-head-draft` |
+|---|---|---:|---:|
+| this trunk, 12 GiB | 1 draft | 45.8 / 45.8 tok/s | 46.1 / 46.2 tok/s |
+| this trunk, 12 GiB | 2 drafts | 52.3 / 52.2 tok/s | 54.7 / 52.9 tok/s |
+| `bonsai25-MTP`, 6.3 GiB | 1 draft | 80.0 tok/s | **93.8 tok/s** |
 
-That is +17 % at the best width, and the optimum moves from two drafts to one: a cheaper head makes
-wide drafts pointless. The GSQ-RCO artifact, which has no proposal head, peaks at two drafts
-(47.4 tok/s), so the expected gain there is about 10 %.
+On the 12 GiB trunk the difference is inside the run-to-run noise: the draft step is a small share
+of a bandwidth-bound round. On the 6.3 GiB artifact it is +17 %, and the optimum moves from two
+drafts to one - a cheap head makes wide drafts pointless. The launcher preset therefore leaves
+`--lm-head-draft` off and spends the 0.33 GiB on context instead; `IQ2_S` (10.86 GiB) is the file
+where enabling it is worth measuring again.
 
-**What it takes** The converter's `--proposal` path already derives the head for checkpoint sources
-(top-k rows of the output head plus the row map). A GGUF source needs the same rows sliced out of
-`output.weight` and re-encoded (about 0.35 GiB) plus the recipe assigning the `proposal/` component;
-the loader and the model already accept an artifact that carries one.
-
-**Status** Not worth doing as it stands, and the experiment is already run. `--proposal` needs no
-GGUF-specific code: the CLI path is generic and gathers the shortlist from `text/output_head`'s
-source, so
-`python -m tools.convert ... --proposal` produced `proposal/head` (131072 x 5120, `q4_g64_fp16`) and
-`proposal/token_ids` on the first attempt, and `--lm-head-draft` then runs. Measured on that
-artifact, 96 tokens of prose, 2 k context, two runs each:
-
-| setting | full-vocabulary draft | `--lm-head-draft` |
-|---|---:|---:|
-| 1 draft | 45.8 / 45.8 tok/s | 46.1 / 46.2 tok/s |
-| 2 drafts | 52.3 / 52.2 tok/s | 54.7 / 52.9 tok/s |
-
-No gain, against +17 % on the Bonsai artifact above. The reason is scale: for a 12 GiB trunk at
-~50 tok/s the draft head is a small share of a round, while for the 6.3 GiB Bonsai artifact at
-93 tok/s it is not. If this is revisited, store `proposal/head` in a gguf block format so the
-shortlist uses the same MMQ path as the full head instead of the native `q4_g64` kernels - that is
-the only version where the 131072 rows could plausibly pay for themselves.
+**If this is revisited** Store `proposal/head` in a gguf block format so the shortlist takes the
+same MMQ path as the full head instead of the native `q4_g64` kernels - that is the only version
+where the 131 072 rows could plausibly pay for themselves, and it only matters at batch widths where
+the shortlist product takes the matrix kernel rather than the vector one.
 
 ## 6. The converter keeps four bisection switches
 

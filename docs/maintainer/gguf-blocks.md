@@ -18,6 +18,7 @@ The registered formats are the ones a Qwen3.8-27B GSQ-RCO allocation uses:
 | `gguf_q8_0` | 8 | 32 × 34 B | 8.50 |
 | `gguf_q2_k` | 10 | 256 × 84 B | 2.63 |
 | `gguf_q4_k` | 12 | 256 × 144 B | 4.50 |
+| `gguf_iq1_s` | 19 | 256 × 50 B | 1.56 |
 | `gguf_iq1_m` | 29 | 256 × 56 B | 1.75 |
 | `gguf_iq2_xxs` | 16 | 256 × 66 B | 2.06 |
 | `gguf_iq2_xs` | 17 | 256 × 74 B | 2.31 |
@@ -35,7 +36,9 @@ gguf-py) and is the oracle for the CUDA path.
 `README.ninfer.md`). `src/ops/linear/gguf/` bridges it: a vector kernel for up to eight columns and
 the integer tensor-core kernel above, both quantizing the activation to ggml's `q8_1` exactly as
 llama.cpp does and accumulating in FP32. Products that need cuBLAS in the upstream tree (dense
-`IQ1_M`) are refused here; the converter requantizes such a tensor instead.
+`IQ1_M`) are refused here; the converter requantizes such a tensor instead. `IQ1_S` needs no such
+treatment: its dense and routed products both have an integer tensor-core kernel, so the converter
+imports it like any other block type.
 
 `tests`-independent qualification: a standalone harness multiplies real GGUF tensors through
 `ops::linear` and compares against the numpy oracle →relative error ~6e-3 at 1, 4, 16 and 64 columns,
@@ -45,9 +48,13 @@ which is the q8_1 activation quantization's own error.
 
 `python -m tools.convert --recipe qwen3_8_27b_gguf --source gguf=MODEL.gguf --model BASE_DIR` writes
 an artifact whose projections keep their own block type. Two exceptions: the token table is decoded
-and requantized to `q6_g64_fp16` (the embedding gather reads native grouped codes), and the single
-`IQ1_M` gate is requantized to `q4_g64_fp16` together with its `up` partner, because this engine has
-no single-matrix kernel for `[17408, 5120]` and the pair shares the fused `[34816, 5120]` kernel.
+and requantized to `q6_g64_fp16` (the embedding gather reads native grouped codes), and an MLP
+gate/up pair that the source filled with `IQ1_M` is requantized to `q4_g64_fp16`, because the fused
+`[34816, 5120]` parent has to give both halves one stored format and `IQ1_M` has no integer
+tensor-core kernel for its wide products. A lone `IQ1_M` tensor (an attention gate, a fused qkv, an
+output projection) is imported as it stands and keeps that dequantize-and-GEMM route for its wide
+calls, and `IQ1_S` - which does have an integer kernel - is imported like any other block type. The
+smaller GSQ-RCO releases use both.
 
 Every other fused projection (attention Q/Gate, GDN Q/K/V/Z, FFN gate/up) is projected part by part
 (`PartProjectionWeights`): GGUF block formats give each tensor its own type, so a fused parent has no
@@ -129,11 +136,14 @@ block type like the main stack:
 
 ```bat
 python -m tools.convert --model BASE --recipe qwen3_8_27b_gguf --components text,mtp ^
-  --source gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --out Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer
+  --source gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --proposal ^
+  --out Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer
 ```
 
-The result is 879 objects / 12.13 GiB and its main stack scores the same perplexity as the trunk-only
-artifact (3.83 against 3.84), so the draft head does not disturb the target.
+`--proposal` adds the indexed proposal head that `--lm-head-draft` needs; the published artifacts
+carry it, so one file holds every component. With `text,mtp` alone the result is 879 objects /
+12.13 GiB and its main stack scores the same perplexity as the trunk-only artifact (3.83 against
+3.84), so the draft head does not disturb the target.
 
 Decode speed on the RTX 5060 Ti, 2048-token context, 96 new tokens of prose, greedy, two runs per
 setting (both runs agreed to 0.1 tok/s):
@@ -176,13 +186,15 @@ becomes multimodal by selecting the component and pointing the recipe at that fi
 ```bat
 python -m tools.convert --model BASE --recipe qwen3_8_27b_gguf --components text,mtp,vision ^
   --source gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf ^
-  --source mmproj=mmproj-Qwen3.8-27B-BF16.gguf --out Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp-vl.ninfer
+  --source mmproj=mmproj-Qwen3.8-27B-BF16.gguf --proposal ^
+  --out Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer
 ```
 
 `_mmproj_vision` answers every `vision/*` operand from the mmproj while `_optional` keeps the
 Q4/Q5/Q6/Q8 formats a Qwen3.5 Vision artifact uses; the mmproj's `clip.vision.*` metadata must agree
 with the model's `vision_config`, which `MmprojCheckpoint` checks while opening it. The result is
-1214 objects and 12.1 GiB of weights (the tower adds 0.3 GiB), and `--vision --messages` runs it:
+1216 objects and 12.4 GiB of weights (the tower adds 0.27 GiB, the proposal head another 0.33 GiB),
+and `--vision --messages` runs it:
 the tower took 18 ms and 291 prompt tokens for a 448x448 image, and the answer followed the
 pixels — the same question about a recoloured copy returned the new arrangement, at 48 tok/s decode.
 

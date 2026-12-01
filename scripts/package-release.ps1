@@ -49,13 +49,13 @@ $DistRoot = Join-Path $RepoRoot 'dist'
 $AllVariants = @(
     @{ Card = 'rtx4090'; Subdir = 'sm128-rtx4090'; Arch = '89'; SmCount = 128; BuildDirs = @('build-4090', 'build');
        Models = 'Bonsai, Qwen3.8'; Note = '';
-       Launchers = @('start-bonsai-rtx4090.bat', 'start-qwen38-rtx4090.bat') },
+       Launchers = @('start-bonsai-rtx4090.bat', 'start-qwen38-rtx4090.bat', 'start-gsqrco-rtx4090.bat') },
     @{ Card = 'rtx4080s'; Subdir = 'sm80-rtx4080s'; Arch = '89'; SmCount = 80; BuildDirs = @('build-4080s');
        Models = 'Bonsai, Qwen3.8'; Note = '';
-       Launchers = @('start-bonsai-rtx4080s.bat', 'start-qwen38-rtx4080s.bat') },
+       Launchers = @('start-bonsai-rtx4080s.bat', 'start-qwen38-rtx4080s.bat', 'start-gsqrco-rtx4080s.bat') },
     @{ Card = 'rtx5060ti'; Subdir = 'sm36-rtx5060ti'; Arch = '120a'; SmCount = 36; BuildDirs = @('build-5060ti');
-       Models = 'Bonsai'; Note = 'Bonsai only: the Qwen3.8-27B weights do not fit in 16 GB, so this folder ships the Bonsai launcher alone.'
-       Launchers = @('start-bonsai-rtx5060ti.bat') }
+       Models = 'Bonsai, Qwen3.8 GSQ-RCO'; Note = 'Bonsai plus the 3.5-bit GSQ-RCO artifact: the 19 GiB Qwen3.8 files do not fit in 16 GB, the 12.7 GiB GGUF-block one does.'
+       Launchers = @('start-bonsai-rtx5060ti.bat', 'start-gsqrco-rtx5060ti.bat') }
 )
 $Variants = @($AllVariants | Where-Object { $Cards -contains $_.Card })
 if ($Variants.Count -eq 0) {

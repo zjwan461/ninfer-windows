@@ -115,14 +115,17 @@ It needs only an NVIDIA driver 595 or newer and the
 runtime is built into the executables, and the zip includes the DLLs, a launcher pair per
 profile and the licenses. Skip to step 2.
 
-The 0.7.0 release ships one archive per architecture, because the three profiles together are
-above GitHub's 2 GiB release-asset cap:
+The 0.8.0 release ships one archive per card, because the profiles together are above GitHub's
+2 GiB release-asset cap:
 
 | Archive | Folder | Card |
 |---|---|---|
-| `ninfer-sm89-windows-x64-0.7.0.zip` | `sm128-rtx4090/` | RTX 4090 |
-| | `sm80-rtx4080s/` | RTX 4080 SUPER |
-| `ninfer-sm120-windows-x64-0.7.0.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
+| `ninfer-windows-sm89-rtx4090-x64-0.8.0.zip` | `sm128-rtx4090/` | RTX 4090 |
+| `ninfer-windows-sm89-rtx4080s-x64-0.8.0.zip` | `sm80-rtx4080s/` | RTX 4080 SUPER |
+| `ninfer-windows-sm120-rtx5060ti-x64-0.8.0.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
+
+The RTX 5060 Ti archive carries the Bonsai and GSQ-RCO launchers (the 19 GiB Qwen3.8 artifacts do
+not fit in 16 GB, the 12.7 GiB GSQ-RCO one does); the two sm_89 archives carry all three.
 
 The archive names above are the 0.7.0 assets as published. From the next release each card ships
 its own archive, `ninfer-windows-<arch>-<card>-x64-<version>.zip`:

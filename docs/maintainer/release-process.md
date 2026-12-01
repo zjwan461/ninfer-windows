@@ -11,9 +11,9 @@ caps a release asset at 2 GiB — and because the two `sm_89` binaries do not be
 
 | Archive | Profile |
 |---|---|
-| `ninfer-windows-sm89-rtx4090-x64-<version>.zip` | `sm128-rtx4090/` |
-| `ninfer-windows-sm89-rtx4080s-x64-<version>.zip` | `sm80-rtx4080s/` |
-| `ninfer-windows-sm120-rtx5060ti-x64-<version>.zip` | `sm36-rtx5060ti/` (Bonsai only) |
+| `ninfer-windows-sm89-rtx4090-x64-<version>.zip` | `sm128-rtx4090/` (Bonsai, Qwen3.8, GSQ-RCO launchers) |
+| `ninfer-windows-sm89-rtx4080s-x64-<version>.zip` | `sm80-rtx4080s/` (the same three) |
+| `ninfer-windows-sm120-rtx5060ti-x64-<version>.zip` | `sm36-rtx5060ti/` (Bonsai and GSQ-RCO: the 19 GiB Qwen3.8 files do not fit 16 GB, the 12.7 GiB GGUF-block one does) |
 
 Plus one `SHA256SUMS-v<version>-<arch>-<card>.txt` per archive. The `sm89` token still names the
 compute capability; the card token after it picks the profile.

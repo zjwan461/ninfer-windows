@@ -572,9 +572,10 @@ def test_preset_matches_gsq_rco_5060ti_script() -> None:
     }
     for key, want in expected.items():
         assert values[key] == want, key
-    # GGUF 产物没有 indexed proposal head：预设不传 --lm-head-draft。
+    # 全功能产物带 indexed proposal head，但 12 GiB 主干上实测收益在噪声内，预设仍不传
+    # --lm-head-draft，把 0.33 GiB 留给上下文。
     assert values["lm_head_draft"] is None
-    assert values["artifact"].endswith("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer")
+    assert values["artifact"].endswith("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer")
     assert values["engine_binary"].endswith("ninfer-serve.exe")
 
 

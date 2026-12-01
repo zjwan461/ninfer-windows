@@ -61,19 +61,21 @@ start-launcher.bat
 
 「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
 Bonsai 2 27B、Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2）、Qwen3.8-27B + DSpine、
-Qwen3.8-27B GSQ-RCO（文本+MTP / 纯文本 / 文本+视觉+MTP）；也可以选「自定义」填任意
+Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）；也可以选「自定义」填任意
 `owner/name` + 仓库内文件名。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
-（IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw）：`...-IQ3_S-mtp.ninfer`（12.13 GiB，文本+MTP，下载页默认项，
-带内置预设）、`...-IQ3_S.ninfer`（11.80 GiB，纯文本）、`...-IQ3_S-vl.ninfer`（12.40 GiB，文本+视觉+MTP，
-视觉塔来自发布包的 mmproj）。它们需要含 GGUF 块支持的引擎构建（分支 `feat/gsq-rco`），上游构建载入
-即报未知格式。
+（IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：
+文本、视觉塔（来自发布包的 mmproj）、MTP 草稿和 indexed proposal head 同在，所以不再有 `-mtp`
+或 `-vl` 后缀：`...-IQ3_S.ninfer`（12.73 GiB，下载页默认项，带内置预设）、
+`...-IQ3_XXS.ninfer`（11.24 GiB）、`...-IQ2_S.ninfer`（10.86 GiB）。它们需要含 GGUF 块支持的
+引擎构建（分支 `feat/gsq-rco`），上游构建载入即报未知格式。
 
-16 GB 卡上这几个产物的实测上限（`--kv-dtype rk4v4-e8`）：文本+MTP 加 `--spec mtp` 时 49152 token
-× 并发 2 是能启动的最大组合；不开投机可以到 81920；文本+视觉+MTP 加 `--spec mtp --vision` 时
-32768 × 并发 1 可启动。`--kv-capacity auto` 会多留 1 GiB 余量，在这种紧配置下反而起不来，
-所以预设和脚本都写了显式的 token 数。
+16 GB 卡上 IQ3_S 的实测上限（`--kv-dtype rk4v4-e8`）：加 `--spec mtp` 时 49152 token × 并发 2
+是能启动的最大组合；不开投机可以到 81920；加 `--spec mtp --vision` 时 32768 × 并发 1 可启动。
+两档更小的产物会多腾出 1.5–1.9 GiB，可以把 `--max-context` 往上抬，具体值在目标卡上实测。
+`--kv-capacity auto` 会多留 1 GiB 余量，在这种紧配置下反而起不来，所以预设和脚本都写了显式的
+token 数。
 
 Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四个尺寸：`bonsai25-VL-MTP.ninfer`
 （6.23 GiB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（5.81 GiB）、`bonsai25-MTP.ninfer`

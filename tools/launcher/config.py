@@ -83,30 +83,30 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
                 "需要含 dspine Ops 的引擎构建（feat/dspine-draft）",
     },
     {
-        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，文本+MTP，推荐）",
-        "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
-        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer",
-        "size_gib": 12.13,
-        "preset": "GSQ-RCO IQ3_S · 5060Ti",
-        "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw），带 MTP；"
-                "需要含 GGUF 块支持的引擎构建（feat/gsq-rco）；同一仓库另有纯文本与文本+视觉两个产物",
-    },
-    {
-        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（纯文本，最小）",
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，全功能，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
-        "size_gib": 11.8,
-        "preset": "",
-        "note": "无 mtp 组件：载入 GSQ-RCO 预设后把 --spec 清空、profile 换成这个文件即可",
+        "size_gib": 12.73,
+        "preset": "GSQ-RCO IQ3_S · 5060Ti",
+        "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw）；"
+                "一个文件同时带文本、视觉塔、MTP 草稿和 indexed proposal head；"
+                "需要含 GGUF 块支持的引擎构建（feat/gsq-rco）",
     },
     {
-        "label": "Qwen3.8-27B GSQ-RCO IQ3_S（文本+视觉+MTP）",
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 1.5 GiB）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
-        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S-vl.ninfer",
-        "size_gib": 12.4,
+        "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
+        "size_gib": 11.24,
         "preset": "",
-        "note": "视觉塔来自发布包的 mmproj；16 GB 卡上只能开小上下文（实测 32768 可启动），"
-                "载入 GSQ-RCO 预设后换 artifact 并加 --vision",
+        "note": "同 IQ3_S 的四个组件，量化更激进；载入 GSQ-RCO 预设后换 artifact 即可",
+    },
+    {
+        "label": "Qwen3.8-27B GSQ-RCO IQ2_S（GGUF 块，全功能，最小）",
+        "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
+        "filename": "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
+        "size_gib": 10.86,
+        "preset": "",
+        "note": "最小的一档，质量代价可见；长上下文优先时选它，载入 GSQ-RCO 预设后换 artifact",
     },
 )
 
@@ -1292,7 +1292,7 @@ def builtin_presets() -> list[dict[str, Any]]:
     bonsai = resolve_artifact("bonsai2-27b.ninfer", roots)
     bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
     dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
-    gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer", roots)
+    gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer", roots)
     # 容器目录布局（<name>/<name>.ninfer）在 .bat 里是靠目录参数解析的，这里直接指向文件。
     qwen = qwen if qwen.lower().endswith(".ninfer") else str(Path(qwen) / "qwen3_8_27b_a8.ninfer")
     bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2-27b.ninfer")

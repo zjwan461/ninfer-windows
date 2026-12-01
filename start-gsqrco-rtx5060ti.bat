@@ -7,7 +7,8 @@ rem The artifact keeps llama.cpp's own ggml blocks (IQ3_S/IQ4_XS/IQ3_XXS/Q4_K/..
 rem needs an engine built with the GGUF block path (branch feat/gsq-rco). Upstream builds cannot load
 rem it, and no other runtime can read a .ninfer container.
 rem
-rem Measured on a 16 GB RTX 5060 Ti with the -mtp artifact (12.13 GiB):
+rem Measured on a 16 GB RTX 5060 Ti with the text+MTP weights (12.13 GiB; the published file adds
+rem the vision tower and the proposal head, 12.73 GiB in total):
 rem   prefill 545 tok/s, decode 31.8 tok/s, --spec mtp --draft-tokens 2 -> 47-51 tok/s,
 rem   perplexity 4.01 on the documentation corpus (llama.cpp 4.14 on the same file and windows).
 rem
@@ -16,10 +17,10 @@ rem start here: 65536 needs 2.80 GiB of runtime reservation against 2.60 GiB fre
 rem artifact. Without --spec, 81920 fits. The automatic capacity mode reserves an extra 1 GiB of
 rem headroom and does not fit at any of these widths, so the token count is explicit.
 rem
-rem The GGUF recipe emits no indexed proposal head, so --lm-head-draft is not passed: the draft is
-rem the full-vocabulary MTP head. For images use the -vl artifact and add --vision (32768 tokens
-rem starts on this card), e.g.
-rem   start-gsqrco-rtx5060ti.bat models\Qwen3.8-27B-GSQ-RCO-IQ3_S-vl.ninfer --max-context 32768 --vision
+rem The published file carries the indexed proposal head, but on this 12 GiB trunk --lm-head-draft
+rem measured inside the run-to-run noise, so it is not passed: the 0.33 GiB is left to context.
+rem The same file serves images; add --vision (32768 tokens starts on this card), e.g.
+rem   start-gsqrco-rtx5060ti.bat models\Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer --max-context 32768 --vision
 rem
 rem Usage:
 rem   start-gsqrco-rtx5060ti.bat [MODEL] [extra ninfer-serve args...]
@@ -30,17 +31,17 @@ rem Model resolution, first hit wins:
 rem   1. the first command-line argument
 rem   2. NINFER_MODEL      full path to a .ninfer file
 rem   3. NINFER_MODEL_DIR  directory holding the artifact
-rem   4. models\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer beside this script
+rem   4. models\Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer beside this script
 rem
 rem Binary: set NINFER_SERVER to use a ninfer-serve.exe somewhere else.
 rem Extra flags can also come from NINFER_SERVE_ARGS.
 rem Download the artifact first:
-rem   hf download zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer --local-dir models
+rem   hf download zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer --local-dir models
 rem API http://127.0.0.1:8080/v1   Monitor http://127.0.0.1:8080/monitor
 
 set "BIN=%~dp0"
 set "SCRIPT_NAME=%~nx0"
-set "DEFAULT_NAME=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer"
+set "DEFAULT_NAME=Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer"
 if not defined NINFER_SERVER set "NINFER_SERVER=%BIN%ninfer-serve.exe"
 
 set "MODEL=%~1"

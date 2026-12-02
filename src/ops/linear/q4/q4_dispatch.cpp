@@ -1,4 +1,5 @@
 #include "ops/linear/q4/q4_dispatch.h"
+#include <string>
 #include "ops/linear/q4/q4_shapes.h"
 #include <array>
 #include <stdexcept>

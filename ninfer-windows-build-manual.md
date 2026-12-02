@@ -280,7 +280,7 @@ pip install -U huggingface_hub
 set HF_ENDPOINT=https://hf-mirror.com
 
 :: 先试：约 6.4 GiB，文本 + 视觉 + MTP（最省时间）
-hf download jgamboa/Ternary-Bonsai-2-27B-NInfer-4090 bonsai2_27b_vl_mtp_q4q5.ninfer --local-dir <model-dir>
+hf download zjwan461/bonsai2-27b-ninfer bonsai2-27b-vl-mtp.ninfer --local-dir <model-dir>
 
 :: Qwen3.8-27B int8-prefill 版（约 19 GiB，1.7-1.9x 更快 prefill）
 hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir <model-dir>
@@ -293,7 +293,7 @@ hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir <m
 
 **CLI 冒烟：**
 ```bat
-build-4080s\apps\ninfer.exe <model-dir>\bonsai2_27b_vl_mtp_q4q5.ninfer ^
+build-4080s\apps\ninfer.exe <model-dir>\bonsai2-27b-vl-mtp.ninfer ^
   --prompt "Write a Python function that merges two sorted lists." ^
   --max-context 8192 --max-new 1024 --spec mtp --draft-tokens 2 --lm-head-draft
 ```
@@ -301,7 +301,7 @@ build-4080s\apps\ninfer.exe <model-dir>\bonsai2_27b_vl_mtp_q4q5.ninfer ^
 
 **起服务（按 80 SM 下调的保守档）：**
 ```bat
-build-4080s\apps\ninfer-serve.exe <model-dir>\bonsai2_27b_vl_mtp_q4q5.ninfer ^
+build-4080s\apps\ninfer-serve.exe <model-dir>\bonsai2-27b-vl-mtp.ninfer ^
   --host 127.0.0.1 --port 8080 --model-id bonsai-27b ^
   --max-context 131072 --kv-capacity auto --kv-dtype rk4v4-e8 --max-concurrency 2 ^
   --prefill-chunk 1024 ^
@@ -310,7 +310,7 @@ build-4080s\apps\ninfer-serve.exe <model-dir>\bonsai2_27b_vl_mtp_q4q5.ninfer ^
 - 实时看板：浏览器打开 `http://127.0.0.1:8080/monitor`；指标 `/metrics`、槽位 `/slots`。
 - 若遇到「CUDA Graph × batch≥2 投机解码」长时间运行崩溃，加 `--no-cuda-graph`（代价约 2.6% 吞吐）。
 - 也可以直接用启动脚本（`build-4080s\apps\` 里在编译后也会有，按档自动落位对应那一对），模型路径作为**参数**：
-  `start-bonsai-rtx4080s.bat <model-dir>\bonsai2_27b_vl_mtp_q4q5.ninfer`（目录也行；省略参数则依次取 `NINFER_MODEL`、`NINFER_MODEL_DIR`、`models\` 下的默认名）；模型之后的参数原样透传给 `ninfer-serve`。
+  `start-bonsai-rtx4080s.bat <model-dir>\bonsai2-27b-vl-mtp.ninfer`（目录也行；省略参数则依次取 `NINFER_MODEL`、`NINFER_MODEL_DIR`、`models\` 下的默认名）；模型之后的参数原样透传给 `ninfer-serve`。
 - Bonsai 的思考/输出预算（`--default-thinking-budget 32768 --default-max-tokens 65536`）是**模型相关参数**，4090 / 4080S / 5060 Ti 三份 Bonsai 启动脚本与对应的 launcher 预设保持一致；随卡变化的只有 `--prefill-chunk`、上下文/并发以及 5060 Ti 档的 `--host-kv-mib`。
 - 以上是 80 SM 档（RTX 4080 SUPER）的保守参数。**这些参数是按作者的卡写的——该机为 32 GB 显存版 4080 SUPER**（零售 AD103 卡通常 16 GB）：`--max-context 131072` 与 `--max-concurrency 2` 都吃显存，**16 GB 的标准 4080 SUPER 请相应下调**（对照 `--prefill-chunk 1024` 与本段参数，先把 `--max-context` 降下来即可跑通）。128 SM 档（RTX 4090）用 `build-4090\apps\` 下的二进制与 `start-*-rtx4090.bat`，参数可同样按显存余量自行调高 `--max-concurrency` 等上限。5060 Ti 档用 `build-5060ti\apps\` 下的二进制与 `start-bonsai-rtx5060ti.bat`（16 GB：`--max-context 131072 --max-concurrency 2 --prefill-chunk 768`；thinking 保持开启并保留深度思考空间：`--default-thinking-budget 32768 --default-max-tokens 65536`——预算是上限而非目标，简单问题仍会提前收口，难问题最多约 10 分钟；`--host-kv-mib 2048` 避免 8 GiB 主机 KV 在 32 GB 内存机器上 pin 失败；若启动时 CUDA Graph 预留 OOM，加 `--no-cuda-graph`）。各档脚本的具体差异写在各自文件头注释里（`--prefill-chunk` 随 SM 档；4080S 的 Qwen3.8 档还把 `--max-context` 提到了 131072，原因就是 32 GB 显存）。
 

@@ -19,18 +19,18 @@ rem
 rem Model resolution, first hit wins:
 rem   1. the first command-line argument
 rem   2. NINFER_MODEL      full path to a .ninfer file
-rem   3. NINFER_MODEL_DIR  directory holding bonsai2_27b_vl_mtp_q4q5.ninfer
-rem   4. models\bonsai2_27b_vl_mtp_q4q5.ninfer beside this script
+rem   3. NINFER_MODEL_DIR  directory holding bonsai2-27b-vl-mtp.ninfer
+rem   4. models\bonsai2-27b-vl-mtp.ninfer beside this script
 rem
 rem Binary: set NINFER_SERVER to use a ninfer-serve.exe somewhere else.
 rem Extra flags can also come from NINFER_SERVE_ARGS.
 rem Download the artifact first:
-rem   hf download jgamboa/Ternary-Bonsai-2-27B-NInfer-4090 bonsai2_27b_vl_mtp_q4q5.ninfer --local-dir models
+rem   hf download zjwan461/bonsai2-27b-ninfer bonsai2-27b-vl-mtp.ninfer --local-dir models
 rem API http://127.0.0.1:8080/v1   Monitor http://127.0.0.1:8080/monitor
 
 set "BIN=%~dp0"
 set "SCRIPT_NAME=%~nx0"
-set "DEFAULT_NAME=bonsai2_27b_vl_mtp_q4q5.ninfer"
+set "DEFAULT_NAME=bonsai2-27b-vl-mtp.ninfer"
 if not defined NINFER_SERVER set "NINFER_SERVER=%BIN%ninfer-serve.exe"
 
 set "MODEL=%~1"
@@ -90,6 +90,6 @@ echo Usage: %SCRIPT_NAME% [MODEL] [extra ninfer-serve args...]
 echo   MODEL  path to a .ninfer file, or to a directory containing one
 echo Resolution order: argument, NINFER_MODEL, NINFER_MODEL_DIR, %BIN%models\%DEFAULT_NAME%
 echo Download it with:
-echo   hf download jgamboa/Ternary-Bonsai-2-27B-NInfer-4090 %DEFAULT_NAME% --local-dir models
+echo   hf download zjwan461/bonsai2-27b-ninfer %DEFAULT_NAME% --local-dir models
 pause
 exit /b 1

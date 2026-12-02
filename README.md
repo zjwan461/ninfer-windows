@@ -1,39 +1,92 @@
 # NInfer for Windows
 
+**English** | [简体中文](README.zh-CN.md)
+
 > Personal fork of [JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows),
 > maintained at [zjwan461/ninfer-windows](https://github.com/zjwan461/ninfer-windows).
-> Measured on a 32 GB RTX 4080 SUPER as well: **[NINFER_4080S_BASELINE.md](NINFER_4080S_BASELINE.md)** -- decode 74.9 tok/s (MTP k=3), prefill 3.37k tok/s, 262144 context at 29.5 GB, and the finding that the 80-SM constant makes no measurable difference on that card.
+> Measured on a 32 GB RTX 4080 SUPER as well: **[NINFER_4080S_BASELINE.md](NINFER_4080S_BASELINE.md)**
+> -- decode 74.9 tok/s (MTP k=3), prefill 3.37k tok/s, 262144 context at 29.5 GB, and the finding
+> that the 80-SM constant makes no measurable difference on that card.
 
 > The change relative to upstream: the target architecture and SM count are build options, so one
 > source builds for the RTX 4090 (`sm_89`, 128 SMs), the RTX 4080 SUPER (`sm_89`, 80 SMs) or the
-> RTX 5060 Ti 16 GB (`sm_120a`, 36 SMs).
+> RTX 5060 Ti 16 GB (`sm_120a`, 36 SMs). Everything else here is inherited work; see
+> [Lineage and credits](#lineage-and-credits) for who contributed what.
+
+## Fastest path
+
+Prebuilt binaries, one model file, a running server. [Quick start](#quick-start) below covers source
+builds, the other artifacts and every flag.
+
+**1. Unzip the archive for your card** from the
+[latest release](https://github.com/zjwan461/ninfer-windows/releases/latest): `…-sm89-rtx4090-…` for
+the RTX 4090, `…-sm89-rtx4080s-…` for the RTX 4080 / 4080 SUPER, `…-sm120-rtx5060ti-…` for the
+RTX 5060 Ti 16 GB. It needs only an NVIDIA driver 595 or newer and the
+[VC++ 2015-2022 x64 redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) -- the CUDA
+runtime is built into the executables. A card that is not one of these runs the closest archive of
+its own compute capability; `start-launcher.bat` makes that choice for you.
+
+**2. Get a model.** Either use the launcher's download page, or fetch one directly:
+
+```bat
+:: 24 GB and up (RTX 4090 / 4080 SUPER)
+hf download zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer qwen3_8_27b_a8.ninfer --local-dir models
+
+:: 16 GB (RTX 5060 Ti); the 20 GB int8 artifact does not fit there
+hf download zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer --local-dir models
+```
+
+**3. Start it.** Two ways, same engine:
+
+```bat
+start-launcher.bat
+```
+
+A local WebUI opens on <http://127.0.0.1:8100>: pick a profile, press Start, and watch the log,
+GPU and throughput live. It provisions its own Python if the machine has none. Or skip the UI and
+launch a profile directly:
+
+```bat
+start-qwen38-rtx4090.bat models\qwen3_8_27b_a8.ninfer
+start-gsqrco-rtx5060ti.bat models\Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer
+```
+
+Either way you get an OpenAI- and Anthropic-compatible server on <http://127.0.0.1:8080/v1>:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "{\"model\":\"qwen3.8-27b\",\"messages\":[{\"role\":\"user\",\"content\":\"Explain KV caching in one sentence.\"}]}"
+```
+
+`GET /health` answers as soon as the weights are resident; `--help` on any executable lists every
+flag.
+
+## Overview
 
 A C++20/CUDA inference engine specialized for **one NVIDIA card** -- RTX 4090 (`sm_89`, 128 SMs),
 RTX 4080 SUPER (`sm_89`, 80 SMs) or RTX 5060 Ti 16 GB (`sm_120a`, 36 SMs), selected at build time
-with `CMAKE_CUDA_ARCHITECTURES` and `NINFER_TARGET_SM_COUNT` -- built
-and run natively on **Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves three models of the
-same 27B architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP server -- the
-native `.ninfer` artifacts, and (since 0.8.0) llama.cpp GGUF blocks multiplied in place, so a
-mixed 3.5-bit GSQ-RCO release runs on a 16 GB card:
+with `CMAKE_CUDA_ARCHITECTURES` and `NINFER_TARGET_SM_COUNT` -- built and run natively on
+**Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves three models of the same 27B architecture
+through a CLI and an OpenAI- and Anthropic-compatible HTTP server: the native `.ninfer` artifacts,
+and (since 0.8.0) llama.cpp GGUF blocks multiplied in place, so a mixed 3.5-bit GSQ-RCO release runs
+on a 16 GB card.
 
 | Model | Artifact | Size | Decode (MTP) | Best decode | Prefill (`pp2048`) |
 |---|---|---:|---:|---:|---:|
-| **Ternary Bonsai 2 27B** (Prism ML, ternary weights, text + vision) | [jgamboa/Ternary-Bonsai-2-27B-NInfer-4090](https://huggingface.co/jgamboa/Ternary-Bonsai-2-27B-NInfer-4090) | 6.4 GiB | **218 tok/s** | **532 tok/s** (MTP + n-gram) | **6,027 tok/s** |
-| **Qwen3.8-27B, int8 prefill** (recommended) | [jgamboa/Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Qwen3.8-27B-NInfer-4090) | 19.0 GiB | **120 tok/s** | **289 tok/s** (MTP + n-gram) | **5,790 tok/s** |
-| **Qwen3.8-27B**, official artifact | [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | 19.0 GiB | 120 tok/s | 289 tok/s; 211 tok/s (DFlash2, code) | 2,762 tok/s |
-| **Swift 1.5 Qwen3.8-27B** (UkisAI fine-tune that thinks less), int8 prefill | [jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090) | 19.0 GiB | same as Qwen3.8 | 27 % fewer tokens per answer on hard problems, same accuracy | same as Qwen3.8 int8 |
+| **Ternary Bonsai 2 27B** (Prism ML, ternary weights, text + vision) | [zjwan461/bonsai2-27b-ninfer](https://huggingface.co/zjwan461/bonsai2-27b-ninfer) | 6.56 GiB | **218 tok/s** | **532 tok/s** (MTP + n-gram) | **6,027 tok/s** |
+| **Qwen3.8-27B, int8 prefill** (recommended) | [zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer](https://huggingface.co/zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer) | 19.0 GiB | **120 tok/s** | **289 tok/s** (MTP + n-gram) | **5,790 tok/s** |
+| **Qwen3.8-27B**, official artifact (upstream) | [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | 19.0 GiB | 120 tok/s | 289 tok/s; 211 tok/s (DFlash2, code) | 2,762 tok/s |
+| **Swift 1.5 Qwen3.8-27B** (UkisAI fine-tune that thinks less, upstream), int8 prefill | [jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090) | 19.0 GiB | same as Qwen3.8 | 27 % fewer tokens per answer on hard problems, same accuracy | same as Qwen3.8 int8 |
 | **Qwen3.8-27B GSQ-RCO** (llama.cpp GGUF blocks, 3.5 bpw, text + vision + MTP + proposal head)¹ | [zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer](https://huggingface.co/zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer) | 12.7 GiB | 51.4 tok/s | 51.4 tok/s (MTP 2) | 545 tok/s |
 
 ¹ Measured on the 16 GB RTX 5060 Ti, not the 4090: the artifact exists so that a 27B model fits a
-16 GB card at all. Every other row in this table is the 4090 reference.
-
-The figures above are the RTX 4090 (128 SM) reference. The RTX 4080 SUPER (80 SM) profile is
-measured separately: see [Performance -> RTX 4080 SUPER](#rtx-4080-super-80-sms-32-gb) for the
-numbers and [NINFER_4080S_BASELINE.md](NINFER_4080S_BASELINE.md) for the per-op bandwidth data,
-the context/concurrency matrix and the two bugs found while measuring. The 16 GB RTX 5060 Ti
-(`sm_120a`, 36 SM) profile is measured in
-[NINFER_5060TI_BASELINE.md](NINFER_5060TI_BASELINE.md): 59.2 tok/s decode without speculation and
-111.5 tok/s with MTP k=2 at 8192 context, 131072 x 2 lanes at 8.88 GiB planned.
+16 GB card at all. Every other row in this table is the 4090 reference; the other two cards are
+measured separately, in [RTX 4080 SUPER](#rtx-4080-super-80-sms-32-gb) below and in
+[NINFER_5060TI_BASELINE.md](NINFER_5060TI_BASELINE.md) (59.2 tok/s decode without speculation,
+111.5 tok/s with MTP k=2 at 8192 context, 131072 x 2 lanes at 8.88 GiB planned). The 4080 SUPER
+document adds the per-op bandwidth data, the context/concurrency matrix and the two bugs found
+while measuring.
 
 The two Qwen3.8-27B files hold the same weights, byte for byte; the int8-prefill file lets prompt
 processing run on int8 tensor cores (1.7-1.9x faster, same decode, same quality within noise).
@@ -41,58 +94,31 @@ Against the official llama.cpp on the same card with the same Qwen3.8-27B BF16 c
 (Q4_K_M GGUF), NInfer prefills 1.8-2.0x faster and decodes 1.1x faster without speculation and
 1.2-1.3x faster with MTP 3 ([comparison](#qwen38-27b)).
 
-Swift 1.5 is a separate fine-tune of Qwen3.8-27B by UkisAI, trained to avoid overthinking. With
-the model card's sampling and thinking on, it used 27 % fewer tokens than base Qwen3.8 on six hard
+Swift 1.5 is a separate fine-tune of Qwen3.8-27B by UkisAI, trained to avoid overthinking. With the
+model card's sampling and thinking on, it used 27 % fewer tokens than base Qwen3.8 on six hard
 problems (three seeds each, 18/18 correct for both), mostly by cutting the longest reasonings;
-decode was slightly faster (129.8 against 121.8 tok/s) thanks to higher MTP acceptance
-([WINDOWS_PORT.md](WINDOWS_PORT.md#sampled-comparison-swift-15-against-base-2026-09-26)). Its
-license limits commercial use above a revenue threshold; see the model card.
+decode was slightly faster (129.8 against 121.8 tok/s) thanks to higher MTP acceptance. Its license
+limits commercial use above a revenue threshold; see the model card and
+[WINDOWS_PORT.md](WINDOWS_PORT.md#sampled-comparison-swift-15-against-base-2026-09-26).
 
-### DSpine draft model
+Both models run the full 262K-token context on 24 GB (a single session); on the 32 GB card the same
+262144 fits two sessions, and the host-memory spill flags are not part of that budget.
 
-`--spec dspine` adds a fourth draft backend next to `mtp`, `dflash` and `dflash2`: a
-five-layer DSpine draft with a 16-token block, an 8192-token sliding window, a per-layer code bridge
-and a serial last-write refinement. It converts each layer's residual stream into a 1024-entry code
-so later block rows see the predecessor message, then re-scores the sixteen full-vocabulary
-candidates with the exact head before walking a greedy or sampled chain.
+## Contents
 
-On the RTX 4080 SUPER with the int8 artifact (greedy, thinking off, `rk4v4-e8`, CUDA Graphs on,
-one prompt per run):
-
-| Prompt | DSpine `--draft-tokens 15` | DFlash2 `--draft-tokens 8` | DFlash2 `--draft-tokens 15` |
-|---|---:|---:|---:|
-| merge-sorted function | **10.60 tok/round, 233 tok/s** | 7.95 | 10.53 |
-| HumanEval-style completion | 9.15 | 7.93 | 10.82 |
-| grade-school word problem | 5.54 | 5.54 | 6.54 |
-
-`--draft-tokens 15` is the same block the checkpoint was trained for (16 rows: one anchor plus
-fifteen drafts). At equal draft width the two drafts are close; the published comparison point
-(DSpine 16 against DFlash2 8) is where DSpine pulls ahead, matching the direction of the upstream
-table. The DSpine component is about 1.8 GiB of weights (the artifact is 19.22 GiB against 19.03 GiB
-for the DFlash2 one, which carries a 1.6 GiB DFlash2 draft instead), and it reuses the target head,
-so no extra head copy is loaded.
-
-Artifact: [zjwan461/Qwen3.8-27B-DSpine-int8-ninfer](https://huggingface.co/zjwan461/Qwen3.8-27B-DSpine-int8-ninfer).
-Bridge rounding contract, refinement formula, deliberate deviations and the host-oracle results:
-[docs/maintainer/dspine.md](docs/maintainer/dspine.md).
-
-Every figure in this README was measured on the same RTX 4090 under Windows unless it says
-otherwise; the conditions are next to each table. The RTX 4080 SUPER subsection under
-[Performance](#rtx-4080-super-80-sms-32-gb) is the exception -- it comes from the 80-SM
-`build-4080s` on a 32 GB card. Both models run the full 262K-token context on 24 GB (a single
-session); on the 32 GB card the same 262144 fits two sessions, and the host-memory spill flags are
-not part of that budget.
-
+- [Fastest path](#fastest-path)
+- [Overview](#overview)
 - [Quick start](#quick-start)
-- [Performance](#performance)
+- [Serving](#serving)
 - [Choosing settings](#choosing-settings)
+- [Performance](#performance)
 - [Benchmarking and validation](#benchmarking-and-validation)
 - [How it works](#how-it-works)
 - [Converting models](#converting-models)
-- [Serving](#serving)
 - [Limits](#limits)
 - [Documentation](#documentation)
 - [Lineage and credits](#lineage-and-credits)
+- [License](#license)
 
 ## Quick start
 
@@ -109,35 +135,24 @@ not part of that budget.
 ### 1. Get the binaries
 
 **Prebuilt (easiest):** download the archive for your card from the
-[latest release](https://github.com/zjwan461/ninfer-windows/releases/latest) and unzip it.
-It needs only an NVIDIA driver 595 or newer and the
-[VC++ 2015-2022 x64 redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe): the CUDA
-runtime is built into the executables, and the zip includes the DLLs, a launcher pair per
-profile and the licenses. Skip to step 2.
-
-The 0.8.0 release ships one archive per card, because the profiles together are above GitHub's
-2 GiB release-asset cap:
+[latest release](https://github.com/zjwan461/ninfer-windows/releases/latest) and unzip it. The
+executables, the DLLs, a launcher pair per profile and the licenses land in one folder; step 3 and
+step 4 below use that folder as the working directory.
 
 | Archive | Folder | Card |
 |---|---|---|
-| `ninfer-windows-sm89-rtx4090-x64-0.8.0.zip` | `sm128-rtx4090/` | RTX 4090 |
-| `ninfer-windows-sm89-rtx4080s-x64-0.8.0.zip` | `sm80-rtx4080s/` | RTX 4080 SUPER |
-| `ninfer-windows-sm120-rtx5060ti-x64-0.8.0.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
+| `ninfer-windows-sm89-rtx4090-x64-<version>.zip` | `sm128-rtx4090/` | RTX 4090 |
+| `ninfer-windows-sm89-rtx4080s-x64-<version>.zip` | `sm80-rtx4080s/` | RTX 4080 SUPER |
+| `ninfer-windows-sm120-rtx5060ti-x64-<version>.zip` | `sm36-rtx5060ti/` | RTX 5060 Ti 16 GB |
 
-The RTX 5060 Ti archive carries the Bonsai and GSQ-RCO launchers (the 19 GiB Qwen3.8 artifacts do
-not fit in 16 GB, the 12.7 GiB GSQ-RCO one does); the two sm_89 archives carry all three.
-
-The archive names above are the 0.7.0 assets as published. From the next release each card ships
-its own archive, `ninfer-windows-<arch>-<card>-x64-<version>.zip`:
-`ninfer-windows-sm89-rtx4090-x64-*.zip`, `ninfer-windows-sm89-rtx4080s-x64-*.zip` and
-`ninfer-windows-sm120-rtx5060ti-x64-*.zip` — the architecture and the card both moved into the asset
-name, so the two `sm_89` binaries are no longer one download.
-
-A binary only runs on the architecture it was built for, so take the archive that matches your
-card. The 16 GB card is qualified on Bonsai only: the Qwen3.8-27B weights alone are 15.9 GiB, so
-its folder ships the Bonsai launcher. The earlier 0.6.1 asset has only the two `sm_89` folders; an
-RTX 5060 Ti owner using that one builds from source with `-DCMAKE_CUDA_ARCHITECTURES=120a
--DNINFER_TARGET_SM_COUNT=36`.
+One archive per card, because the three profiles together are above GitHub's 2 GiB release-asset
+cap. A binary only runs on the architecture it was built for, so take the archive that matches your
+card: the two `sm_89` binaries are not interchangeable with the `sm_120a` one. The RTX 5060 Ti
+archive carries the Bonsai and GSQ-RCO launchers, because the 15.9 GiB Qwen3.8-27B weights do not
+fit 16 GB. The two `sm_89` archives carry all three launchers. GSQ-RCO arrived with the GGUF block
+path in 0.8.0, so a 0.7.0 archive for that card still holds the Bonsai launcher only; an even older
+0.6.1 asset has just the two `sm_89` folders, and an RTX 5060 Ti owner using either one builds from
+source with `-DCMAKE_CUDA_ARCHITECTURES=120a -DNINFER_TARGET_SM_COUNT=36`.
 
 **Or build from source** from a "x64 Native Tools" prompt (or after running `vcvars64.bat`) with
 CUDA on `PATH`:
@@ -158,38 +173,45 @@ CUDA `bin` directory on `PATH`. Build details and the Windows-specific changes a
 [WINDOWS_PORT.md](WINDOWS_PORT.md). For a self-contained, step-by-step build walkthrough on a
 Windows 11 `sm_89` machine -- installing vcpkg, loading the VS/CUDA toolchain, configuring for
 128 SMs (RTX 4090) or 80 SMs (the author's 32 GB RTX 4080 SUPER), running tests, verifying
-`NINFER_TARGET_SM_COUNT`
-and packaging both variants -- see the
+`NINFER_TARGET_SM_COUNT` and packaging both variants -- see the
 [Windows source build manual](ninfer-windows-build-manual.md) (Chinese).
 
 ### 2. Download a model
 
 ```bat
-:: Ternary Bonsai 2 27B: text + vision + MTP head (6.4 GiB)
-hf download jgamboa/Ternary-Bonsai-2-27B-NInfer-4090 bonsai2_27b_vl_mtp_q4q5.ninfer --local-dir E:\LLM
+:: Ternary Bonsai 2 27B: text + vision + MTP head (7.05 GB)
+hf download zjwan461/bonsai2-27b-ninfer bonsai2-27b-vl-mtp.ninfer --local-dir E:\LLM
 
-:: Qwen3.8-27B with int8 prefill: text + vision + MTP + DFlash2 (19.0 GiB)
-hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir E:\LLM
+:: Qwen3.8-27B with int8 prefill: text + vision + MTP + DFlash2 (20.44 GB)
+hf download zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer qwen3_8_27b_a8.ninfer --local-dir E:\LLM
 
-:: or the official Qwen3.8-27B artifact (same weights, BF16 prefill)
+:: or the official Qwen3.8-27B artifact (same weights, BF16 prefill); upstream, not republished here
 hf download neroued/Qwen3.8-27B-NInfer qwen3_8_27b.ninfer --local-dir E:\LLM
 
-:: Qwen3.8-27B GSQ-RCO: 3.5 bpw GGUF blocks, text + vision + MTP + proposal head (12.7 GiB)
+:: Qwen3.8-27B GSQ-RCO: 3.5 bpw GGUF blocks, text + vision + MTP + proposal head (13.67 GB)
 hf download zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer --local-dir E:\LLM
 ```
 
-Any folder works; the examples below use `E:\LLM`. The Bonsai repository also has
-`bonsai2_27b_vl.ninfer`, the same model with a Q8 MTP layer (3.5-4.8 % slower decode). Verify
-each download against the checksums on its model card.
+Any folder works; the examples below use `E:\LLM`. These are this fork's own repositories, so they
+match what the launcher's download page lists; the official BF16 artifact is not republished and
+stays on its upstream repository. The Bonsai repository also has `bonsai2-27b.ninfer` (same weights
+without the indexed proposal head, so drop `--lm-head-draft`) and the Bonsai 2.5 line under
+`zjwan461/bonsai2.5-27b-ninfer`; sizes are the decimal GB that Hugging Face shows. Verify each
+download against the checksums on its model card. The launcher downloads, pauses and resumes these
+same files for you; see
+[5. Or configure everything in a local WebUI](#5-or-configure-everything-in-a-local-webui).
 
 ### 3. Run from the command line
 
+In a prebuilt folder the executables sit next to `start-*.bat`; from a source build they are under
+`build\apps\`. Both accept the same flags:
+
 ```bat
-build\apps\ninfer.exe E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer ^
+ninfer.exe E:\LLM\bonsai2-27b-vl-mtp.ninfer ^
   --prompt "Write a Python function that merges two sorted lists." ^
   --max-context 8192 --max-new 1024 --spec mtp --draft-tokens 2 --lm-head-draft
 
-build\apps\ninfer.exe E:\LLM\qwen3_8_27b_a8.ninfer ^
+ninfer.exe E:\LLM\qwen3_8_27b_a8.ninfer ^
   --prompt "Write a Python function that merges two sorted lists." ^
   --max-context 8192 --max-new 1024 --spec mtp --draft-tokens 3 --lm-head-draft --ngram chain
 ```
@@ -205,7 +227,7 @@ list every option.
 Ternary Bonsai 2 27B, full 262K context per request, three concurrent requests, vision on:
 
 ```bat
-build\apps\ninfer-serve.exe E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer ^
+ninfer-serve.exe E:\LLM\bonsai2-27b-vl-mtp.ninfer ^
   --host 127.0.0.1 --port 8080 --model-id bonsai-27b ^
   --max-context 262144 --kv-capacity auto --kv-dtype rk4v4-e8 --max-concurrency 3 ^
   --spec mtp --draft-tokens 2 --lm-head-draft --ngram chain --vision
@@ -214,7 +236,7 @@ build\apps\ninfer-serve.exe E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer ^
 Qwen3.8-27B, 100K context, three concurrent requests:
 
 ```bat
-build\apps\ninfer-serve.exe E:\LLM\qwen3_8_27b_a8.ninfer ^
+ninfer-serve.exe E:\LLM\qwen3_8_27b_a8.ninfer ^
   --host 127.0.0.1 --port 8080 --model-id qwen3.8-27b ^
   --max-context 100000 --kv-capacity 100000 --kv-dtype rk4v4-e8 --max-concurrency 3 ^
   --max-pending-requests 10 --pending-timeout-ms 600000 --prefill-chunk 1408 ^
@@ -248,26 +270,101 @@ WebUI, the `openai` Python package) works with the same URL.
 
 `start-launcher.bat` opens a WebUI on `http://127.0.0.1:8100` that builds the same command line
 from a form, starts and stops `ninfer-serve.exe`, streams its log and shows the live monitor
-counters, with the four `start-*.bat` configurations imported as presets:
+counters, with the `start-*.bat` configurations imported as presets:
 
 ```bat
 start-launcher.bat              :: 8100, opens the browser
 start-launcher.bat --port 8101  :: another UI port
 ```
 
-It needs Python 3.10+; when the machine has none, the launcher downloads python.org's embeddable
-Python once into `%LOCALAPPDATA%\NInfer-Launcher\runtime` and installs its dependencies there, so
-no system Python is touched (`HTTPS_PROXY` is honored for slow networks). The launcher listens on
-`127.0.0.1` only and never changes the engine. Details and the full parameter reference:
-[docs/launcher.md](docs/launcher.md).
+It also fetches the engine (the release for your card, or the closest published build of the same
+compute capability) on first run and downloads models with pause/resume, so a machine with neither
+a built engine nor a model still gets to a running server. It needs Python 3.10+; when the machine
+has none, the launcher downloads python.org's embeddable Python once into
+`%LOCALAPPDATA%\NInfer-Launcher\runtime` and installs its dependencies there, so no system Python is
+touched (`HTTPS_PROXY` is honored for slow networks). The launcher listens on `127.0.0.1` only and
+never changes the engine. Details and the full parameter reference: [docs/launcher.md](docs/launcher.md).
+
+## Serving
+
+- **APIs.** OpenAI Chat Completions, OpenAI Responses (streaming, stored continuation state) and
+  Anthropic Messages; function tools are rendered into the prompt and parsed back as tool calls
+  (NInfer does not execute tools).
+- **Reasoning.** `reasoning_effort` (`low`, `medium`, `xhigh`, or `none`) and `enable_thinking`
+  on OpenAI routes; `thinking.budget_tokens` on Anthropic Messages or `--default-thinking-budget`
+  server-wide. Reasoning returns separately as `reasoning_content`.
+- **Prefix reuse.** Requests that extend or edit a previous conversation resume from the longest
+  compatible prefix. Automatic long anchors at the last message boundaries
+  (`--auto-long-anchors`) let an edited history restart below the edit instead of from zero.
+- **Session persistence.** `--slot-save-path DIR` enables llama.cpp-style
+  `POST /slots/{id}?action=save|restore|erase`, so a long session survives a server restart
+  (a 6.9K-token session restores in about 0.1 s); `--auto-save-evicted` spills evicted sessions.
+- **Observability.** `/monitor` (browser dashboard), `/metrics` (Prometheus, llama.cpp-compatible
+  names), `/slots`, llama.cpp-style `timings` on every response, and a per-request JSONL log with
+  the prefix-reuse decisions (`--request-log-jsonl FILE`).
+- **Admission.** Requests beyond the lanes wait in a bounded FIFO queue (`--max-pending-requests`,
+  `--pending-timeout-ms`); the default 30 s deadline is short for deep prefills.
+
+The full protocol reference, including every field and error code, is in
+[docs/serving.md](docs/serving.md).
+
+## Choosing settings
+
+**Speculation.** Four backends are available -- `--spec mtp`, `dflash`, `dflash2` and `dspine` --
+plus the `--ngram chain` extension. Every drafted token is verified by the model, so the output
+distribution does not change; only the speed does.
+
+| Model | Recommended | When to change |
+|---|---|---|
+| Bonsai | `--spec mtp --draft-tokens 2 --lm-head-draft --ngram chain` | `--draft-tokens 3` is up to 18 % faster on code and math and about 10 % slower on prose |
+| Qwen3.8 (DSpine) | `--spec dspine --draft-tokens 15` | `--draft-tokens 7` halves the draft work (6.6 against 10.6 accepted tokens per round); `--lm-head-draft` is rejected because the refinement scores the full-vocabulary candidates |
+| Qwen3.8 | `--spec mtp --draft-tokens 3 --lm-head-draft --ngram chain` | `--spec dflash2 --draft-tokens 6` is faster on free-form prose (99 against 85 tok/s through the server); `--draft-tokens 12` peaks at 211 tok/s on code. DFlash2 loads 1.6 GiB more weights; with three lanes, `--no-cuda-graph` frees about 1.1 GiB of graph memory for about 4 % of decode speed |
+
+`--ngram chain` extends each MTP proposal with text copied from the context, so rounds that
+reproduce code, JSON, tool calls or documents accept 10 or more tokens. It costs a second set of
+CUDA graphs (about 2.5 % of the KV pool) and changes nothing on text with nothing to copy.
+[docs/cli.md](docs/cli.md#speculative-decoding) lists the `--ngram-*` options.
+
+On the **RTX 4080 SUPER** this table still holds, with two caveats measured there: `--draft-tokens 3`
+is confirmed as the optimum for Qwen3.8 (74.9 tok/s on prose, 86.6 on code, against 64.6 / 63.7 at
+k=5), and the context/lane pairing is `262144 / 2` instead of three lanes because 262144 x 3 does
+not fit 32 GB. DFlash2 and the n-gram variants were not measured on that card; DSpine is
+([below](#dspine-draft-model)).
+
+**KV cache.**
+
+| `--kv-dtype` | Use it for |
+|---|---|
+| `rk4v4-e8` (4-bit E8-lattice keys, 4-bit values) | Default. Full 262K context with vision; retrieval exact through 260K |
+| `int8` | Maximum precision; Qwen3.8 fits about 168K tokens text-only |
+| `rk2v4-e8` | More headroom at 262K (2-bit keys); about 10 % slower decode |
+
+**Context and lanes.** `--max-context` bounds one request; `--kv-capacity` sizes the KV pool
+shared by all lanes (`auto` takes what fits). `--max-concurrency` (one to eight) sets the lanes;
+three are measured on both models. Prefill runs one request at a time, so a long prompt delays the
+first token of other requests.
+
+**Sampling.** The server applies the model card defaults: `temperature 1.0, top_p 0.95, top_k 20`
+with thinking, and `temperature 0.7, top_p 0.80, top_k 20, presence_penalty 1.5` without.
+Requests and startup flags (`--temperature`, `--top-p`, ...) override them.
+
+### When the 4090 also drives the display
+
+If the RTX 4090 also drives your monitor, the Windows desktop compositor takes the GPU from CUDA on
+every frame. With a 3840x2160 desktop this cost 18 % of each MTP decode round at 120 Hz and 15 % at
+60 Hz. For the best decode speed, connect the monitor to the motherboard (integrated graphics) or
+another GPU; otherwise use 60 Hz and keep animated windows still while generating. A static
+desktop nobody uses (a dummy display plug at 4K60) cost nothing measurable in prefill or `tg128`.
+Compare tok/s only between runs with the same display setup.
 
 ## Performance
 
-Conditions for every table below: RTX 4090 at stock clocks, Core i9-13900K, Windows 11, driver
-595.97, CUDA 13.4, greedy decoding unless noted -- except the first subsection, which is the RTX
-4080 SUPER profile. Since 2026-09-27 the monitor runs on the CPU's integrated graphics and the 4090
-has no display; older rows say when the 4090 also drove the desktop, which costs up to 15-18 % of
-decode ([below](#when-the-4090-also-drives-the-display)).
+Every figure in this README was measured under Windows; each subsection states its card, build and
+decoding conditions next to its table. Unless a subsection says otherwise the reference is the
+**RTX 4090** at stock clocks with a Core i9-13900K, driver 595.97, CUDA 13.4 and greedy decoding.
+Since 2026-09-27 the monitor runs on the CPU's integrated graphics and the 4090 has no display;
+older rows say when the 4090 also drove the desktop, which costs up to 15-18 % of decode
+([below](#when-the-4090-also-drives-the-display)).
 
 ### RTX 4080 SUPER (80 SMs, 32 GB)
 
@@ -315,36 +412,6 @@ where the optimum shifts because each round is cheaper), but prefills 2.0-2.4x s
 3.39k tok/s), so it only pays off past roughly 100 generated tokens per request. Sections 9.2-9.3 of
 the baseline document carry the full comparison and what porting those layouts would cost.
 
-### Ternary Bonsai 2 27B
-
-Against Prism's own llama.cpp fork (build b10709, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`) on the same
-machine:
-
-| Measurement | NInfer | Prism llama.cpp fork |
-|---|---:|---:|
-| Decode, no speculation (`tg128`) | **129 tok/s** | — |
-| Decode, no speculation (`tg128`), 2026-09-24, monitor on the 4090 in both | **101 tok/s** | 77 tok/s |
-| Decode, MTP 2, mean of six mixed prompts, thinking off | **218 tok/s** | — |
-| Decode, MTP 2, prose / edit-style prompts | 167 / 250 tok/s | — |
-| Decode, MTP 2 + n-gram, edit-style prompts | **532 tok/s** | — |
-| Decode, three concurrent requests, aggregate | **360 tok/s** | — |
-| Prefill, `pp512` / `pp2048` | **5,793 / 6,027 tok/s** | 1,363 tok/s / — |
-| Prefill, 8K / 64K / 128K-token prompt (needle test, answer exact) | 1.3 s / 14.4 s / 37.4 s | — |
-| Perplexity, wikitext / code corpus | 8.087 / 1.895 | 8.178 / 1.899 |
-| Task quality, 45 deterministic tasks (`tools/eval`) | 43/45 | — |
-| Weights in VRAM (text / + vision) | 6.11 / 6.39 GiB | 5.53 GiB (text) |
-
-- Decode depends on the text: drafts are accepted more often in predictable output. Edit-style
-  prompts (return a file, a JSON list or a document with a small change) restate their input.
-- Prism's model card says its PQ2_0 packing processes prompts faster than PTQ1_0, so part of the
-  prefill gap is the file format.
-- The `tg128`, six-prompt MTP 2 and 64K rows were measured on 2026-09-27 with the 4090 headless
-  (item 32); the other prefill rows on 2026-09-27 (items 26-29) with a 4K60 dummy display, which
-  measured the same. The Prism fork comparison, the prose / edit-style rows, n-gram and concurrent
-  decode are from 2026-09-24/25, when the card also drove a real 4K monitor.
-- Sources: [Bonsai design notes](docs/maintainer/bonsai-ternary-design.md), section 9.1
-  (items 14-32).
-
 ### Qwen3.8-27B
 
 | Measurement | Result |
@@ -384,6 +451,36 @@ session, which was about 10 % slower in absolute terms than a cool, idle card: r
 the NInfer build measured `pp512` / `pp2048` 5,339 / 5,790 tok/s, `tg128` 54.7 tok/s and the 64K
 prompt in 14.8 s. Full method, per-prompt figures and the earlier comparisons:
 [docs/llamacpp-comparison.md](docs/llamacpp-comparison.md).
+
+### Ternary Bonsai 2 27B
+
+Against Prism's own llama.cpp fork (build b10709, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`) on the same
+machine:
+
+| Measurement | NInfer | Prism llama.cpp fork |
+|---|---:|---:|
+| Decode, no speculation (`tg128`) | **129 tok/s** | — |
+| Decode, no speculation (`tg128`), 2026-09-24, monitor on the 4090 in both | **101 tok/s** | 77 tok/s |
+| Decode, MTP 2, mean of six mixed prompts, thinking off | **218 tok/s** | — |
+| Decode, MTP 2, prose / edit-style prompts | 167 / 250 tok/s | — |
+| Decode, MTP 2 + n-gram, edit-style prompts | **532 tok/s** | — |
+| Decode, three concurrent requests, aggregate | **360 tok/s** | — |
+| Prefill, `pp512` / `pp2048` | **5,793 / 6,027 tok/s** | 1,363 tok/s / — |
+| Prefill, 8K / 64K / 128K-token prompt (needle test, answer exact) | 1.3 s / 14.4 s / 37.4 s | — |
+| Perplexity, wikitext / code corpus | 8.087 / 1.895 | 8.178 / 1.899 |
+| Task quality, 45 deterministic tasks (`tools/eval`) | 43/45 | — |
+| Weights in VRAM (text / + vision) | 6.11 / 6.39 GiB | 5.53 GiB (text) |
+
+- Decode depends on the text: drafts are accepted more often in predictable output. Edit-style
+  prompts (return a file, a JSON list or a document with a small change) restate their input.
+- Prism's model card says its PQ2_0 packing processes prompts faster than PTQ1_0, so part of the
+  prefill gap is the file format.
+- The `tg128`, six-prompt MTP 2 and 64K rows were measured on 2026-09-27 with the 4090 headless
+  (item 32); the other prefill rows on 2026-09-27 (items 26-29) with a 4K60 dummy display, which
+  measured the same. The Prism fork comparison, the prose / edit-style rows, n-gram and concurrent
+  decode are from 2026-09-24/25, when the card also drove a real 4K monitor.
+- Sources: [Bonsai design notes](docs/maintainer/bonsai-ternary-design.md), section 9.1
+  (items 14-32).
 
 ### Qwen3.8-27B GSQ-RCO: 16 GB, 3.5 bits per weight
 
@@ -439,6 +536,34 @@ python -m tools.convert --model <Qwen3.8 config dir> --recipe qwen3_8_27b_gguf ^
   --out <name>.ninfer
 ```
 
+### DSpine draft model
+
+`--spec dspine` adds a fourth draft backend next to `mtp`, `dflash` and `dflash2`: a
+five-layer DSpine draft with a 16-token block, an 8192-token sliding window, a per-layer code bridge
+and a serial last-write refinement. It converts each layer's residual stream into a 1024-entry code
+so later block rows see the predecessor message, then re-scores the sixteen full-vocabulary
+candidates with the exact head before walking a greedy or sampled chain.
+
+On the RTX 4080 SUPER with the int8 artifact (greedy, thinking off, `rk4v4-e8`, CUDA Graphs on,
+one prompt per run):
+
+| Prompt | DSpine `--draft-tokens 15` | DFlash2 `--draft-tokens 8` | DFlash2 `--draft-tokens 15` |
+|---|---:|---:|---:|
+| merge-sorted function | **10.60 tok/round, 233 tok/s** | 7.95 | 10.53 |
+| HumanEval-style completion | 9.15 | 7.93 | 10.82 |
+| grade-school word problem | 5.54 | 5.54 | 6.54 |
+
+`--draft-tokens 15` is the same block the checkpoint was trained for (16 rows: one anchor plus
+fifteen drafts). At equal draft width the two drafts are close; the published comparison point
+(DSpine 16 against DFlash2 8) is where DSpine pulls ahead, matching the direction of the upstream
+table. The DSpine component is about 1.8 GiB of weights (the artifact is 19.22 GiB against 19.03 GiB
+for the DFlash2 one, which carries a 1.6 GiB DFlash2 draft instead), and it reuses the target head,
+so no extra head copy is loaded.
+
+Artifact: [zjwan461/Qwen3.8-27B-DSpine-int8-ninfer](https://huggingface.co/zjwan461/Qwen3.8-27B-DSpine-int8-ninfer).
+Bridge rounding contract, refinement formula, deliberate deviations and the host-oracle results:
+[docs/maintainer/dspine.md](docs/maintainer/dspine.md).
+
 ### Speculative decoding by workload
 
 Decode tok/s, KV `rk4v4-e8`:
@@ -453,55 +578,6 @@ Decode tok/s, KV `rk4v4-e8`:
 CLI rows: one request, greedy, up to 1024 tokens. Server rows: `ninfer-serve` with the launcher
 flags above (three lanes, sampling and thinking defaults), one request at a time.
 
-## Choosing settings
-
-**Speculation.** Four backends are available -- `--spec mtp`, `dflash`, `dflash2` and `dspine` --
-plus the `--ngram chain` extension. Every drafted token is verified by the model, so the output
-distribution does not change; only the speed does.
-
-| Model | Recommended | When to change |
-|---|---|---|
-| Bonsai | `--spec mtp --draft-tokens 2 --lm-head-draft --ngram chain` | `--draft-tokens 3` is up to 18 % faster on code and math and about 10 % slower on prose |
-| Qwen3.8 (DSpine) | `--spec dspine --draft-tokens 15` | `--draft-tokens 7` halves the draft work (6.6 against 10.6 accepted tokens per round); `--lm-head-draft` is rejected because the refinement scores the full-vocabulary candidates |
-| Qwen3.8 | `--spec mtp --draft-tokens 3 --lm-head-draft --ngram chain` | `--spec dflash2 --draft-tokens 6` is faster on free-form prose (99 against 85 tok/s through the server); `--draft-tokens 12` peaks at 211 tok/s on code. DFlash2 loads 1.6 GiB more weights; with three lanes, `--no-cuda-graph` frees about 1.1 GiB of graph memory for about 4 % of decode speed |
-
-`--ngram chain` extends each MTP proposal with text copied from the context, so rounds that
-reproduce code, JSON, tool calls or documents accept 10 or more tokens. It costs a second set of
-CUDA graphs (about 2.5 % of the KV pool) and changes nothing on text with nothing to copy.
-[docs/cli.md](docs/cli.md#speculative-decoding) lists the `--ngram-*` options.
-
-On the **RTX 4080 SUPER** this table still holds, with two caveats measured there: `--draft-tokens 3`
-is confirmed as the optimum for Qwen3.8 (74.9 tok/s on prose, 86.6 on code, against 64.6 / 63.7 at
-k=5), and the context/lane pairing is `262144 / 2` instead of three lanes because 262144 x 3 does
-not fit 32 GB. DFlash2 and the n-gram variants were not measured on that card; DSpine is (233
-tok/s and 10.60 accepted tokens per round on code, see [above](#dspine-draft-model)).
-
-**KV cache.**
-
-| `--kv-dtype` | Use it for |
-|---|---|
-| `rk4v4-e8` (4-bit E8-lattice keys, 4-bit values) | Default. Full 262K context with vision; retrieval exact through 260K |
-| `int8` | Maximum precision; Qwen3.8 fits about 168K tokens text-only |
-| `rk2v4-e8` | More headroom at 262K (2-bit keys); about 10 % slower decode |
-
-**Context and lanes.** `--max-context` bounds one request; `--kv-capacity` sizes the KV pool
-shared by all lanes (`auto` takes what fits). `--max-concurrency` (one to eight) sets the lanes;
-three are measured on both models. Prefill runs one request at a time, so a long prompt delays the
-first token of other requests.
-
-**Sampling.** The server applies the model card defaults: `temperature 1.0, top_p 0.95, top_k 20`
-with thinking, and `temperature 0.7, top_p 0.80, top_k 20, presence_penalty 1.5` without.
-Requests and startup flags (`--temperature`, `--top-p`, ...) override them.
-
-### When the 4090 also drives the display
-
-If the RTX 4090 also drives your monitor, the Windows desktop compositor takes the GPU from CUDA on
-every frame. With a 3840x2160 desktop this cost 18 % of each MTP decode round at 120 Hz and 15 % at
-60 Hz. For the best decode speed, connect the monitor to the motherboard (integrated graphics) or
-another GPU; otherwise use 60 Hz and keep animated windows still while generating. A static
-desktop nobody uses (a dummy display plug at 4K60) cost nothing measurable in prefill or `tg128`.
-Compare tok/s only between runs with the same display setup.
-
 ## Benchmarking and validation
 
 Build with `-DNINFER_BUILD_BENCHMARKS=ON -DBUILD_TESTING=ON`. Close `ninfer-serve` first, and run
@@ -512,7 +588,7 @@ effects cancel. All commands run from the repository root.
 
 ```bat
 build\bench\ninfer_bench.exe --weights E:\LLM\qwen3_8_27b.ninfer -p 512,2048 -n 128 -r 3 --kv-dtype int8
-build\bench\ninfer_bench.exe --weights E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer -n 128 -r 3 ^
+build\bench\ninfer_bench.exe --weights E:\LLM\bonsai2-27b-vl-mtp.ninfer -n 128 -r 3 ^
   --spec mtp --draft-tokens 2 --lm-head-draft
 ```
 
@@ -530,7 +606,7 @@ build\apps\ninfer.exe E:\LLM\qwen3_8_27b.ninfer --prompt "Explain how a transfor
 `ORCHID=493817`; prompts at 8K, 64K, 128K and 256K):
 
 ```bat
-build\apps\ninfer.exe E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer --messages examples\cli\messages\long_niah_64k.json ^
+build\apps\ninfer.exe E:\LLM\bonsai2-27b-vl-mtp.ninfer --messages examples\cli\messages\long_niah_64k.json ^
   --max-context 262144 --prefill-chunk 1024 --kv-dtype rk4v4-e8 --no-thinking --max-new 16 --greedy ^
   --spec mtp --draft-tokens 2 --lm-head-draft
 ```
@@ -622,7 +698,7 @@ python -m tools.convert --model E:\LLM\bonsai2-27b-vl --recipe bonsai2_27b_mtp_q
   --components text,vision,mtp --source gguf=E:\LLM\Ternary-Bonsai-2-27B-PTQ1_0.gguf ^
   --source mmproj=E:\LLM\Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf ^
   --source mtp=E:\LLM\qwen3_8_27b.ninfer --proposal --name bonsai2-27b ^
-  --out E:\LLM\bonsai2_27b_vl_mtp_q4q5.ninfer --device cuda
+  --out E:\LLM\bonsai2-27b-vl-mtp.ninfer --device cuda
 ```
 
 Leave out `--mmproj`, `vision` and `--source mmproj=...` for a text-only artifact. The recipe keeps
@@ -644,7 +720,7 @@ Use NInfer's `qwen3_8.jinja` template: it adds developer and mid-conversation sy
 and tool-result handling that agent clients need.
 
 **Qwen3.8 int8 prefill artifact.** A ready-made file is on
-[jgamboa/Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Qwen3.8-27B-NInfer-4090). To
+[zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer](https://huggingface.co/zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer). To
 build it yourself: the `qwen3_8_27b_a8` recipe copies an existing
 `qwen3_8_27b.ninfer` word for word and only grants int8 activations to the prefill GEMMs. It needs
 a configuration directory (the Qwen3.8 `config.json` and tokenizer/template files) and takes about
@@ -657,35 +733,11 @@ python -m tools.convert --model E:\LLM\qwen38-config --recipe qwen3_8_27b_a8 ^
 ```
 
 The [conversion guide](docs/weight-conversion.md) lists the files the configuration directory
-needs. Custom recipes and every option are in the
-[weight conversion guide](docs/weight-conversion.md).
-
-## Serving
-
-- **APIs.** OpenAI Chat Completions, OpenAI Responses (streaming, stored continuation state) and
-  Anthropic Messages; function tools are rendered into the prompt and parsed back as tool calls
-  (NInfer does not execute tools).
-- **Reasoning.** `reasoning_effort` (`low`, `medium`, `xhigh`, or `none`) and `enable_thinking`
-  on OpenAI routes; `thinking.budget_tokens` on Anthropic Messages or `--default-thinking-budget`
-  server-wide. Reasoning returns separately as `reasoning_content`.
-- **Prefix reuse.** Requests that extend or edit a previous conversation resume from the longest
-  compatible prefix. Automatic long anchors at the last message boundaries
-  (`--auto-long-anchors`) let an edited history restart below the edit instead of from zero.
-- **Session persistence.** `--slot-save-path DIR` enables llama.cpp-style
-  `POST /slots/{id}?action=save|restore|erase`, so a long session survives a server restart
-  (a 6.9K-token session restores in about 0.1 s); `--auto-save-evicted` spills evicted sessions.
-- **Observability.** `/monitor` (browser dashboard), `/metrics` (Prometheus, llama.cpp-compatible
-  names), `/slots`, llama.cpp-style `timings` on every response, and a per-request JSONL log with
-  the prefix-reuse decisions (`--request-log-jsonl FILE`).
-- **Admission.** Requests beyond the lanes wait in a bounded FIFO queue (`--max-pending-requests`,
-  `--pending-timeout-ms`); the default 30 s deadline is short for deep prefills.
-
-The full protocol reference, including every field and error code, is in
-[docs/serving.md](docs/serving.md).
+needs, custom recipes and every option.
 
 ## Limits
 
-- One RTX 4090, one process, one resident model. No multi-GPU, no weight offload, no request
+- One GPU, one process, one resident model. No multi-GPU, no weight offload, no request
   preemption or priorities.
 - Prefill runs one request at a time; decode of other lanes waits while it runs.
 - With the official (BF16-prefill) Qwen3.8 artifact, prefill trails llama.cpp on short prompts;
@@ -698,24 +750,28 @@ The full protocol reference, including every field and error code, is in
   builds it is also disabled on `sm_120a`: MSVC cannot pass the 128-byte-aligned `CUtensorMap`
   kernel parameter (C2719), so the W4A4 TMA launchers are excluded
   (`NINFER_BUILD_NVFP4_TMA=OFF`) and A4 artifacts fall back to A16 activations.
-- This branch is developed and validated on Windows 11 with the three consumer cards above. The
-  `Dockerfile` builds the Linux `sm_89` profile and is inherited code that this fork does not
-  validate. The RTX 3090 `sm_86` material belongs to the upstream
-  [Don-Chad/ninfer-3090](https://github.com/Don-Chad/ninfer-3090) line and is not part of this
-  fork: `CMakeLists.txt` accepts only `89` and `120a`, so an `sm_86` tree does not configure.
+- This branch is developed and validated on Windows 11 with the three consumer cards above. A
+  card outside them runs the closest published build of its own compute capability (see
+  [Fastest path](#fastest-path)): the SM count only scales attention wave geometry, while the
+  compute capability is a hard runtime gate. The `Dockerfile` builds the Linux `sm_89` profile and
+  is inherited code that this fork does not validate. The RTX 3090 `sm_86` material belongs to the
+  upstream [Don-Chad/ninfer-3090](https://github.com/Don-Chad/ninfer-3090) line and is not part of
+  this fork: `CMakeLists.txt` accepts only `89` and `120a`, so an `sm_86` tree does not configure.
 
 ## Documentation
 
 | Topic | Document |
 |---|---|
 | All documentation | [docs/README.md](docs/README.md) |
-| This fork's release notes (v0.7.0) | [RELEASE_NOTES_0.7.0.md](RELEASE_NOTES_0.7.0.md) |
+| Release notes for this fork | [RELEASE_NOTES_0.7.0.md](RELEASE_NOTES_0.7.0.md), [RELEASE_NOTES_0.6.1.md](RELEASE_NOTES_0.6.1.md) |
 | Release build CI (three profiles on Windows) | [.github/workflows/windows-release.yml](.github/workflows/windows-release.yml) |
 | How a release is cut and verified | [docs/maintainer/release-process.md](docs/maintainer/release-process.md) |
 | CLI options | [docs/cli.md](docs/cli.md) |
 | HTTP server and protocols | [docs/serving.md](docs/serving.md) |
+| Local WebUI (launcher) | [docs/launcher.md](docs/launcher.md) |
 | Windows build, Qwen3.8 measurements and experiments | [WINDOWS_PORT.md](WINDOWS_PORT.md) |
 | **RTX 4080 SUPER (80 SM) measured baseline, bugs found, artifact survey** | [NINFER_4080S_BASELINE.md](NINFER_4080S_BASELINE.md) |
+| RTX 5060 Ti (36 SM) measured baseline | [NINFER_5060TI_BASELINE.md](NINFER_5060TI_BASELINE.md) |
 | Step-by-step Windows source build manual (`sm_89`, Chinese) | [ninfer-windows-build-manual.md](ninfer-windows-build-manual.md) |
 | Ternary Bonsai design, kernels and measurements | [docs/maintainer/bonsai-ternary-design.md](docs/maintainer/bonsai-ternary-design.md) |
 | Ternary Bonsai conversion and tensor mapping | [docs/maintainer/bonsai-ternary-conversion.md](docs/maintainer/bonsai-ternary-conversion.md) |
@@ -747,10 +803,11 @@ This fork descends from a chain of ports; each added what the next one builds on
 - [JGamboa/ninfer-4090-windows](https://github.com/JGamboa/ninfer-4090-windows) — the native
   Windows build, Ternary Bonsai 2 27B (converter, ternary format and kernels, vision), n-gram
   speculation, the concurrent-lane and prefill work, and the Qwen3.8 DFlash2 verification routes.
-- This repository ([zjwan461/ninfer-windows](https://github.com/zjwan461/ninfer-windows))
-  — a fork of `JGamboa/ninfer-4090-windows` that turns the compile-time target SM count into the
+- This repository ([zjwan461/ninfer-windows](https://github.com/zjwan461/ninfer-windows)) — a fork
+  of `JGamboa/ninfer-4090-windows` that turns the compile-time target SM count into the
   `NINFER_TARGET_SM_COUNT` build option, so the same `sm_89` source builds for the RTX 4090
-  (128 SMs) or the RTX 4080 SUPER (80 SMs).
+  (128 SMs) or the RTX 4080 SUPER (80 SMs). It also adds the `sm_120a` 16 GB profile, the GGUF
+  block path (0.8.0), the DSpine draft backend and the local WebUI launcher.
 
 Ternary Bonsai 2 27B, its packings and Hadamard rotation are by [Prism ML](https://huggingface.co/prism-ml);
 their [llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) defined the formats this branch

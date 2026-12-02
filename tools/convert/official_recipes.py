@@ -225,18 +225,23 @@ def qwen3_8_27b_gguf(model, recipe, sources):
                 if member in model.parameters
             ]
             members = pair if len(pair) == 2 else [name]
-            # Every IQ1_M tensor is requantized, not just the gate/up pair: a wide product with
-            # IQ1_M has no integer kernel, and this engine carries no cuBLAS fallback, so an
-            # imported IQ1_M matrix refuses prefill beyond 64 columns at run time.
-            for member in members:
-                recipe.assign(
-                    member,
-                    format=Q4,
-                    method=grouped_absmax,
-                    source=model.source(member, gguf),
-                )
-                assigned.add(member)
-            continue
+            # Every IQ1_M tensor that Q4 can serve is requantized, not just the gate/up pair: a wide
+            # product with IQ1_M has no integer kernel, and this engine carries no cuBLAS fallback,
+            # so an imported IQ1_M matrix refuses prefill beyond 64 columns at run time. The Q4
+            # kernels are shape-specialised, so a tensor whose shape has no Q4 kernel (the MTP
+            # head's 2048x5120 is one) stays IQ1_M - it only ever runs at drafting width, where the
+            # vector kernel applies.
+            requantized = [member for member in members if _q4_covers(model, member)]
+            if requantized:
+                for member in requantized:
+                    recipe.assign(
+                        member,
+                        format=Q4,
+                        method=grouped_absmax,
+                        source=model.source(member, gguf),
+                    )
+                    assigned.add(member)
+                continue
         if format is None:
             model.parameters[name] = replace(parameter, source=model.source(name, gguf))
             recipe.assign(name, source=model.parameters[name].source)
@@ -251,6 +256,21 @@ def qwen3_8_27b_gguf(model, recipe, sources):
         )
     if "vision" in model.components:
         _mmproj_vision(model, recipe, sources.get("mmproj"))
+
+
+
+# Shapes the q4_g64_fp16 kernels cover (src/ops/linear/q4/q4_dispatch.cpp). A tensor outside this
+# table keeps its source block format: Q4 has nothing to multiply it with.
+_Q4_SHAPES = {
+    (1024, 5120), (4096, 5120), (5120, 6144), (5120, 17408), (6144, 5120), (7168, 5120),
+    (14336, 5120), (34816, 5120), (131072, 5120), (131072, 2048), (3456, 1152), (4304, 1152),
+}
+
+
+def _q4_covers(model, name: str) -> bool:
+    parameter = model.parameters.get(name)
+    shape = tuple(int(value) for value in getattr(parameter, "shape", ()) or ())
+    return len(shape) == 2 and (shape[0], shape[1]) in _Q4_SHAPES
 
 
 def _mmproj_vision(model, recipe, mmproj):

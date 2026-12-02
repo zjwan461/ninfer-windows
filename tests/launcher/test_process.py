@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tools.launcher import process as process_module
 from tools.launcher.process import LogBus, ServeManager, kill_pid, port_in_use
 
 
@@ -72,6 +73,34 @@ def test_serve_manager_lifecycle(tmp_path: Path) -> None:
         snapshot = await manager.stop()
         assert snapshot["pid"] is None
         assert manager.pid is None
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_stop_reports_failure_when_process_survives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """terminate 无效时不能返回「已停止」：强化结束失败必须抛错让 UI 如实提示。"""
+
+    async def scenario() -> None:
+        bus = LogBus()
+        manager = ServeManager(bus, log_dir=tmp_path / "logs")
+        port = _free_port()
+        argv = [sys.executable, "-u", "-c", "import time\ntime.sleep(30)\n"]
+        await manager.start(argv, str(tmp_path), "127.0.0.1", port)
+        proc = manager._proc
+        assert proc is not None
+
+        monkeypatch.setattr(proc, "terminate", lambda: None)
+        monkeypatch.setattr(process_module, "KILL_GRACE_SECONDS", 0.2)
+        monkeypatch.setattr(process_module, "KILL_VERIFY_SECONDS", 0.2)
+        monkeypatch.setattr(process_module, "kill_pid", lambda pid: (False, "模拟拒绝"))
+
+        with pytest.raises(RuntimeError, match="仍在运行"):
+            await manager.stop()
+        assert manager.pid is not None, "进程还活着时 pid 必须保持可见"
+
+        proc.kill()
+        proc.wait()
         await manager.shutdown()
 
     asyncio.run(scenario())

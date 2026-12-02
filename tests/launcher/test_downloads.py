@@ -34,7 +34,13 @@ class FakeTransfer:
 
     async def run(self, job, on_progress, should_stop) -> str:
         type(self).seen.append(
-            {"repo": job.repo, "filename": job.filename, "endpoint": job.endpoint, "proxy": job.proxy}
+            {
+                "repo": job.repo,
+                "filename": job.filename,
+                "endpoint": job.endpoint,
+                "proxy": job.proxy,
+                "initial": job.done,
+            }
         )
         target = job.dest
         partial = target.with_name(target.name + ".incomplete")
@@ -252,6 +258,22 @@ def test_transfer_failure_marks_job_failed(tmp_path: Path) -> None:
 
     asyncio.run(scenario())
 
+
+def test_transfer_that_finishes_without_a_file_fails_the_job(tmp_path: Path) -> None:
+    class MissingFileTransfer:
+        async def run(self, job, on_progress, should_stop) -> str:
+            on_progress(len(PAYLOAD), len(PAYLOAD))
+            return "done"
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=MissingFileTransfer())
+        job = manager.start("owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).state == "failed")
+        assert "目标文件不存在" in manager.get(job["id"]).error
+        assert not (tmp_path / "model.ninfer").exists()
+
+    asyncio.run(scenario())
+
 def test_progress_never_exceeds_the_file_size(tmp_path: Path) -> None:
     """反复「暂停 → 续传」时后端会把已下载的字节再上报一次。
 
@@ -306,6 +328,75 @@ def test_finished_download_is_restored_as_done(tmp_path: Path) -> None:
         assert manager.clear(job_id) is True
 
     asyncio.run(second_run())
+
+
+def test_record_claiming_full_progress_without_file_is_reset(tmp_path: Path) -> None:
+    """记录写着 100%，但目标文件根本不存在：续传不能从「已下完」开始。"""
+
+    state = tmp_path / "downloads.json"
+    dest = tmp_path / "model.ninfer"
+    state.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-full",
+                        "repo": "owner/repo",
+                        "filename": "model.ninfer",
+                        "dest": str(dest),
+                        "url": "https://example.invalid/model.ninfer",
+                        "endpoint": "https://huggingface.co",
+                        "state": "paused",
+                        "total": len(PAYLOAD),
+                        "done": len(PAYLOAD),
+                        "error": "",
+                        "proxy": "",
+                        "created_at": 1.0,
+                        "started_at": 2.0,
+                        "finished_at": None,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        job = manager.get("job-full")
+        assert job is not None
+        assert job.state == "paused"
+        assert job.done == 0
+        assert job.to_json()["percent"] == 0.0
+
+        assert await manager.resume("job-full") is True
+        await _wait_for(lambda: manager.get("job-full").state == "done")
+        assert FakeTransfer.seen[-1]["initial"] == 0
+        assert dest.read_bytes() == PAYLOAD
+
+    asyncio.run(scenario())
+
+
+def test_resume_offset_never_passes_a_claimed_complete_progress(tmp_path: Path) -> None:
+    dest = tmp_path / "model.ninfer"
+    complete = downloads.DownloadJob(
+        id="job-1",
+        repo="owner/repo",
+        filename="model.ninfer",
+        dest=dest,
+        url="https://example.invalid/model.ninfer",
+        total=1000,
+        done=1000,
+    )
+    assert downloads._resume_offset(complete) == 0
+
+    complete.done = 400
+    assert downloads._resume_offset(complete) == 400
+
+    # 目标文件真的在时，说明记录已经落盘，不需要续传；偏移量本身不再重要。
+    dest.write_bytes(b"x")
+    complete.done = 1000
+    assert downloads._resume_offset(complete) == 1000
 
 
 def test_interrupted_job_is_restored_as_paused_and_resumes(tmp_path: Path) -> None:

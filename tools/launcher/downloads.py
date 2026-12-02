@@ -41,6 +41,25 @@ ProgressSink = Callable[[int, "int | None"], None]
 StopCheck = Callable[[], bool]
 
 
+def _progress_claims_complete_without_file(job: "DownloadJob") -> bool:
+    """进度声称已经下满，但目标文件并不存在。
+
+    关闭启动器后恢复的作业可能带着上一次的 ``done``；如果那个 ``done`` 已经被夹到
+    ``total``（或者曾经完成、随后文件被删掉），续传时子进程会带着 ``--initial=<total>``
+    启动，进度条立刻显示 100%，实际却一个字节都没落地。这种记录不能当断点用。
+    """
+
+    return bool(job.total) and job.done >= job.total and not job.dest.is_file()
+
+
+def _resume_offset(job: "DownloadJob") -> int:
+    """传给传输子进程的已下载字节数；声称完整却没有文件时从 0 开始。"""
+
+    if _progress_claims_complete_without_file(job):
+        return 0
+    return min(job.done, job.total) if job.total else job.done
+
+
 class TransferError(RuntimeError):
     """子进程传输失败（网络错误、鉴权失败、磁盘写满都走这里）。"""
 
@@ -183,7 +202,7 @@ class SubprocessTransfer:
             "--endpoint", job.endpoint,
             "--progress", str(progress_path),
             # 续传的起点不能超过文件大小：坏值一旦传进子进程，它会把「已经下完」当成起点。
-            "--initial", str(min(job.done, job.total) if job.total else job.done),
+            "--initial", str(_resume_offset(job)),
         ]
         if job.proxy:
             command += ["--proxy", job.proxy]
@@ -319,6 +338,9 @@ class DownloadManager:
             if job.finished_at is None:
                 job.finished_at = time.time()
             return
+        if _progress_claims_complete_without_file(job):
+            # 没有目标文件支撑的 100% 是坏记录，续传从 0 重新上报。
+            job.done = 0
         if job.state in ("running", "queued"):
             job.state = "paused"
             job.error = ""
@@ -430,8 +452,10 @@ class DownloadManager:
         if outcome == "stopped":
             job.state = "paused" if job.pause_requested.is_set() else "cancelled"
             return False
-        if job.dest.is_file():
-            job.total = job.done = job.dest.stat().st_size
+        if not job.dest.is_file():
+            # 传输进程返回成功，但文件没落到目标位置——不能把这种任务标成已完成。
+            raise TransferError("传输结束但目标文件不存在，请重新下载")
+        job.total = job.done = job.dest.stat().st_size
         return True
 
     # -- 控制 --------------------------------------------------------------
@@ -464,6 +488,9 @@ class DownloadManager:
         job.cancel.clear()
         job.error = ""
         job.finished_at = None
+        if _progress_claims_complete_without_file(job):
+            # 从坏记录恢复时不要让进度条一上来就停在 100%。
+            job.done = 0
         job.state = "queued"
         self._save()
         self._tasks[job_id] = asyncio.create_task(self._run(job))

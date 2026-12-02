@@ -27,6 +27,7 @@
 
   --accent: #17b3a3;          /* 交互与选中 */
   --accent-hover: #2bc7b7;
+  --accent-deep: #0f8f83;
   --on-accent: #052320;       /* 实心强调色上的文字：深墨绿，白字在青绿上对比不足 */
   --accent-soft: rgba(23, 179, 163, .14);
   --accent-line: rgba(23, 179, 163, .45);
@@ -34,8 +35,10 @@
   --ok: #4ad295;
   --ok-soft: rgba(74, 210, 149, .12);
   --warn: #e9bf74;
+  --warn-strong: #f0a45c;
   --warn-soft: rgba(233, 191, 116, .12);
   --danger: #ff8087;
+  --danger-strong: #f2616b;
   --danger-soft: rgba(255, 128, 135, .12);
 
   --radius-sm: 6px;
@@ -381,9 +384,12 @@ main {
 .bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--accent);
+  background: linear-gradient(90deg, var(--accent-deep), var(--accent-hover));
   transition: width .3s ease;
 }
+/* 显存仪表：>75% 转黄、>90% 转红，只表达状态，不改变默认青绿配色。 */
+.bar-fill[data-level="warn"] { background: linear-gradient(90deg, var(--warn), var(--warn-strong)); }
+.bar-fill[data-level="danger"] { background: linear-gradient(90deg, var(--danger-strong), var(--danger)); }
 
 .links { display: flex; flex-wrap: wrap; gap: 6px; }
 .links a {

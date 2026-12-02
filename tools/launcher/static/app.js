@@ -5,6 +5,10 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  //: 显存分级：达到阈值后横条转为警示色（styles.css 的 data-level）。
+  const VRAM_WARN_PCT = 75;
+  const VRAM_DANGER_PCT = 90;
+
   const state = {
     schema: null,
     fields: [],
@@ -730,10 +734,10 @@
     $("#status-detail").textContent = detail.join(" · ");
 
     const running = status.state === "starting" || status.state === "ready";
-    setDisabled("#btn-start", running || status.state === "external");
-    setDisabled("#btn-start-2", running || status.state === "external");
-    setDisabled("#btn-stop", !running);
-    setDisabled("#btn-stop-2", !running);
+    setDisabled("#btn-start", running || status.state === "external" || state.busy);
+    setDisabled("#btn-start-2", running || status.state === "external" || state.busy);
+    setDisabled("#btn-stop", !running || state.busy);
+    setDisabled("#btn-stop-2", !running || state.busy);
     $("#btn-kill-external").hidden = !(status.state === "external" && status.external_pid);
 
     // 总览卡片
@@ -756,14 +760,18 @@
         (gpu.util_percent !== null && gpu.util_percent !== undefined ? ` · 利用率 ${gpu.util_percent}%` : "") +
         (gpu.temp_c !== null && gpu.temp_c !== undefined ? ` · ${gpu.temp_c}°C` : "");
       const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
-      $("#ov-vram-bar").style.width = pct.toFixed(1) + "%";
-      $("#ov-vram-bar").style.background = pct > 92
-        ? "linear-gradient(90deg,#f2616b,#e8b04b)"
-        : "linear-gradient(90deg,var(--accent),var(--violet))";
+      const bar = $("#ov-vram-bar");
+      bar.style.width = pct.toFixed(1) + "%";
+      bar.dataset.level = pct >= VRAM_DANGER_PCT ? "danger"
+        : pct >= VRAM_WARN_PCT ? "warn"
+        : "ok";
+      bar.title = `已用 ${used.toFixed(1)} GiB / ${total.toFixed(0)} GiB（${pct.toFixed(0)}%）`;
     } else {
       $("#ov-vram").textContent = "—";
       $("#ov-vram-sub").textContent = gpu.error || "无数据";
       $("#ov-vram-bar").style.width = "0%";
+      $("#ov-vram-bar").dataset.level = "ok";
+      $("#ov-vram-bar").title = "";
     }
 
     const host = status.host || "127.0.0.1";
@@ -989,7 +997,13 @@
     const total = state.profiles.length;
     const shown = state.profilesShown ?? total;
     let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
-    if (shown < total) text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
+    if (shown < total) {
+      const hidden = state.profiles.filter(
+        (profile) => !visibleProfiles().some((visible) => visible.name === profile.name));
+      const cards = [...new Set(hidden.map((profile) => presetCard(profile.name)).filter(Boolean))];
+      text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
+      if (cards.length) text += `（${cards.join("/")}）`;
+    }
     if (state.cardNote) text += ` · ${state.cardNote}`;
     if (extra) text += ` · ${extra}`;
     $("#profile-status").textContent = text;
@@ -1100,9 +1114,15 @@
   async function stopServe() {
     if (state.busy) return;
     state.busy = true;
+    setDisabled("#btn-stop", true);
+    setDisabled("#btn-stop-2", true);
     try {
-      await api("/api/stop", { method: "POST" });
-      toast("serve 已停止", "ok");
+      const result = await api("/api/stop", { method: "POST" });
+      if (result && result.pid !== null && result.pid !== undefined) {
+        toast(`serve 仍在运行（PID ${result.pid}），请查看日志`, "err");
+      } else {
+        toast("serve 已停止", "ok");
+      }
     } catch (error) {
       toast(error.message, "err");
     } finally {

@@ -26,8 +26,10 @@ from typing import Any
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
-#: 子进程退出后等待收尾的最长时间。
+#: terminate 后等待子进程消失的最长时间。
 KILL_GRACE_SECONDS = 10.0
+#: terminate 无效、taskkill 之后复核 PID 是否消失的等待时间。
+KILL_VERIFY_SECONDS = 5.0
 #: serve 加载 20GB artifact 可能几十秒，ready 前每秒探测一次。
 STARTING_POLL_SECONDS = 1.0
 READY_POLL_SECONDS = 5.0
@@ -165,7 +167,7 @@ def kill_pid(pid: int) -> tuple[bool, str]:
     if not name.lower().startswith("ninfer-serve"):
         return False, f"PID {pid} 是 {name}，不是 ninfer-serve，拒绝结束"
     try:
-        completed = _run_bytes(["taskkill", "/PID", str(pid), "/F"], timeout=15.0)
+        completed = _run_bytes(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"taskkill 失败：{exc}"
     if completed.returncode != 0:
@@ -483,27 +485,42 @@ class ServeManager:
             self.logbus.append("外部实例已释放端口，退出只观测模式", "launcher")
 
     # -- 停止 --------------------------------------------------------------
+    async def _await_exit(self, proc: subprocess.Popen[bytes], timeout: float) -> bool:
+        """在事件循环里等待子进程退出，避免阻塞 stop 请求。"""
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return True
+            await asyncio.sleep(0.1)
+        return proc.poll() is not None
+
     async def stop(self) -> dict[str, Any]:
         proc = self._proc
         if proc is None:
             if self.state == "external":
                 raise RuntimeError("serve 由外部启动，launcher 无法停止它")
             return self.snapshot()
+        pid = proc.pid
         self._stopping = True
-        self.logbus.append("正在停止 serve（terminate）", "launcher")
+        self.logbus.append(f"正在停止 serve（PID {pid}，terminate）", "launcher")
         try:
-            proc.terminate()
-            deadline = time.time() + KILL_GRACE_SECONDS
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    break
-                await asyncio.sleep(0.1)
-            if proc.poll() is None:
-                self.logbus.append("serve 未在期限内退出，强制结束（kill）", "launcher")
-                proc.kill()
-                await asyncio.sleep(0.2)
-        except OSError:
-            pass
+            exited = False
+            try:
+                proc.terminate()
+                exited = await self._await_exit(proc, KILL_GRACE_SECONDS)
+            except OSError as exc:
+                self.logbus.append(f"terminate 失败：{exc}", "launcher")
+            if not exited:
+                # TerminateProcess 已经是最强手段；仍不退出说明进程卡在驱动/内核里，
+                # 再用 taskkill /T 结束整棵进程树，并复核 PID 是否真的消失。
+                self.logbus.append(f"serve（PID {pid}）未退出，强制结束进程树", "launcher")
+                _ok, message = await asyncio.to_thread(kill_pid, pid)
+                self.logbus.append(message, "launcher")
+                if not await self._await_exit(proc, KILL_VERIFY_SECONDS):
+                    raise RuntimeError(
+                        f"serve（PID {pid}）仍在运行，请在任务管理器中结束它"
+                    )
         finally:
             # _wait_exit 也可能先到；这里兜底成「用户主动停止」而不是崩溃。
             with self._lock:
@@ -512,6 +529,7 @@ class ServeManager:
                     self.state = "stopped"
                     self._proc = None
             self._stopping = False
+        self.logbus.append(f"serve 已停止（PID {pid}）", "launcher")
         return self.snapshot()
 
     async def shutdown(self) -> None:

@@ -1747,7 +1747,8 @@ __global__ void dequantized_gemm_kernel(const __nv_bfloat16* __restrict__ w, int
     for (int i = 0; i < k; ++i) {
         accumulator += __bfloat162float(weight_row[i]) * __bfloat162float(input[i]);
     }
-    out[static_cast<std::size_t>(row) * out_stride + column] = accumulator;
+    // The destination plane is column-major like the activation: (row, column) at column*stride+row.
+    out[static_cast<std::size_t>(column) * out_stride + row] = accumulator;
 }
 
 void dequantized_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
@@ -1768,8 +1769,7 @@ void dequantized_product(GgmlType type, const void* weight, std::int64_t row_byt
         const dim3 block(32, 4, 1);
         const dim3 grid((columns + block.x - 1) / block.x, (count + block.y - 1) / block.y, 1);
         dequantized_gemm_kernel<<<grid, block, 0, stream>>>(
-            slab, count, x, k, columns, out + std::int64_t(first) * out_column_stride,
-            out_column_stride);
+            slab, count, x, k, columns, out + first, out_column_stride);
         detail::check(cudaGetLastError(), "dequantized product launch");
     }
 }

@@ -62,6 +62,9 @@ def main(argv: list[str]) -> int:
 
         def update(self, n=1):
             self._done += int(n)
+            # 续传时后端会把已下载的字节再上报一次；进度不能超过文件大小，否则界面会显示 >100%。
+            if self._total:
+                self._done = min(self._done, self._total)
             now = time.monotonic()
             if now - last_write["at"] >= 0.2:
                 last_write["at"] = now

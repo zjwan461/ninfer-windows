@@ -15,6 +15,16 @@ def _touch(path: Path) -> Path:
     return path
 
 
+def _engine_is_real(binary: str) -> bool:
+    """引擎字段的不变式：要么指向本机真实存在的 ninfer-serve.exe，要么为空。
+
+    launcher 不许按某张卡的目录名拼一个本机并不存在的路径交出去——那既起不来，也会把
+    start 的报错从「请选择引擎」误导成「引擎二进制不存在」。
+    """
+
+    return binary == "" or (binary.endswith("ninfer-serve.exe") and Path(binary).is_file())
+
+
 def _values(tmp_path: Path, **overrides: object) -> dict[str, object]:
     engine = _touch(tmp_path / "bin" / "ninfer-serve.exe")
     artifact = _touch(tmp_path / "models" / "m.ninfer")
@@ -111,7 +121,7 @@ def test_preset_matches_qwen_4080s_script() -> None:
     for key, want in expected.items():
         assert values[key] == want, key
     assert values["artifact"].endswith("qwen3_8_27b_a8.ninfer")
-    assert values["engine_binary"].endswith("build-4080s\\apps\\ninfer-serve.exe") or values["engine_binary"].endswith("ninfer-serve.exe")
+    assert _engine_is_real(values["engine_binary"])
 
 
 def test_preset_4090_differs_only_in_documented_fields() -> None:
@@ -345,6 +355,30 @@ def test_inspect_artifact_reports_error_for_non_artifact(tmp_path: Path) -> None
     assert info.error
 
 
+def test_inspect_artifact_names_a_malformed_text_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """text 成员不是对象时要直说，而不是把 AttributeError 报成「无法解析 artifact 目录」。"""
+
+    from tools.artifact import reader
+
+    class _Directory:
+        components = {"text": ["not", "an", "object"]}
+        metadata = {"name": "broken"}
+
+    class _Artifact:
+        def __init__(self, _path: str) -> None:
+            self.directory = _Directory()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(reader, "Artifact", _Artifact)
+    info = config.inspect_artifact(str(_touch(tmp_path / "malformed.ninfer")))
+    assert info.ok is False
+    assert "text 组件" in info.error
+
+
 def test_validate_warns_when_artifact_unreadable(tmp_path: Path) -> None:
     values = _values(tmp_path)  # _touch 写入的是假产物，读取器会拒绝
     errors, warnings = config.validate(values)
@@ -576,7 +610,7 @@ def test_preset_matches_gsq_rco_5060ti_script() -> None:
     # --lm-head-draft，把 0.33 GiB 留给上下文。
     assert values["lm_head_draft"] is None
     assert values["artifact"].endswith("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer")
-    assert values["engine_binary"].endswith("ninfer-serve.exe")
+    assert _engine_is_real(values["engine_binary"])
 
 
 def test_preset_gsq_rco_contexts_follow_card_memory() -> None:
@@ -677,3 +711,15 @@ def test_launcher_accepts_an_engine_path_from_the_bootstrap() -> None:
     args = build_parser().parse_args(["--engine", r"D:\NInfer\sm128-rtx4090\ninfer-serve.exe"])
     assert args.engine == r"D:\NInfer\sm128-rtx4090\ninfer-serve.exe"
     assert build_parser().parse_args([]).engine is None
+
+
+def test_default_engine_binary_never_fabricates_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NINFER_SERVER", raising=False)
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    # 本机没有任何构建产物时必须是空串；返回一个按卡型目录拼出来的伪路径会让启动报错
+    # 变成「引擎二进制不存在」，把用户引向错误的排查方向。
+    assert config.default_engine_binary() == ""
+    exe = _touch(tmp_path / "build-4080s" / "apps" / "ninfer-serve.exe")
+    assert config.default_engine_binary() == str(exe)

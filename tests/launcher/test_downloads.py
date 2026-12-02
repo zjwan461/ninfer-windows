@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 
@@ -250,3 +251,132 @@ def test_transfer_failure_marks_job_failed(tmp_path: Path) -> None:
         assert "连接被重置" in manager.get(job["id"]).error
 
     asyncio.run(scenario())
+
+def test_progress_never_exceeds_the_file_size(tmp_path: Path) -> None:
+    """反复「暂停 → 续传」时后端会把已下载的字节再上报一次。
+
+    xet 续传从缺口处重扫 chunk，父进程这边是累加记的，所以重复上报会把 done 推过 total，
+    界面就会出现「6.75 GiB / 6.56 GiB · 102.9%」。文件大小是唯一可信的上界。
+    """
+
+    job = downloads.DownloadJob(
+        id="job-1",
+        repo="owner/repo",
+        filename="m.ninfer",
+        dest=tmp_path / "m.ninfer",
+        url="https://example.invalid/m.ninfer",
+    )
+
+    job.report(100, 1000)
+    assert job.done == 100
+    assert job.to_json()["percent"] == 10.0
+
+    # 续传后重复上报：累加会到 1100，必须夹在 1000。
+    job.report(1100, 1000)
+    assert job.done == 1000
+    assert job.to_json()["percent"] == 100.0
+    assert job.to_json()["eta_s"] is None
+
+    # 已经留在作业里的坏值也要被夹紧，而不是原样保留。
+    job.done = 5000
+    job.report(900, 1000)
+    assert job.done == 1000
+
+def test_finished_download_is_restored_as_done(tmp_path: Path) -> None:
+    """关掉启动器再打开，下完的任务仍然在列表里（不会被当成未知任务丢掉）。"""
+
+    state = tmp_path / "downloads.json"
+
+    async def first_run() -> str:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        job = manager.start("owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        return job["id"]
+
+    job_id = asyncio.run(first_run())
+    assert state.is_file()
+    assert (tmp_path / "model.ninfer").stat().st_size == len(PAYLOAD)
+
+    async def second_run() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        restored = manager.get(job_id)
+        assert restored is not None
+        assert restored.state == "done"
+        assert restored.done == len(PAYLOAD)
+        assert manager.clear(job_id) is True
+
+    asyncio.run(second_run())
+
+
+def test_interrupted_job_is_restored_as_paused_and_resumes(tmp_path: Path) -> None:
+    """上次正在跑、随启动器一起消失的任务：恢复成「已暂停」，点继续从已有块接着传。"""
+
+    state = tmp_path / "downloads.json"
+    dest = tmp_path / "model.ninfer"
+    already = len(PAYLOAD) // 2
+    state.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-abc",
+                        "repo": "owner/repo",
+                        "filename": "model.ninfer",
+                        "dest": str(dest),
+                        "url": "https://example.invalid/model.ninfer",
+                        "endpoint": "https://huggingface.co",
+                        "state": "running",
+                        "total": len(PAYLOAD),
+                        "done": already,
+                        "error": "",
+                        "proxy": "",
+                        "created_at": 1.0,
+                        "started_at": 2.0,
+                        "finished_at": None,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        job = manager.get("job-abc")
+        assert job is not None
+        # 进程都没了，不可能还在跑。
+        assert job.state == "paused"
+        assert job.done == already
+        assert await manager.resume("job-abc") is True
+        await _wait_for(lambda: manager.get("job-abc").state == "done")
+        assert dest.read_bytes() == PAYLOAD
+
+    asyncio.run(scenario())
+
+
+def test_restart_does_not_lose_a_paused_job(tmp_path: Path) -> None:
+    """用户自己暂停的任务同样跨重启保留，且进度不归零。"""
+
+    state = tmp_path / "downloads.json"
+    FakeTransfer.reset(delay=0.01)
+
+    async def first_run() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        job = manager.start("owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).done > 0)
+        assert manager.pause(job["id"]) is True
+        await _wait_for(lambda: manager.get(job["id"]).state == "paused")
+
+    asyncio.run(first_run())
+
+    async def second_run() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        restored = manager.snapshot()
+        assert len(restored) == 1
+        assert restored[0]["state"] == "paused"
+        assert restored[0]["done"] > 0
+        assert await manager.resume(restored[0]["id"]) is True
+        await _wait_for(lambda: manager.snapshot()[0]["state"] == "done")
+
+    asyncio.run(second_run())
+    assert (tmp_path / "model.ninfer").read_bytes() == PAYLOAD

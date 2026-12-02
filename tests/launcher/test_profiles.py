@@ -123,3 +123,30 @@ def test_import_presets_restores_a_deleted_builtin(tmp_path: Path) -> None:
     assert victim in restored
     assert store.get_profile(victim) is not None
     assert store.get_profile("my-own") is not None
+
+
+def test_profile_engine_falls_back_to_the_configured_engine(tmp_path: Path) -> None:
+    """引擎是机器级设置：预设里记的仓库构建路径不能盖掉本机真实的引擎。
+
+    bootstrap 用 ``--engine`` 把下载解压出来的 ninfer-serve.exe 写进 settings，而内置预设里
+    记的是仓库内的 ``build-<card>`` 路径。载入预设与「导出 .bat」都必须拿到本机那个真实路径，
+    否则从 release 起来的用户一载入预设就得到一个起不来的命令行。
+    """
+
+    store = _store(tmp_path)
+    store.import_presets()
+    downloaded = (
+        "C:\\Users\\me\\AppData\\Local\\NInfer-Launcher\\engine\\v0.8.0"
+        "\\sm89-rtx4080s\\ninfer-serve.exe"
+    )
+    store.update_settings({"engine_binary": downloaded})
+
+    listed = store.list_profiles()
+    assert listed
+    for entry in listed:
+        assert entry["values"]["engine_binary"] == downloaded
+    assert store.get_profile(listed[0]["name"])["values"]["engine_binary"] == downloaded
+
+    # 用户自己指定的引擎不被机器级设置覆盖。
+    store.save_profile("mine", config.default_values("C:\\custom\\ninfer-serve.exe"))
+    assert store.get_profile("mine")["values"]["engine_binary"] == "C:\\custom\\ninfer-serve.exe"

@@ -29,11 +29,30 @@ start-launcher.bat --no-browser     :: 不自动开浏览器
            3) Skip for now (set it later in the WebUI)
 ```
 
-- **选 1**：读 `nvidia-smi` 认卡（4090 / 4080 SUPER / 5060 Ti），从
+- **选 1**：读 `nvidia-smi` 的 `name` 与 `compute_cap` 判断这张卡，从
   `zjwan461/ninfer-windows` 的 latest release 下对应的
-  `ninfer-windows-<arch>-<card>-x64-<ver>.zip`，**限速 20 MiB/s**，校验 release 公布的
+  `ninfer-windows-<arch>-<card>-x64-<ver>.zip`，校验 release 公布的
   SHA-256，解压到 `%LOCALAPPDATA%\NInfer-Launcher\engine\<tag>\`，再把 `--engine` 交给
-  启动器写入设置。5090 等本仓库不发的档位会提示自行编译。
+  启动器写入设置。
+
+  卡不在这三张里时**不再直接放弃**，而是按 compute capability 选一个能跑的包：
+
+  | 你的卡 | 选中的包 | 命中方式 |
+  |---|---|---|
+  | 4090 / 4090 D | `rtx4090`（sm89，128 SM） | 型号命中 |
+  | 4080 / 4080 SUPER | `rtx4080s`（sm89，80 SM） | 型号命中（两者差 4 个 SM） |
+  | 4070 / 4060 Ti / L4 等其它 8.9 卡 | `rtx4080s` | 同 capability，取同族里 SM 数最小的包 |
+  | 5060 Ti | `rtx5060ti`（sm120，36 SM） | 型号命中 |
+  | 5090 / 5080 / 5070 Ti 等其它 12.0 卡 | `rtx5060ti` | 同 capability |
+  | 30 系（8.6）、Hopper（9.0）、B200（10.x）等 | 无 | 打印针对该 capability 的源码编译命令 |
+
+  **为什么可以这样近似**：compute capability 是硬门槛——引擎在加载前逐位比对，构建也不嵌
+  PTX，所以别的 capability 的包根本起不来；而 `NINFER_TARGET_SM_COUNT` 只决定 attention 的
+  分片几何，实测把 128-SM 的构建跑在 80-SM 卡上结果一致（`NINFER_4080S_BASELINE.md` 第 1 节：
+  37.7 对 37.8 tok/s、3.32k 对 3.31k tok/s），所以近似的包只损失一部分 wave 填充率，不影响
+  正确性。同 capability 里优先取 **SM 数最小**的包：分片上限小一些只可能让窄卡少跑一轮 wave，
+  而在更宽的卡上少填一些实测是噪声。卡比这个常量宽很多时（例如 5090 用 36-SM 的包）会明确提示
+  「只损失一部分宽度」，并给出把 SM 数对齐后的自建命令。
 - **选 2**：输入 `ninfer-serve.exe` 的路径，或者直接给构建目录 / release 解压目录
   （会在 `apps\`、`build\apps\`、`bin\` 和其子目录里找）。
 - **选 3**：跳过，界面照常起，之后在「模型 / 引擎」里填路径。
@@ -94,8 +113,8 @@ Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）；也可以选「自定义」�
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：
 文本、视觉塔（来自发布包的 mmproj）、MTP 草稿和 indexed proposal head 同在，所以不再有 `-mtp`
-或 `-vl` 后缀：`...-IQ3_S.ninfer`（12.73 GiB，下载页默认项，带内置预设）、
-`...-IQ3_XXS.ninfer`（11.24 GiB）、`...-IQ2_S.ninfer`（10.86 GiB）。它们需要含 GGUF 块支持的
+或 `-vl` 后缀：`...-IQ3_S.ninfer`（13.67 GB，下载页默认项，带内置预设）、
+`...-IQ3_XXS.ninfer`（12.07 GB）、`...-IQ2_S.ninfer`（11.66 GB）。它们需要含 GGUF 块支持的
 引擎构建（0.8.0 起合并进 `main`，此前在分支 `feat/gsq-rco`），上游构建载入即报未知格式。
 
 16 GB 卡上 IQ3_S 的实测上限（`--kv-dtype rk4v4-e8`）：加 `--spec mtp` 时 49152 token × 并发 2
@@ -105,8 +124,9 @@ GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 lla
 token 数。
 
 Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四个尺寸：`bonsai25-VL-MTP.ninfer`
-（6.23 GiB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（5.81 GiB）、`bonsai25-MTP.ninfer`
-（6.29 GiB）、`bonsai25.ninfer`（5.54 GiB，纯文本）。
+（7.05 GB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（6.24 GB，文本+视觉）、`bonsai25-MTP.ninfer`
+（6.75 GB，文本+MTP）、`bonsai25.ninfer`（5.94 GB，纯文本）。下载页的体积一律按 Hugging Face
+文件页的十进制 GB 显示（同一文件换成 GiB 会显示成 6.56，容易被当成两个数对不上）。
 
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
@@ -118,7 +138,11 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四�
 - **暂停/继续**：`下载中` 点「暂停」会结束传输子进程，已下载的块留在目标目录的缓存里，状态变为
   `已暂停`（实测 1 秒内生效，字节数冻结）；点「继续」起一个新的子进程，从缺口处接着传，
   进度不会归零。失败或取消的任务同样可以续传；
+- **关掉启动器不丢任务**：作业表写在 `downloads.json` 里（进度每 2 秒落盘一次），重新打开启动器后
+  历史任务原样回来——下完的显示`已完成`，上次还在跑的恢复成`已暂停`（进程都没了，不可能还在跑），
+  点「继续」就接着传；目标文件其实已经完整的记录会被直接认成`已完成`；
 - 进度条显示 已下载/总量、EMA 速度与剩余时间；任务最多两个并发，可取消（保留已下载部分）或清除；
+  进度以文件大小为硬上限，反复暂停/续传也不会再出现超过 100% 的读数；
 - 下载完成点「设为当前模型」会把文件路径写进配置页的模型字段并刷新能力提示。
 
 **代理**：页面提供「使用代理」开关 + 地址输入（例如 `http://127.0.0.1:7897`）。留空表示直连；
@@ -255,6 +279,7 @@ STOPPED ──启动──▶ STARTING ──/health 通过──▶ READY ─�
 |---|---|
 | `%LOCALAPPDATA%\NInfer-Launcher\profiles.json` | 参数档案与上次使用的档案 |
 | `%LOCALAPPDATA%\NInfer-Launcher\settings.json` | UI 端口、引擎路径、模型目录、上次启动参数 |
+| `%LOCALAPPDATA%\NInfer-Launcher\downloads.json` | 下载作业表（跨重启恢复、断点续传用） |
 | `%LOCALAPPDATA%\NInfer-Launcher\logs\serve-*.log` | 每次启动的 serve 原始日志 |
 | `%LOCALAPPDATA%\NInfer-Launcher\runtime\python` | 自动下载的绿色版 Python 与依赖 |
 

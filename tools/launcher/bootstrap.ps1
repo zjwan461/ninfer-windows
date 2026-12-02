@@ -121,9 +121,14 @@ function Invoke-NativeStreaming([string]$FilePath, [string[]]$Arguments) {
         Write-Host "failed to start ${FilePath}: $($_.Exception.Message)"
         return 1
     }
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
+    # Read both pipes concurrently. Draining one to the end before touching the other deadlocks
+    # as soon as the child fills the 64 KB buffer of the one nobody is reading -- exactly what pip
+    # and get-pip.py do when they write warnings to stderr while still producing stdout.
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
     $process.WaitForExit()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
     if ($stdout) { Write-Host $stdout.TrimEnd() }
     if ($stderr) { Write-Host $stderr.TrimEnd() }
     return $process.ExitCode
@@ -368,13 +373,69 @@ function Ensure-Dependencies([string]$Python) {
 # ------------------------------------------------- engine onboarding
 
 # First run asks how to obtain ninfer-serve.exe: download the latest GitHub
-# release (the card is detected from nvidia-smi) or point at a local build.
+# release (the GPU is profiled from nvidia-smi) or point at a local build.
 # The answer is handed to launcher.py with --engine, which persists it in
 # settings.json; the marker file keeps a deliberate "skip" from asking again.
 $EngineMarker = Join-Path $HomeDir 'engine-choice.json'
 $ReleaseRepo = 'zjwan461/ninfer-windows'
-# 20 MiB/s: large model and release downloads are capped, not the network.
-$DownloadBytesPerSecond = 20 * 1024 * 1024
+
+# Published archives: one per (architecture, card) pair, and the asset name carries both tokens
+# (ninfer-windows-sm89-rtx4080s-x64-<ver>.zip), so they are matched explicitly instead of by card
+# name alone.
+#
+# A card that is not one of the measured targets still gets a published archive as long as its
+# compute capability matches one of them:
+#   * compute capability is a hard runtime gate -- startup.cpp compares it bit for bit and the
+#     build carries no PTX -- so an archive of another capability cannot run at all;
+#   * the SM-count constant only sizes the attention split geometry, and running the 128-SM build
+#     on an 80-SM card measured identical (NINFER_4080S_BASELINE.md section 1), so an approximate
+#     archive costs throughput within the noise, not correctness.
+# Among same-capability archives the smallest SM count is picked: a smaller split cap never pushes
+# a narrower card into a second attention wave, while under-filling a wider card measured as noise.
+$ReleaseCards = @(
+    @{ Card = 'rtx4090';   Match = '4090'; Arch = 89;  SmCount = 128 },
+    @{ Card = 'rtx4080s';  Match = '4080'; Arch = 89;  SmCount = 80 },
+    @{ Card = 'rtx5060ti'; Match = '5060'; Arch = 120; SmCount = 36 }
+)
+$ArchTokens = @{ 89 = 'sm89'; 120 = 'sm120' }
+
+function Get-GpuProfile {
+    # Name, compute capability (89 / 120 / ...) and total VRAM of the first GPU. $null when
+    # nvidia-smi is missing or its output cannot be read; the caller then falls back to asking
+    # for a local build instead of guessing.
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if (-not $smi) { return $null }
+    $result = Invoke-NativeCapture $smi.Source @(
+        '--query-gpu=name,compute_cap,memory.total', '--format=csv,noheader,nounits')
+    if ($result.Code -ne 0 -or -not $result.Output) { return $null }
+    $line = @($result.Output | Where-Object { "$_".Trim() } | Select-Object -First 1)
+    if (-not $line) { return $null }
+    $fields = "$line".Split(',')
+    if ($fields.Count -lt 2) { return $null }
+    $capability = 0
+    if (-not [int]::TryParse($fields[1].Trim().Replace('.', ''), [ref]$capability)) { return $null }
+    $total = 0.0
+    if ($fields.Count -ge 3) { [void][double]::TryParse($fields[2].Trim(), [ref]$total) }
+    return @{
+        Name              = $fields[0].Trim()
+        ComputeCapability = $capability
+        TotalMib          = $total
+    }
+}
+
+function Select-ReleaseProfile([hashtable]$Gpu) {
+    # Exact model first (a 4090 D still matches 4090), then the conservative same-capability
+    # archive. $null means no published archive can run on this GPU at all.
+    foreach ($entry in $ReleaseCards) {
+        if ($entry.Arch -ne $Gpu.ComputeCapability) { continue }
+        if ($Gpu.Name -match $entry.Match) { return @{ Entry = $entry; Exact = $true } }
+    }
+    $same = @($ReleaseCards |
+        Where-Object { $_.Arch -eq $Gpu.ComputeCapability } |
+        Sort-Object -Property SmCount)
+    if ($same.Count -eq 0) { return $null }
+    return @{ Entry = $same[0]; Exact = $false }
+}
 
 function Get-SavedEngine {
     $path = Join-Path $HomeDir 'settings.json'
@@ -392,9 +453,9 @@ function Get-SavedEngine {
 function Get-EngineCandidates {
     $candidates = @()
     if ($env:NINFER_SERVER) { $candidates += $env:NINFER_SERVER }
-    if ($env:LOCALAPPDATA) {
-        $candidates += (Join-Path (Join-Path $env:LOCALAPPDATA 'NInfer-Launcher') 'engine\*\*\ninfer-serve.exe')
-    }
+    # Downloaded releases land under the launcher home, which NINFER_LAUNCHER_HOME can move away
+    # from %LOCALAPPDATA%; scanning the hardcoded default would then miss its own download.
+    $candidates += (Join-Path $HomeDir 'engine\*\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'dist\*\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'build\apps\ninfer-serve.exe')
@@ -418,27 +479,13 @@ function Find-ExistingEngine {
     return $null
 }
 
-function Get-GpuCard {
-    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-    if (-not $smi) { return $null }
-    $result = Invoke-NativeCapture $smi.Source @('--query-gpu=name,compute_cap', '--format=csv,noheader')
-    if ($result.Code -ne 0 -or -not $result.Output) { return $null }
-    $line = @($result.Output | Where-Object { "$_".Trim() } | Select-Object -First 1)
-    if (-not $line) { return $null }
-    $fields = "$line".Split(',')
-    if ($fields.Count -lt 2) { return $null }
-    $name = $fields[0].Trim()
-    if ($name -match '4090') { return @{ Card = 'rtx4090'; Arch = 'sm89'; Name = $name } }
-    if ($name -match '4080') { return @{ Card = 'rtx4080s'; Arch = 'sm89'; Name = $name } }
-    if ($name -match '5060') { return @{ Card = 'rtx5060ti'; Arch = 'sm120'; Name = $name } }
-    return $null
-}
-
 function Get-ReleaseHeaders {
     return @{ 'User-Agent' = 'ninfer-launcher'; 'Accept' = 'application/vnd.github+json' }
 }
 
-function Invoke-DownloadLimited([string]$Uri, [string]$OutFile, [int64]$BytesPerSecond = $DownloadBytesPerSecond) {
+function Invoke-DownloadStreamed([string]$Uri, [string]$OutFile) {
+    # Streamed to disk with progress lines instead of Invoke-WebRequest's silent blob, but with
+    # no rate cap: the link decides the speed.
     Add-Type -AssemblyName System.Net.Http
     $handler = New-Object System.Net.Http.HttpClientHandler
     $proxy = Get-Proxy
@@ -461,16 +508,11 @@ function Invoke-DownloadLimited([string]$Uri, [string]$OutFile, [int64]$BytesPer
         $input = $response.Content.ReadAsStreamAsync().Result
         $output = [System.IO.File]::Create($OutFile)
         $buffer = New-Object byte[] (1048576)
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
         [int64]$done = 0
         [int64]$nextReport = 0
         while (($read = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
             $output.Write($buffer, 0, $read)
             $done += $read
-            $expected = $done / $BytesPerSecond
-            if ($expected -gt $watch.Elapsed.TotalSeconds) {
-                Start-Sleep -Milliseconds ([int](($expected - $watch.Elapsed.TotalSeconds) * 1000))
-            }
             if ($done -ge $nextReport) {
                 $mib = [math]::Round($done / 1MB, 1)
                 if ($total -gt 0) {
@@ -512,14 +554,45 @@ function Find-EngineUnder([string]$Root) {
 }
 
 function Install-ReleaseEngine {
-    $card = Get-GpuCard
-    if (-not $card) {
-        Write-Host '[launcher] No RTX 4090 / 4080 SUPER / 5060 Ti detected.' -ForegroundColor Yellow
-        Write-Host '           The published archives only cover those three cards;' -ForegroundColor Yellow
-        Write-Host '           build the engine from source for anything else.' -ForegroundColor Yellow
+    $gpu = Get-GpuProfile
+    if (-not $gpu) {
+        Write-Host '[launcher] Cannot read the GPU: nvidia-smi is missing or its output is unreadable.' -ForegroundColor Yellow
+        Write-Host '           Point at a local build, or set NINFER_SERVER.' -ForegroundColor Yellow
         return $null
     }
-    Write-Step "Detected $($card.Name) - release profile $($card.Card) ($($card.Arch))."
+    $capability = '{0}.{1}' -f [math]::Floor($gpu.ComputeCapability / 10), ($gpu.ComputeCapability % 10)
+    # 12.x builds are architecture-specific, so CMake takes the "a" suffix there.
+    $cudaArch = if ($gpu.ComputeCapability -ge 100) {
+        "$($gpu.ComputeCapability)a"
+    } else {
+        "$($gpu.ComputeCapability)"
+    }
+    $pick = Select-ReleaseProfile $gpu
+    if (-not $pick) {
+        # A binary only runs on the compute capability it was compiled for (no PTX is embedded),
+        # so when nothing published matches, a source build is the only route.
+        Write-Host ("[launcher] {0} is compute capability {1}; no published archive covers it." -f $gpu.Name, $capability) -ForegroundColor Yellow
+        Write-Host '           Build the engine for that capability instead:' -ForegroundColor Yellow
+        Write-Host ("             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release " +
+            "-DCMAKE_CUDA_ARCHITECTURES=$cudaArch -DNINFER_ALLOW_UNQUALIFIED_ARCH=ON " +
+            "-DNINFER_TARGET_SM_COUNT=<even 32-128, your card's SM count>") -ForegroundColor Yellow
+        return $null
+    }
+
+    $entry = $pick.Entry
+    if ($pick.Exact) {
+        Write-Step "Detected $($gpu.Name) - release profile $($entry.Card) ($($entry.SmCount) SMs)."
+    } else {
+        Write-Step "Detected $($gpu.Name), compute capability $capability - no archive is published for that model."
+        Write-Step "Using the closest published profile: $($entry.Card) ($($entry.SmCount) SMs, same capability)."
+        Write-Host ("[launcher] Its attention split geometry is sized for {0} SMs, not your card's. That gap" -f $entry.SmCount) -ForegroundColor Yellow
+        Write-Host '           measured as noise between the 80- and 128-SM builds, so this archive runs; on a' -ForegroundColor Yellow
+        Write-Host '           card much wider than that it only leaves part of the GPU idle. Keep' -ForegroundColor Yellow
+        Write-Host '           --kv-capacity auto so the KV pool is sized from your own free VRAM. For a matched' -ForegroundColor Yellow
+        Write-Host '           build:' -ForegroundColor Yellow
+        Write-Host ("             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release " +
+            "-DCMAKE_CUDA_ARCHITECTURES=$cudaArch -DNINFER_TARGET_SM_COUNT=<your card's SM count>") -ForegroundColor Yellow
+    }
 
     $proxy = Get-Proxy
     $arguments = @{
@@ -535,10 +608,12 @@ function Install-ReleaseEngine {
         return $null
     }
 
-    $asset = @($release.assets | Where-Object { $_.name -like '*.zip' -and $_.name -like "*$($card.Card)*" }) |
-        Select-Object -First 1
+    $archToken = $ArchTokens[$entry.Arch]
+    $asset = @($release.assets | Where-Object {
+        $_.name -like '*.zip' -and $_.name -like "*$($entry.Card)*" -and $_.name -like "*$archToken*"
+    }) | Select-Object -First 1
     if (-not $asset) {
-        Write-Host "[launcher] Release $($release.tag_name) has no archive for $($card.Card)." -ForegroundColor Yellow
+        Write-Host "[launcher] Release $($release.tag_name) has no $archToken archive for $($entry.Card)." -ForegroundColor Yellow
         return $null
     }
     Write-Step "Release $($release.tag_name): $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MiB)"
@@ -550,7 +625,7 @@ function Install-ReleaseEngine {
         Write-Step "Using the archive already downloaded at $archive"
     } else {
         if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-        Invoke-DownloadLimited -Uri $asset.browser_download_url -OutFile $archive
+        Invoke-DownloadStreamed -Uri $asset.browser_download_url -OutFile $archive
         $digest = "$($asset.digest)"
         if ($digest -like 'sha256:*') {
             $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
@@ -622,7 +697,7 @@ function Invoke-EngineOnboarding {
 
     Write-Host ''
     Write-Host '[launcher] No ninfer-serve.exe found yet.' -ForegroundColor Cyan
-    Write-Host '           1) Download the latest release from GitHub (recommended; matches your card)'
+    Write-Host '           1) Download the latest release from GitHub (recommended; best match for this GPU)'
     Write-Host '           2) Point at a local build (ninfer-serve.exe or the build folder)'
     Write-Host '           3) Skip for now (set it later in the WebUI)'
     $answer = Read-Host '[launcher] Choose 1-3'

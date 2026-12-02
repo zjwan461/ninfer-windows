@@ -144,6 +144,9 @@
       setInterval(refreshMonitor, 2000);
       setInterval(() => { refreshDownloads(false); }, 1000);
       refreshDownloads(true);
+      // 直接打开 #config / #logs 等地址进入对应页；刷新后停在同一页。
+      const hashTab = location.hash.slice(1);
+      if (hashTab && document.getElementById(`tab-${hashTab}`)) switchTab(hashTab);
     } catch (error) {
       toast("初始化失败：" + error.message, "err");
     }
@@ -1015,7 +1018,11 @@
     const profile = state.profiles.find((item) => item.name === name);
     if (!profile) return;
     state.profileName = name;
-    applyValues(profile.values);
+    // 引擎是机器级设置：档案里没有可用路径时保留表单里的当前值，别把已经配好的引擎清空
+    // （内置预设写的是仓库内的构建路径，而本机引擎常来自下载的 release）。
+    const values = { ...profile.values };
+    if (!values.engine_binary) delete values.engine_binary;
+    applyValues(values);
     $("#profile-status").textContent = `已载入：${name}`;
     toast(`已载入档案「${name}」`);
   }
@@ -1238,7 +1245,8 @@
       for (const item of info.catalog) {
         const option = document.createElement("option");
         option.value = item.repo + "|" + item.filename;
-        option.textContent = `${item.label}（${item.size_gib} GiB）`;
+        // 与 Hugging Face 文件页同口径的十进制 GB，避免用户拿两个数字对比时以为对不上。
+        option.textContent = `${item.label}（${item.size_gb} GB）`;
         preset.appendChild(option);
       }
       const custom = document.createElement("option");
@@ -1460,6 +1468,7 @@
       const view = $("#log-view");
       view.scrollTop = view.scrollHeight;
     }
+    if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
   }
 
   function bindEvents() {

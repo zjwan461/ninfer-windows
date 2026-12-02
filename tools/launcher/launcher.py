@@ -83,7 +83,8 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     logbus = LogBus()
     manager = ServeManager(logbus, log_dir=store.home / "logs")
     gpu = GpuMonitor()
-    downloads = DownloadManager()
+    downloads = DownloadManager(state_path=store.home / "downloads.json")
+
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

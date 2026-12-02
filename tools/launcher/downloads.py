@@ -78,10 +78,30 @@ class DownloadJob:
         self._last_ts = now
         self._last_done = self.done
 
+    def report(self, done: int, total: int | None = None) -> None:
+        """记录一次来自传输子进程的进度，以文件大小为硬上限。
+
+        暂停后再续传时，后端会把「已下载的字节」重新上报一次（xet 从缺口处重扫 chunk），
+        而这里是累加记的，于是反复暂停几次之后 done 会超过 total——界面就出现
+        「6.75 GiB / 6.56 GiB · 102.9%」。文件大小是唯一可信的上界，所以这里同时夹紧
+        本次上报值和历史值，坏值不会一直留在作业记录里。
+        """
+
+        if total:
+            self.total = int(total)
+        value = max(self.done, int(done))
+        if self.total:
+            value = min(value, self.total)
+        self.done = value
+        self.sample()
+
     def to_json(self) -> dict[str, Any]:
         remaining = None
         if self.total and self.speed_bps > 0 and self.done < self.total:
             remaining = (self.total - self.done) / self.speed_bps
+        percent = None
+        if self.total:
+            percent = min(100.0, self.done / self.total * 100)
         return {
             "id": self.id,
             "repo": self.repo,
@@ -91,7 +111,7 @@ class DownloadJob:
             "state": self.state,
             "total": self.total,
             "done": self.done,
-            "percent": (self.done / self.total * 100) if self.total else None,
+            "percent": percent,
             "speed_bps": self.speed_bps,
             "eta_s": remaining,
             "error": self.error,
@@ -100,6 +120,39 @@ class DownloadJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+
+    #: 跨重启持久化的字段。刻意不含 speed_bps / 事件对象这些瞬时状态。
+    _RECORD_FIELDS = (
+        "id", "repo", "filename", "dest", "url", "endpoint", "state", "total", "done",
+        "error", "proxy", "created_at", "started_at", "finished_at",
+    )
+
+    def record(self) -> dict[str, Any]:
+        """写进 downloads.json 的最小状态：重启后能还原任务、继续续传。"""
+
+        payload: dict[str, Any] = {key: getattr(self, key) for key in self._RECORD_FIELDS}
+        payload["dest"] = str(self.dest)
+        return payload
+
+    @classmethod
+    def from_record(cls, data: dict[str, Any]) -> "DownloadJob":
+        job = cls(
+            id=str(data["id"]),
+            repo=str(data["repo"]),
+            filename=str(data["filename"]),
+            dest=Path(str(data["dest"])),
+            url=str(data.get("url") or ""),
+            endpoint=str(data.get("endpoint") or ""),
+        )
+        job.state = str(data.get("state") or "paused")
+        job.total = data.get("total") if isinstance(data.get("total"), int) else None
+        job.done = int(data.get("done") or 0)
+        job.error = str(data.get("error") or "")
+        job.proxy = str(data.get("proxy") or "")
+        job.created_at = float(data.get("created_at") or time.time())
+        job.started_at = data.get("started_at")
+        job.finished_at = data.get("finished_at")
+        return job
 
 
 class SubprocessTransfer:
@@ -129,7 +182,8 @@ class SubprocessTransfer:
             "--dest", str(job.dest.parent),
             "--endpoint", job.endpoint,
             "--progress", str(progress_path),
-            "--initial", str(job.done),
+            # 续传的起点不能超过文件大小：坏值一旦传进子进程，它会把「已经下完」当成起点。
+            "--initial", str(min(job.done, job.total) if job.total else job.done),
         ]
         if job.proxy:
             command += ["--proxy", job.proxy]
@@ -212,11 +266,79 @@ class SubprocessTransfer:
 
 
 class DownloadManager:
-    def __init__(self, transfer: Any | None = None) -> None:
+    """作业表 + 一个 JSON 状态文件。
+
+    传输本身（``hf_xet`` 的块缓存）本来就能续传，但作业表原来只活在内存里：关掉启动器再
+    打开，上一次的任务连同「已下载多少」一起消失，用户只能自己记住重新点一次下载。这里把
+    作业记录写到 ``downloads.json``，重启后按原样恢复；上次正在跑的任务不可能还活着，恢复成
+    「已暂停」，点「继续」就从已有块接着传。
+    """
+
+    #: 保存状态的最小间隔：进度回调每 0.2s 一次，没必要每次都落盘。
+    SAVE_INTERVAL_SECONDS = 2.0
+
+    def __init__(self, transfer: Any | None = None, state_path: Path | None = None) -> None:
         self._jobs: dict[str, DownloadJob] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._sem = asyncio.Semaphore(MAX_CONCURRENT)
         self._transfer = transfer or SubprocessTransfer()
+        self._state_path = Path(state_path) if state_path else None
+        self._last_save = 0.0
+        self._load()
+
+    # -- 持久化 ------------------------------------------------------------
+    def _load(self) -> None:
+        if self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            payload = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for record in payload.get("jobs") or []:
+            if not isinstance(record, dict):
+                continue
+            try:
+                job = DownloadJob.from_record(record)
+            except (KeyError, TypeError, ValueError):
+                continue  # 单条坏记录不该让整张表都读不出来
+            self._reconcile(job)
+            self._jobs[job.id] = job
+
+    @staticmethod
+    def _reconcile(job: DownloadJob) -> None:
+        """把记录对齐到磁盘上的真实情况。"""
+
+        try:
+            size = job.dest.stat().st_size if job.dest.is_file() else None
+        except OSError:
+            size = None
+        if size is not None and (job.total is None or size == job.total):
+            # 上次其实下完了，只是没来得及标记。
+            job.total = job.done = size
+            job.state = "done"
+            if job.finished_at is None:
+                job.finished_at = time.time()
+            return
+        if job.state in ("running", "queued"):
+            job.state = "paused"
+            job.error = ""
+
+    def _save(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {"jobs": [job.record() for job in self._jobs.values()]}
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._state_path)
+            self._last_save = time.time()
+        except OSError:
+            pass  # 任务记录只是便利功能，写不进去不该打断下载
+
+    def _save_throttled(self) -> None:
+        if time.time() - self._last_save >= self.SAVE_INTERVAL_SECONDS:
+            self._save()
 
     # -- 查询 --------------------------------------------------------------
     def snapshot(self) -> list[dict[str, Any]]:
@@ -259,6 +381,7 @@ class DownloadManager:
             proxy=proxy,
         )
         self._jobs[job.id] = job
+        self._save()
         self._tasks[job.id] = asyncio.create_task(self._run(job))
         return job.to_json()
 
@@ -267,13 +390,16 @@ class DownloadManager:
             if job.cancel.is_set():
                 job.state = "cancelled"
                 job.finished_at = time.time()
+                self._save()
                 return
             if job.pause_requested.is_set():
                 job.state = "paused"
+                self._save()
                 return
             job.state = "running"
             if job.started_at is None:
                 job.started_at = time.time()
+            self._save()
             try:
                 finished = await self._download(job)
                 if finished:
@@ -288,15 +414,14 @@ class DownloadManager:
             finally:
                 if job.state in TERMINAL:
                     job.finished_at = time.time()
+                self._save()
 
     async def _download(self, job: DownloadJob) -> bool:
         """返回是否完整下完；暂停/取消时返回 False（已下载的块保留，供续传）。"""
 
         def on_progress(done: int, total: int | None) -> None:
-            job.done = max(job.done, done)
-            if total:
-                job.total = total
-            job.sample()
+            job.report(done, total)
+            self._save_throttled()
 
         def should_stop() -> bool:
             return job.pause_requested.is_set() or job.cancel.is_set()
@@ -340,6 +465,7 @@ class DownloadManager:
         job.error = ""
         job.finished_at = None
         job.state = "queued"
+        self._save()
         self._tasks[job_id] = asyncio.create_task(self._run(job))
         return True
 
@@ -354,6 +480,7 @@ class DownloadManager:
         else:  # 暂停中的任务没有活跃 task，直接落终态
             job.state = "cancelled"
             job.finished_at = time.time()
+            self._save()
         return True
 
     def clear(self, job_id: str) -> bool:
@@ -362,6 +489,7 @@ class DownloadManager:
             return False
         del self._jobs[job_id]
         self._tasks.pop(job_id, None)
+        self._save()
         return True
 
     async def shutdown(self) -> None:
@@ -374,3 +502,4 @@ class DownloadManager:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         self._tasks.clear()
+        self._save()

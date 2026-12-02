@@ -37,31 +37,49 @@ HF_MIRRORS: tuple[tuple[str, str], ...] = (
     ("https://hf-mirror.com", "hf-mirror.com（国内镜像）"),
 )
 
-#: 「下载」页的官方产物清单。体积取自 Hugging Face 仓库里的实际文件大小
-#: （2026-10 核对），``preset`` 是开箱可用的内置档案（空表示要用同架构档案换 artifact）。
+#: 「下载」页的官方产物清单。``size_gb`` 是**与 Hugging Face 文件页同一个口径**的十进制 GB
+#: （字节数 / 1e9，2026-12 用 ``/api/models/<repo>/tree/main`` 逐个核对）；括号里的字节数是核对
+#: 依据，不要换算成 GiB——换过去会显示成 6.56 而 HF 页面写 7.05，用户会以为两边对不上。
+#: ``preset`` 是开箱可用的内置档案（空表示要用同架构档案换 artifact）。
 MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "label": "Ternary Bonsai 2.5 27B（文本+视觉+MTP，推荐）",
         "repo": "zjwan461/bonsai2.5-27b-ninfer",
         "filename": "bonsai25-VL-MTP.ninfer",
-        "size_gib": 6.56,
+        "size_gb": 7.05,  # 7 047 514 880 B
         "preset": "Bonsai2.5-27B VL · 4080s",
-        "note": "2.5 同上代一样只支持 --spec mtp；同一仓库另有纯文本 bonsai25.ninfer（5.54 GiB）、"
-                "文本+MTP、文本+视觉两个更小的产物",
+        "note": "2.5 同上代一样只支持 --spec mtp；同一仓库另有纯文本 bonsai25.ninfer（5.94 GB）、"
+                "text+MTP（6.75 GB）、text+视觉（6.24 GB）三个更小的产物",
     },
     {
         "label": "Ternary Bonsai 2.5 27B（纯文本，最小）",
         "repo": "zjwan461/bonsai2.5-27b-ninfer",
         "filename": "bonsai25.ninfer",
-        "size_gib": 5.54,
+        "size_gb": 5.94,  # 5 943 384 576 B
         "preset": "",
         "note": "无 vision、无 mtp 组件：载入 Bonsai2.5 预设后取消「启用视觉」并清空 --spec 即可",
+    },
+    {
+        "label": "Ternary Bonsai 2.5 27B（文本+MTP，无视觉）",
+        "repo": "zjwan461/bonsai2.5-27b-ninfer",
+        "filename": "bonsai25-MTP.ninfer",
+        "size_gb": 6.75,  # 6 751 696 384 B
+        "preset": "",
+        "note": "有 mtp、无 vision：载入 Bonsai2.5 预设后取消「启用视觉」，其余照旧",
+    },
+    {
+        "label": "Ternary Bonsai 2.5 27B（文本+视觉，无 MTP）",
+        "repo": "zjwan461/bonsai2.5-27b-ninfer",
+        "filename": "bonsai25-VL.ninfer",
+        "size_gb": 6.24,  # 6 239 203 072 B
+        "preset": "",
+        "note": "有 vision、无 mtp：载入 Bonsai2.5 预设后清空 --spec / --draft-tokens / --lm-head-draft",
     },
     {
         "label": "Ternary Bonsai 2 27B（文本+视觉+MTP+proposal，推荐）",
         "repo": "zjwan461/bonsai2-27b-ninfer",
         "filename": "bonsai2-27b-vl-mtp.ninfer",
-        "size_gib": 6.56,
+        "size_gb": 7.05,  # 7 047 514 880 B
         "preset": "Bonsai2-27B VL · 4080s",
         "note": "Q4/Q5 三元权重 + vision + MTP + indexed proposal head（预设的 --lm-head-draft 需要它）；"
                 "只支持 --spec mtp（24/32 GB 用 4080s/4090 预设，16 GB 的 5060 Ti 用 5060Ti 预设）",
@@ -70,7 +88,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Ternary Bonsai 2 27B（文本+视觉+MTP，无 proposal）",
         "repo": "zjwan461/bonsai2-27b-ninfer",
         "filename": "bonsai2-27b.ninfer",
-        "size_gib": 6.23,
+        "size_gb": 6.69,  # 6 690 474 752 B
         "preset": "",
         "note": "同一份权重的旧文件，没有 indexed proposal head：载入预设后必须去掉 --lm-head-draft",
     },
@@ -78,7 +96,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer",
         "filename": "qwen3_8_27b_a8.ninfer",
-        "size_gib": 19.03,
+        "size_gb": 20.44,  # 20 437 521 664 B
         "preset": "Qwen3.8-27B int8 · 4080s",
         "note": "Q4/Q5 权重 + int8 prefill，带 MTP 与 DFlash2（可直接用内置预设）",
     },
@@ -86,7 +104,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Qwen3.8-27B + DSpine int8（社区构建）",
         "repo": "zjwan461/Qwen3.8-27B-DSpine-int8-ninfer",
         "filename": "qwen3_8_27b_dspine.ninfer",
-        "size_gib": 19.22,
+        "size_gb": 20.64,  # 20 639 484 160 B
         "preset": "Qwen3.8-27B int8 + DSpine · 4080s",
         "note": "int8 权重 + MTP + DSpine 草稿（--spec dspine --draft-tokens 15）；"
                 "需要含 dspine Ops 的引擎构建（feat/dspine-draft）",
@@ -95,17 +113,17 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，全功能，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
-        "size_gib": 12.73,
+        "size_gb": 13.67,  # 13 674 133 760 B
         "preset": "GSQ-RCO IQ3_S · 5060Ti",
         "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw）；"
                 "一个文件同时带文本、视觉塔、MTP 草稿和 indexed proposal head；"
                 "需要含 GGUF 块支持的引擎构建（0.8.0 起；更早的构建要切 feat/gsq-rco 分支）",
     },
     {
-        "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 1.5 GiB）",
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 1.6 GB）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
-        "size_gib": 11.24,
+        "size_gb": 12.07,  # 12 069 529 856 B
         "preset": "",
         "note": "同 IQ3_S 的四个组件，量化更激进；载入 GSQ-RCO 预设后换 artifact 即可",
     },
@@ -113,7 +131,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Qwen3.8-27B GSQ-RCO IQ2_S（GGUF 块，全功能，最小）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
-        "size_gib": 10.86,
+        "size_gb": 11.66,  # 11 660 294 400 B
         "preset": "",
         "note": "最小的一档，质量代价可见；长上下文优先时选它，载入 GSQ-RCO 预设后换 artifact",
     },
@@ -179,7 +197,8 @@ FIELDS: tuple[Field, ...] = (
     # ---------------------------------------------------------------- 模型
     Field(
         "engine_binary", "model", "引擎（ninfer-serve.exe）", kind="path", default="",
-        help="启动的子进程；留空时按 build → build-5060ti → build-4080s → build-4090 顺序探测本机产物",
+        help="启动的子进程；界面载入时按 NINFER_SERVER → build → build-5060ti → build-4080s "
+             "→ build-4090 → dist 顺序探测本机产物，探测不到就留空，需要手动选择",
     ),
     Field(
         "artifact", "model", "模型文件（.ninfer）", kind="path", default="",
@@ -528,7 +547,12 @@ def engine_identity(engine_binary: str | None) -> str:
 
 
 def default_engine_binary() -> str:
-    """按优先级探测本机引擎二进制（NINFER_SERVER 优先，其次仓库内构建产物）。"""
+    """按优先级探测本机引擎二进制（NINFER_SERVER 优先，其次仓库内构建产物）。
+
+    一个都不存在时返回空串：绝不返回一个「按某张卡的目录名拼出来、但本机没有」的路径。
+    那条路径既不能在界面上跑，也会让 start 的报错从「请选择 ninfer-serve.exe」退化成
+    「引擎二进制不存在：<伪路径>」，把用户引到错误的排查方向上。
+    """
 
     env = os.environ.get("NINFER_SERVER")
     if env and Path(env).is_file():
@@ -554,7 +578,7 @@ def default_engine_binary() -> str:
     for path in candidates:
         if path.is_file():
             return str(path)
-    return str(candidates[1])
+    return ""
 
 
 def default_models_roots() -> list[str]:
@@ -723,8 +747,12 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         components = tuple(sorted(artifact.directory.components))
         name = str(artifact.directory.metadata.get("name") or "")
         text_component = artifact.directory.components.get("text") or {}
-        text_config = text_component.get("config") or {} if isinstance(text_component, dict) else {}
-        proposal = bool(isinstance(text_component, dict) and text_component.get("proposal"))
+        if not isinstance(text_component, dict):
+            # 目录里的 text 成员形状不对时直说，而不是让 .get 抛 AttributeError 被外层吞成
+            # 一个「无法解析 artifact 目录」的笼统错误。
+            raise ValueError("text 组件不是对象，无法读取模型能力")
+        text_config = text_component.get("config") or {}
+        proposal = bool(text_component.get("proposal"))
         architectures = text_config.get("architectures") or []
         architecture = str(architectures[0]) if architectures else ""
         max_context = text_config.get("max_position_embeddings")
@@ -1264,7 +1292,6 @@ def card_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
             "上下文与并发可以先用，启动前建议核对"
         )
     return info
-    return "4080s"
 
 
 def suggest_preset(
@@ -1565,13 +1592,28 @@ class Store:
         return settings
 
     # -- profiles ----------------------------------------------------------
+    def _fill_engine(self, values: dict[str, Any]) -> dict[str, Any]:
+        """用本机当前配置补上为空的引擎路径。
+
+        引擎是机器级设置：内置预设里写的是仓库内的构建路径（``build-4080s/apps/...``），而本机
+        引擎可能来自下载的 release——bootstrap 用 ``--engine`` 把它写进 settings，预设并不知道。
+        档案里的引擎为空时不补，载入预设与「导出 .bat」都会带着一个空路径。
+        """
+
+        if values.get("engine_binary"):
+            return values
+        engine = str(self.settings.get("engine_binary") or "")
+        if not engine:
+            return values
+        return {**values, "engine_binary": engine}
+
     def list_profiles(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for name, entry in sorted(self._profiles["profiles"].items(), key=lambda kv: kv[0].lower()):
             values, errors = normalize(entry.get("values") or {})
             out.append({
                 "name": name,
-                "values": values,
+                "values": self._fill_engine(values),
                 "builtin": bool(entry.get("builtin")),
                 "updated": entry.get("updated"),
                 "errors": errors,
@@ -1583,7 +1625,7 @@ class Store:
         if entry is None:
             return None
         values, _ = normalize(entry.get("values") or {})
-        return {"name": name, "values": values, "builtin": bool(entry.get("builtin"))}
+        return {"name": name, "values": self._fill_engine(values), "builtin": bool(entry.get("builtin"))}
 
     def save_profile(self, name: str, values: dict[str, Any], builtin: bool = False) -> dict[str, Any]:
         import datetime as _dt

@@ -1741,10 +1741,11 @@ __global__ void dequantized_gemm_kernel(const __nv_bfloat16* __restrict__ w, int
     const int row    = blockIdx.y * blockDim.y + threadIdx.y;
     if (column >= columns || row >= rows) { return; }
     const __nv_bfloat16* weight_row = w + static_cast<std::size_t>(row) * k;
-    const __nv_bfloat16* input      = x + column;
-    float accumulator               = 0.0F;
+    // x is [K, columns] column-major: element (i, column) lives at i + column * k.
+    const __nv_bfloat16* input = x + static_cast<std::size_t>(column) * k;
+    float accumulator          = 0.0F;
     for (int i = 0; i < k; ++i) {
-        accumulator += __bfloat162float(weight_row[i]) * __bfloat162float(input[std::size_t(i) * columns]);
+        accumulator += __bfloat162float(weight_row[i]) * __bfloat162float(input[i]);
     }
     out[static_cast<std::size_t>(row) * out_stride + column] = accumulator;
 }

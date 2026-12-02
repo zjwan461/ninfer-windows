@@ -2,10 +2,10 @@
 
 要点：
 
-- 传输交给官方 ``huggingface_hub``（配合 ``hf_xet``）：分块多连接、断点续传、鉴权都由它负责；
-- 传输跑在**子进程**里（``tools/launcher/transfer.py``）：暂停/取消直接结束进程，已下载的块
-  留在目标目录的缓存里，续传接着用。放在本进程线程里做不到——Xet 的进度回调跑在它自己的
-  后台线程上，从回调里抛异常只会打死上报线程，传输照旧往下跑；
+- 传输由 ``tools/launcher/transfer.py`` 自己走 HTTP ``Range``：8 路连接并行下载固定大小的
+  分段文件 ``<file>.part-<i>``，暂停/续传按每段当前大小接着传；官方 ``huggingface_hub`` /
+  ``hf_xet`` 不保留可续传的临时文件（每次尝试用随机名，失败即删），所以不能再依赖它；
+- 传输跑在**子进程**里：暂停/取消直接结束进程，已经落盘的字节留在各个 ``.part-*`` 里；
 - 只接受 ``owner/name`` 形式的仓库与裸文件名，拒绝路径穿越；
 - 单进程内存作业表，最多两个并发；进度以字节计数 + EMA 速度暴露，前端轮询。
 """
@@ -44,20 +44,23 @@ StopCheck = Callable[[], bool]
 def _progress_claims_complete_without_file(job: "DownloadJob") -> bool:
     """进度声称已经下满，但目标文件并不存在。
 
-    关闭启动器后恢复的作业可能带着上一次的 ``done``；如果那个 ``done`` 已经被夹到
-    ``total``（或者曾经完成、随后文件被删掉），续传时子进程会带着 ``--initial=<total>``
-    启动，进度条立刻显示 100%，实际却一个字节都没落地。这种记录不能当断点用。
+    旧版本会把「已下载」累加成 100%，却没有真正落地；这种记录不能当断点用。
     """
 
     return bool(job.total) and job.done >= job.total and not job.dest.is_file()
 
 
-def _resume_offset(job: "DownloadJob") -> int:
-    """传给传输子进程的已下载字节数；声称完整却没有文件时从 0 开始。"""
+def partial_path(job: "DownloadJob") -> Path:
+    """旧版单文件下载器的临时文件；续传时会拆成分段文件。"""
 
-    if _progress_claims_complete_without_file(job):
-        return 0
-    return min(job.done, job.total) if job.total else job.done
+    return job.dest.with_name(job.dest.name + ".part")
+
+
+def partial_paths(job: "DownloadJob") -> list[Path]:
+    """续传时可能存在的全部临时文件：分段文件与旧版单文件 ``.part``。"""
+
+    dest = job.dest
+    return sorted(dest.parent.glob(dest.name + ".part-*")) + [partial_path(job)]
 
 
 class TransferError(RuntimeError):
@@ -100,10 +103,8 @@ class DownloadJob:
     def report(self, done: int, total: int | None = None) -> None:
         """记录一次来自传输子进程的进度，以文件大小为硬上限。
 
-        暂停后再续传时，后端会把「已下载的字节」重新上报一次（xet 从缺口处重扫 chunk），
-        而这里是累加记的，于是反复暂停几次之后 done 会超过 total——界面就出现
-        「6.75 GiB / 6.56 GiB · 102.9%」。文件大小是唯一可信的上界，所以这里同时夹紧
-        本次上报值和历史值，坏值不会一直留在作业记录里。
+        每一轮传输开始时 ``done`` 会被清零，子进程按各分段文件的总大小重新上报，
+        所以这里取 max 只是防止单轮内的抖动，不会把上一轮的旧进度带进来。
         """
 
         if total:
@@ -175,9 +176,9 @@ class DownloadJob:
 
 
 class SubprocessTransfer:
-    """在子进程里跑一次 ``hf_hub_download``，进度从 JSON 文件读回来。
+    """在子进程里跑一次可续传的 HTTP 下载，进度从 JSON 文件读回来。
 
-    暂停/取消＝结束子进程。Xet 的块缓存已经落盘，下一次调用会从缺口处继续。
+    暂停/取消＝结束子进程；已经写进 ``<file>.part-*`` 的字节就是下一次的起点。
     """
 
     #: 轮询进度文件的间隔；太密没必要，太疏会让暂停看着迟钝。
@@ -192,17 +193,14 @@ class SubprocessTransfer:
         for stale in (progress_path, out_path, err_path):
             stale.unlink(missing_ok=True)
 
+        url = job.url or f"{job.endpoint.rstrip('/')}/{job.repo}/resolve/main/{job.filename}"
         command = [
             sys.executable,
             "-m",
             "tools.launcher.transfer",
-            "--repo", job.repo,
-            "--filename", job.filename,
-            "--dest", str(job.dest.parent),
-            "--endpoint", job.endpoint,
+            "--url", url,
+            "--dest", str(job.dest),
             "--progress", str(progress_path),
-            # 续传的起点不能超过文件大小：坏值一旦传进子进程，它会把「已经下完」当成起点。
-            "--initial", str(_resume_offset(job)),
         ]
         if job.proxy:
             command += ["--proxy", job.proxy]
@@ -287,10 +285,10 @@ class SubprocessTransfer:
 class DownloadManager:
     """作业表 + 一个 JSON 状态文件。
 
-    传输本身（``hf_xet`` 的块缓存）本来就能续传，但作业表原来只活在内存里：关掉启动器再
-    打开，上一次的任务连同「已下载多少」一起消失，用户只能自己记住重新点一次下载。这里把
-    作业记录写到 ``downloads.json``，重启后按原样恢复；上次正在跑的任务不可能还活着，恢复成
-    「已暂停」，点「继续」就从已有块接着传。
+    传输本身靠分段文件续传；作业表原来只活在内存里：关掉启动器再打开，上一次的任务连同
+    「已下载多少」一起消失，用户只能自己记住重新点一次下载。这里把作业记录写到
+    ``downloads.json``，重启后按原样恢复；上次正在跑的任务不可能还活着，恢复成「已暂停」，
+    点「继续」就从各分段接着传。
     """
 
     #: 保存状态的最小间隔：进度回调每 0.2s 一次，没必要每次都落盘。
@@ -341,6 +339,17 @@ class DownloadManager:
         if _progress_claims_complete_without_file(job):
             # 没有目标文件支撑的 100% 是坏记录，续传从 0 重新上报。
             job.done = 0
+        if not job.dest.is_file():
+            # 分段文件（或旧版 .part）的总大小就是已经落盘的字节数，
+            # 比记录里的 done 更可信。
+            on_disk = 0
+            for partial in partial_paths(job):
+                try:
+                    on_disk += partial.stat().st_size
+                except OSError:
+                    continue
+            if on_disk:
+                job.done = min(on_disk, job.total) if job.total else on_disk
         if job.state in ("running", "queued"):
             job.state = "paused"
             job.error = ""
@@ -439,7 +448,7 @@ class DownloadManager:
                 self._save()
 
     async def _download(self, job: DownloadJob) -> bool:
-        """返回是否完整下完；暂停/取消时返回 False（已下载的块保留，供续传）。"""
+        """返回是否完整下完；暂停/取消时返回 False（分段文件保留，供续传）。"""
 
         def on_progress(done: int, total: int | None) -> None:
             job.report(done, total)
@@ -448,6 +457,8 @@ class DownloadManager:
         def should_stop() -> bool:
             return job.pause_requested.is_set() or job.cancel.is_set()
 
+        # 新一轮的进度以磁盘上的分段文件为准，先把上一轮的读数清掉。
+        job.done = 0
         outcome = await self._transfer.run(job, on_progress, should_stop)
         if outcome == "stopped":
             job.state = "paused" if job.pause_requested.is_set() else "cancelled"
@@ -455,7 +466,10 @@ class DownloadManager:
         if not job.dest.is_file():
             # 传输进程返回成功，但文件没落到目标位置——不能把这种任务标成已完成。
             raise TransferError("传输结束但目标文件不存在，请重新下载")
-        job.total = job.done = job.dest.stat().st_size
+        size = job.dest.stat().st_size
+        if job.total and size != job.total:
+            raise TransferError(f"传输结束但文件大小不符（{size} / {job.total} 字节）")
+        job.total = job.done = size
         return True
 
     # -- 控制 --------------------------------------------------------------
@@ -469,7 +483,7 @@ class DownloadManager:
         return True
 
     async def resume(self, job_id: str) -> bool:
-        """继续（暂停/失败/取消后都可用）：hf_xet 会从已下载的块接着传。"""
+        """继续（暂停/失败/取消后都可用）：子进程从各分段文件的当前大小接着传。"""
 
         job = self._jobs.get(job_id)
         if job is None or job.state not in ("paused", "failed", "cancelled"):
@@ -488,9 +502,8 @@ class DownloadManager:
         job.cancel.clear()
         job.error = ""
         job.finished_at = None
-        if _progress_claims_complete_without_file(job):
-            # 从坏记录恢复时不要让进度条一上来就停在 100%。
-            job.done = 0
+        # 真实进度由分段文件决定；先清零，避免旧读数在界面里多停一拍。
+        job.done = 0
         job.state = "queued"
         self._save()
         self._tasks[job_id] = asyncio.create_task(self._run(job))
@@ -516,6 +529,16 @@ class DownloadManager:
             return False
         del self._jobs[job_id]
         self._tasks.pop(job_id, None)
+        # 清除记录就不再保留半截文件，否则 10 GB 量级的分段文件会永远留在模型目录里。
+        for partial in partial_paths(job):
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            job.dest.with_name(job.dest.name + ".part.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         self._save()
         return True
 

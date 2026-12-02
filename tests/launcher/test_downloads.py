@@ -1,7 +1,7 @@
 """下载管理：URL 校验、完整下载、断点续传、暂停/取消，以及代理的传递。
 
-真正的传输跑在子进程里（`tools/launcher/transfer.py`，由 `huggingface_hub` + `hf_xet` 执行），
-单元测试用一个同样「分块写 `.incomplete`、完成后改名、检查停止信号」的替身驱动状态机。
+真正的传输跑在子进程里（`tools/launcher/transfer.py`，HTTP Range 写 `<file>.part-<i>` 分段），
+单元测试用一个同样「从分段文件续写、完成后改名、检查停止信号」的替身驱动状态机。
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ PAYLOAD = bytes(range(256)) * 1200  # 307200 字节
 
 
 class FakeTransfer:
-    """`SubprocessTransfer` 的替身：分块写 `<file>.incomplete`，完成后改名。"""
+    """`SubprocessTransfer` 的替身：从 `.part-0` 续写，完成后改名。"""
 
     payload = PAYLOAD
     chunk = 16 * 1024
@@ -33,18 +33,18 @@ class FakeTransfer:
         cls.delay = delay
 
     async def run(self, job, on_progress, should_stop) -> str:
+        target = job.dest
+        partial = target.with_name(target.name + ".part-0")
+        start = partial.stat().st_size if partial.is_file() else 0
         type(self).seen.append(
             {
                 "repo": job.repo,
                 "filename": job.filename,
                 "endpoint": job.endpoint,
                 "proxy": job.proxy,
-                "initial": job.done,
+                "offset": start,
             }
         )
-        target = job.dest
-        partial = target.with_name(target.name + ".incomplete")
-        start = partial.stat().st_size if partial.is_file() else 0
         with partial.open("ab") as handle:
             for offset in range(start, len(self.payload), self.chunk):
                 if should_stop():
@@ -150,12 +150,13 @@ def test_download_without_proxy_passes_empty(tmp_path: Path, transfer: FakeTrans
 
 def test_download_resumes_from_partial(tmp_path: Path, transfer: FakeTransfer) -> None:
     head = PAYLOAD[: len(PAYLOAD) // 3]
-    (tmp_path / "model.ninfer.incomplete").write_bytes(head)
+    (tmp_path / "model.ninfer.part-0").write_bytes(head)
 
     async def scenario() -> None:
         manager = manager_with(transfer)
         job = manager.start("owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co")
         await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        assert FakeTransfer.seen[-1]["offset"] == len(head)
         assert (tmp_path / "model.ninfer").read_bytes() == PAYLOAD
 
     asyncio.run(scenario())
@@ -173,13 +174,14 @@ def test_pause_then_resume_continues(tmp_path: Path, transfer: FakeTransfer) -> 
         await _wait_for(lambda: manager.get(job["id"]).done > 0)
         assert manager.pause(job["id"]) is True
         await _wait_for(lambda: manager.get(job["id"]).state == "paused")
-        partial = tmp_path / "model.ninfer.incomplete"
+        partial = tmp_path / "model.ninfer.part-0"
         assert partial.is_file()
         downloaded = partial.stat().st_size
         assert 0 < downloaded < len(PAYLOAD)
 
         assert await manager.resume(job["id"]) is True
         await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        assert FakeTransfer.seen[-1]["offset"] == downloaded
         assert (tmp_path / "model.ninfer").read_bytes() == PAYLOAD
         assert downloaded < len(PAYLOAD)
 
@@ -197,7 +199,7 @@ def test_cancel_keeps_partial(tmp_path: Path, transfer: FakeTransfer) -> None:
         await _wait_for(lambda: manager.get(job["id"]).state == "cancelled")
         await asyncio.sleep(0.2)
         assert not (tmp_path / "model.ninfer").exists()
-        assert (tmp_path / "model.ninfer.incomplete").is_file()
+        assert (tmp_path / "model.ninfer.part-0").is_file()
 
     asyncio.run(scenario())
 
@@ -245,6 +247,24 @@ def test_clear_rejects_running_job(tmp_path: Path, transfer: FakeTransfer) -> No
     asyncio.run(scenario())
 
 
+def test_clear_removes_partial_file(tmp_path: Path, transfer: FakeTransfer) -> None:
+    """清除记录时不能再把 10 GB 量级的分段文件留在模型目录里。"""
+
+    FakeTransfer.reset(delay=0.01)
+
+    async def scenario() -> None:
+        manager = manager_with(transfer)
+        job = manager.start("owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).done > 0)
+        manager.cancel(job["id"])
+        await _wait_for(lambda: manager.get(job["id"]).state == "cancelled")
+        assert (tmp_path / "model.ninfer.part-0").is_file()
+        assert manager.clear(job["id"]) is True
+        assert not (tmp_path / "model.ninfer.part-0").exists()
+
+    asyncio.run(scenario())
+
+
 def test_transfer_failure_marks_job_failed(tmp_path: Path) -> None:
     class FailingTransfer:
         async def run(self, job, on_progress, should_stop) -> str:
@@ -275,11 +295,7 @@ def test_transfer_that_finishes_without_a_file_fails_the_job(tmp_path: Path) -> 
     asyncio.run(scenario())
 
 def test_progress_never_exceeds_the_file_size(tmp_path: Path) -> None:
-    """反复「暂停 → 续传」时后端会把已下载的字节再上报一次。
-
-    xet 续传从缺口处重扫 chunk，父进程这边是累加记的，所以重复上报会把 done 推过 total，
-    界面就会出现「6.75 GiB / 6.56 GiB · 102.9%」。文件大小是唯一可信的上界。
-    """
+    """文件大小是唯一可信的上界，坏读数不能把进度推过 100%。"""
 
     job = downloads.DownloadJob(
         id="job-1",
@@ -371,32 +387,47 @@ def test_record_claiming_full_progress_without_file_is_reset(tmp_path: Path) -> 
 
         assert await manager.resume("job-full") is True
         await _wait_for(lambda: manager.get("job-full").state == "done")
-        assert FakeTransfer.seen[-1]["initial"] == 0
+        assert FakeTransfer.seen[-1]["offset"] == 0
         assert dest.read_bytes() == PAYLOAD
 
     asyncio.run(scenario())
 
 
-def test_resume_offset_never_passes_a_claimed_complete_progress(tmp_path: Path) -> None:
-    dest = tmp_path / "model.ninfer"
-    complete = downloads.DownloadJob(
-        id="job-1",
-        repo="owner/repo",
-        filename="model.ninfer",
-        dest=dest,
-        url="https://example.invalid/model.ninfer",
-        total=1000,
-        done=1000,
+def test_restored_job_uses_the_part_size(tmp_path: Path) -> None:
+    """跨重启恢复时，分段文件的字节数比记录里的 done 更可信。"""
+
+    state = tmp_path / "downloads.json"
+    (tmp_path / "model.ninfer.part-0").write_bytes(PAYLOAD[:1000])
+    state.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-part",
+                        "repo": "owner/repo",
+                        "filename": "model.ninfer",
+                        "dest": str(tmp_path / "model.ninfer"),
+                        "url": "https://example.invalid/model.ninfer",
+                        "endpoint": "https://huggingface.co",
+                        "state": "paused",
+                        "total": len(PAYLOAD),
+                        "done": 10,
+                        "error": "",
+                        "proxy": "",
+                        "created_at": 1.0,
+                        "started_at": 2.0,
+                        "finished_at": None,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
     )
-    assert downloads._resume_offset(complete) == 0
 
-    complete.done = 400
-    assert downloads._resume_offset(complete) == 400
-
-    # 目标文件真的在时，说明记录已经落盘，不需要续传；偏移量本身不再重要。
-    dest.write_bytes(b"x")
-    complete.done = 1000
-    assert downloads._resume_offset(complete) == 1000
+    manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+    job = manager.get("job-part")
+    assert job is not None
+    assert job.done == 1000
 
 
 def test_interrupted_job_is_restored_as_paused_and_resumes(tmp_path: Path) -> None:

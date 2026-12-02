@@ -1,6 +1,3 @@
 fastapi>=0.110
 uvicorn>=0.27
 httpx>=0.27
-# Model downloads go through the official client: hf_xet adds the chunked, multi-connection
-# transfer backend, which is what makes a 10 GB+ artifact usable over a slow link.
-huggingface_hub[hf_xet]>=0.30

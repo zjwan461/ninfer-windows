@@ -48,13 +48,13 @@ which is the q8_1 activation quantization's own error.
 
 `python -m tools.convert --recipe qwen3_8_27b_gguf --source gguf=MODEL.gguf --model BASE_DIR` writes
 an artifact whose projections keep their own block type. Two exceptions: the token table is decoded
-and requantized to `q6_g64_fp16` (the embedding gather reads native grouped codes), and an MLP
-gate/up pair that the source filled with `IQ1_M` is requantized to `q4_g64_fp16`, because the fused
-`[34816, 5120]` parent has to give both halves one stored format and `IQ1_M` has no integer
-tensor-core kernel for its wide products. A lone `IQ1_M` tensor (an attention gate, a fused qkv, an
-output projection) is imported as it stands and keeps that dequantize-and-GEMM route for its wide
-calls, and `IQ1_S` - which does have an integer kernel - is imported like any other block type. The
-smaller GSQ-RCO releases use both.
+and requantized to `q6_g64_fp16` (the embedding gather reads native grouped codes), and **every**
+tensor the source filled with `IQ1_M` is requantized to `q4_g64_fp16`. `IQ1_M` has no integer
+tensor-core kernel, and this engine carries no cuBLAS fallback, so an imported `IQ1_M` matrix refuses
+any product wider than 64 columns at run time - a prefill of an ordinary prompt, not just a fused
+parent. Requantizing all of them (the gate/up pair included, which also needs one stored format for
+its fused parent) costs about 30 MiB per artifact. `IQ1_S` does have an integer kernel and is imported
+like any other block type. The smaller GSQ-RCO releases use both.
 
 Every other fused projection (attention Q/Gate, GDN Q/K/V/Z, FFN gate/up) is projected part by part
 (`PartProjectionWeights`): GGUF block formats give each tensor its own type, so a fused parent has no

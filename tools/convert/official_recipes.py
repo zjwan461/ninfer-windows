@@ -224,16 +224,19 @@ def qwen3_8_27b_gguf(model, recipe, sources):
                 for member in (prefix + "/gate", prefix + "/up")
                 if member in model.parameters
             ]
-            if len(pair) == 2:
-                for member in pair:
-                    recipe.assign(
-                        member,
-                        format=Q4,
-                        method=grouped_absmax,
-                        source=model.source(member, gguf),
-                    )
-                    assigned.add(member)
-                continue
+            members = pair if len(pair) == 2 else [name]
+            # Every IQ1_M tensor is requantized, not just the gate/up pair: a wide product with
+            # IQ1_M has no integer kernel, and this engine carries no cuBLAS fallback, so an
+            # imported IQ1_M matrix refuses prefill beyond 64 columns at run time.
+            for member in members:
+                recipe.assign(
+                    member,
+                    format=Q4,
+                    method=grouped_absmax,
+                    source=model.source(member, gguf),
+                )
+                assigned.add(member)
+            continue
         if format is None:
             model.parameters[name] = replace(parameter, source=model.source(name, gguf))
             recipe.assign(name, source=model.parameters[name].source)

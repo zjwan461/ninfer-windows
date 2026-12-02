@@ -1730,29 +1730,47 @@ int dequantized_rows_per_pass(int k, std::size_t scratch_bytes) {
     return static_cast<int>(std::min<std::size_t>(scratch_bytes / row, 1U << 20) / 128 * 128);
 }
 
+// Falls back for a block format without an integer matrix kernel (dense IQ1_M, MXFP4): dequantize
+// a slab of weight rows to BF16 in scratch, then multiply with a plain SIMT kernel. Upstream
+// llama.cpp calls cuBLAS here; carrying no cuBLAS, this engine multiplies the slab itself. It is
+// slower than a tensor-core kernel, and it is the only way such a tensor runs a wide product.
+__global__ void dequantized_gemm_kernel(const __nv_bfloat16* __restrict__ w, int rows,
+                                        const __nv_bfloat16* __restrict__ x, int k, int columns,
+                                        float* __restrict__ out, std::int64_t out_stride) {
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row    = blockIdx.y * blockDim.y + threadIdx.y;
+    if (column >= columns || row >= rows) { return; }
+    const __nv_bfloat16* weight_row = w + static_cast<std::size_t>(row) * k;
+    const __nv_bfloat16* input      = x + column;
+    float accumulator               = 0.0F;
+    for (int i = 0; i < k; ++i) {
+        accumulator += __bfloat162float(weight_row[i]) * __bfloat162float(input[std::size_t(i) * columns]);
+    }
+    out[static_cast<std::size_t>(row) * out_stride + column] = accumulator;
+}
+
 void dequantized_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                          const __nv_bfloat16* x, int columns, float* out,
                          std::int64_t out_column_stride, void* scratch, std::size_t scratch_bytes,
                          cudaStream_t stream) {
-    // The tree these kernels came from multiplies a block format that has no matrix kernel (dense
-    // IQ1_M) by dequantizing a slab of rows to BF16 and calling cuBLAS. This engine carries no
-    // cuBLAS, so that product is refused here rather than linked: the converter stores such a
-    // tensor in one of the native groupwise formats, and a GGUF artifact that reaches this point is
-    // a conversion bug rather than a missing kernel.
-    (void)type;
-    (void)weight;
-    (void)row_bytes;
-    (void)rows;
-    (void)k;
-    (void)x;
-    (void)columns;
-    (void)out;
-    (void)out_column_stride;
-    (void)scratch;
-    (void)scratch_bytes;
-    (void)stream;
-    throw std::runtime_error(
-        "gguf: this block format has no matrix kernel and this build has no cuBLAS fallback");
+    if (rows <= 0 || k <= 0 || columns <= 0 || scratch == nullptr) {
+        throw std::invalid_argument("gguf dequantized product: invalid geometry");
+    }
+    auto* slab      = static_cast<__nv_bfloat16*>(scratch);
+    const int pass  = dequantized_rows_per_pass(k, scratch_bytes);
+    if (pass <= 0) { throw std::invalid_argument("gguf dequantized product: scratch too small"); }
+    const auto* base = static_cast<const char*>(weight);
+    for (int first = 0; first < rows; first += pass) {
+        const int count = std::min(pass, rows - first);
+        dequantize_rows(type, base + std::int64_t(first) * row_bytes, row_bytes, k, nullptr, count,
+                        slab, k, stream);
+        const dim3 block(32, 4, 1);
+        const dim3 grid((columns + block.x - 1) / block.x, (count + block.y - 1) / block.y, 1);
+        dequantized_gemm_kernel<<<grid, block, 0, stream>>>(
+            slab, count, x, k, columns, out + std::int64_t(first) * out_column_stride,
+            out_column_stride);
+        detail::check(cudaGetLastError(), "dequantized product launch");
+    }
 }
 
 void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes, int k,

@@ -50,10 +50,11 @@ which is the q8_1 activation quantization's own error.
 an artifact whose projections keep their own block type. Two exceptions: the token table is decoded
 and requantized to `q6_g64_fp16` (the embedding gather reads native grouped codes), and **every**
 tensor the source filled with `IQ1_M` is requantized to `q4_g64_fp16`. `IQ1_M` has no integer
-tensor-core kernel, and this engine carries no cuBLAS fallback, so an imported `IQ1_M` matrix refuses
-any product wider than 64 columns at run time - a prefill of an ordinary prompt, not just a fused
-parent. Requantizing all of them (the gate/up pair included, which also needs one stored format for
-its fused parent) costs about 30 MiB per artifact. `IQ1_S` does have an integer kernel and is imported
+tensor-core kernel, so a wide product dequantizes the slab and runs the engine's own SIMT GEMM
+(`dequantized_product`), which is slower than a tensor-core kernel but always correct - there is no
+cuBLAS to call. Requantizing the tensors Q4 covers (the gate/up pair included, which also needs one
+stored format for its fused parent) keeps them on the fast path and costs about 30 MiB per artifact;
+a shape outside Q4's table (the MTP head's 2048x5120) keeps its blocks and runs the fallback. `IQ1_S` does have an integer kernel and is imported
 like any other block type. The smaller GSQ-RCO releases use both.
 
 Every other fused projection (attention Q/Gate, GDN Q/K/V/Z, FFN gate/up) is projected part by part

@@ -52,6 +52,12 @@
     return n.toFixed(digits);
   };
 
+  //: 精确整数（带千分位），用于容量/上限这类不该被 "k" 简写的量。
+  const fmtExact = (value) => {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+    return Number(value).toLocaleString("en-US");
+  };
+
   const fmtBytes = (bytes) => {
     const n = Number(bytes) || 0;
     if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + " GiB";
@@ -756,6 +762,8 @@
     if (gpu.ok) {
       const used = gpu.used_mib / 1024, total = gpu.total_mib / 1024;
       $("#ov-vram").textContent = `${used.toFixed(1)} / ${total.toFixed(0)} GiB`;
+      $("#ov-gpu-name").textContent = gpu.name || "—";
+      $("#ov-vram").textContent = `${used.toFixed(1)} / ${total.toFixed(0)} GiB`;
       $("#ov-vram-sub").textContent = `空闲 ${(gpu.free_mib / 1024).toFixed(1)} GiB` +
         (gpu.util_percent !== null && gpu.util_percent !== undefined ? ` · 利用率 ${gpu.util_percent}%` : "") +
         (gpu.temp_c !== null && gpu.temp_c !== undefined ? ` · ${gpu.temp_c}°C` : "");
@@ -767,6 +775,7 @@
         : "ok";
       bar.title = `已用 ${used.toFixed(1)} GiB / ${total.toFixed(0)} GiB（${pct.toFixed(0)}%）`;
     } else {
+      $("#ov-gpu-name").textContent = "—";
       $("#ov-vram").textContent = "—";
       $("#ov-vram-sub").textContent = gpu.error || "无数据";
       $("#ov-vram-bar").style.width = "0%";
@@ -813,36 +822,99 @@
     } catch { /* 忽略瞬时失败 */ }
   }
 
+  const MONITOR_FIELDS = [
+    "ov-prefill", "ov-decode", "ov-sched", "ov-waiting", "ov-kv", "ov-kv-cap",
+    "ov-host-kv", "ov-slots-busy", "ov-ctx", "ov-draft-window", "ov-requests",
+    "ov-prompt-tokens", "ov-gen-tokens", "ov-cache", "ov-draft", "ov-draft-count",
+  ];
+
   function renderMonitor(data) {
     if (!data) {
-      for (const id of ["ov-prefill", "ov-decode", "ov-kv", "ov-sched", "ov-requests", "ov-cache", "ov-draft", "ov-ctx"]) {
+      for (const id of MONITOR_FIELDS) {
         const node = document.getElementById(id);
-        if (node) node.textContent = "—";
+        if (node) {
+          node.textContent = "—";
+          node.title = "";
+        }
       }
+      $("#ov-instance").textContent = "—";
+      $("#ov-instance").title = "";
       $("#ov-slots").innerHTML = "";
       $("#ov-recent").innerHTML = "";
-      $("#ov-monitor-stamp").textContent = "";
+      $("#ov-monitor-stamp").textContent = "serve 未运行 · 启动后显示实时指标";
       return;
     }
     const totals = data.totals || {};
     const kv = data.kv || {};
     const scheduler = data.scheduler || {};
+    const slots = data.slots || [];
+    const lanes = Number(data.lanes) || 0;
 
-    $("#ov-prefill").textContent = fmtRate(totals.prefill_tokens, totals.prefill_seconds);
-    $("#ov-decode").textContent = fmtRate(totals.decode_tokens, totals.decode_seconds);
+    const prefillTokens = Number(totals.prefill_tokens) || 0;
+    const prefillSeconds = Number(totals.prefill_seconds) || 0;
+    $("#ov-prefill").textContent = fmtRate(prefillTokens, prefillSeconds);
+    $("#ov-prefill").title = `${fmtNum(prefillTokens)} tok / ${prefillSeconds.toFixed(2)} s`;
+    const decodeTokens = Number(totals.decode_tokens) || 0;
+    const decodeSeconds = Number(totals.decode_seconds) || 0;
+    $("#ov-decode").textContent = fmtRate(decodeTokens, decodeSeconds);
+    $("#ov-decode").title = `${fmtNum(decodeTokens)} tok / ${decodeSeconds.toFixed(2)} s`;
+
+    $("#ov-sched").textContent = `${fmtNum(scheduler.in_flight || 0)} / ${lanes || "?"} 并发`;
+    $("#ov-sched").title = `运行 ${fmtNum(scheduler.running || 0)} · 预填充 ${fmtNum(scheduler.prefilling || 0)} · 待解码 ${fmtNum(scheduler.decode_ready || 0)}`;
+    $("#ov-waiting").textContent = fmtNum(scheduler.waiting || 0) + " 个";
+    $("#ov-waiting").title = "等待空闲槽位的请求数（FIFO）";
+
     $("#ov-kv").textContent = kv.pages
       ? `${fmtNum(kv.occupied_pages)} / ${fmtNum(kv.pages)} 页`
       : "—";
-    $("#ov-sched").textContent = `${scheduler.in_flight || 0} / ${data.lanes || "?"} 并发` +
-      (scheduler.waiting ? ` · 排队 ${scheduler.waiting}` : "");
+    $("#ov-kv").title = kv.pages
+      ? `KV 页占用率 ${(Number(kv.occupied_pages || 0) / Math.max(1, Number(kv.pages)) * 100).toFixed(1)}%`
+      : "";
+    $("#ov-kv-cap").textContent = kv.capacity_tokens ? `${fmtExact(kv.capacity_tokens)} tok` : "—";
+    $("#ov-host-kv").textContent = kv.host_occupied_bytes !== undefined
+      ? fmtBytes(kv.host_occupied_bytes) : "—";
+    $("#ov-host-kv").title = "主机侧 KV 缓存占用（前缀复用的备份）";
+
+    const busySlots = slots.filter((slot) => slot.processing).length;
+    $("#ov-slots-busy").textContent = slots.length
+      ? `${busySlots} / ${slots.length}` : "—";
+    $("#ov-slots-busy").title = `处理中槽位 / 总槽位`;
+
+    $("#ov-ctx").textContent = fmtExact(data.max_context) + " tok";
+    $("#ov-draft-window").textContent = data.draft_window
+      ? `${fmtExact(data.draft_window)} tok` : "未启用";
+
     $("#ov-requests").textContent = fmtNum(totals.requests);
-    $("#ov-cache").textContent = fmtNum(totals.cached_prompt_tokens) + " tok";
+    $("#ov-requests").title = "已完成请求数（不含启动预热）";
+    $("#ov-prompt-tokens").textContent = fmtNum(totals.prompt_tokens);
+    $("#ov-prompt-tokens").title = "累计提示词 tokens";
+    $("#ov-gen-tokens").textContent = fmtNum(totals.decode_tokens);
+    $("#ov-gen-tokens").title = "累计生成 tokens（不含草稿）";
+
+    const promptTokens = Number(totals.prompt_tokens) || 0;
+    const cachedTokens = Number(totals.cached_prompt_tokens) || 0;
+    $("#ov-cache").textContent = promptTokens
+      ? ((cachedTokens / promptTokens) * 100).toFixed(1) + "%" : "—";
+    $("#ov-cache").title = `${fmtNum(cachedTokens)} / ${fmtNum(promptTokens)} tok 命中前缀缓存`;
+
     const drafted = Number(totals.drafted) || 0, accepted = Number(totals.accepted) || 0;
     $("#ov-draft").textContent = drafted > 0 ? ((accepted / drafted) * 100).toFixed(1) + "%" : "—";
-    $("#ov-ctx").textContent = fmtNum(data.max_context) + " tok";
+    $("#ov-draft-count").textContent = drafted > 0 ? `${fmtNum(accepted)} / ${fmtNum(drafted)}` : "—";
+    $("#ov-draft-count").title = `草稿 ${fmtNum(drafted)} · 接受 ${fmtNum(accepted)}` +
+      ` · n-gram 草稿 ${fmtNum(totals.ngram_drafted || 0)} / 接受 ${fmtNum(totals.ngram_accepted || 0)}`;
     $("#ov-monitor-stamp").textContent = "每 2 秒刷新 · " + (data.model || "");
 
-    const slots = data.slots || [];
+    const status = state.status || {};
+    const instance = [];
+    const pid = status.state === "external" ? status.external_pid : status.pid;
+    if (pid) instance.push(`PID ${pid}`);
+    if (status.port) instance.push(`端口 ${status.port}`);
+    if (status.state === "ready" && status.uptime_s !== null && status.uptime_s !== undefined) {
+      instance.push(`已运行 ${fmtDuration(status.uptime_s)}`);
+    }
+    if (status.log_path) instance.push(`日志 ${status.log_path.split(/[\\/]/).pop()}`);
+    $("#ov-instance").textContent = instance.length ? instance.join(" · ") : "—";
+    $("#ov-instance").title = status.log_path || "";
     $("#ov-slots").innerHTML = slots.length
       ? "<table class=\"tbl\"><tr><th>槽位</th><th>处理中</th><th>保留</th><th>prompt</th><th>缓存</th><th>检查点</th></tr>" +
         slots.map((s) => `<tr><td>${s.id}</td><td>${s.processing ? "是" : ""}</td><td>${s.retained ? "是" : ""}</td>` +

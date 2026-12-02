@@ -629,6 +629,33 @@ def test_preset_gsq_rco_contexts_follow_card_memory() -> None:
         assert values["lm_head_draft"] is None
 
 
+@pytest.mark.parametrize("quant", ("IQ3_S", "IQ3_XXS", "IQ2_S"))
+def test_preset_gsq_rco_covers_every_quantization(quant: str) -> None:
+    """三档量化都要有预设（三张卡各一份），否则下拉里只有 IQ3_S 可选。"""
+
+    presets = {preset["name"]: preset["values"] for preset in config.builtin_presets()}
+    artifact = f"Qwen3.8-27B-GSQ-RCO-{quant}.ninfer"
+    for card in ("4080s", "4090", "5060Ti"):
+        name = f"GSQ-RCO {quant} · {card}"
+        assert name in presets, name
+        values = presets[name]
+        assert values["artifact"].replace("\\", "/").endswith(artifact)
+        assert values["model_id"] == "qwen3.8-27b-gsq-rco"
+
+
+def test_preset_gsq_rco_quants_share_card_tuning() -> None:
+    """同一张卡上三档量化只换 artifact，其余参数保持一致（避免三份手写漂移）。"""
+
+    presets = {preset["name"]: preset["values"] for preset in config.builtin_presets()}
+    for card in ("4080s", "4090", "5060Ti"):
+        baseline = dict(presets[f"GSQ-RCO IQ3_S · {card}"])
+        baseline.pop("artifact")
+        for quant in ("IQ3_XXS", "IQ2_S"):
+            other = dict(presets[f"GSQ-RCO {quant} · {card}"])
+            other.pop("artifact")
+            assert other == baseline, (card, quant)
+
+
 def test_card_info_marks_guessed_cards_and_low_memory() -> None:
     # 精确型号：不提示。
     known = config.card_info({"ok": True, "name": "NVIDIA GeForce RTX 5060 Ti", "total_mib": 16311})

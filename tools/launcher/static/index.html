@@ -73,6 +73,7 @@
         </article>
         <article class="card">
           <h3>显存</h3>
+          <div class="sub" id="ov-gpu-name">—</div>
           <div class="metric" id="ov-vram">—</div>
           <div class="bar"><div class="bar-fill" id="ov-vram-bar" style="width:0%"></div></div>
           <div class="sub" id="ov-vram-sub">—</div>
@@ -94,13 +95,22 @@
         <div class="grid grid-4 tight">
           <div><div class="k">prefill</div><div class="v" id="ov-prefill">—</div></div>
           <div><div class="k">decode</div><div class="v" id="ov-decode">—</div></div>
+          <div><div class="k">调度并发</div><div class="v" id="ov-sched">—</div></div>
+          <div><div class="k">等待队列</div><div class="v" id="ov-waiting">—</div></div>
           <div><div class="k">KV 页占用</div><div class="v" id="ov-kv">—</div></div>
-          <div><div class="k">调度 in-flight</div><div class="v" id="ov-sched">—</div></div>
-          <div><div class="k">累计请求</div><div class="v" id="ov-requests">—</div></div>
-          <div><div class="k">前缀缓存命中</div><div class="v" id="ov-cache">—</div></div>
-          <div><div class="k">草稿接受率</div><div class="v" id="ov-draft">—</div></div>
+          <div><div class="k">KV 容量</div><div class="v" id="ov-kv-cap">—</div></div>
+          <div><div class="k">主机 KV</div><div class="v" id="ov-host-kv">—</div></div>
+          <div><div class="k">槽位处理中</div><div class="v" id="ov-slots-busy">—</div></div>
           <div><div class="k">上下文上限</div><div class="v" id="ov-ctx">—</div></div>
+          <div><div class="k">草稿窗口</div><div class="v" id="ov-draft-window">—</div></div>
+          <div><div class="k">累计请求</div><div class="v" id="ov-requests">—</div></div>
+          <div><div class="k">提示词 tokens</div><div class="v" id="ov-prompt-tokens">—</div></div>
+          <div><div class="k">生成 tokens</div><div class="v" id="ov-gen-tokens">—</div></div>
+          <div><div class="k">前缀命中率</div><div class="v" id="ov-cache">—</div></div>
+          <div><div class="k">草稿接受率</div><div class="v" id="ov-draft">—</div></div>
+          <div><div class="k">草稿 / 接受</div><div class="v" id="ov-draft-count">—</div></div>
         </div>
+        <div class="sub" id="ov-instance">—</div>
         <details class="spoiler">
           <summary>槽位与最近请求</summary>
           <div id="ov-slots"></div>

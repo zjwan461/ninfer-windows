@@ -9,7 +9,7 @@
 - ``validate``：语义校验，返回 (errors, warnings)；
 - ``build_argv``：把参数字典变成 ``ninfer-serve.exe`` 的完整 argv；
 - ``Store``：profile / 设置的持久化；
-- ``builtin_presets``：仓库 ``start-*.bat`` 的等价档案（三张卡五个组合）。
+- ``builtin_presets``：仓库 ``start-*.bat`` 的等价档案（三张卡、每个模型族的全部量化）。
 """
 
 from __future__ import annotations
@@ -124,16 +124,16 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
         "size_gb": 12.07,  # 12 069 529 856 B
-        "preset": "",
-        "note": "同 IQ3_S 的四个组件，量化更激进；载入 GSQ-RCO 预设后换 artifact 即可",
+        "preset": "GSQ-RCO IQ3_XXS · 4080s",
+        "note": "同 IQ3_S 的四个组件，量化更激进；内置预设覆盖三张卡的 IQ3_XXS 档",
     },
     {
         "label": "Qwen3.8-27B GSQ-RCO IQ2_S（GGUF 块，全功能，最小）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
         "size_gb": 11.66,  # 11 660 294 400 B
-        "preset": "",
-        "note": "最小的一档，质量代价可见；长上下文优先时选它，载入 GSQ-RCO 预设后换 artifact",
+        "preset": "GSQ-RCO IQ2_S · 4080s",
+        "note": "最小的一档，质量代价可见；长上下文优先时选它，内置预设覆盖三张卡的 IQ2_S 档",
     },
 )
 
@@ -1310,10 +1310,19 @@ def suggest_preset(
     return None
 
 
-def builtin_presets() -> list[dict[str, Any]]:
-    """仓库 ``start-*.bat`` 的等价档案（值逐字段对照脚本；三张卡四个模型组合）。"""
+def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
+    """仓库 ``start-*.bat`` 的等价档案（值逐字段对照脚本；三张卡、每个模型族的全部量化）。
 
-    roots = default_models_roots()
+    ``roots`` 是用户配置的模型目录（settings.models_roots）；它排在最前面，这样尚未下载的
+    artifact 会落到用户真正使用的目录，而不是仓库里的 ``out/``。
+    """
+
+    search = [str(path) for path in (roots or []) if str(path).strip()]
+    seen = {path.lower() for path in search}
+    for fallback in default_models_roots():
+        if fallback.lower() not in seen:
+            search.append(fallback)
+    roots = search or [str(REPO_ROOT / "models")]
     engine_4080s = str(REPO_ROOT / "build-4080s" / "apps" / "ninfer-serve.exe")
     engine_4090 = str(REPO_ROOT / "build-4090" / "apps" / "ninfer-serve.exe")
     engine_5060ti = str(REPO_ROOT / "build-5060ti" / "apps" / "ninfer-serve.exe")
@@ -1329,6 +1338,8 @@ def builtin_presets() -> list[dict[str, Any]]:
     bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
     dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
     gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer", roots)
+    gsq_xxs = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer", roots)
+    gsq_iq2 = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer", roots)
     # 容器目录布局（<name>/<name>.ninfer）在 .bat 里是靠目录参数解析的，这里直接指向文件。
     qwen = qwen if qwen.lower().endswith(".ninfer") else str(Path(qwen) / "qwen3_8_27b_a8.ninfer")
     bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2-27b.ninfer")
@@ -1463,34 +1474,42 @@ def builtin_presets() -> list[dict[str, Any]]:
                 **card_overrides,
             )
         )
-    for card, engine, card_overrides in (
-        ("4080s", engine_4080s,
-         {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
-        ("4090", engine_4090,
-         {"max_context": 131072, "max_concurrency": 2, "prefill_chunk": 1408}),
-        # 16 GB: 49152 tokens at concurrency 2 with --spec mtp is the largest pairing measured to
-        # start (65536 needs 2.80 GiB of runtime reservation against 2.60 GiB free after the 12.13
-        # GiB artifact). Without speculation 81920 fits, and the automatic capacity mode reserves an
-        # extra 1 GiB of headroom that does not, so the token count is explicit here.
-        ("5060Ti", engine_5060ti,
-         {"max_context": 49152, "max_concurrency": 2, "prefill_chunk": 768,
-          "kv_capacity": 49152}),
+    # 同一个 GSQ-RCO 产物有三种量化档（IQ3_S / IQ3_XXS / IQ2_S），组件完全相同，只是量化
+    # 激进程度不同；每档都在三张卡上给一份预设，否则界面里只有 IQ3_S 可选。
+    for quant, gsq_artifact in (
+        ("IQ3_S", gsq),
+        ("IQ3_XXS", gsq_xxs),
+        ("IQ2_S", gsq_iq2),
     ):
-        # The artifact does carry the indexed proposal head, but on this 12 GiB trunk
-        # --lm-head-draft measured inside the run-to-run noise (45.8 -> 46.1 tok/s at one draft),
-        # so the preset leaves it off and spends the 0.33 GiB on context instead. Two drafts of the
-        # full-vocabulary MTP head measure best on prose.
-        presets.append(
-            profile(
-                f"GSQ-RCO IQ3_S · {card}", engine, gsq,
-                model_id="qwen3.8-27b-gsq-rco",
-                kv_capacity=card_overrides.get("kv_capacity", "auto"),
-                spec="mtp",
-                draft_tokens=2,
-                default_max_tokens=32768,
-                **{k: v for k, v in card_overrides.items() if k != "kv_capacity"},
+        for card, engine, card_overrides in (
+            ("4080s", engine_4080s,
+             {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
+            ("4090", engine_4090,
+             {"max_context": 131072, "max_concurrency": 2, "prefill_chunk": 1408}),
+            # 16 GB: 49152 tokens at concurrency 2 with --spec mtp is the largest pairing measured to
+            # start (65536 needs 2.80 GiB of runtime reservation against 2.60 GiB free after the 12.13
+            # GiB artifact). Without speculation 81920 fits, and the automatic capacity mode reserves an
+            # extra 1 GiB of headroom that does not, so the token count is explicit here. 更小的量化
+            # 档沿用同一保守配对（没有在 16 GB 卡上实测过更大的上下文）。
+            ("5060Ti", engine_5060ti,
+             {"max_context": 49152, "max_concurrency": 2, "prefill_chunk": 768,
+              "kv_capacity": 49152}),
+        ):
+            # The artifact does carry the indexed proposal head, but on this 12 GiB trunk
+            # --lm-head-draft measured inside the run-to-run noise (45.8 -> 46.1 tok/s at one draft),
+            # so the preset leaves it off and spends the 0.33 GiB on context instead. Two drafts of the
+            # full-vocabulary MTP head measure best on prose.
+            presets.append(
+                profile(
+                    f"GSQ-RCO {quant} · {card}", engine, gsq_artifact,
+                    model_id="qwen3.8-27b-gsq-rco",
+                    kv_capacity=card_overrides.get("kv_capacity", "auto"),
+                    spec="mtp",
+                    draft_tokens=2,
+                    default_max_tokens=32768,
+                    **{k: v for k, v in card_overrides.items() if k != "kv_capacity"},
+                )
             )
-        )
     if Path(dspine).is_file():
         # DSpine 只换 draft：目标权重与上面的 int8 产物相同（新产物从旧产物导入）。
         presets.append(
@@ -1661,7 +1680,8 @@ class Store:
 
         added: list[str] = []
         previous_last = self._profiles.get("last")
-        for preset in builtin_presets():
+        settings_roots = [str(path) for path in (self.settings.get("models_roots") or []) if str(path).strip()]
+        for preset in builtin_presets(settings_roots or None):
             name = preset["name"]
             if name in self._profiles["profiles"] and not overwrite:
                 continue

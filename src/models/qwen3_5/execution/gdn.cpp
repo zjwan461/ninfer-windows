@@ -58,10 +58,25 @@ std::size_t gdn_record_workspace_bytes(const GdnParameters& parameters, const Gd
                                        std::int32_t batch, std::int32_t first_width,
                                        std::int32_t last_width) {
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
-        return std::max(
+        std::size_t widest = std::max(
             std::size_t{1},
             ops::gdn_input_proj_conv_record_workspace_capacity_bytes(*parts, batch, first_width,
                                                                      last_width));
+        // The record plane belongs to the caller, so a part that does not own whole output rows is
+        // projected into a per-part BF16 staging block and copied out; that block and the part's
+        // projection scratch are alive together. A mixed part set (this fork's GSQ-RCO artifacts
+        // mix iq2/iq3 blocks with q4_g64 per tensor) is otherwise 86 KiB short at 16 verify
+        // columns and the arena throws while CUDA graphs are prepared.
+        for (const auto& part : parts->parts) {
+            const std::size_t columns = static_cast<std::size_t>(batch) * last_width;
+            const std::size_t staging =
+                static_cast<std::size_t>(part.weight.n) * columns * sizeof(std::uint16_t);
+            widest = std::max(
+                widest, staging + ops::linear_workspace_capacity_bytes(
+                                      part.weight.qtype, part.weight.n, part.weight.k, parts->policy,
+                                      batch * first_width, batch * last_width));
+        }
+        return widest;
     }
     const auto* single = std::get_if<LinearParameters>(&parameters.projection);
     std::size_t bytes;

@@ -67,15 +67,21 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
         DecodeGraphProfile& profile = family.profiles[profile_index];
         if (topology.installed_profile != profile_index) {
-            try {
-                topology.executable.update(profile.definition);
-            } catch (const std::exception& error) {
-                throw std::runtime_error(
-                    std::string(label) + " CUDA Graph profile B=" +
-                    std::to_string(profile.batch_size) + " E=[" +
-                    std::to_string(profile.min_execution_frontier) + "," +
-                    std::to_string(profile.max_execution_frontier) + "] does not share topology " +
-                    std::to_string(profile.topology_class) + ": " + error.what());
+            if (topology.updatable) {
+                try {
+                    topology.executable.update(profile.definition);
+                } catch (const std::exception& error) {
+                    // Not every profile of a class captures the same kernel sequence: an attention
+                    // route can change inside the range, and a block format without an integer
+                    // kernel takes a different product at different widths. CUDA refuses to patch
+                    // one executable into the other, so this class stops sharing and instantiates
+                    // per profile - slower to build, identical at run time.
+                    (void)error;
+                    topology.updatable = false;
+                    topology.executable.instantiate(profile.definition);
+                }
+            } else {
+                topology.executable.instantiate(profile.definition);
             }
             topology.installed_profile = profile_index;
         }

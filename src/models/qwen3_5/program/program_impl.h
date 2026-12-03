@@ -335,6 +335,11 @@ struct DecodeGraphTopology {
     std::uint32_t topology_class = 0;
     DecodeGraphExecutable executable;
     std::optional<std::size_t> installed_profile;
+    // A class groups profiles that are expected to capture the same kernel sequence, so one
+    // executable can be updated between them. A route that changes with the visible context breaks
+    // that expectation (cudaErrorGraphExecUpdateFailure); the class then instantiates a fresh
+    // executable per profile instead of refusing to start.
+    bool updatable = true;
 };
 
 struct DecodeGraphFamily {

@@ -192,6 +192,11 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     if (min_tokens <= vector) {
         const std::int32_t t = std::min(max_tokens, vector);
         WorkspaceLayoutBuilder layout;
+        // The batch path takes its float plane and stream-k fixup plane at every token count, not
+        // only at prefill width: a verify batch of three columns reaches them too, and leaving
+        // them out of this budget made the arena throw std::bad_alloc during graph capture.
+        (void)layout.alloc_bytes(rows * t * sizeof(float));
+        (void)layout.alloc_bytes(fixup_bound());
         for (std::size_t i = 0; i < activations; ++i) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, t));
         }

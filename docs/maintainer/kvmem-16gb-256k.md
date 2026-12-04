@@ -781,6 +781,29 @@ Either alone is not enough, and that is why turn eleven still refuses at a 50,19
 reuse, and eviction alone would drop the prefix and force a cold prefill of 50 K tokens, which does
 not fit either.
 
+### 4.2.30 Why half the pool is not enough: catalogued prefixes keep their device view
+
+Sizing a paged request's reservation at half the pool gets turn eleven past admission and then fails
+inside the prefill:
+
+```
+HTTP 500 retained prefix exceeds its active KV entitlement
+```
+
+With a 384-page reservation and a 50 K-token prompt, the retained prefix the request forked from needs
+more than 384 pages, so the reuse is what overruns — not the new suffix. The prefix a shared prefix
+entry catalogues therefore still **maps its whole transcript** (about 720 pages for 46 K tokens), even
+though most of those pages are host-resident and only ~17 are restored per turn.
+
+That is the structural gap for sessions longer than the pool, and it has one proper fix: **compact the
+address before it is catalogued**, so an entry's device footprint is the working set rather than the
+transcript. Publishing the continuation from the compacted view is the same idea and already works for
+the turn itself; the shared prefix path does not do it yet.
+
+Reserving half the pool was reverted: it moved the failure from admission to the prefill without making
+a long session possible, and a reservation that disagrees with what reuse needs is worse than an
+explicit refusal.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

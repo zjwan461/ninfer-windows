@@ -396,10 +396,14 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         for (std::uint32_t page = 0; page < source_pages; ++page) {
             if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
             const LogicalKVPageHandle logical = text_kv_addresses->logical_page(source, page);
-            if (text_kv_pages->address_references(logical) > 1) {
+            // The source and the bank are this sequence's own owners; anything further is a
+            // published continuation or a checkpoint that has to be retired first.
+            const std::uint32_t owners = banked ? 2U : 1U;
+            const std::uint32_t references = text_kv_pages->address_references(logical);
+            if (references > owners) {
                 throw std::runtime_error(
                     "dropping page " + std::to_string(page) + " would orphan another owner's " +
-                    std::to_string(text_kv_pages->address_references(logical) - 1U) +
+                    std::to_string(references - owners) +
                     " reference (a published continuation or checkpoint still holds it)");
             }
         }
@@ -428,11 +432,18 @@ void ProgramImpl::swap_view(SequenceState& sequence,
             sequence.recall_bank         = *bank;
             sequence.recall_folded_pages = 0;
         }
-        if (source_pages_count > sequence.recall_folded_pages) {
+        // Only pages the request has written belong to the bank; the address maps ahead of the
+        // stream, and an unwritten page has no columns to own yet.
+        const std::uint32_t written_pages =
+            (sequence.text_kv_valid + static_cast<std::uint32_t>(kPagedKVPageSize) - 1U) /
+            static_cast<std::uint32_t>(kPagedKVPageSize);
+        const std::uint32_t foldable = std::min(source_pages_count, written_pages);
+        if (foldable > sequence.recall_folded_pages) {
             const std::span<const LogicalKVPageHandle> run(
                 source_pages.data() + sequence.recall_folded_pages,
-                source_pages_count - sequence.recall_folded_pages);
+                foldable - sequence.recall_folded_pages);
             text_kv_addresses->extend_inactive(*sequence.recall_bank, run);
+            sequence.recall_folded_pages = foldable;
         }
         text_kv_addresses->seal_inactive_frontier(*sequence.recall_bank);
     }
@@ -472,8 +483,16 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         }
     }
 
+    // A rollback has to put back every page this swap staged out: an address with a host-only page
+    // cannot be activated again, because activation restores replicas outside its own reservation.
+    const auto restore_staged_out = [&] {
+        for (const LogicalKVPageHandle page : staged_out_pages) {
+            if (!text_kv_pages->device_resident(page)) { (void)stage_in(page); }
+        }
+    };
     const auto destination = text_kv_addresses->create_inactive();
     if (!destination) {
+        restore_staged_out();
         text_kv_addresses->activate(source, entitlement, row, stream);
         throw std::runtime_error("recall view has no destination address");
     }
@@ -490,6 +509,7 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         text_kv_addresses->commit_prefix_fork(std::move(fork), stream);
     } catch (...) {
         text_kv_addresses->release(*destination);
+        restore_staged_out();
         text_kv_addresses->activate(source, entitlement, row, stream);
         throw;
     }

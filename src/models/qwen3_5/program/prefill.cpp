@@ -1086,6 +1086,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // the timeline.
                 schedule_state.text_kv_base =
                     staged.cursor - static_cast<std::uint32_t>(sequence.rope_delta);
+                // A page swap shrinks the address, so the chunk that follows has to map its own rows
+                // again before it commits them.
+                ensure_sequence_kv_mapped(sequence, schedule_state.text_kv_base + remaining, 0);
                 selectors                             = state_selectors(sequence);
                 schedule_state.state_source_slot      = selectors.source;
                 schedule_state.state_destination_slot = selectors.destination;

@@ -222,6 +222,33 @@ The swap itself worked; the *sampling* after it did not. Two things the attempt 
   with the new view. That is the remainder of the coordinate work; the hook stays out of the tree
   until it lands, and an over-pool prompt keeps its explicit 400.
 
+### 4.2.6 Bank space and view space are different index spaces
+
+The second live attempt paged a prefill at 128 pages and reached a fork failure:
+
+```
+kv recall: prefill paging 144 -> 128 pages, visible 8192, cursor 9216
+kv recall: staged out 35 in 0 pages, ...
+kv recall: prefill paging 144 -> 128 pages, visible 8192, cursor 10240
+error: KV compacted-view source page is not stable
+```
+
+After the first swap the view maps a *subset* of the bank, so view page `i` is no longer bank page
+`i`. The prefill window was built in view space while the fork reads bank space, so it selected
+pages the bank does not hold at those offsets. Everything that touches pages — fold, demote,
+restore, fork, and the reference guard — has to pick one space; the bank is the stable one, because
+its order is the timeline.
+
+Three fixes landed on the way, all independent of that refactor:
+
+- **Fold only written pages.** The address maps ahead of the stream (163 pages at the first chunk),
+  and an unwritten page has zero columns, so a fold of the whole mapping is rejected.
+- **The bank counts as an owner.** A page referenced by the source and the bank has two references;
+  the guard used to read that as "another owner" and refused every second compaction.
+- **A rollback restores what it staged.** An address with a host-only page cannot be activated,
+  because activation restores replicas outside its own reservation, so a failed swap has to bring
+  its staged pages back before it reactivates the source.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

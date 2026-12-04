@@ -282,6 +282,24 @@ a swap mid-prefill leaves the position offset the kernels use stale while the ca
 That has to be re-published on every swap before this path can be trusted, and it is why the hook is
 still opt-in and off by default.
 
+### 4.2.8 A text prefill now rotates at the timeline position
+
+`TextPrefill` carries `rope_delta`, and `PrefillContext` hands it to the text card, so a paged
+prefill writes cache row `timeline - delta` while the kernels rotate at `row + delta = timeline`.
+Before this the text path had no delta at all: only the multimodal prefill could shift positions, so
+every key a paged prefill wrote was rotated at its row instead of its timeline position.
+
+The boundary path confirms the bookkeeping: without mid-prefill paging the same request still answers
+`OK`, and its compaction now reports `rope delta 6320` (accumulated against the view) instead of the
+old `6272` that subtracted from the timeline.
+
+**Still open: a paged prefill answers nothing.** With `NINFER_KV_PREFILL_PAGES=128` the request
+finishes, the compaction reports a sane view, and the model emits an empty answer — even when the
+boundary drops nothing (`NINFER_KV_RECALL_BUDGET=32768`, i.e. prefill paging alone). So the defect is
+in the mid-prefill swap itself, not in the boundary selection: the next step is to compare the KV the
+window holds against a windowless prefill of the same prompt (page-by-page, keys before attention),
+which isolates "the swap moved the wrong page" from "the phases are still off".
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

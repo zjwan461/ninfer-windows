@@ -59,6 +59,9 @@ struct PrefillContext {
     std::int32_t state_destination_slot                     = 0;
     std::uint32_t mtp_proposal_extent                       = 0;
     const qwen3_5::DFlashDecodeIngress* dflash_host_ingress = nullptr;
+    // Cache rows are the timeline minus what a compaction dropped, so the kernels rotate at
+    // `row + rope_delta`. Kept last so the existing aggregate initializers stay positional.
+    std::int32_t rope_delta                                  = 0;
 };
 
 struct OrdinaryBatchContext {

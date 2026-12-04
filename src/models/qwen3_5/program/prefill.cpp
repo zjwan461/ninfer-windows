@@ -82,10 +82,11 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
         return finish_turn(card.prefill_chunk(prompt, state.text_kv_base, nominal_length,
-                                              finalize_at_end, sink));
+                                              finalize_at_end, sink, state.rope_delta));
     }
-    return finish_turn(card.prefill_chunk(prompt, state.text_kv_base, nominal_length,
-                                          finalize_at_end));
+    return finish_turn(
+        card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
+                           static_cast<std::int32_t>(state.rope_delta)));
 }
 
 PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
@@ -1086,6 +1087,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // the timeline.
                 schedule_state.text_kv_base =
                     staged.cursor - static_cast<std::uint32_t>(sequence.rope_delta);
+                schedule_state.rope_delta = sequence.rope_delta;
                 // A page swap shrinks the address, so the chunk that follows has to map its own rows
                 // again before it commits them.
                 ensure_sequence_kv_mapped(sequence, schedule_state.text_kv_base + remaining, 0);

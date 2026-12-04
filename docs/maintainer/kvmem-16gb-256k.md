@@ -181,6 +181,24 @@ Restoring selected host pages is already wired (`stage_in` in `apply_recall_view
 no-op until a compaction can select a page an earlier one dropped — which is precisely what paged
 prefill produces.
 
+### 4.2.4 The coordinate split paged prefill needs
+
+The prefill loop currently treats one number as both the timeline position and the cache row:
+`staged.cursor` drives `schedule_state.text_kv_base` (`prefill.cpp:1084`) and then overwrites
+`sequence.text_kv_valid` (`prefill.cpp:1139`). A page swap breaks that identity, so paged prefill is
+a coordinate split, not a hook:
+
+| Value | Coordinate |
+|---|---|
+| `staged.cursor`, ledger, prefix identity/digests, capture frontiers | timeline |
+| `schedule_state.text_kv_base`, `sequence.text_kv_valid`, `mtp_kv_valid`, `dflash_context_frontier` | cache row = timeline − `rope_delta` |
+| prompt `positions` passed to `text_rope` | timeline (the phase must not shift) |
+
+`swap_view` already exists (`decode.cpp`), takes an explicit page set and boundary, and both callers
+share it: the boundary decision, and a prefill that has to page. What remains is to make the prefill
+loop compute cache rows through `timeline - rope_delta` everywhere it touches KV, then call
+`swap_view` with a sink+recent window whenever the view outgrows the budget.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

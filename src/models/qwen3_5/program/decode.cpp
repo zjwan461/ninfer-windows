@@ -326,13 +326,21 @@ void ProgramImpl::report_recall_boundary(SequenceState& sequence) {
 void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
                                    std::int32_t history_tokens) {
     const auto& decision = *static_cast<const core::KvRecallDecision*>(raw);
+    swap_view(sequence, decision.view.pages, decision.boundary.execution_frontier, history_tokens,
+              decision.boundary);
+}
+
+void ProgramImpl::swap_view(SequenceState& sequence,
+                            std::span<const std::int32_t> selected_view_pages,
+                            std::uint32_t visible_tokens, std::int32_t history_tokens,
+                            const core::KvViewBoundary& planned_boundary) {
     if (!sequence.kv) { throw std::logic_error("recall view needs a sequence KV bundle"); }
     const KVAddressSpaceHandle source = sequence.kv->text;
     const std::int32_t row            = text_kv_addresses->bound_row(source);
     if (row < 0) { throw std::logic_error("recall view needs a bound text address"); }
     const std::uint32_t entitlement = text_kv_addresses->entitlement(source);
-    std::vector<std::uint32_t> pages(decision.view.pages.begin(), decision.view.pages.end());
-    const auto visible = static_cast<std::uint32_t>(decision.boundary.execution_frontier);
+    std::vector<std::uint32_t> pages(selected_view_pages.begin(), selected_view_pages.end());
+    const auto visible = visible_tokens;
     cudaStream_t stream = nullptr;
     std::vector<std::uint32_t> selected_pages(pages.begin(), pages.end());
     std::sort(selected_pages.begin(), selected_pages.end());
@@ -510,7 +518,8 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
                  pool.reserved_pages(), pool.capacity_pages(),
                  host_kv_arena ? host_kv_arena->occupied_bytes() : 0U);
 
-    const core::SequenceViewUpdate update = core::plan_sequence_view(history_tokens, decision.boundary);
+    (void)planned_boundary;
+    const core::SequenceViewUpdate update = core::plan_sequence_view(history_tokens, planned_boundary);
     sequence.rope_delta    = update.rope_delta;
     sequence.text_kv_valid = static_cast<std::uint32_t>(update.visible_tokens);
     ++sequence.recall_compactions;

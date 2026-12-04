@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
+#include "core/kv_view.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
@@ -1211,6 +1212,11 @@ private:
     // and folds the dropped prefix into `rope_delta` so the timeline does not move. Restores the
     // source address on any failure. Only called when NINFER_KV_RECALL_APPLY is set.
     void apply_recall_view(SequenceState& sequence, const void* decision, std::int32_t history_tokens);
+    // Publishes `selected_view_pages` as the sequence's new view. Every caller goes through here: a
+    // boundary decision, and a prefill that has to page because the prompt outgrew the device pool.
+    void swap_view(SequenceState& sequence, std::span<const std::int32_t> selected_view_pages,
+                   std::uint32_t visible_tokens, std::int32_t history_tokens,
+                   const core::KvViewBoundary& planned_boundary);
     void copy_round_token();
     void
     commit_generated_prefix_identity(SequenceState& sequence, std::uint32_t base_ledger_frontier,

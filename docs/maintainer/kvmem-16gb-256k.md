@@ -1,0 +1,183 @@
+# KVMem on a 16 GB card: a 256K workspace from a device budget
+
+Active work plan for turning the existing compacted-view research into a paging store that
+fits a 256K multi-turn workspace on a 16 GB card. Everything below is scoped to *this*
+milestone; the 1M workspace, NVMe tier, and rope scaling are explicitly out of scope.
+
+## 1. Target
+
+| Item | Value |
+|---|---|
+| Card | RTX 5060 Ti 16 GB (sm_120a, 36 SM) |
+| Weights | GSQ-RCO 27B, ~12 GB |
+| Device KV budget | ~3 GB (the pool the timeline is paged through) |
+| Timeline | 256,144 tokens, i.e. inside the artifact's position capacity |
+| KV storage | int8 first; 4-bit (`rk4v4-e8`) is a later capacity option |
+| Concurrency | 1-8 lanes, as the product already allows |
+
+The timeline stays inside `max_context`; nothing here needs rope scaling. The milestone is a
+*capacity* milestone: the same 256K workspace the 32 GB card holds natively, on a card that can
+only keep a fraction of its KV resident.
+
+## 2. Why the current branch cannot get there
+
+`docs/maintainer/long-context-workspace.md` records the research line: Mean-K selection, the
+compacted view, the address swap. It compacts *once* and releases the dropped pages, so the
+history after a compaction is gone. It also never runs with a device pool smaller than one full
+timeline, because the planner floors the pool at `page_count(max_context)`.
+
+The measured consequence worth keeping: int8 KV moves the 32 GB card from 208,512 to the full
+262,144 position capacity and is faster at the same time. That is the storage this milestone
+pages.
+
+## 3. Budgets
+
+Two independent capacities per lane:
+
+- **Timeline** (`max_context`, position capacity): what a request may address.
+- **Device pool** (`--kv-capacity`): how much KV can be resident at once. Today it must cover one
+  full timeline per lane.
+- **Host KV** (`--host-kv-mib`, default 8192): the backing store the paged blocks live in, shared
+  with the prefix cache.
+
+Paging is legal when the device pool is smaller than the timeline. The planner accepts that
+configuration; a request whose prompt does not fit the pool is refused at admission with the page
+counts, rather than failing part-way through prefill.
+
+## 4. Design
+
+### 4.1 One bank, one view per sequence
+
+```
+sequence
+ ├── bank   inactive address: the whole history in chronological page order, mostly host-resident
+ └── view   active address: the selected pages, compacted, entitlement <= the device pool
+```
+
+Invariants:
+
+1. `bank.committed_frontier == text_kv_valid + rope_delta`; the timeline is conserved.
+2. Every view page is the *same* logical page as the bank page it came from (shared reference).
+3. An active view is fully device-resident; a host-only page is restored before it is mapped.
+4. A page may be demoted only when its host replica matches `content_epoch` and
+   `committed_columns`.
+5. Every stage-out is published before any stage-in starts (the destination pool is bounded).
+6. A dropped page is either `Paged` (in the bank, recallable) or `Evicted` (host budget refused,
+   not recallable, counted).
+
+### 4.2 One recall point
+
+1. Score the boundary (existing `report_recall_boundary`).
+2. Fold the view's new tail pages into the bank.
+3. Select blocks (`plan_recall`), pinned sink and recent compulsory.
+4. Plan movement: `stage_in` = selected but host-only, `stage_out` = device but not selected.
+5. Reserve host extents and device pages; refuse into `Evicted` when the host budget is short.
+6. Copy out, publish, drop device replicas, fork the new view, activate it (restore), release the
+   old view.
+7. Update `rope_delta` / `text_kv_valid`, rebuild the index, trace the paged/evicted counts.
+
+Failure at any step restores the previous view and position bookkeeping; a half-compacted
+sequence is never observable.
+
+### 4.2.1 What the first live compaction measured (2026-12-04)
+
+A 10,425-token prompt against `--max-context 16384`, with `NINFER_KV_RECALL_BUDGET=4096`, compacted
+once:
+
+```
+kv recall: boundary 10368 tokens, 81 blocks -> view 4096 tokens (dropped 6272), 32 blocks kept
+kv recall: kept blocks 0..21 26 73..80
+kv recall: applying pages 64 visible 4096 row 0
+kv recall: growth entitlement stays at 64 (std::bad_alloc)
+kv recall: applied view 4096 tokens, rope delta 6272, next sample 10368
+```
+
+The next decode step then failed with `KV coverage exceeds active entitlement: tokens=4097
+required_pages=65 mapped_pages=64 entitlement=64`. Two defects to fix before any acceptance run:
+
+1. **No generation reserve.** The budget filled the view to its last page, so the first generated
+   token had no slot. The selection budget must reserve the room a request still needs to generate
+   (draft window plus the output bound this request was admitted with), not just the prompt.
+2. **The growth entitlement restore fails.** `resize_entitlement` returns `bad_alloc` right after
+   the source address is released, so the pool is not handing back the pages the compaction freed.
+   `release(source)` ignores its boolean result; that result has to be checked and the freed page
+   count has to be visible in the trace before the restore is attempted.
+
+**Root cause (2026-12-04, same session).** The pool never got the dropped pages back because a
+*published continuation owns them*. With prefix reuse on, the request publishes its continuation
+during prefill, so the source address's pages carry two references and `release(source)` decrements
+without freeing anything:
+
+```
+kv recall: pool after release released=1 live_pages=64 max_refs=1 allocated=64 ...   # --no-prefix-reuse
+kv recall: pool after release released=1 live_pages=162 max_refs=2 allocated=163 ... # prefix reuse on
+```
+
+With `--no-prefix-reuse` the whole loop closes: the compaction applies, the growth room is restored
+and the request finishes normally (`HTTP 200`, answer `OK`). With prefix reuse on it used to fail at
+the next decode step.
+
+Two preconditions now make the swap a decision instead of an experiment, and a refused compaction
+leaves the request running uncompacted:
+
+- the device pool must be able to refill the view's growth room
+  (`allocated + (entitlement - source_pages) <= capacity`);
+- no dropped page may carry a reference another owner still holds
+  (`dropping page 46 would orphan another owner's 1 reference (a published continuation or
+  checkpoint still holds it)`).
+
+Coordinating with the continuation owner is the next real blocker for multi-turn paging: either the
+compaction must retire and re-publish the continuation from the new view (the materialization
+transaction already owns that lifecycle), or the request must publish only after the boundary.
+
+### 4.3 Index lifetime
+
+Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the
+block-to-page mapping changes: after a compaction, on a session switch, and on prefix-reuse or
+checkpoint restore. The cursor carries a `bank_generation` and resets on mismatch.
+
+What the current code does instead is reset the cursor and start counting from the new view, so
+after one compaction a block id no longer names a timeline span. Two consequences the wiring has
+to settle before a second compaction means anything:
+
+1. Block ids and `orig_pos_start` are timeline quantities: `block_tokens * id` in the bank, not in
+   the view. `report_recall_boundary` currently derives its history from `text_kv_valid`, which is
+   the view's length, so it shrinks with every compaction.
+2. The cursor only sees keys while prefill streams them. A bank block that was already folded has
+   no cursor column, so the index has to be rebuilt from the stored K of the bank pages (a block
+   mean over page contents) rather than by replaying prefill.
+
+Decision: rebuild from stored K. The op already exists in spirit (`kv_block_pool` accumulates a
+mean while keys stream); the rebuild reads a page range instead, and the same kernel can serve
+both by taking a strided page list.
+
+### 4.4 Concurrency
+
+Each lane owns a bank and a view, so the address capacity grows from one to two addresses per
+lane. Host KV is a shared budget: lanes compete, so eviction is per lane by last use, and a
+`Paged` block of one lane never displaces the resident view of another.
+
+## 5. Stages
+
+| Stage | Deliverable |
+|---|---|
+| P1 | Pool/timeline decoupling: `--kv-capacity` below `--max-context`, planner floor from the policy, admission refusal with page counts |
+| P2 | Bank: dropped pages demote to host instead of being released |
+| P3 | Recall: stage-in and stage-out through the materialization transaction |
+| P4 | Lifetime: index rebuild, session switch, prefix reuse, 2 addresses per lane |
+| P5 | Acceptance: three-turn recall, 256K session under a 3 GB device budget, budget/throughput curves |
+
+## 6. Acceptance
+
+Measured on RTX 5060 Ti when hardware is available; correctness and throughput curves on the
+H20-3e (96 GB, sm_90) with the device budget forced down to 3 GB.
+
+1. **Recall works twice**: after a compaction, a block that was only in the host tier is answered
+   correctly at the next turn; the same block dropped again is answered incorrectly (negative
+   control).
+2. **Capacity**: a 256K multi-turn session runs with a 3 GB device budget and peak device use
+   below the budget.
+3. **Quality**: needle at 5/35/65/95 % depth and a verbatim quote per 32K, against a full-context
+   reference on the same history.
+4. **No regression**: with paging disabled the short-context suite stays bit-identical, prefill
+   stays within 3 %, and decode within 5 %.

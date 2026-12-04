@@ -97,6 +97,9 @@ struct SequencePlanImpl {
     const execution::Parameters* parameters = nullptr;
     std::uint32_t capacity                  = 0;
     std::uint32_t kv_capacity               = 0;
+    // True when the device pool cannot hold the whole timeline: an address may map at most
+    // `main_page_groups` pages at a time, so the timeline above the pool is paged.
+    bool paged_kv                           = false;
     std::uint32_t main_page_groups          = 0;
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;

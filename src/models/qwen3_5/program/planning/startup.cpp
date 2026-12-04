@@ -143,6 +143,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .kv_table_rows             = static_cast<std::int32_t>(plan.max_concurrency),
                      .text_physical_page_groups = physical_pages,
                      .mtp_physical_page_groups  = mtp_physical_pages,
+                     .paged_device_pool         = plan.paged_kv,
                  });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -827,7 +828,6 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("max_concurrency must be in [1,8]");
     }
     const std::uint32_t logical_pages = page_count(options.max_context);
-    const std::uint32_t minimum_pages = std::max(logical_pages, options.max_concurrency);
     const std::uint64_t maximum_pages64 =
         static_cast<std::uint64_t>(options.max_concurrency) * logical_pages;
     if (maximum_pages64 > std::numeric_limits<std::uint32_t>::max()) {
@@ -835,13 +835,17 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
     switch (options.kv_capacity.mode) {
     case KvCapacityMode::Explicit: {
-        if (options.kv_capacity.explicit_tokens < options.max_context) {
-            throw std::invalid_argument("kv_capacity must be at least max_context");
-        }
         const std::uint32_t requested_pages = page_count(options.kv_capacity.explicit_tokens);
-        if (requested_pages < minimum_pages || requested_pages > maximum_pages64) {
+        // A device pool smaller than one full timeline is the paged configuration: the address
+        // space keeps max_context while the pool keeps only what this policy pays for. It must
+        // still hold one page per lane, because a page is the smallest unit an address can map.
+        if (requested_pages < options.max_concurrency) {
             throw std::invalid_argument(
-                "kv_capacity is outside the usable range for max_context and max_concurrency");
+                "kv_capacity must hold at least one page per concurrent lane");
+        }
+        if (requested_pages > maximum_pages64) {
+            throw std::invalid_argument(
+                "kv_capacity exceeds one full timeline per concurrent lane");
         }
         break;
     }
@@ -942,6 +946,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->parameters          = inputs.parameters;
     impl->capacity            = inputs.capacity;
     impl->main_page_groups    = main_page_groups;
+    impl->paged_kv            = main_page_groups < page_count(inputs.capacity);
     impl->kv_capacity         = static_cast<std::uint32_t>(checked_i32(
         static_cast<std::uint64_t>(main_page_groups) * static_cast<std::uint32_t>(kPagedKVPageSize),
         "resolved Paged KV capacity exceeds int32"));
@@ -1070,7 +1075,13 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .context_cache       = options.context_cache,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
-    const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
+    // The pool floor is one full timeline unless the capacity policy pays for less; in that case
+    // the floor is what the policy buys, and the timeline above it is paged.
+    std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
+        const std::uint32_t device_pages = page_count(options.kv_capacity.explicit_tokens);
+        minimum_pages = std::max(std::min(minimum_pages, device_pages), inputs.max_concurrency);
+    }
     const std::uint64_t maximum_pages64 =
         static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;
     if (maximum_pages64 > std::numeric_limits<std::uint32_t>::max()) {

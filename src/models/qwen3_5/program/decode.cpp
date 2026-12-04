@@ -305,7 +305,17 @@ void ProgramImpl::report_recall_boundary(SequenceState& sequence) {
                      "kv recall: sequence view %d tokens, rope delta %d, next sample %d\n",
                      update.visible_tokens, update.rope_delta, update.next_sample_position);
         if (apply_enabled && decision.boundary.dropped_tokens != 0) {
-            apply_recall_view(sequence, &decision, history_tokens);
+            // A second compaction would move the timeline twice: the index counts from the view, and
+            // the view already lost the blocks the first one dropped. The history bank is what makes
+            // the second boundary meaningful, so refuse it explicitly instead of drifting positions.
+            if (sequence.recall_compactions != 0) {
+                std::fprintf(stderr,
+                             "kv recall: second boundary at %d tokens skipped; one compaction per "
+                             "sequence until the history bank publishes\n",
+                             committed);
+            } else {
+                apply_recall_view(sequence, &decision, history_tokens);
+            }
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "kv recall: boundary at %d tokens was refused: %s\n", committed,
@@ -324,6 +334,34 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
     std::vector<std::uint32_t> pages(decision.view.pages.begin(), decision.view.pages.end());
     const auto visible = static_cast<std::uint32_t>(decision.boundary.execution_frontier);
     cudaStream_t stream = nullptr;
+
+    // Two preconditions make the swap a decision rather than an experiment. A page another owner
+    // references (a published continuation, a checkpoint) cannot be dropped here without retiring
+    // that owner first, and a pool that cannot refill the view's growth room would leave the next
+    // decode step with nowhere to write. Both refusals leave the request running uncompacted.
+    {
+        const std::uint32_t source_pages = text_kv_addresses->mapped_pages(source);
+        const auto& pool                 = text_kv_pages->physical_pool();
+        const std::uint32_t growth = entitlement > source_pages ? entitlement - source_pages : 0U;
+        if (pool.allocated_pages() + growth > pool.capacity_pages()) {
+            throw std::runtime_error(
+                "the device pool cannot refill the view's growth room: allocated " +
+                std::to_string(pool.allocated_pages()) + " + growth " + std::to_string(growth) +
+                " of " + std::to_string(pool.capacity_pages()) + " pages");
+        }
+        std::vector<std::uint32_t> selected(pages.begin(), pages.end());
+        std::sort(selected.begin(), selected.end());
+        for (std::uint32_t page = 0; page < source_pages; ++page) {
+            if (std::binary_search(selected.begin(), selected.end(), page)) { continue; }
+            const LogicalKVPageHandle logical = text_kv_addresses->logical_page(source, page);
+            if (text_kv_pages->address_references(logical) > 1) {
+                throw std::runtime_error(
+                    "dropping page " + std::to_string(page) + " would orphan another owner's " +
+                    std::to_string(text_kv_pages->address_references(logical) - 1U) +
+                    " reference (a published continuation or checkpoint still holds it)");
+            }
+        }
+    }
 
     // The source must be inactive to be forked from: a live row would let the next step write
     // into a page that is about to be dropped.
@@ -348,7 +386,28 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
         text_kv_addresses->activate(source, entitlement, row, stream);
         throw;
     }
-    text_kv_addresses->release(source);
+    std::vector<LogicalKVPageHandle> source_pages;
+    const std::uint32_t source_pages_count = text_kv_addresses->mapped_pages(source);
+    source_pages.reserve(source_pages_count);
+    for (std::uint32_t index = 0; index < source_pages_count; ++index) {
+        source_pages.push_back(text_kv_addresses->logical_page(source, index));
+    }
+    const bool released = text_kv_addresses->release(source);
+    {
+        const auto& pool = text_kv_pages->physical_pool();
+        std::uint32_t leftover = 0;
+        std::uint32_t max_refs = 0;
+        for (const auto& page : source_pages) {
+            if (!text_kv_pages->valid(page)) { continue; }
+            ++leftover;
+            max_refs = std::max(max_refs, text_kv_pages->address_references(page));
+        }
+        std::fprintf(stderr,
+                     "kv recall: pool after release released=%d live_pages=%u max_refs=%u "
+                     "allocated=%u reserved=%u capacity=%u mapped=%zu entitlement=%u\n",
+                     released ? 1 : 0, leftover, max_refs, pool.allocated_pages(),
+                     pool.reserved_pages(), pool.capacity_pages(), pages.size(), entitlement);
+    }
     // The kept pages were shared with the source until this release; now that the view owns
     // them alone it must also own the right to extend the last one.
     text_kv_addresses->adopt_writer(*destination);
@@ -365,6 +424,7 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
     const core::SequenceViewUpdate update = core::plan_sequence_view(history_tokens, decision.boundary);
     sequence.rope_delta    = update.rope_delta;
     sequence.text_kv_valid = static_cast<std::uint32_t>(update.visible_tokens);
+    ++sequence.recall_compactions;
     if (recall_cursor) { recall_cursor->reset(); }
     std::fprintf(stderr,
                  "kv recall: applied view %d tokens, rope delta %d, next sample %d, address row %d\n",

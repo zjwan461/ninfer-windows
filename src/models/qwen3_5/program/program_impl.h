@@ -367,6 +367,9 @@ struct SequenceState {
     qwen3_5::detail::PrefixShortlistDigests prefix_digests;
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
+    // Compactions this sequence has published. A second one needs the history bank: the recall
+    // index counts from the view, so a second boundary would move the timeline twice.
+    std::uint32_t recall_compactions      = 0;
     std::uint32_t mtp_kv_valid            = 0;
     std::uint32_t dflash_context_frontier = 0;
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};

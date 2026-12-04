@@ -521,6 +521,50 @@ void test_kv_store(ninfer::DeviceContext& device) {
     expect(pages.occupied() == 0 && physical_pages.allocated_pages() == 0,
            "the pages a compacted view drops come back to the pool with the source");
 
+    // A history bank keeps every page the timeline wrote while one view holds the selected subset.
+    // Folding the view's continuation into the bank shares references, so a later compaction forks
+    // straight from the bank and a page the earlier view dropped is still selectable.
+    const auto bank_source = addresses.create_active(4, 0);
+    expect(bank_source.has_value(), "history-bank source allocation");
+    addresses.ensure_mapped_to_tokens(*bank_source, 232, device.stream);
+    addresses.commit_frontier(*bank_source, 232);
+    const std::array bank_pages{addresses.logical_page(*bank_source, 0),
+                                addresses.logical_page(*bank_source, 1),
+                                addresses.logical_page(*bank_source, 2),
+                                addresses.logical_page(*bank_source, 3)};
+    const auto bank = addresses.create_inactive();
+    expect(bank.has_value(), "history-bank address allocation");
+    expect(addresses.can_extend_inactive(*bank, bank_pages),
+           "history bank accepts a partial-page run");
+    addresses.extend_inactive(*bank, bank_pages);
+    expect(addresses.mapped_pages(*bank) == 4 && addresses.committed_frontier(*bank) == 232 &&
+               pages.address_references(bank_pages[3]) == 2,
+           "history bank shares the run and derives its frontier from the last page");
+    // The bank's last page is the view's live tail: it keeps filling after the fold, so the bank
+    // re-seals from the page instead of trusting the frontier the fold recorded.
+    addresses.commit_frontier(*bank_source, 250);
+    addresses.seal_inactive_frontier(*bank);
+    expect(addresses.committed_frontier(*bank) == 250,
+           "re-sealing a bank follows its shared live tail");
+    addresses.deactivate(*bank_source);
+
+    const auto bank_view = addresses.create_inactive();
+    expect(bank_view.has_value(), "bank-derived view allocation");
+    const std::array<std::uint32_t, 2> bank_kept{1, 2};
+    auto bank_fork = addresses.prepare_compacted_fork(*bank, *bank_view, bank_kept, 128, 2, 1);
+    addresses.commit_prefix_fork(std::move(bank_fork), device.stream);
+    expect(addresses.mapped_pages(*bank_view) == 2 &&
+               addresses.logical_page(*bank_view, 0) == bank_pages[1] &&
+               addresses.logical_page(*bank_view, 1) == bank_pages[2] &&
+               addresses.committed_frontier(*bank_view) == 128 &&
+               pages.address_references(bank_pages[1]) == 3,
+           "a view forked from the bank selects pages the bank kept, wherever the source dropped them");
+    addresses.deactivate(*bank_view);
+    expect(addresses.release(*bank_view) && addresses.release(*bank) &&
+               addresses.release(*bank_source) && pages.occupied() == 0 &&
+               physical_pages.allocated_pages() == 0,
+           "the bank and its view release every shared page");
+
     // A prompt's history is rarely page aligned, so the newest kept page can be partial. It is kept as
     // itself rather than copied: its committed columns already cover every column the view needs.
     const auto tail_source = addresses.create_active(4, 0);

@@ -23,6 +23,9 @@ struct DecoderStateSpec {
     std::int32_t kv_table_rows              = 1;
     std::uint32_t text_physical_page_groups = 0;
     std::uint32_t mtp_physical_page_groups  = 0;
+    // A paged pool holds fewer pages than the timeline, so the physical floor is lifted and the
+    // execution tables keep the full logical capacity.
+    bool paged_device_pool                  = false;
 };
 
 struct PagedKVCacheLayout {

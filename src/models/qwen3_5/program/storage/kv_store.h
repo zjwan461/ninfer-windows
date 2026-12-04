@@ -1615,6 +1615,66 @@ public:
         address.committed_frontier = frontier;
     }
 
+    // Appends pages an existing address already references to an inactive destination, keeping
+    // their order. The destination is a sequence's history bank: it accumulates every page the
+    // timeline wrote while one active view holds the selected subset. Pages are shared, never
+    // copied, so folding a view's new tail costs one reference per page and no device work.
+    //
+    // The appended run must be the bank's continuation: every page but the last covers a full
+    // page, and the last one's committed columns place the frontier exactly after the run.
+    [[nodiscard]] bool
+    can_extend_inactive(KVAddressSpaceHandle handle,
+                        std::span<const LogicalKVPageHandle> pages) const noexcept {
+        if (!valid(handle) || pages.empty()) { return false; }
+        const Address& address = addresses_[handle.index_];
+        if (address.active || address.row || address.reservation.valid()) { return false; }
+        if (pages.size() > page_capacity_ - address.page_count) { return false; }
+        for (std::size_t index = 0; index < pages.size(); ++index) {
+            const LogicalKVPageHandle page = pages[index];
+            if (!pages_->valid(page) || !pages_->can_retain_reference(page, false)) { return false; }
+            const std::uint32_t columns = pages_->committed_columns(page);
+            if (index + 1 == pages.size()
+                    ? columns == 0
+                    : columns != static_cast<std::uint32_t>(kPagedKVPageSize)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void extend_inactive(KVAddressSpaceHandle handle, std::span<const LogicalKVPageHandle> pages) {
+        if (!can_extend_inactive(handle, pages)) {
+            throw std::invalid_argument("KV bank extension is not admissible");
+        }
+        Address& address          = addresses_[handle.index_];
+        const std::uint32_t begin = address.page_count;
+        const std::size_t cells =
+            static_cast<std::size_t>(&address - addresses_.data()) * page_capacity_;
+        for (std::size_t index = 0; index < pages.size(); ++index) {
+            memberships_[cells + begin + index] = pages[index];
+            pages_->retain_reference(pages[index], false);
+        }
+        address.page_count += static_cast<std::uint32_t>(pages.size());
+        address.committed_frontier =
+            (address.page_count - 1U) * static_cast<std::uint32_t>(kPagedKVPageSize) +
+            pages_->committed_columns(pages.back());
+    }
+
+    // The bank shares its newest page with the active view, so that page keeps filling after the
+    // fold. Re-sealing reads the page's current coverage instead of trusting the frontier the fold
+    // recorded, which keeps the bank's timeline equal to the view's.
+    void seal_inactive_frontier(KVAddressSpaceHandle handle) {
+        Address& address = require(handle);
+        if (address.active || address.row || address.page_count == 0) {
+            throw std::logic_error("KV bank frontier is only sealable on a published bank");
+        }
+        const std::uint32_t columns =
+            pages_->committed_columns(membership(address, address.page_count - 1U));
+        if (columns == 0) { throw std::logic_error("KV bank ends on an unwritten page"); }
+        address.committed_frontier =
+            (address.page_count - 1U) * static_cast<std::uint32_t>(kPagedKVPageSize) + columns;
+    }
+
     void destructive_truncate(KVAddressSpaceHandle handle, std::uint32_t frontier) {
         Address& address = require_active(handle);
         if (frontier > address.committed_frontier) {

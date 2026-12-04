@@ -2028,7 +2028,16 @@ private:
             const ActiveAdmissionSet active =
                 scheduler_.active_admission_set(slots_, max_concurrency_);
             if (active.size == 0) {
-                throw std::logic_error("isolated-feasible request is blocked in an idle Engine");
+                // Nothing is running that could release the room this request needs, so waiting can
+                // never succeed. Refuse the request and keep the Engine serving: throwing here turned
+                // one oversized request into a dead Engine.
+                (void)remove_pending_error(
+                    head, std::make_exception_ptr(RequestError(
+                              RequestErrorKind::ContextLengthExceeded,
+                              "request needs more device KV than the pool can give at this moment; "
+                              "raise --kv-capacity, lower the working set, or send a shorter prompt")));
+                control_progress = true;
+                continue;
             }
             if (!scheduler_.protect_blocked_head(head->id, active.span(),
                                                  instance_.program->resource_revision())) {

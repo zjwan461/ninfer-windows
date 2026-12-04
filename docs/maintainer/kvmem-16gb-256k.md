@@ -665,6 +665,25 @@ Two limits measured at the same time:
   recoverable without a restart. That is a defect, not a sizing choice: a refused admission has to
   leave the engine serving.
 
+### 4.2.24 An oversized request no longer takes the Engine down
+
+`isolated-feasible request is blocked in an idle Engine` used to be thrown from the admission loop.
+Nothing is running that could release room, so that condition can never resolve by waiting, and
+throwing from there left every later request refused with `503 inference engine is unavailable` —
+one oversized prompt cost the whole server.
+
+It is now a request-level refusal (`context_length_exceeded`, with the pool, the working set and the
+prompt as the three knobs named in the message), and the Engine keeps serving. Measured on the same
+3 GiB pool:
+
+```
+oversized:  prompt 45891 tokens, served, answer starts QYCV-282183
+next normal: 2/2 needles recalled
+```
+
+The oversized prompt is even admitted once the previous request released its pages, so the practical
+ceiling for a cold prompt on a 49 K pool is around 45 K, not the 40 K that used to fail outright.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

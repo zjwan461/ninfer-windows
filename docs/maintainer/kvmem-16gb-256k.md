@@ -199,6 +199,29 @@ share it: the boundary decision, and a prefill that has to page. What remains is
 loop compute cache rows through `timeline - rope_delta` everywhere it touches KV, then call
 `swap_view` with a sink+recent window whenever the view outgrows the budget.
 
+### 4.2.5 Paged prefill: what the first attempt measured
+
+The coordinate split is in (`text_kv_base` and `text_kv_valid` now follow `timeline - rope_delta`),
+and an opt-in hook paged a 10,425-token prefill at 160 pages:
+
+```
+kv recall: prefill paging 163 -> 160 pages, visible 10220
+kv recall: staged out 3 in 0 pages, pool allocated=160 reserved=3 capacity=256 host_pages=12582912
+kv recall: applied view 10220 tokens, rope delta 192, next sample 10412
+ERROR req#2 failed during generation | HTTP 500
+```
+
+The swap itself worked; the *sampling* after it did not. Two things the attempt proved:
+
+- **The address is mapped ahead of the stream.** At the first chunk, `mapped_pages` already covered
+  the whole prompt, so a window computed from the mapping discarded columns the next chunk needed
+  (visible 832 from a 1,024-token cursor). The window must count `text_kv_valid`, what prefill has
+  written, not what the address maps.
+- **The final chunk is not a normal chunk.** It samples, commits the tail hidden and the ledger, so a
+  swap inside it has to keep the tail-page, `tail_hidden`, and prompt-frontier coordinates in sync
+  with the new view. That is the remainder of the coordinate work; the hook stays out of the tree
+  until it lands, and an over-pool prompt keeps its explicit 400.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

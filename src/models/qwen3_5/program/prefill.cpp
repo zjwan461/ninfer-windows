@@ -1081,7 +1081,11 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             std::uint32_t final_chunk_tokens = 0;
             bool finalized                   = false;
             while (remaining != 0) {
-                schedule_state.text_kv_base           = staged.cursor;
+                // Cache rows and timeline positions part company once a view has been compacted:
+                // the chunk writes at cache row `timeline - rope_delta` while its positions stay on
+                // the timeline.
+                schedule_state.text_kv_base =
+                    staged.cursor - static_cast<std::uint32_t>(sequence.rope_delta);
                 selectors                             = state_selectors(sequence);
                 schedule_state.state_source_slot      = selectors.source;
                 schedule_state.state_destination_slot = selectors.destination;
@@ -1132,13 +1136,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
                 final_chunk_tokens     = result.processed_tokens;
-                sequence.text_kv_valid = staged.cursor;
+                sequence.text_kv_valid =
+                    staged.cursor - static_cast<std::uint32_t>(sequence.rope_delta);
                 if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
                 if (is_masked_draft_backend(speculative_backend)) {
                     sequence.dflash_context_frontier = staged.cursor;
                 }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
-
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
                 settle_state_fork(sequence);
@@ -1231,7 +1235,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         sequence.prefix_identity.append_generated(1, sequence.rope_delta);
         sequence.prefix_digests.append_generated(std::span<const TokenId>(host_tokens, 1),
                                                  sequence.rope_delta);
-        sequence.text_kv_valid = prompt_tokens;
+        sequence.text_kv_valid =
+            prompt_tokens - static_cast<std::uint32_t>(sequence.rope_delta);
         if (staged.prepare_mtp) {
             if (sequence.mtp_kv_valid != prompt_tokens) {
                 throw std::logic_error("staged MTP prefill did not reach the prompt frontier");

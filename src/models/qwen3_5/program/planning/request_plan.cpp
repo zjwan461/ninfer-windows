@@ -260,17 +260,20 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                                            ? 0U
                                            : base->summary.effective_output_tokens - 1U);
     base->text_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
-    // The device pool may be smaller than the timeline. A request that cannot be resident in
-    // whole is refused here, before prefill allocates pages it could not keep.
+    // The device pool may be smaller than the timeline. Until prefill can page, a request that
+    // cannot be resident in whole is refused here, before prefill allocates pages it could not keep.
     const std::uint32_t device_pool_pages =
         kv_capacity / static_cast<std::uint32_t>(kPagedKVPageSize);
-    if (base->text_kv_page_entitlement > device_pool_pages) {
+    const std::uint32_t requested_pages = pages_for_tokens(reserved_context_tokens);
+    if (requested_pages > device_pool_pages) {
         throw RequestError(
             RequestErrorKind::ContextLengthExceeded,
-            "request reserves " + std::to_string(base->text_kv_page_entitlement) +
+            "request reserves " + std::to_string(requested_pages) +
                 " device KV pages for prompt and output but the pool holds " +
-                std::to_string(device_pool_pages) + "; raise --kv-capacity");
+                std::to_string(device_pool_pages) +
+                "; raise --kv-capacity, or lower --max-context to the pool");
     }
+    base->text_kv_page_entitlement = requested_pages;
     if (speculative_backend == SpeculativeBackend::Mtp) {
         const std::uint32_t mtp_tokens    = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             capacity, static_cast<std::uint64_t>(reserved_context_tokens) + draft_window - 1ULL));

@@ -760,6 +760,27 @@ turn only prefills its 4 K suffix. Two things have to change for a session to ke
 - when the head is blocked and nothing is running, the Engine should evict an idle catalogued prefix
   instead of refusing, because those pages are exactly what it is waiting for.
 
+### 4.2.29 Where the prompt-sized reservation is decided
+
+The two changes a growing session needs have exact addresses, which is what makes them tractable:
+
+- **The reservation is built before the reuse choice.** `request_plan.cpp:262` sizes
+  `text_kv_page_entitlement` from `reserved_context_tokens` (the whole prompt plus output), and
+  `request_plan.cpp:291` copies it into `PhysicalDeviceResources::main_kv_pages`, which is what the
+  admission feasibility compares against the pool. The reuse selection that would make the prompt
+  cheap runs later (`request_plan.cpp:495-530`), so admission always assumes the whole prompt must fit
+  on the device.
+- **Nothing evicts an idle catalogued prefix.** The blocked path in `engine_core.h` asks
+  `scheduler_.protect_blocked_head`, and when no request is active it now refuses. The pages it is
+  waiting for are exactly the ones held by the previous turn's catalogued prefix, which
+  `release_continuation` could return — so an idle-prefix eviction and one retry would let the session
+  continue.
+
+Either alone is not enough, and that is why turn eleven still refuses at a 50,193-token prompt on a
+49,152-token pool: sizing alone would admit the request but leave no room for the prefix it wants to
+reuse, and eviction alone would drop the prefix and force a cold prefill of 50 K tokens, which does
+not fit either.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -1100,6 +1100,26 @@ mean-K selection on every turn.
 This is the retrieval claim the plan needed: not just that a 256 K timeline runs, but that a fact from
 its beginning survives 58 compactions and restores.
 
+### 4.2.44 A second model: Ternary-Bonsai-2.5-27B
+
+The tiered path is model-agnostic, which is worth one measurement. Converting
+`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` with the repository recipe takes 934.7 s and produces a 714-object
+artifact; served with `--max-context 262144 --kv-capacity 180000 --kv-dtype rk4v4` (3.13 GiB pool) and
+a 16,384-token working set:
+
+```
+turn 1: prompt   8418 cache      0 ttft 6.03s decode 122.2/s
+turn 6: prompt  29380 cache  25165 ttft 3.19s decode 115.0/s answer 'KEMU-150631' ok
+```
+
+Six turns, 84-97 % reuse, the marker answered, and 115 tok/s decode — the ternary model is roughly
+twice as fast as the GSQ one on this box. Nothing in the tier path needed a model-specific change: it
+works on pages of opaque bytes, and the only model knowledge it uses is the attention layer count for
+the mean-K capture.
+
+The remaining models in the plan (a `qwen3.8-int8` artifact and `bonsai` 2.0) have no local `.ninfer`
+build; their recipes are present, so measuring them is a conversion run, not a code change.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

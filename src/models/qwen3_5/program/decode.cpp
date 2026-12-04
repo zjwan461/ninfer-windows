@@ -339,20 +339,51 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
     // Without a host arena a dropped page has nowhere to go: the swap keeps its old meaning and the
     // source's pages are simply reclaimed.
     const bool banked = host_kv_extents != nullptr && host_kv_arena != nullptr;
+    auto& pool        = text_kv_pages->physical_pool();
+
+    // Stage one page out of device memory. Its KV stays addressable in the host arena, which is what
+    // makes a later recall of the same block possible.
+    const auto stage_out = [&](const LogicalKVPageHandle page) {
+        const std::array<LogicalKVPageHandle, 1> run{page};
+        auto reservation = host_kv_extents->prepare(*text_kv_pages, run);
+        if (!reservation) { return false; }
+        const auto sources = host_kv_extents->device_sources(*reservation);
+        text_kv_pages->physical_pool().copy_to_host(
+            sources, host_kv_extents->writable_view(*reservation), device.transfer_stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
+        (void)host_kv_extents->publish(std::move(*reservation));
+        return text_kv_pages->drop_device_replica(page);
+    };
+    // Bring one host-resident page back to device memory, so a compacted view can map it.
+    const auto stage_in = [&](const LogicalKVPageHandle page) {
+        if (text_kv_pages->device_resident(page)) { return true; }
+        const HostKVPageReplica& replica = text_kv_pages->host_replica(page);
+        auto reservation                 = pool.reserve(1);
+        if (!reservation) { return false; }
+        const DeviceKVPageHandle destination_page =
+            text_kv_pages->reserve_device_replica(page, *reservation);
+        const auto view = host_kv_extents->view(replica.extent).subview(replica.page_offset, 1);
+        const std::array<DeviceKVPageHandle, 1> destinations{destination_page};
+        pool.copy_from_host(view, destinations, device.transfer_stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
+        text_kv_pages->publish_device_replica(page);
+        return true;
+    };
 
     // Two preconditions make the swap a decision rather than an experiment. A page another owner
     // references (a published continuation, a checkpoint) cannot be dropped here without retiring
-    // that owner first, and a pool that cannot refill the view's growth room would leave the next
-    // decode step with nowhere to write. Both refusals leave the request running uncompacted.
+    // that owner first. A pool that cannot hold the kept set plus its growth room would leave the
+    // next decode step with nowhere to write. Both refusals leave the request running uncompacted.
     {
         const std::uint32_t source_pages = text_kv_addresses->mapped_pages(source);
-        const auto& pool                 = text_kv_pages->physical_pool();
-        const std::uint32_t growth = entitlement > source_pages ? entitlement - source_pages : 0U;
-        if (pool.allocated_pages() + growth > pool.capacity_pages()) {
+        const std::uint32_t kept         = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(selected_pages.size()));
+        const std::uint32_t growth = entitlement > kept ? entitlement - kept : 0U;
+        if (kept + growth > pool.capacity_pages()) {
             throw std::runtime_error(
-                "the device pool cannot refill the view's growth room: allocated " +
-                std::to_string(pool.allocated_pages()) + " + growth " + std::to_string(growth) +
-                " of " + std::to_string(pool.capacity_pages()) + " pages");
+                "the device pool cannot hold the compacted view and its growth room: kept " +
+                std::to_string(kept) + " + growth " + std::to_string(growth) + " of " +
+                std::to_string(pool.capacity_pages()) + " pages");
         }
         for (std::uint32_t page = 0; page < source_pages; ++page) {
             if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
@@ -379,16 +410,16 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
     // The bank is what keeps a dropped page alive: it owns every page the timeline wrote, so a page
     // the view stops mapping is still owned by the sequence and can come back later. Folding shares
     // references, so it costs no device work.
-    if (banked && (!sequence.recall_bank || !text_kv_addresses->valid(*sequence.recall_bank))) {
-        const auto bank = text_kv_addresses->create_inactive();
-        if (!bank) {
-            text_kv_addresses->activate(source, entitlement, row, stream);
-            throw std::runtime_error("recall bank has no address");
-        }
-        sequence.recall_bank        = *bank;
-        sequence.recall_folded_pages = 0;
-    }
     if (banked) {
+        if (!sequence.recall_bank || !text_kv_addresses->valid(*sequence.recall_bank)) {
+            const auto bank = text_kv_addresses->create_inactive();
+            if (!bank) {
+                text_kv_addresses->activate(source, entitlement, row, stream);
+                throw std::runtime_error("recall bank has no address");
+            }
+            sequence.recall_bank         = *bank;
+            sequence.recall_folded_pages = 0;
+        }
         if (source_pages_count > sequence.recall_folded_pages) {
             const std::span<const LogicalKVPageHandle> run(
                 source_pages.data() + sequence.recall_folded_pages,
@@ -396,6 +427,41 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
             text_kv_addresses->extend_inactive(*sequence.recall_bank, run);
         }
         text_kv_addresses->seal_inactive_frontier(*sequence.recall_bank);
+    }
+
+    // Pages the view no longer maps leave device memory first, which is also what makes room for the
+    // pages the new view has to bring back.
+    std::vector<LogicalKVPageHandle> staged_out_pages;
+    std::vector<LogicalKVPageHandle> staged_in_pages;
+    if (banked) {
+        for (std::uint32_t page = 0; page < source_pages_count; ++page) {
+            if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
+            const LogicalKVPageHandle logical = source_pages[page];
+            if (!text_kv_pages->valid(logical) || !text_kv_pages->device_resident(logical)) {
+                continue;
+            }
+            if (stage_out(logical)) {
+                staged_out_pages.push_back(logical);
+            } else {
+                std::fprintf(stderr, "kv recall: page %u could not be staged out\n", page);
+            }
+        }
+        for (const std::uint32_t page : selected_pages) {
+            if (page >= source_pages_count) {
+                throw std::logic_error("recall view selects a page the source does not map");
+            }
+            const LogicalKVPageHandle logical = source_pages[page];
+            if (text_kv_pages->device_resident(logical)) { continue; }
+            if (!stage_in(logical)) {
+                for (const LogicalKVPageHandle restored : staged_in_pages) {
+                    (void)restored;
+                }
+                text_kv_addresses->activate(source, entitlement, row, stream);
+                throw std::runtime_error("recall view could not restore page " +
+                                         std::to_string(page) + " from the host tier");
+            }
+            staged_in_pages.push_back(logical);
+        }
     }
 
     const auto destination = text_kv_addresses->create_inactive();
@@ -410,61 +476,24 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
     try {
         std::fprintf(stderr, "kv recall: applying pages %zu visible %u row %d\n", pages.size(),
                      visible, row);
-        const KVAddressSpaceHandle fork_source =
-            banked ? *sequence.recall_bank : source;
-        auto fork = text_kv_addresses->prepare_compacted_fork(
-            fork_source, *destination, pages, visible, required, row);
+        const KVAddressSpaceHandle fork_source = banked ? *sequence.recall_bank : source;
+        auto fork = text_kv_addresses->prepare_compacted_fork(fork_source, *destination, pages,
+                                                              visible, required, row);
         text_kv_addresses->commit_prefix_fork(std::move(fork), stream);
     } catch (...) {
         text_kv_addresses->release(*destination);
         text_kv_addresses->activate(source, entitlement, row, stream);
         throw;
     }
-    const bool released = text_kv_addresses->release(source);
-    if (!released) {
+    if (!text_kv_addresses->release(source)) {
         text_kv_addresses->release(*destination);
         throw std::runtime_error("the compacted source address could not be released");
     }
 
-    // Stage the pages the view no longer maps out of device memory. Their KV stays addressable in
-    // the host arena, which is what makes a later recall of the same block possible; without a host
-    // arena the pages would simply stay resident, so the swap keeps its old meaning.
-    std::uint32_t staged_out = 0;
-    if (banked) {
-        std::vector<LogicalKVPageHandle> dropped;
-        for (std::uint32_t page = 0; page < source_pages_count; ++page) {
-            if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
-            const LogicalKVPageHandle logical = source_pages[page];
-            if (!text_kv_pages->valid(logical) || !text_kv_pages->device_resident(logical)) {
-                continue;
-            }
-            dropped.push_back(logical);
-        }
-        constexpr std::size_t kStageBatch = 256;
-        for (std::size_t begin = 0; begin < dropped.size(); begin += kStageBatch) {
-            const std::size_t count = std::min(kStageBatch, dropped.size() - begin);
-            const std::span<const LogicalKVPageHandle> run(dropped.data() + begin, count);
-            auto reservation = host_kv_extents->prepare(*text_kv_pages, run);
-            if (!reservation) {
-                std::fprintf(stderr,
-                             "kv recall: host arena refused %zu pages at page %zu; %u staged\n",
-                             count, begin, staged_out);
-                break;
-            }
-            const auto sources = host_kv_extents->device_sources(*reservation);
-            text_kv_pages->physical_pool().copy_to_host(
-                sources, host_kv_extents->writable_view(*reservation), device.transfer_stream);
-            CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
-            (void)host_kv_extents->publish(std::move(*reservation));
-            for (const LogicalKVPageHandle page : run) {
-                if (text_kv_pages->drop_device_replica(page)) { ++staged_out; }
-            }
-        }
-    }
     // The kept pages were shared with the source until this release; now that the view owns
     // them alone it must also own the right to extend the last one.
     text_kv_addresses->adopt_writer(*destination);
-    sequence.kv->text = *destination;
+    sequence.kv->text            = *destination;
     sequence.recall_folded_pages = text_kv_addresses->mapped_pages(*destination);
     // The dropped pages are out of device memory now: give the compacted address back the growth
     // room it had, so the next decode steps can append without re-planning.
@@ -474,14 +503,12 @@ void ProgramImpl::apply_recall_view(SequenceState& sequence, const void* raw,
         std::fprintf(stderr, "kv recall: growth entitlement stays at %u (%s)\n", required,
                      error.what());
     }
-    {
-        const auto& pool = text_kv_pages->physical_pool();
-        std::fprintf(stderr,
-                     "kv recall: staged out %u pages, pool allocated=%u reserved=%u capacity=%u "
-                     "host_pages=%zu\n",
-                     staged_out, pool.allocated_pages(), pool.reserved_pages(),
-                     pool.capacity_pages(), host_kv_arena ? host_kv_arena->occupied_bytes() : 0U);
-    }
+    std::fprintf(stderr,
+                 "kv recall: staged out %zu in %zu pages, pool allocated=%u reserved=%u "
+                 "capacity=%u host_pages=%zu\n",
+                 staged_out_pages.size(), staged_in_pages.size(), pool.allocated_pages(),
+                 pool.reserved_pages(), pool.capacity_pages(),
+                 host_kv_arena ? host_kv_arena->occupied_bytes() : 0U);
 
     const core::SequenceViewUpdate update = core::plan_sequence_view(history_tokens, decision.boundary);
     sequence.rope_delta    = update.rope_delta;

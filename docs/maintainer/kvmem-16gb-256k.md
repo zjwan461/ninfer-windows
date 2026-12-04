@@ -158,6 +158,29 @@ Two policy facts it settled:
 This matches the reference's base configuration, which deliberately leaves its prefix cache off and
 re-sends the accumulated transcript each turn.
 
+### 4.2.3 Why a stateless turn needs paged prefill
+
+The reference's base KVMem path deliberately leaves its prefix cache off and re-sends the whole
+transcript each turn. That forces a second requirement this tree does not meet yet: the *prefill*
+itself must page.
+
+- With prefix reuse off, every turn is a fresh sequence: one prefill, one boundary, then the request
+  ends. No second boundary can ever occur, so cross-turn recall cannot be exercised.
+- With prefix reuse on, the published continuation owns the source's pages, so a compaction has
+  nothing to drop (measured: `live_pages=162 max_refs=2`). Publishing the continuation *after* the
+  boundary, from the compacted view, would retire that conflict, but the next turn then re-prefills
+  a whole transcript that no longer fits the pool.
+
+Both roads converge on paged prefill: while prefill streams a prompt larger than the device budget,
+the oldest non-sink pages have to leave device memory and the view has to be rebuilt from the bank,
+so the attention of the next chunk reads a bounded window. The reference does exactly this
+(`--kvmem-prefill-budget`, and its FlashInfer device-paged attention path is required even for
+serialized serving).
+
+Restoring selected host pages is already wired (`stage_in` in `apply_recall_view`), but it stays a
+no-op until a compaction can select a page an earlier one dropped — which is precisely what paged
+prefill produces.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

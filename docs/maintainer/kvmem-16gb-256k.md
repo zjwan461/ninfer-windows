@@ -990,6 +990,26 @@ Everything else is green: eight to ten turns pass with every turn matching its p
 marker answered, and the only failure above 46 K tokens is the refusal, which is the honest answer
 while a turn's reservation is sized by its prompt.
 
+### 4.2.39 The pool trace: reservations climb by one working set a turn
+
+`NINFER_KV_TRACE_POOL` prints every `resize_reservation` with the pool total:
+
+```
+total reserved  64 of 768
+total reserved 135 of 768
+total reserved 201 of 768
+```
+
+The pool's accounting itself is correct — `DeviceKVPageReservation::~` calls `release_reservation`, and
+`release(address)` destroys the reservation, so every released address does give its pages back. What
+the trace shows is that the total only ever climbs: one working set per turn survives the turn, while
+`allocated` stays near 120 pages. So the owner is an **address that outlives its request**, and the
+candidates are exactly the two catalogued continuations plus the per-sequence recall bank.
+
+The next measurement is a trace on `release(KVAddressSpaceHandle)` with the address's page count, which
+will show whether the evicted continuation is released at all; if it is, the survivor is the bank and
+its reservation has to be released with the sequence instead.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

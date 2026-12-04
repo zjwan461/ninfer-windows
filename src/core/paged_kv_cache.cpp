@@ -1,5 +1,8 @@
 #include "core/paged_kv_cache.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "core/device.h"
 #include "core/host_kv_arena.h"
 
@@ -283,6 +286,11 @@ void DeviceKVPagePool::resize_reservation(DeviceKVPageReservation& reservation,
     if (!can_resize_reservation(reservation, new_reserved_pages)) { throw std::bad_alloc(); }
     reserved_pages_    = reserved_pages_ - reservation.pages_ + new_reserved_pages;
     reservation.pages_ = new_reserved_pages;
+    if (std::getenv("NINFER_KV_TRACE_POOL") != nullptr) {
+        std::fprintf(stderr, "kv recall: pool reservation %u -> %u, total reserved %u of %u\n",
+                     reserved_pages_ - new_reserved_pages + reservation.pages_, new_reserved_pages,
+                     reserved_pages_, capacity_pages());
+    }
 }
 
 void DeviceKVPagePool::materialize(DeviceKVPageReservation& reservation,

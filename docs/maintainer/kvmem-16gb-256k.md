@@ -684,6 +684,20 @@ next normal: 2/2 needles recalled
 The oversized prompt is even admitted once the previous request released its pages, so the practical
 ceiling for a cold prompt on a 49 K pool is around 45 K, not the 40 K that used to fail outright.
 
+### 4.2.25 Two sessions at once, on the same 3 GiB pool
+
+`--max-concurrency 2` with two drivers running at the same time (3 turns each, 3 K tokens per turn):
+
+| Session | Turn 1 | Turn 2 | Turn 3 | Answer |
+|---|---|---|---|---|
+| A | 6,357 tok, cache 0 | 9,508 tok, cache 6,360 | 12,695 tok, cache 9,511 | `SGRL-589830` ok |
+| B | 6,344 tok, cache 0 | 9,504 tok, cache 6,347 | 12,661 tok, cache 9,507 | `YMUP-529326` ok |
+
+Both sessions keep their own reuse chain (each matches its own previous turn, not the other's) and both
+recall their planted marker, so the bank, the index and the shared prefix catalog are per-sequence as
+intended. Decode rate during the overlap drops to ~2 tok/s for both, which is the shared batch, not a
+correctness effect.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

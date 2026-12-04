@@ -82,7 +82,7 @@ re-prefills its suffix and TTFT climbs. That is a sizing signal, not a failure: 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `HTTP 400 context_length_exceeded` | prompt + output reserve more pages than the pool | raise `--kv-capacity`, or lower `--max-context` to the pool |
-| `isolated-feasible request is blocked in an idle Engine` | pool too small for working set + previous view + new view | raise `--kv-capacity`, or lower the working set |
+| `request needs more device KV than the pool can give at this moment` | pool too small for working set + previous view + new view | raise `--kv-capacity`, or lower the working set; the request is refused and the server keeps serving |
 | `KV coverage exceeds active entitlement` | a compacted view with no growth room | raise `--kv-capacity` (the growth window is taken at swap time) |
 | TTFT climbs every turn, cache flat | shared-prefix catalog full | `--max-shared-prefixes` ≥ turns kept |
 | `kv recall: boundary ... refused` | the selection would produce a view the frontier cannot describe | harmless: that turn serves uncompacted |
@@ -101,8 +101,9 @@ re-prefills its suffix and TTFT climbs. That is a sizing signal, not a failure: 
 
 ## 7. Known limits
 
-- **No mid-prefill compaction.** A cold prompt larger than the pool is refused; multi-turn sessions
-  work because a turn only prefills its suffix.
+- **No mid-prefill compaction.** A cold prompt larger than about 90 % of the pool is refused;
+  multi-turn sessions work because a turn only prefills its suffix. Measured: a 45,891-token prompt is
+  served on a 49,152-token pool.
 - **One lane per process** for now: concurrency with paging is not exercised beyond the catalog.
 - **Quality is unmeasured on real content.** The acceptance driver proves retrieval of a planted
   fact; needle sweeps and verbatim quoting are still to be run.

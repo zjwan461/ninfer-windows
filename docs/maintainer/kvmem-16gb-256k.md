@@ -448,6 +448,29 @@ A retained prefix now records both of its numbers — the tokens it stands for
 prefix starts its rotation at `token frontier - rows`. With an uncompacted prefix the two are equal
 and the path is unchanged.
 
+### 4.2.15 Multi-turn reuse: 15.4 s to 272 ms on the same conversation
+
+A 256-page pool, a 4,096-token recall budget, and an ordinary chat transcript:
+
+| Turn | Prompt | Cache | TTFT | Answer | Paged out / restored |
+|---|---:|---:|---|---|---|
+| 1 | 10,416 | 0 % | 15.4 s | `OK` | 99 / 0 |
+| 2 | 10,437 | **99.7 %** | **381 ms** | `YES` | 118 / 17 |
+| 3 | 10,458 | **99.7 %** | **272 ms** | `NO` | 118 / 16 |
+
+Only ~30 tokens are prefilled per follow-up turn; the KV comes from the compacted continuation,
+with sixteen or seventeen pages restored from the host tier on the way in. The device pool never
+grows past 66 of its 256 pages while the host tier holds 0.5 GB.
+
+The staging rule that unlocked it: a page a catalogued continuation shares may already have a current
+host replica, and then only its device copy has to go. Refusing to *prepare* a host extent for such a
+page was what made reuse fail with `could not be staged out`.
+
+**Turn 4 fails**, and the reason is precise: the reused prefix ends on a *short live tail page*
+(48 columns) that the selection still lists, so the fork demands 64 columns and the later coverage
+commit is not monotonic. A view's frontier has to agree with the columns its last page actually
+holds; that is the next fix.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

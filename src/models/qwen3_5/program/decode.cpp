@@ -386,6 +386,11 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         }
     }
     const auto stage_out = [&](const LogicalKVPageHandle page) {
+        // A page shared with a catalogued continuation may already have a current host replica from
+        // an earlier turn; then only its device copy has to go.
+        if (text_kv_pages->host_replica_current(page)) {
+            return text_kv_pages->drop_device_replica(page);
+        }
         const std::array<LogicalKVPageHandle, 1> run{page};
         auto reservation = host_kv_extents->prepare(*text_kv_pages, run);
         if (!reservation) { return false; }

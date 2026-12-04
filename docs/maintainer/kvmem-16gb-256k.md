@@ -734,6 +734,32 @@ Two conclusions an operator can act on:
 - **The working set is not a speed knob either**, within what the pool can hold: 8 K, 16 K and 32 K all
   land in the same 6-11 s band. It is a quality knob: how much of the history stays exact.
 
+### 4.2.28 Long sessions: the state slots are the second reuse ceiling
+
+Twenty-five turns against the same 3 GiB pool, working set 16,384:
+
+| Configuration | Reuse at turn 10 | Where it stops |
+|---|---|---|
+| catalog 32, default state slots | 33,534 (turn 8's prefix) | reuse freezes at turn 8 |
+| catalog 32, `--host-state-slots 32` | **41,908** (the previous turn) | prompt 50,193 exceeds the pool |
+
+So the number of reusable prefixes is bounded by the **host state slots** as much as by the shared
+prefix catalog: with the default eight, reuse stopped advancing at the eighth turn even though the
+catalog had thirty-two places.
+
+Both runs then stop at turn 11, and the message names the real ceiling:
+
+```
+HTTP 400 context_length_exceeded: request needs more device KV than the pool can give at this moment
+```
+
+A 50,193-token prompt is 785 pages against a 768-page pool, so the *prompt* is refused even though the
+turn only prefills its 4 K suffix. Two things have to change for a session to keep growing:
+
+- a paged request's entitlement should be the working set plus its suffix, not the whole prompt;
+- when the head is blocked and nothing is running, the Engine should evict an idle catalogued prefix
+  instead of refusing, because those pages are exactly what it is waiting for.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

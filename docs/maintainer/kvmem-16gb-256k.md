@@ -1033,6 +1033,28 @@ The actionable rule is the one the playbook carries: a paged server needs
 `--kv-capacity ≥ (catalogued views + 1) × working set`, i.e. three to five working sets, or a smaller
 catalog and the reuse depth that comes with it.
 
+### 4.2.41 176 K tokens on a 3.1 GiB pool
+
+The largest run measured: `--max-context 262144 --kv-capacity 180000 --kv-dtype rk4v4`, a 16,384-token
+working set, catalog eight, host state slots sixteen.
+
+```
+engine state_pools text_kv_bytes=3133997056 ... kv_capacity_tokens=180032
+turn 1:  prompt   8418 cache      0 ttft 12.0s
+turn 20: prompt  87,...  cache  83,... ttft 9.5s
+turn 41: prompt 176009 cache 171833 ttft 9.71s
+turn 42: HTTP 400 context_length_exceeded   (prompt 180193 vs pool 180032)
+```
+
+Forty-one turns, the prompt growing to **176,009 tokens**, every turn matching its predecessor
+(97.6 % reuse) and prefill staying around 9.5 s because only the ~4 K suffix is ever prefilled. Every
+compaction kept 16,384 tokens raw and paged the rest to the host tier, so at the end roughly 160 K
+tokens of KV lived in host memory while the device pool mapped three 16 K views.
+
+The ceiling is now purely the pool: the forty-second turn's prompt exceeds the pool by 161 tokens and is
+refused. With `rk4v4` (17 KiB/token) a 256 K timeline needs a 4.55 GiB pool, which fits a 16 GB card
+next to ~11 GB of weights — so "256 K" is a sizing question at that dtype, not a structural one.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

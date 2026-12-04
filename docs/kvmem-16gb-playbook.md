@@ -74,6 +74,18 @@ A follow-up turn costs its suffix, not the pool: about 6 s per 4,000 new tokens 
 whether the pool is 3 GiB or 6 GiB. Spend the pool on the cold-prompt ceiling and reuse headroom, and
 the working set on quality.
 
+### How far a session can grow
+
+Measured: `--kv-capacity 180000 --kv-dtype rk4v4` (a 3.13 GiB pool) carried a session to a
+**176,009-token prompt** in 41 turns, 97.6 % reuse on every turn and ~9.5 s per follow-up turn. The
+ceiling is the prompt size against the pool, so pick the pool for the timeline you want:
+
+| Timeline you want | Pool at `bf16` | Pool at `int8` | Pool at `rk4v4` |
+|---|---:|---:|---:|
+| 64 K | 4.0 GiB | 2.1 GiB | 1.1 GiB |
+| 128 K | 8.0 GiB | 4.1 GiB | 2.2 GiB |
+| 256 K | 16.0 GiB | 8.3 GiB | **4.4 GiB** |
+
 ## 4. Prove it works
 
 ```bash

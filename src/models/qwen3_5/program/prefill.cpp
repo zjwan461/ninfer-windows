@@ -1146,6 +1146,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     sequence.dflash_context_frontier = staged.cursor;
                 }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+                // A prompt larger than the device pool pages itself as it streams: the oldest
+                // written pages leave device memory before the next chunk reads the window.
+                page_prefill_kv(sequence, staged.cursor);
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
                 settle_state_fork(sequence);

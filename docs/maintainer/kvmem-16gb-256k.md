@@ -249,6 +249,39 @@ Three fixes landed on the way, all independent of that refactor:
   because activation restores replicas outside its own reservation, so a failed swap has to bring
   its staged pages back before it reactivates the source.
 
+### 4.2.7 Paged prefill and a restoring boundary (2026-12-04)
+
+With `NINFER_KV_PREFILL_PAGES=128` over a 10,425-token prompt, the whole loop now runs:
+
+```
+kv recall: prefill paging 144 -> 128 pages, visible 8192, cursor 9216
+kv recall: staged out 16 in 0 pages, pool allocated=128 host_pages=67108864
+kv recall: prefill paging 144 -> 128 pages, visible 8192, cursor 10240
+kv recall: applied view 8192 tokens, rope delta 2048, next sample 10240
+kv recall: boundary 10368 tokens, 81 blocks -> view 4096 tokens (dropped 6272), 32 blocks kept
+kv recall: staged out 97 in 30 pages, pool allocated=64 host_pages=541065216
+kv recall: applied view 4096 tokens, rope delta 6320, next sample 10416
+```
+
+The last line is the milestone: the boundary compaction **restored 30 pages from the host tier**
+before it published its view. `stage_in` is exercised for the first time, and the request ends with
+HTTP 200.
+
+Four things this required, all of which are in the tree:
+
+- `swap_view` works in **bank space** end to end (fold, demote, restore, fork, reference guard).
+- The index is no longer reset by a swap: blocks name timeline spans, so a reset renumbers them.
+- The boundary accumulates against the **view that exists now** (`text_kv_valid - visible` grows
+  `rope_delta`), not against the timeline.
+- The `plan_sequence_view` check uses the true timeline (`text_kv_valid + rope_delta`), not the
+  page-aligned history the boundary was scored on.
+
+**What is still wrong: the answer is empty.** The structure runs, the numerics do not. The likely
+cause is the `rope_delta` the *execution* sees: `io.rope_delta` is written once at request start, so
+a swap mid-prefill leaves the position offset the kernels use stale while the cache rows moved.
+That has to be re-published on every swap before this path can be trusted, and it is why the hook is
+still opt-in and off by default.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

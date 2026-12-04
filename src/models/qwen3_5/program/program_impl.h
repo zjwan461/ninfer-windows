@@ -1214,6 +1214,7 @@ private:
     void apply_recall_view(SequenceState& sequence, const void* decision, std::int32_t history_tokens);
     // Publishes `selected_view_pages` as the sequence's new view. Every caller goes through here: a
     // boundary decision, and a prefill that has to page because the prompt outgrew the device pool.
+    void page_prefill_kv(SequenceState& sequence, std::uint32_t timeline_tokens);
     void swap_view(SequenceState& sequence, std::span<const std::int32_t> selected_view_pages,
                    std::uint32_t visible_tokens, std::int32_t history_tokens,
                    const core::KvViewBoundary& planned_boundary);

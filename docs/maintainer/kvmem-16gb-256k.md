@@ -568,6 +568,31 @@ up immediately:
 Capping a paged request at half the pool was tried and rejected: the engine then cancels requests
 whose prompt exceeds the cap, which is worse than the deadlock because it fails silently.
 
+### 4.2.20 Where the seconds are not
+
+Three staging shapes were measured at a 3 GiB pool, all with the same conversation:
+
+| Shape | TTFT (turn 2-3) | Outcome |
+|---|---:|---|
+| per page: prepare, copy, wait, publish | 12.2-12.6 s | four turns pass |
+| per page copy, one wait for the whole run | 13.3 s then crash | `terminate called without an active exception` |
+| 32-page extent: prepare, copy, wait, publish | 12.1-12.4 s | four turns pass, same TTFT |
+
+So the per-page synchronisation is **not** where the time goes: batching the transfers left TTFT
+unchanged, and a run that removes the per-page wait crashed in the reservation destructor. Roughly
+600 pages at 12 s is 20 ms per page, which points at `drop_device_replica` and the
+`release_unreferenced` sweep it can trigger, not at the copies.
+
+Two further findings, both needed before the long sessions:
+
+- **A batched publish cannot skip a stale replica.** `prepare` tolerates a page whose host replica is
+  out of date, while `publish` refuses to attach over one, so a batch that contains such a page fails
+  as a whole. Fresh pages only are batched now.
+- **Growing a compacted view costs device pages.** `resize_entitlement` from 256 to 320 pages threw
+  `std::bad_alloc` in a full pool, so a view that keeps 16 K tokens has no room to decode past its
+  own size. The growth reservation has to be taken *during* the swap, while pages are still free,
+  not afterwards.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -76,8 +76,10 @@ the working set on quality.
 
 ### How far a session can grow
 
-Measured: `--kv-capacity 180000 --kv-dtype rk4v4` (a 3.13 GiB pool) carried a session to a
-**176,009-token prompt** in 41 turns, 97.6 % reuse on every turn and ~9.5 s per follow-up turn. The
+Measured: `--kv-capacity 262144 --kv-dtype rk4v4` (a **4.56 GiB pool**) carried a session to a
+**259,861-token prompt** in 61 turns — a full 256 K workspace — with 98.4 % reuse and ~11 s per
+follow-up turn, while about 240 K tokens of KV sat in host memory. A 180,000-token pool reaches
+176,009 tokens the same way. The
 ceiling is the prompt size against the pool, so pick the pool for the timeline you want:
 
 | Timeline you want | Pool at `bf16` | Pool at `int8` | Pool at `rk4v4` |

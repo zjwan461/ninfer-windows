@@ -123,8 +123,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                 block_tokens = static_cast<std::int32_t>(parsed - parsed % 64);
             }
         }
+        // Two blocks' worth of headroom per timeline block: a turn that is captured in more than one
+        // chunk advances the cursor once per chunk, so the running column count can exceed the
+        // timeline the index describes.
         const auto block_capacity = static_cast<std::int32_t>(std::max<std::uint32_t>(
-            1U, capacity / static_cast<std::uint32_t>(block_tokens)));
+            2U, 2U * capacity / static_cast<std::uint32_t>(block_tokens)));
         recall_cursor = std::make_unique<KvRecallCursor>(
             attention_layers, static_cast<std::int32_t>(text.attention->head_dim),
             static_cast<std::int32_t>(text.attention->num_key_value_heads), block_tokens,

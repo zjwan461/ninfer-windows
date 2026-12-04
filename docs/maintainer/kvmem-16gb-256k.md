@@ -1055,6 +1055,31 @@ The ceiling is now purely the pool: the forty-second turn's prompt exceeds the p
 refused. With `rk4v4` (17 KiB/token) a 256 K timeline needs a 4.55 GiB pool, which fits a 16 GB card
 next to ~11 GB of weights — so "256 K" is a sizing question at that dtype, not a structural one.
 
+### 4.2.42 A full 256 K session on a 4.56 GiB pool
+
+`--max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4`, a 16,384-token working set, catalog
+eight, host state slots sixteen:
+
+```
+engine state_pools text_kv_bytes=4563402752 ... kv_capacity_tokens=262144, 4,096 pages
+turn 1:  prompt   8418 cache      0 ttft 12.0s
+turn 30: prompt 129894 cache 125677 ttft 8.97s
+turn 45: prompt 192777 cache 188587 ttft 11.82s
+turn 61: prompt 259861 cache 255670 ttft 13.10s
+turn 62: HTTP 400 prepared prompt exceeds Engine max_context 262144
+```
+
+Sixty-one turns, the prompt growing to **259,861 tokens** — a full 256 K workspace — in a 4.56 GiB
+device pool, with 98.4 % reuse on every turn and a follow-up turn costing about 11 s because only the
+4 K suffix is prefilled. Roughly 240 K tokens of KV live in host memory while the device maps three
+16 K views. The sixty-second turn is refused by the configured context, which is the intended limit.
+
+One fix was needed to get there: the recall index held `capacity / block_tokens` = 2,048 blocks of 128
+tokens, and a turn that is captured in more than one chunk advances the cursor once per chunk, so the
+running block count passed the capacity at 200 K tokens (`2055 blocks do not fit a capacity of 2048`).
+The capacity now carries two blocks per timeline block. The over-count itself is worth reconciling, but
+it does not affect the answers measured here.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

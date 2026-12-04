@@ -12,6 +12,11 @@
 #include <string_view>
 
 namespace ninfer::serve {
+
+// A paged session keeps one shared prefix per closed turn. Four is the general default; a paged
+// session is expected to run longer, and a catalog that fills stops reuse from advancing at all.
+constexpr std::uint32_t kPagedSharedPrefixes = 8;
+
 namespace {
 
 int parse_nonnegative_int(const char* text, const char* label) {
@@ -395,9 +400,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                            options.kv_capacity.explicit_tokens < options.max_context;
     if (kv_paging) {
         // A continuation published at the end of a turn captures the address that exists then — the
-        // compacted view — so prefix reuse and paging cooperate instead of fighting over pages. Every
-        // catalog stays at its default: the shared prefix catalog is what matches a closed turn.
+        // compacted view — so prefix reuse and paging cooperate instead of fighting over pages. The
+        // shared prefix catalog is what matches a closed turn, and four entries only carry four
+        // turns: past that every turn re-prefills its whole suffix.
         options.context_cache.enabled = true;
+        options.context_cache.max_shared_prefixes =
+            std::max(options.context_cache.max_shared_prefixes.value_or(kPagedSharedPrefixes),
+                     kPagedSharedPrefixes);
     } else if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {
             throw std::invalid_argument(

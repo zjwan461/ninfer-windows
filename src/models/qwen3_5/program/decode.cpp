@@ -539,8 +539,12 @@ void ProgramImpl::swap_view(SequenceState& sequence,
     try {
         std::fprintf(stderr, "kv recall: applying pages %zu visible %u row %d\n", pages.size(),
                      visible, row);
-        auto fork = text_kv_addresses->prepare_compacted_fork(owned_address, *destination, pages,
-                                                              visible, required, row);
+        // The view is created with room to grow: a later `resize_entitlement` on a full pool throws
+        // bad_alloc, and a view that keeps its own size exactly cannot decode past it.
+        auto fork = text_kv_addresses->prepare_compacted_fork(
+            owned_address, *destination, pages, visible,
+            std::max(required, required + 4096U / static_cast<std::uint32_t>(kPagedKVPageSize)),
+            row);
         text_kv_addresses->commit_prefix_fork(std::move(fork), stream);
     } catch (...) {
         text_kv_addresses->release(*destination);

@@ -593,6 +593,29 @@ Two further findings, both needed before the long sessions:
   own size. The growth reservation has to be taken *during* the swap, while pages are still free,
   not afterwards.
 
+### 4.2.21 Ten turns on a 3 GiB pool, and the reuse ceiling at 21 K
+
+`--max-context 262144 --kv-capacity 49152`, recall budget 8,192:
+
+```
+turn 1: prompt   8418 cache      0 ttft 11.57s
+turn 5: prompt  25174 cache  20972 ttft  6.27s
+turn 6: prompt  29362 cache  20972 ttft 12.70s
+turn 10: prompt 46115 cache  20972 ttft 38.52s  answer 'KEMU-150631' ok
+```
+
+Ten turns, the prompt growing from 8.4 K to 46.1 K, and the fact planted in turn one still answered.
+The growth room taken at swap time removed the `bad_alloc`, and a 16 K working set reached nine turns
+where the same configuration used to deadlock at the fifth.
+
+Two things this exposes:
+
+- **Prefix reuse stops at 20,972 tokens** and never advances again, in this run and in the 16,384-token
+  one, so every later turn re-prefills the whole suffix (TTFT 12.7 s → 38.5 s). Whatever bounds the
+  reusable frontier is a fixed number, not the pool: 20,992 tokens is 328 pages of a 768-page pool.
+- The ten-turn run only completes at 8,192; at 16,384 the tenth turn deadlocks, so the working set has
+  to stay well under the pool while the reuse ceiling is unresolved.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

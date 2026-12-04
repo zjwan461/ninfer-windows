@@ -21,7 +21,7 @@ client still sends the whole transcript every turn and reads a normal OpenAI res
 | Number | Meaning | Rule of thumb |
 |---|---|---|
 | `--max-context` | the timeline the engine accepts | what you want, e.g. `262144` |
-| `--kv-capacity` | the **device** pool in tokens | ≥ 4 × working set (3 GiB ≈ 49,152 tokens for a 64 KiB/token model) |
+| `--kv-capacity` | the **device** pool in tokens | ≥ (catalogued views + 1) × working set; each kept turn reserves its view, so 4-5 working sets in practice (3 GiB ≈ 49,152 tokens at 64 KiB/token) |
 | `--kvmem` working set | `NINFER_KV_RECALL_BUDGET`, tokens kept raw | what the questions need, 8 K–32 K |
 | `--max-shared-prefixes` | closed turns that can be reused | ≥ the number of turns you want fast |
 

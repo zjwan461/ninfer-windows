@@ -946,6 +946,32 @@ Whichever way it is sized, one of the two arithmetic checks fails, which is why 
 again. The next attempt has to make the admission account for the **sharing** a prefix fork implies,
 instead of counting the continuation and the request as two full allocations.
 
+### 4.2.37 A catalogued view keeps a device reservation
+
+The pool trace explains the wall better than any single error message. With an 8,192-token working set
+(eight pages of 64 tokens = 128 pages) the reservation climbs by about 65 pages per turn:
+
+```
+staged out 329 ... pool allocated=125 reserved=267 capacity=768
+staged out 472 ... pool allocated=118 reserved=397 capacity=768
+staged out 682 ... pool allocated=108 reserved=593 capacity=768
+```
+
+Each catalogued continuation keeps its own device **reservation** (the view plus its growth window,
+~192 pages each), so with `private_continuations = 2` plus the current turn the Engine is holding
+three reservations — about 576 of 768 pages — while almost none of those pages are device resident
+(`allocated` stays near 120).
+
+Two consequences, both worth acting on:
+
+- the sizing rule an operator needs is `--kv-capacity ≥ (catalogued views + 1) × working set`;
+  with the default catalogs that is four to five working sets, not one;
+- setting `--max-private-continuations 1` to save reservation costs reuse instead: reuse stopped
+  advancing at turn 8 because the single slot is taken by the turn in flight.
+
+The proper fix is that a catalogued view should reserve almost nothing — its pages are host-resident
+and materialize on reuse — which is the next change to make rather than another sizing experiment.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

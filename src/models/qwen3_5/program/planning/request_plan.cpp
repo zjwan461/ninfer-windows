@@ -255,6 +255,13 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->allow_prefix_reuse             = options.allow_prefix_reuse;
     base->summary.publish_continuation =
         options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled;
+    if (std::getenv("NINFER_KV_TRACE_PUBLISH") != nullptr) {
+        std::fprintf(stderr,
+                     "kv recall: plan allow_reuse=%d reusable=%d cache=%d publish=%d prompt=%u\n",
+                     options.allow_prefix_reuse ? 1 : 0, prompt.identity.reusable ? 1 : 0,
+                     context_cache.enabled ? 1 : 0, base->summary.publish_continuation ? 1 : 0,
+                     base->summary.prompt_tokens);
+    }
     const std::uint32_t reserved_context_tokens =
         base->summary.prompt_tokens + (base->summary.effective_output_tokens == 0
                                            ? 0U

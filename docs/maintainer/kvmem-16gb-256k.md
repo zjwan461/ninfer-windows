@@ -804,6 +804,30 @@ Reserving half the pool was reverted: it moved the failure from admission to the
 a long session possible, and a reservation that disagrees with what reuse needs is worse than an
 explicit refusal.
 
+### 4.2.31 Continuations are published — but not by a turn that compacted
+
+`NINFER_KV_TRACE_PUBLISH` now prints the plan's decision as well as the publication:
+
+```
+plan allow_reuse=1 reusable=1 cache=1 publish=1 prompt=8418
+publish continuation frontier=8421 rows=8421 mapped=132
+plan ... prompt=12586
+publish continuation frontier=12589 rows=12589 mapped=197
+plan ... prompt=16784          <- no publication follows
+```
+
+So the earlier conclusion ("no continuation is ever published") was wrong in an instructive way:
+
+- a turn that does **not** compact publishes a continuation whose address maps its whole transcript
+  (`rows == frontier`);
+- a turn that **does** compact publishes nothing, and the reuse that follows comes from the shared
+  prefix catalog, whose entry keeps the full-length view that section 4.2.30 measured.
+
+That is the concrete gap for sessions longer than the pool: the compacted turn has no continuation to
+publish, so the only reusable object is a full-length prefix. The next step is to see why `finish()`
+skips publication for that turn — the likely candidates are the fork/borrow invariant at the top of
+`finish()` and the checkpoint requirement it sets on the address.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

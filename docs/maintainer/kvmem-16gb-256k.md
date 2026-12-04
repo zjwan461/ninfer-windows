@@ -541,6 +541,33 @@ Batched staging was reverted: publishing one multi-page host extent failed with
 and publish, and that is a crash, not a slowdown. Per-page staging is back until the batched form has
 a stricter admission.
 
+### 4.2.19 A 3 GiB pool over a 256K timeline: four turns pass, turn five needs headroom
+
+`--max-context 262144 --kv-capacity 49152` gives a 3 GiB device pool (768 pages) under a 4,096-page
+timeline, and a 16,384-token recall budget:
+
+```
+turn 1: prompt  16748 cache      0 ttft 30.05s decode 65.5/s
+turn 2: prompt  25121 cache  16739 ttft 14.87s decode 58.4/s
+turn 3: prompt  33473 cache  25112 ttft 19.28s decode 34.5/s
+turn 4: prompt  41848 cache  33464 ttft 19.71s decode 33.3/s answer 'KEMU-150631' ok
+```
+
+The planted fact is answered with 25-33 K of history paged out, so capacity is real. Two limits show
+up immediately:
+
+- **Turn five is refused deadlocked** (`isolated-feasible request is blocked in an idle Engine`). At
+  that point three views exist at once — the continuation being forked, the request's own address and
+  the view a compaction publishes — and 768 pages cannot hold them. The pool has to be sized for the
+  working set *plus* those transients, or the compaction has to release the old view before it
+  materializes the new one.
+- **TTFT is 15-20 s**, and it is the per-page staging: ~600 pages copied with one synchronisation
+  each. The batched form crashed on a multi-page publish, so the next performance step is a batched
+  transfer with a per-page publish, not a revert to per-page copies.
+
+Capping a paged request at half the pool was tried and rejected: the engine then cancels requests
+whose prompt exceeds the cap, which is worse than the deadlock because it fails silently.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

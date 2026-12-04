@@ -556,8 +556,11 @@ void ProgramImpl::swap_view(SequenceState& sequence,
     text_kv_addresses->adopt_writer(*destination);
     sequence.kv->text            = *destination;
     sequence.recall_folded_pages = text_kv_addresses->mapped_pages(*destination);
+    // Reserve room for generation, not for the whole pool: a view that keeps its own size plus a
+    // bounded growth window lets the next turn fork without the two of them starving each other.
+    const std::uint32_t growth_entitlement = entitlement;
     try {
-        text_kv_addresses->resize_entitlement(*destination, entitlement);
+        text_kv_addresses->resize_entitlement(*destination, growth_entitlement);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "kv recall: growth entitlement stays at %u (%s)\n", required,
                      error.what());

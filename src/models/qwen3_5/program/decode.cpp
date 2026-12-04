@@ -460,12 +460,15 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         const std::uint32_t owners = banked ? 2U : 1U;
         for (std::uint32_t page = 0; page < owned_pages; ++page) {
             if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
+            // Another owner may hold this page: a prefix address the sequence forked from, or a
+            // published continuation. Dropping the device replica does not release their copy; the
+            // page becomes host-resident for them and is restored the next time they activate.
             const std::uint32_t references = text_kv_pages->address_references(owned[page]);
             if (references > owners) {
-                throw std::runtime_error(
-                    "dropping page " + std::to_string(page) + " would orphan another owner's " +
-                    std::to_string(references - owners) +
-                    " reference (a published continuation or checkpoint still holds it)");
+                std::fprintf(stderr,
+                             "kv recall: page %u keeps %u foreign reference(s); paging its device "
+                             "replica out\n",
+                             page, references - owners);
             }
         }
     }

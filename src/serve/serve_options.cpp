@@ -394,7 +394,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     const bool kv_paging = options.kv_capacity.mode == KvCapacityMode::Explicit &&
                            options.kv_capacity.explicit_tokens < options.max_context;
     if (kv_paging) {
-        options.allow_prefix_reuse                              = false;
+        // A continuation published at the end of a turn captures the address that exists then — the
+        // compacted view — so prefix reuse and paging cooperate instead of fighting over pages.
         options.context_cache.enabled                           = true;
         options.context_cache.host_state_slots                  = 0;
         options.context_cache.max_shared_prefixes               = 0;

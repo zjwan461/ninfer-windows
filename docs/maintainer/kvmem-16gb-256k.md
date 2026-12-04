@@ -376,6 +376,26 @@ from the compacted view instead of from the pre-prefill address, which is the sa
 this plan already tracks. Mid-prefill paging stays in the tree behind `NINFER_KV_PREFILL_PAGES` as
 the experiment it is, and a cold prompt larger than the pool keeps its explicit 400.
 
+### 4.2.12 Two turns: the index reset was the cross-request bleed
+
+A second turn used to report `boundary 20864 tokens` for a 10,416-token conversation: the recall
+index is a program-level object and kept counting from the previous request. It now resets when a
+fresh sequence starts (`text_kv_valid == 0`) and keeps counting for a continuation.
+
+With that fixed the same two-turn run reports `boundary 10368 tokens` — the right timeline — and then
+refuses the compaction with `KV compacted-view source page is not stable`, i.e. a page the fork wants
+is not pinnable or not covered. Two candidates, both worth checking next:
+
+- the fold takes `min(mapped, written)` pages, so the bank may end on a page the view mapped but never
+  wrote (`committed_columns == 0`), and the recent pinning can select it;
+- the view is the writer for the pages it shares with the bank, and `can_pin_source` refuses a page
+  with a live writer once the source has been deactivated.
+
+Prefix reuse is allowed again in paging mode: a continuation is published at the end of a turn from
+whatever address exists then — the compacted view — so paging and reuse no longer fight over pages.
+Whether the catalog matches such a continuation is the following question: its frontier counts
+timeline tokens while its address maps far fewer pages.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

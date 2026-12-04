@@ -1178,6 +1178,26 @@ way: Qwen3.8-27B GSQ-RCO, Bonsai-2.5 PTQ1 and Bonsai-2 PTQ1.
 The last model in the plan, a `qwen3.8-int8` weight build, has no local checkpoint: only GSQ GGUF
 sources are on this box, so measuring it needs a download plus a conversion, not a code change.
 
+### 4.2.47 int8 KV carries a full 256 K as well
+
+`--kv-capacity 262144 --kv-dtype int8` on the Qwen3.8 GSQ artifact — an 8.25 GiB pool, working set
+16,384, marker asked every turn:
+
+```
+engine state_pools text_kv_bytes=8,690,... (about 8.1 GiB)
+turn 55: prompt 236028 cache 231821 ttft 13.76s decode 30.8/s answer ok
+turn 60: prompt 257101 cache 252908 ttft 13.97s decode 33.4/s answer ok
+all marker answers were correct
+```
+
+Sixty turns to 257,101 tokens with every answer correct. Together with 4.2.44 and 4.2.45 the tier path
+now has three full-256 K runs at two dtypes and two models, so the capacity claim does not depend on a
+particular representation or architecture.
+
+On the model list in the plan: `qwen3.8-int8` is covered here as *int8 KV on the Qwen3.8 artifact*.
+An int8 **weight** build is not on this machine — only GSQ GGUF sources are — so measuring one needs a
+download and a conversion, not a code change.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

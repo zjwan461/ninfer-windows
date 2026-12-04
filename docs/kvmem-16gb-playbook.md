@@ -37,7 +37,7 @@ The pool is measured in tokens, but the VRAM it takes depends on `--kv-dtype`. M
 | `--kv-dtype` | bytes per token | 3 GiB pool holds |
 |---|---:|---:|
 | `bf16` (default) | 64.0 KiB | 49 K tokens |
-| `int8` | 33.0 KiB | 95 K tokens |
+| `int8` | 33.0 KiB | 95 K tokens (a full 256 K needs about 8.1 GiB) |
 | `rk4v4` | 17.0 KiB | 185 K tokens |
 
 So a 16 GB card with `rk4v4` KV fits roughly 180 K tokens of raw context in a 3 GiB pool, and only

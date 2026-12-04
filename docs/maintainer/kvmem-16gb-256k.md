@@ -354,6 +354,28 @@ attention; if it matches and only the final logits differ, the fault is in the t
 Two diagnostics in the tree support that: `NINFER_KV_TRACE_K` fingerprints a page's K plane, and
 `NINFER_KV_SWAP_NOOP` runs a swap that keeps every page.
 
+### 4.2.11 Same timeline page, same K — and the answer still ends
+
+At the same timeline position (1,280) the paged view and a windowless prefill hold byte-identical K:
+
+```
+windowless: K page 20 row 1280 hash 8149d238d056d1bb
+paged:      K page 12 row  768 hash 8149d238d056d1bb   (timeline 1280 = 768 + rope_delta 512)
+```
+
+So the storage, the row remap and the phases of retained pages are all correct, and a swap that keeps
+every page is bit-exact. What still changes the answer is *any* swap that loses pages, whether the
+window keeps a sink or not, early or late in the prompt. The remaining difference is therefore inside
+the execution of the chunk that follows the swap, not in the KV data.
+
+**Decision for the next stage: stop compacting mid-prefill.** The workspace milestone does not need
+it. An agent turn re-sends the transcript, so the engine's prefix match means only the new suffix is
+prefilled, and the *boundary* compaction at the end of the turn — measured to work, including a
+30-page restore — keeps the view inside the device pool. What that needs is a continuation published
+from the compacted view instead of from the pre-prefill address, which is the same ownership problem
+this plan already tracks. Mid-prefill paging stays in the tree behind `NINFER_KV_PREFILL_PAGES` as
+the experiment it is, and a cold prompt larger than the pool keeps its explicit 400.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

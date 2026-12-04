@@ -250,14 +250,31 @@ void ProgramImpl::report_recall_boundary(SequenceState& sequence) {
     request.current_rope_delta  = sequence.rope_delta;
 
     try {
-        dump_k_page(sequence, 0, "sink");
-        dump_k_page(sequence,
-                    static_cast<std::uint32_t>(sequence.text_kv_valid) >=
-                            static_cast<std::uint32_t>(kPagedKVPageSize)
-                        ? static_cast<std::uint32_t>(sequence.text_kv_valid) -
-                              static_cast<std::uint32_t>(kPagedKVPageSize)
-                        : 0U,
-                    "tail");
+        // NINFER_KV_TRACE_K names the rows to fingerprint (comma separated); "1" keeps the default
+        // sink and tail pair.
+        if (const char* rows_env = std::getenv("NINFER_KV_TRACE_K"); rows_env != nullptr) {
+            if (rows_env[0] == '1' && rows_env[1] == '\0') {
+                dump_k_page(sequence, 0, "sink");
+                dump_k_page(sequence,
+                            static_cast<std::uint32_t>(sequence.text_kv_valid) >=
+                                    static_cast<std::uint32_t>(kPagedKVPageSize)
+                                ? static_cast<std::uint32_t>(sequence.text_kv_valid) -
+                                      static_cast<std::uint32_t>(kPagedKVPageSize)
+                                : 0U,
+                            "tail");
+            } else {
+                std::size_t at = 0;
+                const std::string list(rows_env);
+                while (at < list.size()) {
+                    const std::size_t comma = list.find(',', at);
+                    const std::string piece =
+                        list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                    at = comma == std::string::npos ? list.size() : comma + 1;
+                    if (piece.empty()) { continue; }
+                    dump_k_page(sequence, static_cast<std::uint32_t>(std::stoul(piece)), "row");
+                }
+            }
+        }
         const core::KvRecallDecision decision =
             core::plan_recall(request, scores, page_order, history);
         std::fprintf(stderr,
@@ -582,7 +599,7 @@ void ProgramImpl::page_prefill_kv(SequenceState& sequence, std::uint32_t timelin
     // A contiguous tail: only the newest pages stay, so row + rope_delta names the timeline
     // everywhere in the view. A sink page would make that map piecewise.
     const std::uint32_t keep = std::max(2U, budget_pages);
-    const std::uint32_t sink = 0U;
+    const std::uint32_t sink = keep / 8U;
     std::vector<std::int32_t> selected;
     selected.reserve(keep);
     for (std::uint32_t page = 0; page < std::min(sink, pages); ++page) {

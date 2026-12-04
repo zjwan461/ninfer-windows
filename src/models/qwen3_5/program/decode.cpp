@@ -415,9 +415,6 @@ void ProgramImpl::swap_view(SequenceState& sequence,
         return true;
     };
 
-    // The source must be inactive to be forked from: a live row would let the next step write into a
-    // page that is about to be dropped.
-    text_kv_addresses->deactivate(source);
     const std::uint32_t source_pages_count = text_kv_addresses->mapped_pages(source);
 
     // Fold first: the bank has to own what the view wrote before anything is dropped.
@@ -444,11 +441,29 @@ void ProgramImpl::swap_view(SequenceState& sequence,
     for (std::uint32_t page = 0; page < owned_pages; ++page) {
         owned.push_back(text_kv_addresses->logical_page(owned_address, page));
     }
-    for (const std::uint32_t page : selected_pages) {
+    for (std::size_t index = 0; index < selected_pages.size(); ++index) {
+        const std::uint32_t page = selected_pages[index];
         if (page >= owned_pages) {
             throw std::logic_error("recall view selects a page the bank does not own");
         }
+        // A view is a run of full pages plus, at most, one short page at its end: a short page in the
+        // middle would leave idle rows whose token count the frontier cannot describe.
+        const std::uint32_t columns = text_kv_pages->committed_columns(owned[page]);
+        if (columns == 0) {
+            throw std::runtime_error("recall view selects page " + std::to_string(page) +
+                                     " which has no committed columns");
+        }
+        if (columns < static_cast<std::uint32_t>(kPagedKVPageSize) &&
+            index + 1 != selected_pages.size()) {
+            throw std::runtime_error(
+                "recall view would place short page " + std::to_string(page) + " (" +
+                std::to_string(columns) + " columns) in the middle of the view");
+        }
     }
+
+    // Everything above only reads. The source becomes inactive here, once the selection is known to be
+    // representable: a refusal after this point would leave the sequence without a live view.
+    text_kv_addresses->deactivate(source);
 
     // Two preconditions make the swap a decision rather than an experiment: a foreign owner cannot
     // lose its page here, and the pool must have room for the kept set plus its growth.

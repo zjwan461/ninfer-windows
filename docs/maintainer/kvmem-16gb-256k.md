@@ -471,6 +471,32 @@ page was what made reuse fail with `could not be staged out`.
 commit is not monotonic. A view's frontier has to agree with the columns its last page actually
 holds; that is the next fix.
 
+### 4.2.16 Four turns, and a refusal that keeps serving
+
+With the swap reordered so nothing mutates before the selection is representable, the same
+conversation runs four turns:
+
+| Turn | Cache | TTFT | Answer | Compaction |
+|---|---:|---:|---|---|
+| 1 | 0 % | 14.2 s | `OK` | applied |
+| 2 | 99.7 % | 242 ms | `YES` | applied |
+| 3 | 99.7 % | 240 ms | `NO` | applied |
+| 4 | 99.7 % | 237 ms | `DONE` | **refused**, request kept serving |
+
+Turn 4 is the one that used to 500: the reused prefix ends on a short page that a later turn's
+appends pushed into the middle of the view, and a view cannot have idle rows there. The swap now
+refuses before it deactivates or folds anything, so the request just runs uncompacted and answers.
+
+Two rules came out of it:
+
+- **Nothing mutates before the selection is validated.** Deactivating the source first turned a
+  representable-selection refusal into a dead sequence.
+- **A view is a run of full pages plus at most one short page at its end.** A short page in the middle
+  has no frontier that describes it, so it is refused with the page and its columns.
+
+The next fix is to stop producing that shape at all: a continuation whose view ends mid-page should
+not have new tokens appended after it without completing that page.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

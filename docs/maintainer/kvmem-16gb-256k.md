@@ -698,6 +698,21 @@ recall their planted marker, so the bank, the index and the shared prefix catalo
 intended. Decode rate during the overlap drops to ~2 tok/s for both, which is the shared batch, not a
 correctness effect.
 
+### 4.2.26 Every KV dtype pages the same way
+
+Six turns of the same session against a 49,152-token pool, changing only `--kv-dtype`:
+
+| dtype | `text_kv_bytes` | bytes/token | turn 6 answer | TTFT (turns 2-6) |
+|---|---:|---:|---|---|
+| bf16 | 3,221,225,472 | 64.0 KiB | ok | 6.2-6.8 s |
+| int8 | 1,660,944,384 | 33.0 KiB | ok | 7.9-9.0 s |
+| rk4v4 | 855,638,016 | 17.0 KiB | ok | 5.8-6.4 s |
+
+All three page, restore and recall the planted marker, so nothing in the tier path is tied to a
+representation: the page is opaque bytes and the host extent copies whatever the pool wrote. The
+practical consequence for a 16 GB card is that `rk4v4` KV fits about 185 K tokens in a 3 GiB pool,
+which is most of a 256 K workspace before the host tier is needed at all.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

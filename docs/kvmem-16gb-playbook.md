@@ -29,6 +29,21 @@ The pool has to hold the working set of the turn being served *plus* the previou
 the view a compaction publishes. A pool that is only 1.5× the working set deadlocks
 (`isolated-feasible request is blocked in an idle Engine`) at the first long prompt.
 
+### How much pool a token costs
+
+The pool is measured in tokens, but the VRAM it takes depends on `--kv-dtype`. Measured on the same
+49,152-token pool:
+
+| `--kv-dtype` | bytes per token | 3 GiB pool holds |
+|---|---:|---:|
+| `bf16` (default) | 64.0 KiB | 49 K tokens |
+| `int8` | 33.0 KiB | 95 K tokens |
+| `rk4v4` | 17.0 KiB | 185 K tokens |
+
+So a 16 GB card with `rk4v4` KV fits roughly 180 K tokens of raw context in a 3 GiB pool, and only
+needs the host tier past that. The tiering behaviour is identical for every dtype — the same ten-turn
+and two-session runs pass on `bf16`, `int8` and `rk4v4`.
+
 ## 3. Start it
 
 ```bash

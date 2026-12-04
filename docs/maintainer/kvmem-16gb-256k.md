@@ -638,6 +638,33 @@ requests, so all reuse comes from the shared prefix catalog, which is why its ca
 Raising `--max-shared-prefixes` is therefore the knob an operator needs, and its default is too small
 for a long session.
 
+### 4.2.23 Needles at 33 %, 67 % and 100 % depth come back
+
+`tools/bench/run_kvmem_needles.py` plants codes at several depths of one long prompt and asks for all
+of them. With a 3 GiB pool and a 16,384-token working set:
+
+```
+prompt 41699 tokens, total 70.1 s
+depth  33.3%  JJPZ-549786  ok
+depth  66.7%  BIFS-410856  ok
+depth 100.0%  FFEY-952433  ok
+3/3 recalled
+```
+
+The middle of that prompt is paged out by the compaction, so this is the first evidence about
+*retrieval quality* rather than plumbing: the mean-K index picks blocks that actually contain the
+answers.
+
+Two limits measured at the same time:
+
+- **A cold prompt above ~40 K deadlocks a 49 K pool.** 41,699 tokens is served; 44,000 is refused with
+  `isolated-feasible request is blocked in an idle Engine`, so the ceiling is about 80 % of the pool for
+  the first request of a session.
+- **A deadlocked request takes the engine down.** The 503 that follows
+  (`inference engine is unavailable`) means later requests are refused too, so the failure is not
+  recoverable without a restart. That is a defect, not a sizing choice: a refused admission has to
+  leave the engine serving.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -497,6 +497,28 @@ Two rules came out of it:
 The next fix is to stop producing that shape at all: a continuation whose view ends mid-page should
 not have new tokens appended after it without completing that page.
 
+### 4.2.17 Full pages only, and where the remaining second goes
+
+The bank now folds **only full pages**; a short tail page stays in the view until it completes. That
+removes the shape turn 4 kept producing (a short page pushed into the middle by a later append), and
+four turns now compact every time instead of refusing:
+
+| Turn | Cache | TTFT | Answer |
+|---|---:|---:|---|
+| 1 | 0 % | 17.7 s | `OK` |
+| 2 | 99.7 % | 1.2 s | `YES` |
+| 3 | 99.7 % | 1.5 s | `NO` |
+| 4 | 99.7 % | 1.5 s | `DONE` |
+
+Staging is batched now (one host extent, one transfer and one synchronisation per 64 pages instead of
+one per page), which did not move TTFT: the remaining ~1 s sits in the request's **queue** time, not
+in prefill. So it is work the engine does *between* requests — the continuation publication,
+`release_unreferenced` over the host extents, or the checkpoint protection rebuild `release()`
+performs — and that is the next performance item, not a correctness one.
+
+Functional state: four consecutive turns, 115-117 pages paged out and 16-17 restored per compaction,
+the device pool holding 66-68 of 256 pages, every answer correct.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

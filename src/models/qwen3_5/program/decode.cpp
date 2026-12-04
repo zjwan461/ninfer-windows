@@ -419,10 +419,12 @@ void ProgramImpl::swap_view(SequenceState& sequence,
 
     // Fold first: the bank has to own what the view wrote before anything is dropped.
     if (banked) {
-        const std::uint32_t written_pages =
-            (sequence.text_kv_valid + static_cast<std::uint32_t>(kPagedKVPageSize) - 1U) /
-            static_cast<std::uint32_t>(kPagedKVPageSize);
-        const std::uint32_t foldable = std::min(source_pages_count, written_pages);
+        // Only full pages enter the bank. A short page folded now would end up *before* the pages a
+        // later turn appends, and a short page in the middle of a view has no frontier that can
+        // describe it.
+        const std::uint32_t full_pages =
+            sequence.text_kv_valid / static_cast<std::uint32_t>(kPagedKVPageSize);
+        const std::uint32_t foldable = std::min(source_pages_count, full_pages);
         if (foldable > sequence.recall_folded_pages) {
             std::vector<LogicalKVPageHandle> run;
             run.reserve(foldable - sequence.recall_folded_pages);
@@ -496,13 +498,40 @@ void ProgramImpl::swap_view(SequenceState& sequence,
     std::vector<LogicalKVPageHandle> staged_out_pages;
     std::vector<LogicalKVPageHandle> staged_in_pages;
     if (banked) {
+        // Stage out in batches: one host extent, one transfer and one synchronisation per run
+        // instead of one per page. A page that already has a current host replica only loses its
+        // device copy.
+        std::vector<LogicalKVPageHandle> to_copy;
+        std::vector<LogicalKVPageHandle> already_hosted;
         for (std::uint32_t page = 0; page < owned_pages; ++page) {
             if (std::binary_search(selected_pages.begin(), selected_pages.end(), page)) { continue; }
             if (!text_kv_pages->device_resident(owned[page])) { continue; }
-            if (stage_out(owned[page])) {
-                staged_out_pages.push_back(owned[page]);
+            if (text_kv_pages->host_replica_current(owned[page])) {
+                already_hosted.push_back(owned[page]);
             } else {
-                std::fprintf(stderr, "kv recall: page %u could not be staged out\n", page);
+                to_copy.push_back(owned[page]);
+            }
+        }
+        for (const LogicalKVPageHandle page : already_hosted) {
+            if (text_kv_pages->drop_device_replica(page)) { staged_out_pages.push_back(page); }
+        }
+        constexpr std::size_t kStageBatch = 64;
+        for (std::size_t begin = 0; begin < to_copy.size(); begin += kStageBatch) {
+            const std::size_t count = std::min(kStageBatch, to_copy.size() - begin);
+            const std::span<const LogicalKVPageHandle> run(to_copy.data() + begin, count);
+            auto reservation = host_kv_extents->prepare(*text_kv_pages, run);
+            if (!reservation) {
+                std::fprintf(stderr, "kv recall: host arena refused %zu pages at offset %zu\n",
+                             count, begin);
+                break;
+            }
+            const auto sources = host_kv_extents->device_sources(*reservation);
+            pool.copy_to_host(sources, host_kv_extents->writable_view(*reservation),
+                              device.transfer_stream);
+            CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
+            (void)host_kv_extents->publish(std::move(*reservation));
+            for (const LogicalKVPageHandle page : run) {
+                if (text_kv_pages->drop_device_replica(page)) { staged_out_pages.push_back(page); }
             }
         }
         for (const std::uint32_t page : selected_pages) {

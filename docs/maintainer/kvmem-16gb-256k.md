@@ -423,6 +423,31 @@ Two limits remain, both visible in this run:
 - The prompt is repeated filler and the question sits in the recent window, so a correct answer here
   proves the plumbing, not the retrieval quality. Needle and verbatim-quote checks are still owed.
 
+### 4.2.14 Reuse matches once the catalogs stay on
+
+`cache 0 (0.0%)` was a configuration effect, not a paging one: the paging profile zeroed the shared
+prefix catalog, which is exactly what matches a closed turn. In the default profile the same repeated
+request reports `cache 33 (82.5%, turn closure)`. Paging now keeps every catalog at its default and
+only forces the context cache on.
+
+With the catalog on, a second turn **does** reuse the compacted continuation, and the prefill reuses
+its rows:
+
+```
+kv recall: staged out 20 in 17 pages, pool allocated=163 ...
+kv recall: applied view 4032 tokens, rope delta 6405, next sample 10437
+```
+
+`17` pages came back from the host on reuse. It then fails: several pages report
+`could not be staged out`, which is the host arena refusing a page a catalogued continuation still
+owns. That is the next issue: a demotion has to either retire the catalog entry or share the page
+instead of moving it.
+
+A retained prefix now records both of its numbers — the tokens it stands for
+(`execution_frontier`) and the rows it maps (`text_kv_valid`) — and a request that reuses a compacted
+prefix starts its rotation at `token frontier - rows`. With an uncompacted prefix the two are equal
+and the path is unchanged.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

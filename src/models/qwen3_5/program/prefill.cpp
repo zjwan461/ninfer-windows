@@ -513,12 +513,18 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 transaction.has_shared_source
                     ? &shared_prefix_states[transaction.shared_source_index]
                     : nullptr;
-            const std::uint32_t source_text_frontier =
+            // A retained prefix records two numbers: the tokens it stands for and the cache rows it
+            // maps. They differ once the prefix was compacted, and the rows are what a prefill
+            // appends to.
+            const std::uint32_t source_text_rows =
                 private_source != nullptr ? private_source->text_kv_valid : shared_source->frontier;
-            if (!sequence.kv || source_text_frontier < base) {
+            const std::uint32_t source_token_frontier =
+                private_source != nullptr ? private_source->execution_frontier
+                                          : shared_source->frontier;
+            if (!sequence.kv || source_token_frontier < base || source_text_rows == 0) {
                 throw std::logic_error("retained prefix has incomplete Text KV");
             }
-            sequence.text_kv_valid = base;
+            sequence.text_kv_valid = source_text_rows;
             if (speculative_backend == SpeculativeBackend::Mtp) {
                 const std::uint32_t mtp_base       = base == 0 ? 0 : base - 1U;
                 const std::uint32_t source_backend = private_source != nullptr
@@ -585,10 +591,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 throw std::logic_error("resident DFlash context is not at the append frontier");
             }
             bind_sequence_kv(sequence);
-            trim_sequence_kv(sequence, base, backend_kv_valid(sequence));
+            trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
             resize_sequence_kv_entitlement(sequence, request_plan.text_kv_page_entitlement,
                                            request_plan.backend_kv_page_entitlement);
-            sequence.text_kv_valid = base;
             sequence.ledger.resize(base);
             sequence.prefix_digests.truncate(base);
             reserve_state_entitlement(sequence, state_slots);
@@ -634,7 +639,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 sequence.dflash_context_frontier = base;
             }
             bind_sequence_kv(sequence);
-            trim_sequence_kv(sequence, base, backend_kv_valid(sequence));
+            trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
             resize_sequence_kv_entitlement(sequence, request_plan.text_kv_page_entitlement,
                                            request_plan.backend_kv_page_entitlement);
             sequence.tail_hidden_valid = base == prompt_tokens;
@@ -655,12 +660,17 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                            prompt_tokens + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
             : speculative_backend == SpeculativeBackend::DFlash ? prompt_tokens
                                                                 : 0U;
-        ensure_sequence_kv_mapped(sequence, prompt_tokens, backend_materialized);
+        // A compacted prefix maps fewer rows than the tokens it stands for; the difference is the
+        // rotation the rest of the request has to apply.
+        const auto reused_delta =
+            static_cast<std::int32_t>(base) - static_cast<std::int32_t>(sequence.text_kv_valid);
+        sequence.rope_delta = staged.prompt.rope_delta + reused_delta;
+        ensure_sequence_kv_mapped(sequence, prompt_tokens - static_cast<std::uint32_t>(sequence.rope_delta),
+                                  backend_materialized);
         // The recall index counts timeline columns; a fresh sequence starts a new timeline, while a
         // continuation keeps counting from where its prefix stopped.
         if (recall_cursor && sequence.text_kv_valid == 0) { recall_cursor->reset(); }
         install_sampling(sequence, request, request_plan.sampling);
-        sequence.rope_delta = staged.prompt.rope_delta;
         set_device_i32(io.rope_delta, sequence.rope_delta);
 
         request.timings              = {};

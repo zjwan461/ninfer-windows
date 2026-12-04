@@ -395,12 +395,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                            options.kv_capacity.explicit_tokens < options.max_context;
     if (kv_paging) {
         // A continuation published at the end of a turn captures the address that exists then — the
-        // compacted view — so prefix reuse and paging cooperate instead of fighting over pages.
-        options.context_cache.enabled                           = true;
-        options.context_cache.host_state_slots                  = 0;
-        options.context_cache.max_shared_prefixes               = 0;
-        options.context_cache.max_long_anchors_per_continuation = 0;
-        options.auto_long_anchors                               = 0;
+        // compacted view — so prefix reuse and paging cooperate instead of fighting over pages. Every
+        // catalog stays at its default: the shared prefix catalog is what matches a closed turn.
+        options.context_cache.enabled = true;
     } else if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {
             throw std::invalid_argument(

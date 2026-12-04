@@ -300,6 +300,35 @@ in the mid-prefill swap itself, not in the boundary selection: the next step is 
 window holds against a windowless prefill of the same prompt (page-by-page, keys before attention),
 which isolates "the swap moved the wrong page" from "the phases are still off".
 
+### 4.2.9 Dropping one page already breaks the answer
+
+The isolation experiment ran: a 10,425-token prompt, boundary budget wide enough to drop nothing
+(`NINFER_KV_RECALL_BUDGET=32768`), and a prefill window of 159 pages so the swap drops exactly **one**
+page (64 tokens):
+
+```
+kv recall: prefill paging 160 -> 159 pages, visible 10176, cursor 10240
+kv recall: applied view 10176 tokens, rope delta 64, next sample 10240
+HTTP 200, answer ''
+```
+
+So this is not a window-quality effect — losing 0.6 % of the prompt would not empty an answer that
+reads `OK` without paging. The swap's bookkeeping is wrong somewhere outside the coordinates already
+fixed. Candidates, in the order worth checking:
+
+1. The **execution table publication**. `commit_prefix_fork` republishes the destination's rows, and
+   the source row is released; a stale table would make the next chunk read the right rows out of the
+   wrong pages.
+2. The **address growth after the swap**. `ensure_mapped_to_tokens(base + remaining)` appends fresh
+   pages after the compacted ones; if the append lands on a page the bank already owns, the view and
+   the bank would disagree about a row.
+3. The **final chunk's frontier**. With the swap inside the last-but-one chunk, `text_kv_valid` and
+   the adoption of the writer have to agree before the tail hidden is copied.
+
+The next measurement is a page-by-page comparison of the window's K after a paged and a windowless
+prefill of the same prompt: identical K in the retained pages points at (1) or (3), different K
+points at (2).
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

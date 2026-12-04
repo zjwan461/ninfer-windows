@@ -1162,6 +1162,22 @@ That is the concrete answer for a 5060 Ti: `Ternary-Bonsai-2.5-27B-PTQ1` at `rk4
 `--kv-capacity 262144`, is the configuration to try first, and Qwen3.8 GSQ fits the same pool with
 ~13 GiB of weights if the larger model is worth the last few gigabytes.
 
+### 4.2.46 A third model: Ternary-Bonsai-2-27B
+
+Converted with the same recipe (669.7 s, 714 objects, 5.94 GB artifact) and served with the 3.13 GiB
+rk4v4 pool:
+
+```
+turn 1: prompt   8418 cache      0 ttft 8.74s decode 123.1/s
+turn 6: prompt  29380 cache  25165 ttft 5.41s decode 109.9/s answer 'KEMU-150631' ok
+```
+
+Six turns, 84-97 % reuse, marker answered, ~110 tok/s decode. Three architectures now page the same
+way: Qwen3.8-27B GSQ-RCO, Bonsai-2.5 PTQ1 and Bonsai-2 PTQ1.
+
+The last model in the plan, a `qwen3.8-int8` weight build, has no local checkpoint: only GSQ GGUF
+sources are on this box, so measuring it needs a download plus a conversion, not a code change.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

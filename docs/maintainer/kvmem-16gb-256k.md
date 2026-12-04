@@ -616,6 +616,28 @@ Two things this exposes:
 - The ten-turn run only completes at 8,192; at 16,384 the tenth turn deadlocks, so the working set has
   to stay well under the pool while the reuse ceiling is unresolved.
 
+### 4.2.22 The 21 K ceiling was the catalog, not the pool
+
+`--max-shared-prefixes 16` makes reuse advance again, on the same 3 GiB pool and the same 8,192-token
+working set:
+
+```
+turn 5: prompt 25174 cache  20972 ttft 6.32s
+turn 6: prompt 29362 cache  25165 ttft 6.42s
+turn 8: prompt 37747 cache  33534 ttft 6.80s   answer KEMU-150631 ok
+```
+
+Compare with the default catalog, where every turn from the sixth on matched 20,972 and re-prefilled
+its whole suffix (TTFT 18.2 s and climbing). So the fixed ceiling was the **four-entry shared prefix
+catalog filling up**: the first four closed turns become entries, no later one can be admitted, and
+every later turn matches the fourth. Reuse itself was never bounded by the pool.
+
+A trace confirms the shape: `NINFER_KV_TRACE_PUBLISH` prints every continuation publication, and in
+this configuration **none happen at all** — `prompt.identity.reusable` is false for these chat
+requests, so all reuse comes from the shared prefix catalog, which is why its capacity is the ceiling.
+Raising `--max-shared-prefixes` is therefore the knob an operator needs, and its default is too small
+for a long session.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

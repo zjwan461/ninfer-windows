@@ -654,6 +654,12 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         }
         populate_continuation_summary(state, out.summary);
         out.summary.active_references = 0;
+        if (std::getenv("NINFER_KV_TRACE_PUBLISH") != nullptr) {
+            std::fprintf(stderr,
+                         "kv recall: publish continuation frontier=%u rows=%u mapped=%u\n",
+                         state.execution_frontier, state.text_kv_valid,
+                         text_kv_addresses->mapped_pages(state.kv->text));
+        }
     } catch (...) { return out; }
     release_active_shared_references(state);
     release_sequence_growth_entitlement(state);

@@ -1917,6 +1917,10 @@ public:
             if (!pages_->release_reference(membership(address, page), false)) { std::terminate(); }
             membership(address, page) = {};
         }
+        if (std::getenv("NINFER_KV_TRACE_POOL") != nullptr) {
+            std::fprintf(stderr, "kv recall: release address %u with %u pages\n", handle.index_,
+                         address.page_count);
+        }
         const std::uint32_t index      = handle.index_;
         const std::uint32_t generation = next_generation(address.generation);
         address                        = Address{};

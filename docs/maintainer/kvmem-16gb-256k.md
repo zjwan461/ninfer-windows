@@ -1010,6 +1010,29 @@ The next measurement is a trace on `release(KVAddressSpaceHandle)` with the addr
 will show whether the evicted continuation is released at all; if it is, the survivor is the bank and
 its reservation has to be released with the sequence instead.
 
+### 4.2.40 The pool does release; three live addresses are simply the whole pool
+
+Adding the release trace settles the question from 4.2.39:
+
+```
+release address 1 with 263 pages
+release address 5 with 129 pages
+release address 1 with 329 pages
+```
+
+Releases happen, the reservation falls back to 2 pages between turns, and the "593 reserved" that looked
+like a leak is three live addresses at once: two catalogued continuations (129 pages each) plus the turn
+in flight (329) — about 587 of 768. Nothing leaks; the pool is simply sized for one working set while
+the Engine keeps three.
+
+That also explains the persistent `retained prefix exceeds its active KV entitlement` once a
+working-set-sized reservation is tried: with three live views the retained prefix is the *previous
+turn's* view and the reservation no longer covers it. The reservation edit is reverted again.
+
+The actionable rule is the one the playbook carries: a paged server needs
+`--kv-capacity ≥ (catalogued views + 1) × working set`, i.e. three to five working sets, or a smaller
+catalog and the reuse depth that comes with it.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

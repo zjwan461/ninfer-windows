@@ -917,6 +917,35 @@ catalog size makes, and it is why the playbook tells the operator to size
 `--max-shared-prefixes` and `--host-state-slots` for the number of turns they intend to keep rather
 than leaving them at the default.
 
+### 4.2.36 The arithmetic that blocks a session longer than the pool
+
+Two experiments pin the wall down to a single inequality.
+
+**Reuse no longer needs shared prefixes.** With `--max-shared-prefixes 0` and continuations published
+from the compacted view, six turns still track each other (`8,421 → 25,165`), so the full-length shared
+prefix is no longer required for reuse at all.
+
+**A working-set-sized reservation cannot prefill a long turn.** Reserving half the pool (384 pages)
+gets turns one to nine through, then:
+
+```
+turn 9:  prompt 41917 cache 37720
+turn 10: prompt 46097 cache 37720      <- turn 9's continuation is not reused
+turn 11: HTTP 500 retained prefix exceeds its active KV entitlement
+```
+
+With a 16,384-token working set (256 pages) and an 8,377-token suffix (131 pages), the address has to
+map **387 pages**, three more than the 384-page reservation. So:
+
+- a reservation sized for the working set is too small whenever a turn's suffix has to be prefilled
+  without a reuse hit (256 + 131 > 384);
+- a pool-sized reservation blocks admission because the continuation's pages count against it
+  separately (256 + 768 > 768), even though a prefix fork shares those pages rather than copying them.
+
+Whichever way it is sized, one of the two arithmetic checks fails, which is why both edits are reverted
+again. The next attempt has to make the admission account for the **sharing** a prefix fork implies,
+instead of counting the continuation and the request as two full allocations.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

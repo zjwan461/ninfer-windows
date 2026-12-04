@@ -902,6 +902,21 @@ Engine picks over the equivalent continuation still maps its whole transcript. R
 compacted continuation, or shared prefixes have to be published compacted too. The reservation change is
 reverted until one of those holds, because a clean refusal beats a 500.
 
+### 4.2.35 What the row-frontier fix changed for an operator
+
+Re-running the acceptance checks on the build from 4.2.34:
+
+- eight turns, prompts 8,418 → 37,747, every turn matching its predecessor, marker `KEMU-150631`
+  answered correctly, TTFT 8.7-11.5 s;
+- a **cold** 36 K needle prompt on that same server is then refused with `context_length_exceeded`,
+  where on a fresh server the same kind of prompt was served (4.2.23).
+
+The difference is capacity, not correctness: compacted continuations are now actually catalogued, so
+each closed turn keeps its view resident and a later cold prompt has less room. That is the trade the
+catalog size makes, and it is why the playbook tells the operator to size
+`--max-shared-prefixes` and `--host-state-slots` for the number of turns they intend to keep rather
+than leaving them at the default.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

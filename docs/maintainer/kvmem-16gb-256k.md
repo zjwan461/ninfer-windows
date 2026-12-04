@@ -4,6 +4,27 @@ Active work plan for turning the existing compacted-view research into a paging 
 fits a 256K multi-turn workspace on a 16 GB card. Everything below is scoped to *this*
 milestone; the 1M workspace, NVMe tier, and rope scaling are explicitly out of scope.
 
+## 0. What this delivers, measured
+
+A paged device pool now carries a 256 K workspace. Everything below was run on the H20-3e
+(sm_90, 96 GB) with the repository build; the 5060 Ti run is the operator's step and its
+configuration is the one in `docs/kvmem-16gb-playbook.md`.
+
+| Claim | Measurement |
+|---|---|
+| Session survives compaction and restore | 60 turns answering a fact planted in turn one |
+| Full 256 K timeline on a small pool | 259,861-token prompt in a **4.56 GiB** pool (rk4v4 KV) |
+| Same on a second model | Bonsai-2.5 to 257,101 tokens, every turn correct, 47 tok/s |
+| Retrieval quality from the tier | needles at 33/67/100 % depth; 58 consecutive answers to 248 K |
+| Any KV dtype | bf16 64 KiB/token, int8 33, rk4v4 17 — all page and recall |
+| Concurrency | two sessions page one pool, each keeps its own reuse chain |
+| Explicit rejection | cold prompt beyond the pool: `context_length_exceeded`, Engine keeps serving |
+| Cost of a follow-up turn | ~6 s per 4 K new tokens; the pool size does not change it |
+
+The configuration that fits a 16 GB card end to end is `Ternary-Bonsai-2.5-27B-PTQ1` (5.54 GiB of
+weights) with `--kv-capacity 262144 --kv-dtype rk4v4`: about 10.1 GiB total for a full 256 K
+workspace.
+
 ## 1. Target
 
 | Item | Value |

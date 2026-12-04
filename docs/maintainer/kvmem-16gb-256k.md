@@ -1120,6 +1120,27 @@ the mean-K capture.
 The remaining models in the plan (a `qwen3.8-int8` artifact and `bonsai` 2.0) have no local `.ninfer`
 build; their recipes are present, so measuring them is a conversion run, not a code change.
 
+### 4.2.45 Bonsai-2.5 at a full 256 K, answering on every turn
+
+The second model, same 4.56 GiB pool (`--kv-capacity 262144 --kv-dtype rk4v4`), working set 16,384,
+marker asked on every turn:
+
+```
+turn 30: prompt 129*.* cache ...  answer 'KEMU-150631' ok
+turn 56: prompt 240249 cache 236037 ttft  9.93s decode 50.6/s answer ok
+turn 60: prompt 257101 cache 252908 ttft 11.09s decode 46.8s answer ok
+all marker answers were correct
+```
+
+Sixty turns to a **257,101-token prompt**, every turn answering the fact planted in turn one, ~10-11 s
+and ~47 tok/s per turn. The artifact is 5.54 GiB of weights, so **weights plus the 4.56 GiB pool is
+about 10.1 GiB** — a 16 GB card has room for this configuration to run a full 256 K workspace with the
+tiered KV.
+
+That is the concrete answer for a 5060 Ti: `Ternary-Bonsai-2.5-27B-PTQ1` at `rk4v4` KV,
+`--kv-capacity 262144`, is the configuration to try first, and Qwen3.8 GSQ fits the same pool with
+~13 GiB of weights if the larger model is worth the last few gigabytes.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

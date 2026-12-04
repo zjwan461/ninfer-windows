@@ -111,8 +111,13 @@ Reuse tracks the previous turn until the shared-prefix catalog fills; after that
 re-prefills its suffix and TTFT climbs. That is a sizing signal, not a failure: raise
 `--max-shared-prefixes`, or accept the re-prefill.
 
-The same settings were measured on two models: Qwen3.8-27B GSQ-RCO and Ternary-Bonsai-2.5-27B PTQ1
-(115 tok/s decode, six turns, marker answered). Nothing in the tuning is model-specific.
+The same settings were measured on two models: Qwen3.8-27B GSQ-RCO and Ternary-Bonsai-2.5-27B PTQ1.
+Nothing in the tuning is model-specific.
+
+**The 16 GB configuration to try first:** `Ternary-Bonsai-2.5-27B-PTQ1` (5.54 GiB of weights) with
+`--kv-capacity 262144 --kv-dtype rk4v4` (a 4.56 GiB pool) — about 10.1 GiB total — ran 60 turns to a
+257,101-token prompt and answered a fact from turn one on **every** turn, at ~10 s and ~47 tok/s per
+turn.
 
 ## 5. What the knobs do when it goes wrong
 

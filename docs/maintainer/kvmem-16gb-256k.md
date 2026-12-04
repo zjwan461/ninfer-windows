@@ -972,6 +972,24 @@ Two consequences, both worth acting on:
 The proper fix is that a catalogued view should reserve almost nothing — its pages are host-resident
 and materialize on reuse — which is the next change to make rather than another sizing experiment.
 
+### 4.2.38 The reservation grows by one window per turn, and it is not the growth release
+
+Two attempts to stop the per-turn reservation growth both left the numbers identical
+(`267 → 332 → 397 → 462 → 528 → 593`), which is useful evidence rather than a dead end:
+
+- moving `release_sequence_growth_entitlement` ahead of the failure paths in `finish()` changed nothing,
+  and a trace inside it printed nothing, so the growth the counter shows is not that window;
+- removing the `max(...)` when the fork takes its entitlement changed nothing either.
+
+So about 65 pages per turn are reserved by something that survives the turn — most plausibly the
+catalogued continuation's own reservation, since `allocated` stays near 120 while `reserved` climbs.
+Finding the owner needs a trace on the pool's `reserve` call sites with the address identity, which is
+the first task of the next round.
+
+Everything else is green: eight to ten turns pass with every turn matching its predecessor and the
+marker answered, and the only failure above 46 K tokens is the refusal, which is the honest answer
+while a turn's reservation is sized by its prompt.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

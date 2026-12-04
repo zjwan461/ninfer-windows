@@ -761,6 +761,10 @@ ProgramImpl::checkpoint_summary(const SequenceState& sequence, runtime::Checkpoi
     const std::uint32_t identity_tag = static_cast<std::uint32_t>(speculative_backend) |
                                        (static_cast<std::uint32_t>(proposal_head) << 8U) |
                                        (static_cast<std::uint32_t>(kv_storage) << 16U);
+    const std::uint32_t required_main_frontier =
+        checkpoint.frontier == sequence.execution_frontier && sequence.kv
+            ? std::min(checkpoint.frontier, text_kv_addresses->committed_frontier(sequence.kv->text))
+            : checkpoint.frontier;
     return qwen3_5::CheckpointSummary{
         .ref   = checkpoint,
         .scope = runtime::CheckpointScope::Private,
@@ -773,9 +777,12 @@ ProgramImpl::checkpoint_summary(const SequenceState& sequence, runtime::Checkpoi
         .state_residency = residency,
         .required_kv =
             {
-                .main_frontier    = checkpoint.frontier,
+                // `ref.frontier` is the token frontier, which is what a prefix is matched by. What has
+                // to be present on the device is the address's own committed frontier, which is smaller
+                // once the view was compacted. Carrying both keeps every reader in one space.
+                .main_frontier    = required_main_frontier,
                 .backend_frontier = backend_frontier,
-                .main_pages       = kv_pages_for_frontier(checkpoint.frontier),
+                .main_pages       = kv_pages_for_frontier(required_main_frontier),
                 .backend_pages    = kv_pages_for_frontier(backend_frontier),
             },
         .rebuild_work = validated_rebuild_work(rebuild_work, checkpoint.frontier),

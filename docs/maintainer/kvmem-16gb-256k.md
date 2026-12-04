@@ -874,6 +874,34 @@ All four edits are reverted. The next attempt should introduce the pair explicit
 `execution_frontier` plus `text_kv_valid` pair the sequence already carries — into the checkpoint
 summary and the restore inventory, instead of capping a single number at four places.
 
+### 4.2.34 Carrying the row frontier in the checkpoint requirement
+
+`TargetKVRequirement` already has the pair: `main_frontier` and `main_pages`. The projection derived
+both from the **token** frontier, which a compacted view breaks. It now carries the address's own
+committed frontier:
+
+```cpp
+const std::uint32_t required_main_frontier =
+    checkpoint.frontier == sequence.execution_frontier && sequence.kv
+        ? std::min(checkpoint.frontier, text_kv_addresses->committed_frontier(sequence.kv->text))
+        : checkpoint.frontier;
+```
+
+with `ref.frontier` left as the token frontier that a prefix is matched by. That is the dual-number
+contract applied where it belongs, and it removes three failures at once: the checkpoint requirement,
+the prefix-page count and the restore inventory all read `required_kv`, so none of them recomputes from
+tokens any more.
+
+Measured: ten turns tracking their predecessor every turn
+(`8,421 → 12,589 → … → 41,908`) with no crash, and turn eleven then stops on the reservation instead —
+`context_length_exceeded`, which is at least the honest answer.
+
+**Still open:** the aligned reservation (half the pool for a paged request) now gets past admission and
+fails with `retained prefix exceeds its active KV entitlement`, because the *shared prefix* entry the
+Engine picks over the equivalent continuation still maps its whole transcript. Reuse has to prefer the
+compacted continuation, or shared prefixes have to be published compacted too. The reservation change is
+reverted until one of those holds, because a clean refusal beats a 500.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

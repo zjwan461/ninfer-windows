@@ -70,6 +70,10 @@ engine context_cache enabled=true ... shared_prefixes=8
 `text_kv_bytes` must be your intended pool, not the timeline. `shared_prefixes` must be at least the
 number of turns you expect to keep fast.
 
+A follow-up turn costs its suffix, not the pool: about 6 s per 4,000 new tokens at 600-700 tok/s,
+whether the pool is 3 GiB or 6 GiB. Spend the pool on the cold-prompt ceiling and reuse headroom, and
+the working set on quality.
+
 ## 4. Prove it works
 
 ```bash

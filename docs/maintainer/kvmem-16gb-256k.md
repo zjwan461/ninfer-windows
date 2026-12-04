@@ -713,6 +713,27 @@ representation: the page is opaque bytes and the host extent copies whatever the
 practical consequence for a 16 GB card is that `rk4v4` KV fits about 185 K tokens in a 3 GiB pool,
 which is most of a 256 K workspace before the host tier is needed at all.
 
+### 4.2.27 Throughput curve: what a turn actually costs
+
+Six turns of the same session on the H20-3e, bf16 KV, 4,000 new tokens appended per turn, a 262,144
+timeline and a shared prefix catalog of eight:
+
+| Device pool | Working set | Turn 1 TTFT | Turns 2-6 TTFT | Decode | Result |
+|---|---:|---:|---|---:|---|
+| 3 GiB (49,152) | 8,192 | 16.7 s | 7.2 → 10.7 s | 35-66 tok/s | 6/6 turns, marker ok |
+| 3 GiB (49,152) | 16,384 | 12.1 s | **6.2 → 6.8 s** | 41-68 tok/s | 6/6 turns, marker ok |
+| 3 GiB (49,152) | 32,768 | 15.3 s | 7.1 → 8.8 s | 42-68 tok/s | 6/6 turns, marker ok |
+| 6 GiB (98,304) | 16,384 | 15.0 s | 7.1 → 10.4 s | 24-66 tok/s | 6/6 turns, marker ok |
+
+Two conclusions an operator can act on:
+
+- **A follow-up turn costs its suffix, not the pool.** About 6 s for 4,000 new tokens is 600-700 tok/s
+  of prefill, which is the model's own rate; the compaction adds a few hundred milliseconds. Doubling
+  the pool from 3 GiB to 6 GiB does not make a turn faster — it only changes the cold-prompt ceiling
+  and the reuse headroom.
+- **The working set is not a speed knob either**, within what the pool can hold: 8 K, 16 K and 32 K all
+  land in the same 6-11 s band. It is a quality knob: how much of the history stays exact.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -854,6 +854,26 @@ Note the off-by-three in that line: `rows=16387` against a 16,384-token budget m
 count is not exactly the compacted frontier, which is worth reconciling before the requirement is
 trusted.
 
+### 4.2.33 Publishing a compacted continuation is a four-site contract
+
+Clamping the requirement at each place that compares a token frontier against mapped pages moved the
+failure one level deeper every time, which is the shape of a units contract rather than a bug:
+
+| After clamping | Failure |
+|---|---|
+| `finish()` requirement | publishes correctly: `frontier=16787 rows=16387 mapped=257` |
+| `context.cpp:device_kv_prefix_pages` | `checkpoint KV requirement exceeds address membership` |
+| `request_plan.cpp` missing-restore inventory and tail-page check | `Text KV restore inventory is inconsistent` |
+
+So a compacted continuation needs the two numbers **carried**, not derived: the restore inventory has
+to know both the token frontier (for matching) and the row frontier (for what to restore), and all four
+sites have to agree. Clamping is wrong because it silently turns "the prefix is compacted" into "the
+prefix is shorter than advertised".
+
+All four edits are reverted. The next attempt should introduce the pair explicitly — the same
+`execution_frontier` plus `text_kv_valid` pair the sequence already carries — into the checkpoint
+summary and the restore inventory, instead of capping a single number at four places.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

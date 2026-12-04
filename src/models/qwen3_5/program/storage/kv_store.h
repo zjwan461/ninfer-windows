@@ -1152,11 +1152,16 @@ public:
             // A kept page only has to contribute the columns the view actually executes.
             // The page that ends the source history is the one a live request is still
             // appending to, so it is generally short; the pages before it are complete.
-            const bool tail_page = tail_columns != 0 && index + 1 == ordered_source_pages.size();
-            const bool live_tail = page + 1 == pages_for_tokens(source.committed_frontier);
+            const bool last_selected = index + 1 == ordered_source_pages.size();
+            const bool tail_page     = tail_columns != 0 && last_selected;
+            const bool live_tail     = page + 1 == pages_for_tokens(source.committed_frontier);
             std::uint32_t needed = page_size;
             if (tail_page) {
                 needed = tail_columns;
+            } else if (last_selected) {
+                // The view's last page is the page the frontier ends on. A bank that has not folded
+                // the live tail yet still owns that page, and it only has to cover what it holds.
+                needed = std::min(needed, pages_->committed_columns(logical));
             }
             if (live_tail) {
                 const std::uint32_t written = source.committed_frontier % page_size;
@@ -1164,7 +1169,14 @@ public:
             }
             if (!pages_->device_resident(logical) || pages_->committed_columns(logical) < needed ||
                 !pages_->can_pin_source(logical) || !pages_->can_retain_reference(logical, false)) {
-                throw std::logic_error("KV compacted-view source page is not stable");
+                throw std::logic_error(
+                    "KV compacted-view source page " + std::to_string(page) + " is not stable: "
+                    "resident=" + std::to_string(pages_->device_resident(logical) ? 1 : 0) +
+                    " columns=" + std::to_string(pages_->committed_columns(logical)) +
+                    " needed=" + std::to_string(needed) +
+                    " pinnable=" + std::to_string(pages_->can_pin_source(logical) ? 1 : 0) +
+                    " retainable=" +
+                    std::to_string(pages_->can_retain_reference(logical, false) ? 1 : 0));
             }
         }
 

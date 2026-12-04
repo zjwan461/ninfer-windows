@@ -396,6 +396,33 @@ whatever address exists then — the compacted view — so paging and reuse no l
 Whether the catalog matches such a continuation is the following question: its frontier counts
 timeline tokens while its address maps far fewer pages.
 
+### 4.2.13 Three turns, three right answers, pages back from the host
+
+A three-turn conversation (10,416 → 10,437 → 10,458 tokens) against a 256-page pool:
+
+| Turn | Compaction | Paged out | Restored | Answer |
+|---|---|---:|---:|---|
+| 1 | 4,096 tokens | 99 | 0 | `OK` |
+| 2 | 4,032 tokens | 102 | 1 | `YES` |
+| 3 | 4,032 tokens | 103 | 2 | `NO` |
+
+Every turn finishes with HTTP 200 and the expected answer, and from the second turn on the compaction
+brings pages **back from the host tier** before it publishes the view. This is the first end-to-end
+multi-turn loop that pages, restores and still answers correctly.
+
+What made it work was one store rule: the view's last selected page only has to cover the columns it
+holds. A bank that has not folded the live tail yet still owns that page, and requiring a full page
+made every second compaction fail with `source page N is not stable`. The error message now names the
+page and the four conditions, which is what isolated it.
+
+Two limits remain, both visible in this run:
+
+- `cache 0 (0.0%)` on every turn: the continuation published from the compacted view is not matched,
+  so each turn re-prefills the whole transcript. The loop still exercises paging and restore, but a
+  256K workspace needs the suffix-only prefill.
+- The prompt is repeated filler and the question sits in the recent window, so a correct answer here
+  proves the plumbing, not the retrieval quality. Needle and verbatim-quote checks are still owed.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -828,6 +828,32 @@ publish, so the only reusable object is a full-length prefix. The next step is t
 skips publication for that turn — the likely candidates are the fork/borrow invariant at the top of
 `finish()` and the checkpoint requirement it sets on the address.
 
+### 4.2.32 The publication blocker is the checkpoint requirement
+
+Tracing every early return in `finish()` names the skip exactly:
+
+```
+kv recall: no publication, KV checkpoint requirement exceeds committed frontier
+```
+
+`set_checkpoint_requirement(address, execution_frontier)` compares a **timeline** frontier against the
+address's **row** frontier, which a compacted view necessarily violates (16,787 tokens over 16,384
+rows). Capping the requirement at the address's committed frontier is enough to make the compacted turn
+publish — and the publication itself is right:
+
+```
+publish continuation frontier=16787 rows=16387 mapped=257
+```
+
+The next request then fails one check further on, `checkpoint KV requirement exceeds address
+membership`, so the requirement has to be handled consistently in the two places that read it rather
+than capped at one. Both edits are reverted; the measurement stands and the next attempt starts from
+`finish()` and the membership check together.
+
+Note the off-by-three in that line: `rows=16387` against a 16,384-token budget means the view's row
+count is not exactly the compacted frontier, which is worth reconciling before the requirement is
+trusted.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

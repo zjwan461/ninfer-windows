@@ -367,9 +367,13 @@ struct SequenceState {
     qwen3_5::detail::PrefixShortlistDigests prefix_digests;
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
-    // Compactions this sequence has published. A second one needs the history bank: the recall
-    // index counts from the view, so a second boundary would move the timeline twice.
+    // Compactions this sequence has published. A second one needs the recall index in timeline
+    // space: the index counts from the view, so a second boundary would move the timeline twice.
     std::uint32_t recall_compactions      = 0;
+    // The history bank owns every page the timeline wrote; `recall_folded_pages` counts how many of
+    // the view's current pages are already folded into it, so a fold appends only the new tail.
+    std::optional<KVAddressSpaceHandle> recall_bank;
+    std::uint32_t recall_folded_pages     = 0;
     std::uint32_t mtp_kv_valid            = 0;
     std::uint32_t dflash_context_frontier = 0;
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};

@@ -388,7 +388,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.auto_save_evicted && options.slot_save_path.empty()) {
         throw std::invalid_argument("--auto-save-evicted requires --slot-save-path");
     }
-    if (!options.allow_prefix_reuse) {
+    // A device pool below the timeline is the paging configuration: history leaves device memory
+    // and lives in the host arena, so the context cache stays enabled for its host tier while
+    // prefix reuse stays off. A published continuation holds the pages a compaction has to drop.
+    const bool kv_paging = options.kv_capacity.mode == KvCapacityMode::Explicit &&
+                           options.kv_capacity.explicit_tokens < options.max_context;
+    if (kv_paging) {
+        options.allow_prefix_reuse                              = false;
+        options.context_cache.enabled                           = true;
+        options.context_cache.host_state_slots                  = 0;
+        options.context_cache.max_shared_prefixes               = 0;
+        options.context_cache.max_long_anchors_per_continuation = 0;
+        options.auto_long_anchors                               = 0;
+    } else if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {
             throw std::invalid_argument(
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");

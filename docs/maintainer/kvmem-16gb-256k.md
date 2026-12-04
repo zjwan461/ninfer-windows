@@ -130,6 +130,34 @@ Coordinating with the continuation owner is the next real blocker for multi-turn
 compaction must retire and re-publish the continuation from the new view (the materialization
 transaction already owns that lifecycle), or the request must publish only after the boundary.
 
+### 4.2.2 The bank pages history out (2026-12-04)
+
+Same card, `--max-context 32768 --kv-capacity 16384` (a 256-page pool under a 512-page timeline),
+`NINFER_KV_RECALL_BUDGET=4096`, prefix reuse off, 10,425-token prompt:
+
+```
+kv recall: staged out 99 pages, pool allocated=64 reserved=99 capacity=256 host_pages=415236096
+kv recall: applied view 4096 tokens, rope delta 6272, next sample 10368, address row 0
+HTTP 200, answer "OK"
+```
+
+163 pages of history became 64 resident + 99 in the host arena, the growth room was restored, and
+the request finished generating normally. This is the first working paging step: the dropped pages
+are *owned by the bank*, not released, so a later recall can restore them.
+
+Two policy facts it settled:
+
+- **The host arena comes from the context cache.** Disabling the cache (`--no-prefix-reuse`) zeroes
+  `host_kv_capacity_bytes`, which leaves a paged sequence nowhere to put dropped pages. Paging
+  therefore keeps the cache enabled for its host tier while forcing `allow_prefix_reuse = false`, so
+  no continuation is published and no page carries a foreign reference.
+- **Without a host arena the swap keeps its old meaning.** The bank is created only when the extents
+  store exists; otherwise the view forks from the source and the source's pages are reclaimed, which
+  is what the pre-bank code did.
+
+This matches the reference's base configuration, which deliberately leaves its prefix cache off and
+re-sends the accumulated transcript each turn.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

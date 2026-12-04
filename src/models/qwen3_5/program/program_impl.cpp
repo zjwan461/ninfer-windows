@@ -133,9 +133,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (!plan.context_cache.max_private_continuations || !plan.context_cache.max_shared_prefixes) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }
+    // A paged sequence keeps a history bank beside its view, so every lane owns one more address
+    // than the catalog does. Reserve them here so a compaction never runs out of descriptors.
+    const std::uint64_t recall_bank_addresses =
+        recall_cursor ? static_cast<std::uint64_t>(plan.max_concurrency) : 0U;
     const std::uint64_t address_capacity64 =
         static_cast<std::uint64_t>(*plan.context_cache.max_private_continuations) +
-        *plan.context_cache.max_shared_prefixes;
+        *plan.context_cache.max_shared_prefixes + recall_bank_addresses;
     if (address_capacity64 == 0 || address_capacity64 > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 KV address-space capacity exceeds uint32");
     }

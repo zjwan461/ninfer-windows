@@ -1198,6 +1198,23 @@ On the model list in the plan: `qwen3.8-int8` is covered here as *int8 KV on the
 An int8 **weight** build is not on this machine — only GSQ GGUF sources are — so measuring one needs a
 download and a conversion, not a code change.
 
+### 4.2.48 Known limits at this point
+
+Everything in section 0 is measured; these are the edges a user can still hit, each with its cause:
+
+- **A request's own pages must fit the pool.** A cold prompt above ~90 % of the pool is refused, and a
+  session stops growing once its prompt reaches the pool. Sizing is in the playbook.
+- **Each kept turn reserves its view** (`~working set + growth`), so the pool has to hold
+  `(catalogued views + 1) × working set`. That is why the recommended pool is four to five working sets.
+- **No mid-prefill compaction.** A prompt larger than the pool must arrive in a session that grows into
+  it; the experiment exists (`NINFER_KV_PREFILL_PAGES`) but changes the answer once a page is dropped,
+  and it is off by default.
+- **The recall index over-counts** blocks when a turn is captured in several chunks; the capacity now
+  carries two blocks per timeline block to absorb it. The index's block numbering should be reconciled
+  with the timeline before it is trusted above 256 K.
+- **Diagnostics are environment variables**, not options: `NINFER_KV_TRACE_K`, `NINFER_KV_TRACE_POOL`,
+  `NINFER_KV_TRACE_PUBLISH`, `NINFER_KV_TRACE_TIME`, `NINFER_KV_SWAP_NOOP`, `NINFER_KV_PREFILL_PAGES`.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

@@ -137,8 +137,10 @@ std::string serve_usage_text(const char* argv0) {
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom\n"
            "       --kv-capacity below --max-context sizes the device pool only: the timeline "
-           "stays at --max-context and a prompt larger than the pool is refused with its page "
-           "counts\n"
+           "stays at --max-context and each turn pages the rest of its history into the host KV "
+           "arena, so a request is refused only when its own pages cannot be admitted; raise "
+           "--kv-capacity, lower the working set or --max-shared-prefixes, or send a shorter "
+           "prompt\n"
            "       --no-prefix-reuse disables compatible-prefix caching (enabled by default)\n"
            "       context cache defaults: device-state=max-concurrency, private=2x concurrency, "
            "shared=max(max-concurrency,4), anchors=2; Host state=8 slots, Host KV=8192 MiB\n"

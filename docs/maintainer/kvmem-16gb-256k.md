@@ -329,6 +329,31 @@ The next measurement is a page-by-page comparison of the window's K after a page
 prefill of the same prompt: identical K in the retained pages points at (1) or (3), different K
 points at (2).
 
+### 4.2.10 The fork is exact; the drop is what breaks the answer
+
+Three measurements on one prompt, all through the CLI:
+
+| Run | Result |
+|---|---|
+| windowless prefill | 2 tokens, page 0 hash `15e7b5226f751a1e` |
+| **no-op swap** at 1,024 tokens (keeps every page) | 2 tokens, same page 0 hash, `rope delta 0` |
+| paging swap, one page dropped at 10,240 | 0 tokens, page 0 hash still `15e7b5226f751a1e` |
+
+So the fork, the table publication, the writer adoption and the release are **bit-exact**: a swap that
+drops nothing reproduces the windowless run, and the K of a retained page is unchanged even when the
+swap does drop one. The corruption appears only when the view actually loses pages, and it appears
+whether the swap runs at 5,120 or at 10,240 tokens, and whether the window keeps a sink or is a pure
+contiguous tail.
+
+That leaves the query side: everything after the swap computes queries at rows `visible..`, with
+positions equal to those rows and rotation at `row + delta`. Every quantity checks out on paper, so
+the next step is to compare the **hidden state of the first chunk after the swap** against the
+windowless run at the same timeline tokens. If it diverges there, the fault is in that chunk's
+attention; if it matches and only the final logits differ, the fault is in the tail/sampling path.
+
+Two diagnostics in the tree support that: `NINFER_KV_TRACE_K` fingerprints a page's K plane, and
+`NINFER_KV_SWAP_NOOP` runs a swap that keeps every page.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

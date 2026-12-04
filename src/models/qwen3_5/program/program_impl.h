@@ -1215,6 +1215,9 @@ private:
     // Publishes `selected_view_pages` as the sequence's new view. Every caller goes through here: a
     // boundary decision, and a prefill that has to page because the prompt outgrew the device pool.
     void page_prefill_kv(SequenceState& sequence, std::uint32_t timeline_tokens);
+    // Diagnostic only: fingerprints one page's K plane so a paged prefill can be compared with a
+    // windowless one. Gated by NINFER_KV_TRACE_K.
+    void dump_k_page(SequenceState& sequence, std::uint32_t row, const char* label);
     void swap_view(SequenceState& sequence, std::span<const std::int32_t> selected_view_pages,
                    std::uint32_t visible_tokens, std::int32_t history_tokens,
                    const core::KvViewBoundary& planned_boundary);

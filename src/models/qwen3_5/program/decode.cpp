@@ -250,6 +250,14 @@ void ProgramImpl::report_recall_boundary(SequenceState& sequence) {
     request.current_rope_delta  = sequence.rope_delta;
 
     try {
+        dump_k_page(sequence, 0, "sink");
+        dump_k_page(sequence,
+                    static_cast<std::uint32_t>(sequence.text_kv_valid) >=
+                            static_cast<std::uint32_t>(kPagedKVPageSize)
+                        ? static_cast<std::uint32_t>(sequence.text_kv_valid) -
+                              static_cast<std::uint32_t>(kPagedKVPageSize)
+                        : 0U,
+                    "tail");
         const core::KvRecallDecision decision =
             core::plan_recall(request, scores, page_order, history);
         std::fprintf(stderr,
@@ -537,6 +545,28 @@ void ProgramImpl::page_prefill_kv(SequenceState& sequence, std::uint32_t timelin
     }();
     if (budget_pages == 0 || !sequence.kv || timeline_tokens == 0) { return; }
     const std::uint32_t written = sequence.text_kv_valid;
+    // Probe: swap to a view that keeps every page, which exercises the fork, the table publication
+    // and the writer adoption without dropping anything.
+    if (std::getenv("NINFER_KV_SWAP_NOOP") != nullptr && sequence.recall_compactions == 0 &&
+        written != 0 && written % static_cast<std::uint32_t>(kPagedKVPageSize) == 0) {
+        const std::uint32_t all =
+            sequence.recall_bank && text_kv_addresses->valid(*sequence.recall_bank)
+                ? text_kv_addresses->mapped_pages(*sequence.recall_bank)
+                : written / static_cast<std::uint32_t>(kPagedKVPageSize);
+        if (all >= 2) {
+            std::vector<std::int32_t> everything(static_cast<std::size_t>(all));
+            for (std::uint32_t page = 0; page < all; ++page) {
+                everything[page] = static_cast<std::int32_t>(page);
+            }
+            const auto visible  = static_cast<std::int32_t>(all * kPagedKVPageSize);
+            const auto boundary = core::plan_view_boundary(static_cast<std::int32_t>(written),
+                                                           visible, sequence.rope_delta);
+            std::fprintf(stderr, "kv recall: no-op swap probe over %u pages\n", all);
+            swap_view(sequence, everything, static_cast<std::uint32_t>(visible),
+                      static_cast<std::int32_t>(timeline_tokens), boundary);
+            return;
+        }
+    }
     if (written == 0 || written % static_cast<std::uint32_t>(kPagedKVPageSize) != 0) { return; }
     // Bank indices are the timeline's page order, and the bank folds in the same order, so before a
     // bank exists the written pages already carry the indices it will own.
@@ -549,8 +579,10 @@ void ProgramImpl::page_prefill_kv(SequenceState& sequence, std::uint32_t timelin
     // A prefill chunk has no query yet, so the window is the cheap heuristic a streaming pass can
     // justify: keep the sink prefix and the newest pages, page the middle out. The window is built
     // in bank space, which is the timeline's own page order.
+    // A contiguous tail: only the newest pages stay, so row + rope_delta names the timeline
+    // everywhere in the view. A sink page would make that map piecewise.
     const std::uint32_t keep = std::max(2U, budget_pages);
-    const std::uint32_t sink = std::max(1U, keep / 16U);
+    const std::uint32_t sink = 0U;
     std::vector<std::int32_t> selected;
     selected.reserve(keep);
     for (std::uint32_t page = 0; page < std::min(sink, pages); ++page) {
@@ -572,6 +604,32 @@ void ProgramImpl::page_prefill_kv(SequenceState& sequence, std::uint32_t timelin
                  selected.size(), visible, timeline_tokens);
     swap_view(sequence, selected, static_cast<std::uint32_t>(visible),
               static_cast<std::int32_t>(timeline_tokens), boundary);
+}
+
+void ProgramImpl::dump_k_page(SequenceState& sequence, std::uint32_t row, const char* label) {
+    if (!sequence.kv || !std::getenv("NINFER_KV_TRACE_K")) { return; }
+    const std::uint32_t page = row / static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t pages = text_kv_addresses->mapped_pages(sequence.kv->text);
+    if (page >= pages) { return; }
+    const LogicalKVPageHandle logical = text_kv_addresses->logical_page(sequence.kv->text, page);
+    if (!text_kv_pages->device_resident(logical)) {
+        std::fprintf(stderr, "kv recall: K page %u (%s) is host-resident\n", page, label);
+        return;
+    }
+    const DeviceKVPageHandle handle = text_kv_pages->physical(logical);
+    const HostKVPageLayout layout =
+        plan_host_kv_page_layout(text_kv_pages->physical_pool().geometry());
+    std::vector<std::byte> buffer(layout.page_stride);
+    text_kv_pages->physical_pool().copy_to_host(std::span<const DeviceKVPageHandle>(&handle, 1),
+                                                buffer.data(), layout, device.transfer_stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const std::byte value : buffer) {
+        hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(value));
+        hash *= 1099511628211ULL;
+    }
+    std::fprintf(stderr, "kv recall: K page %u row %u %s hash %016llx stride %zu\n", page, row,
+                 label, static_cast<unsigned long long>(hash), buffer.size());
 }
 
 void ProgramImpl::copy_round_token() {

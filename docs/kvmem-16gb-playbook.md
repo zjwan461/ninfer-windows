@@ -96,7 +96,8 @@ python tools/bench/run_kvmem_session.py --url http://127.0.0.1:8080 \
 ```
 
 The driver plants a marker in the first turn and asks for it at the end, so a pass means the tiered
-path *retrieved* history it had paged out. A healthy run on a 3 GiB pool looks like this (measured on
+path *retrieved* history it had paged out. With `--ask-every-turn` the same run is a continuous
+retrieval check: 58 turns up to a 248,699-token prompt answered the marker correctly on every turn. A healthy run on a 3 GiB pool looks like this (measured on
 an H20-3e, same code path as your card):
 
 ```

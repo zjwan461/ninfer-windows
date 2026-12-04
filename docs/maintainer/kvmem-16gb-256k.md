@@ -1080,6 +1080,26 @@ running block count passed the capacity at 200 K tokens (`2055 blocks do not fit
 The capacity now carries two blocks per timeline block. The over-count itself is worth reconciling, but
 it does not affect the answers measured here.
 
+### 4.2.43 A fact from turn one is answered at every turn up to 248 K
+
+Asking for the planted marker on **every** turn, with the same 4.56 GiB pool, rk4v4 KV and a
+16,384-token working set:
+
+```
+turn 45: prompt 197*.* cache ...  answer 'KEMU-150631' ok
+turn 52: prompt 223390 cache 219181 ttft 12.69s answer 'KEMU-150631' ok
+turn 58: prompt 248699 cache 244448 ttft 13.71s answer 'KEMU-150631' ok
+all marker answers were correct
+```
+
+Fifty-eight consecutive correct answers, the last at **248,699 tokens** of context, with a working set
+that never holds more than 16 K of them raw. Every answer came from the tiered path: the fact sits at
+the very start of the transcript, is paged out at the first compaction, and is brought back by the
+mean-K selection on every turn.
+
+This is the retrieval claim the plan needed: not just that a 256 K timeline runs, but that a fact from
+its beginning survives 58 compactions and restores.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

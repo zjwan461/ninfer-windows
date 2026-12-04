@@ -315,9 +315,18 @@ int main(int argc, char** argv) {
         engine_options.use_cuda_graph     = cli.use_cuda_graph;
         // One CLI invocation owns exactly one request, so retained cross-request context has no
         // consumer and must not reserve an extra Device StateImage or run terminal capture.
-        engine_options.context_cache.enabled                = false;
+        // A paged device pool pages history into the host arena, so that tier has to exist even
+        // though one CLI invocation keeps no cross-request context.
+        const bool kv_paging = cli.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                               cli.kv_capacity.explicit_tokens < cli.max_context;
+        engine_options.context_cache.enabled                = kv_paging;
         engine_options.context_cache.host_state_slots       = 0;
-        engine_options.context_cache.host_kv_capacity_bytes = 0;
+        engine_options.context_cache.host_kv_capacity_bytes =
+            kv_paging ? ninfer::kDefaultHostKvCapacityBytes : 0;
+        engine_options.context_cache.max_private_continuations =
+            kv_paging ? std::optional<std::uint32_t>(1U) : std::nullopt;
+        engine_options.context_cache.max_shared_prefixes =
+            kv_paging ? std::optional<std::uint32_t>(0) : std::nullopt;
         engine_options.startup_observer                     = startup_log.observer();
 
         ninfer::Engine engine(std::move(engine_options));

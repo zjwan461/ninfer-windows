@@ -583,6 +583,16 @@ DiscardResult ProgramImpl::abort_pending(PendingBatch&& pending) noexcept {
 }
 
 FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
+    const auto finish_started = std::chrono::steady_clock::now();
+    struct FinishTimer {
+        std::chrono::steady_clock::time_point started;
+        ~FinishTimer() {
+            if (std::getenv("NINFER_KV_TRACE_TIME") == nullptr) { return; }
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            std::fprintf(stderr, "kv recall: finish took %.3f s\n", seconds);
+        }
+    } finish_timer{finish_started};
     FinishResult out;
     if (has_context_transaction() || pending_transaction_ || !valid_sequence(sequence)) {
         return out;

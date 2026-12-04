@@ -519,6 +519,28 @@ performs — and that is the next performance item, not a correctness one.
 Functional state: four consecutive turns, 115-117 pages paged out and 16-17 restored per compaction,
 the device pool holding 66-68 of 256 pages, every answer correct.
 
+### 4.2.18 A planted fact survives compaction
+
+`tools/bench/run_kvmem_session.py` grows one transcript and asks for a marker planted in the first
+turn. Against a 256-page pool with a 4,096-token recall budget:
+
+```
+marker KEMU-150631
+turn 1: prompt   3200 cache      0 ttft 5.12s decode 65.8/s
+turn 2: prompt   4790 cache   3203 ttft 2.45s decode 59.9/s
+turn 3: prompt   6379 cache   4781 ttft 2.54s decode 57.8/s
+turn 4: prompt   7968 cache   6370 ttft 2.62s decode 60.6/s answer 'KEMU-150631' ok
+```
+
+The fact sits in the part of the history every compaction drops from the window; the fourth turn
+answers it exactly. This is the first correctness evidence that the tiered path *retrieves*, not just
+that it runs.
+
+Batched staging was reverted: publishing one multi-page host extent failed with
+`logical KV Host replica is not publishable` when a page in the batch changed owner between prepare
+and publish, and that is a crash, not a slowdown. Per-page staging is back until the batched form has
+a stricter admission.
+
 ### 4.3 Index lifetime
 
 Block ids follow bank order, so folding does not invalidate the index. It is rebuilt when the

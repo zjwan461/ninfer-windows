@@ -289,7 +289,7 @@ P0 动作：
 P0 进度：
 
 - 已完成：`src/models/qwen4_moe/` 机械复制（109 个文件改动）并随 `build-4080s` 编译；架构注册；引擎双实例接线（`RuntimeTypes` 经 `ModelContract` 暴露会话类型、`construct_model` 按 artifact 架构分派、`Engine::Impl` 的 Qwen4 generation/scoring 臂、`PreparedPrompt` 双类型 variant）；Qwen4 配置解析（HC/indexer/PLE/门控字段与几何校验）；转换器 `tools/convert/qwen4_moe.py` 与 `builders.py` 分派；前端资源落盘（`ignore_merges=false`、去 `{% generation %}`）；`tools/convert/test_qwen4_moe.py` 3 例通过；对真实 113GB 检查点做元数据级校验：33060 个角色全部按名/形状命中；`ninfer_qwen4_config_test` 通过（含 `max_position_embeddings=1048576` 不被夹断的断言）；超连接接线（宽残差 8192、入口 `repeat_streams`、每层 attn→inject→mlp→inject、末尾一次 `text/hyper/mixer` 收敛到 2048）与 5 个新 op 的 FP64 oracle 测试通过。
-- 进行中：真实产物加载冒烟（`out/qwen4-35b-a3b-3.ninfer` 生成中；前两轮暴露的 `text config` 未知成员 `mtp`、以及"直接绑定的 1 维张量被配方量化成 q8"两个问题已修复）；PLE 的 128 个 host 分片与 host gather（P2b）。
+- 进行中：真实产物加载冒烟（`out/qwen4_35b_a3b_q4e_q8.ninfer` 已生成（单文件）；前两轮暴露的 `text config` 未知成员 `mtp`、以及"直接绑定的 1 维张量被配方量化成 q8"两个问题已修复）；PLE 的 128 个 host 分片与 host gather（P2b）。
 
 ### 9.3 转换器
 
@@ -311,7 +311,7 @@ P0 进度：
 - `cmake --build build-4080s -j`：通过。
 - `pytest tests/convert/test_qwen4_moe.py`：3 passed。
 - `build-dev` 的 `ninfer_qwen4_config_test`：打印 `ok`、退出码 0（沙箱内运行需把 `TEMP`/`TMP` 指到工作区）。
-- 真实产物加载冒烟：`ninfer.exe out/qwen4-35b-a3b-3.ninfer --prompt hello --max-context 256 --max-new 1 --greedy` 应越过权重加载与前端初始化，进入尚未实现的数值路径时给出明确错误，而不是形状/绑定错误。
+- 真实产物加载冒烟：`ninfer.exe out/qwen4_35b_a3b_q4e_q8.ninfer --prompt hello --max-context 256 --max-new 1 --greedy` 应越过权重加载与前端初始化，进入尚未实现的数值路径时给出明确错误，而不是形状/绑定错误。
 - 位置容量测试：`max_context=262144` 与 artifact 的 1048576 并存。
 
 ## 10. 参考 llama.cpp：只把注意力放显存的做法
@@ -382,7 +382,63 @@ Qwen3.8-Flash-Next（512 专家、10 路由/层、28 层专家在主机、2×309
 - 不在引擎里引入 CPU 计算、mmap 或磁盘流式。
 - P0 先建 host arena + gather 设施（PLE 先落地），接口按"专家热缓存可复用"设计。
 - 顺序照 llama.cpp：先定上下文与 KV（§9.1），再定专家放置。
-- 是否把"专家 host 驻留 + 热缓存"做成 P7 产品能力：已确认列入路线图，面向 16GB 产品线。
+- 是否把"专家 host 驻留 + 热缓存"做成 P7 产品能力：已确认列入路线图，面向 16GB 产品线；当前**暂停**，实施计划与探索记录见 §10.8。
+
+### 10.8 P7 实施计划与探索记录（2026-12-06，暂停待做）
+
+按用户要求暂停，但把可行性评估、已确认的事实、分阶段计划和验证口径全部记录在此，后续可直接接续（§10.5 的最小设计仍然有效）。
+
+**结论**：机制可行——"专家常驻主机 + 设备槽 + 按需上传"在现有 `Residency::Host` 通路上就能搭起来；真正难的是 MoE 内核按常驻权重特化，以及 PCIe 传输预算。粗估 MVP（16GB 卡、单请求解码）1–2 天，可用版（预取 + 热缓存 + 预填充流式）再 2–4 天，收尾 2–3 天。
+
+**已确认的事实（本次适配过程中验证过）**
+
+- 主机驻留通路已跑通，不是纸面设计：`artifact::Residency::Host`（`src/artifact/binder.h:13`、`binder.cpp:35-63`）→ `MaterializedArtifact::host_parent` → `native_weight`（`src/core/weight_view.cpp:271`）；PLE 的 21.76 GB 表就是这样常驻主机的，每个 token 在主机上解码 q8 行再 H2D（`src/models/qwen4_moe/execution/ple_gather.cpp`），设备端只放 `[2048, T]` 的 embedding。
+- 专家在制品里的存储形态：转换器按层把 256 个专家打包成**每层两个对象**——`gate_up` 为 `[262144, 2048]`（256 × 2×512 行）q4_g64，`down` 为 `[131072, 2048]` q5_g64（layer 34/38/39 的 down 是 q6）；每层约 461 MB，40 层合计约 **18.4 GB**；单个专家约 **1.8 MB**（gate_up 1.12 MB + down 0.69 MB）。
+- 融合 bank 的特化点决定了不能直接复用：`src/ops/weight_input.cpp:269-285` 对专家 q8/q4 只接受固定 geometry（n=1024/2048/4096…、专家 `<256, 2×512, 2048>` 等），`:296-301` 固定 `router bf16 + shared q8 + down q8 + (gate q4 & down q5/q6)` 组合；`src/ops/linear/q8/q8_dispatch.cpp` 与 `bf16_dispatch.cpp` 的 schedule 表按 `(n, k)` 静态选择。槽位权重每层/每 token 变化，这些 bank 用不上。
+- 用户决策：不做 2-bit 低比特替代方案，坚持"专家 host 驻留 + 设备热缓存"（原方案）。
+
+**难点分解**
+
+1. **动态权重**：专家指针随时变化；单专家矩阵很瘦（`1×2048×512`），通用 `ops::linear` 的效率会明显低于融合 bank。MVP 先走 general 路径，后续再考虑"每槽固定形状的小 bank"。
+2. **传输预算**（本机 PCIe 4.0 x16，保守按 12 GB/s 估）：
+   - 解码 batch=1：每层最多 8 个不同专家 ≈ 14.5 MB → 40 层 ≈ **580 MB/token** → ≈48 ms/token（约 20 tok/s），此时几乎全被拷贝时间占据；若有 8–10 GB 热缓存、命中率 70 %，则 ≈174 MB/token ≈ 14.5 ms（40+ tok/s）。
+   - 预填充：1k-token chunk 基本命中全部 256 专家，每层 461 MB、整块 ≈ **18.4 GB** → ≈1.5 s/chunk，prefill 会从 2.8k 降到 **约 650–700 tok/s**。
+3. **调度与共存**：路由 → 选槽 → 异步 H2D（双缓冲）→ 计算；预填充与 8 路并发解码的专家集合不同（最坏 64 专家/层）；还要与 PLE staging、QSA 稀疏注意力、投机解码共存（PLE 已因此禁用 CUDA Graph）。
+4. **显存预算**：16 GB 卡上 KV 262k（bf16）也要约 2.7 GB（§10.6 表），要和专家槽共享；槽 48 个/层 ≈87 MB。
+
+**分阶段计划**
+
+| 阶段 | 内容 | 估计 | 验收 |
+|---|---|---|---|
+| P7.0 探针 | 独立小程序：pinned host→device 实测带宽；单层"top-8 专家 → 上传 14.5 MB → generic GEMM"耗时拆解 | 0.5 天 | 数字可复现（±10 %），产出表格 |
+| P7.1 MVP | decode batch=1 逐层流式；`--expert-host`（等价 llama.cpp 的 `-cmoe`）；dense/共享专家常驻，只流式 routed experts；48 槽/层 slab | 1–2 天 | 16 GB 卡能跑 35B；贪心输出与常驻路径逐 token 一致；tok/s 入文档 |
+| P7.2 可用 | 双缓冲预取（层间重叠）、专家热缓存（LRU/LFU，`--expert-cache-mb`）、预填充整层流式 + chunk 分块、launcher 16 GB 预设 | 2–4 天 | 命中率/上传字节/吞吐三张表；1k prompt 端到端可用 |
+| P7.3 收尾 | QSA/PLE/投机解码交互、8 路并发（专家并集）、27B 四产物 + Qwen4 常驻回归、文档与性能页 | 2–3 天 | 回归全绿；§10.6 预算表换成实测 |
+
+**设计草案（MVP）**
+
+- 主机 arena：复用 PLE 的 host 绑定机制，但专家需要"可上传切片"而非只读整表——在 `WeightView` 的 host 指针上直接 `cudaMemcpyAsync` 到设备槽（页对齐）。
+- 设备槽：每层 `K_slots` 个 q4/q5 slab（按格式分池），槽表 int32（expert → slot），未命中先上传；淘汰用 clock/LRU。槽描述符按槽固定 `(n, k)`，避免每次重建 kernel 参数。
+- MoE 计算：`moe_ffn_dynamic(hidden, slot_table, …)`：gate_up 用 generic q4 GEMM（按槽指针 + int32 槽表），SiLU×gate，down 用 generic q5；router 与 shared expert 常驻不变。
+- 预取：在计算第 L 层 FFN 之前对 L+1 层发 `cudaMemcpyAsync` 到第二组槽；事件/流同步；解码每轮一次。
+- 预填充走"整层上传 + 现有 bank"更划算（每层 461 MB），decode 走槽表；两者共用 slab。
+- 开关：`--expert-host` / `--expert-cache-mb`；默认关闭，只在 16 GB 档 launcher 预设开启。
+
+**验证口径**
+
+- 正确性：同一贪心 prompt，P7 与常驻路径 token 序列一致（≤2048 稠密与 >2048 稀疏各抽样 32/128 token）。
+- 性能：host→device 实测带宽、每层上传字节、热缓存命中率、decode/prefill tok/s；与 §10.6 预算表对照。
+- 回归：27B 四个产物（`qwen3_8_27b_a8`、`dflash2`、`dspine`、`GSQ-RCO`）+ Qwen4 常驻路径；P7 关闭时不得改变现有行为；`ninfer_*_test` 全绿。
+- 边界：host 内存不足、槽不足（强制淘汰）、batch>1、投机解码同时开启。
+
+**风险与开放问题**
+
+- 本机 PCIe 实测带宽若低于 8 GB/s，解码会掉到 10 tok/s 量级，需要重新评估产品价值。
+- Windows pinned memory / WDDM 的拷贝开销；大块 `cudaHostRegister` 还是逐层 pinned。
+- 通用 q4/q5 单专家 GEMM 可能只有 bank 的 1/3–1/2；"每槽固定形状 bank"是后续优化点。
+- 8 路并发时专家并集膨胀（最多 64 专家/层），预算要按最坏情况算。
+- 16 GB 上 KV 262k 需 2.7 GB；是否要 KV 量化腾出槽空间，属独立议题。
+- 与 PLE（已 eager）、QSA 稀疏（>2048）同时启用时的显存/时序需要一起测。
 
 ## 11. 实施进展（P0 / P2 / P2b / P3）
 
@@ -390,7 +446,7 @@ Qwen3.8-Flash-Next（512 专家、10 路由/层、28 层专家在主机、2×309
 
 ### 11.1 P0：加载与容量语义（已完成）
 
-- `out/qwen4-35b-a3b-3.ninfer`（44.4GB，1312 个对象）可加载：20.0 GiB 权重 4.5s（~4.5 GiB/s），前 27 token 在 ~100ms 内完成。
+- `out/qwen4_35b_a3b_q4e_q8.ninfer`（单文件 44.58 GB，1318 个对象）可加载：20.0 GiB 权重 4.5s（~4.5 GiB/s），前 27 token 在 ~100ms 内完成。
 - `tests/models/qwen4_moe/test_config.cpp`（`ninfer_qwen4_config_test`）覆盖 `max_position_embeddings=1048576` 不被运行容量裁剪、HC/QSA/PLE 拓扑、sigmoid gate、PLE 哈希表与负例。
 - 修复的 P0 缺陷：null normalizer；`text_config.mtp` 宽松成员；`Use` 缺失（`text/hyper/mixer/in_down` 等）；Qwen4 无 `text/final_norm` 时 collapse 走拷贝；Qwen4 特殊 token `` 导致 thinking control 自检失败（改为只要求开头标记精确）；q8/bf16 dispatch 无匹配形状时的通用回退；GDN sigmoid 输出 gate（`gated_rmsnorm` + `GatedSigmoid` 尾处理）。
 - P0 加载失败信息的定位方法：给 `src/models/qwen4_moe/model.cpp` 的 Use 报错加上参数名与 uses 计数。
@@ -504,31 +560,23 @@ P6 的运行时证据（tiny2 制品，单请求、eager decode）：
 | 阶段 | 状态 | 证据 |
 |---|---|---|
 | P0 架构/config/骨架/转换器/前端/1M 解耦 | 完成 | `ninfer_qwen4_config_test` `ok`；`max_position_embeddings` 1048576 保留且与运行时上下文解耦 |
-| P1 制品与加载 | 完成 | 35B 制品 20.8 GiB，加载 4.7 s（4.45 GiB/s）；text/vision/mtp 组件齐全 |
+| P1 制品与加载 | 完成 | 单文件 44.58 GB（1318 对象）；设备权重 20.0 GiB，加载 4.5 s（~4.4 GiB/s）；text/vision/mtp 组件齐全 |
 | P2 / P2b 超连接与 PLE | 完成 | tiny2 逐层对照 cosine≈1.0；PV 层 token-major 三算子 `OK ple`/`OK hyper`；PLE host 表 staging 跨块一致 |
 | P3 稠密 QSA 等价 | 完成 | tiny2 1110-token 跨块 logits cosine 0.99982；2048 稠密 0.99979 |
 | P4 稀疏 QSA/索引器 | 完成 | 2052/3072/4096-token cosine 0.9998（argmax 与 HF 一致）；选择表 1024/1024、86/86 行逐元素一致 |
 | P5 MTP | 完成 | `--spec mtp` 端到端无损；接受率 75%-100%（draft=1）/45%（draft=4）；仅剩 bf16 平局导致的尾部 token 差异（§11.8） |
 | P6 1M 容量 | 容量验证完成 | `--max-context 1048576` 规划成功；100k prompt prefill 2.83k tok/s、decode 330 tok/s；top-k 已换 radix-select（1M 全量吞吐仍待实测） |
-| P7 专家 host 驻留 | 未实施 | 按用户要求仅保留路线图（§10） |
+| P7 专家 host 驻留 | 暂停 | 按用户要求暂停；可行性、难点、传输/显存预算、分阶段计划与验证口径见 §10.8 |
 
 复现命令（PowerShell，`ninfer.exe` 不是 `infer.exe`）：
 
 ```powershell
 $env:TEMP='E:\workspaces\ai\ninfer-sm89-windows\out\qwen4-35b-a3b\tmp'; $env:TMP=$env:TEMP
-& ".\build-4080s\apps\ninfer.exe" out\qwen4-35b-a3b-3.ninfer --prompt 'The capital of France is' `
-    --max-context 256 --max-new 8 --greedy --spec mtp --draft-tokens 4
+& ".\build-4080s\apps\ninfer.exe" out\qwen4_35b_a3b_q4e_q8.ninfer --prompt 'The capital of France is' `
+    --max-context 256 --kv-dtype bf16 --max-new 8 --greedy --spec mtp --lm-head-draft --draft-tokens 4
+& ".\build-4080s\apps\ninfer.exe" out\qwen4_35b_a3b_q4e_q8.ninfer --prompt 'The capital of France is Paris. The capital of France is' `
+    --max-context 256 --kv-dtype bf16 --max-new 16 --greedy --spec mtp --lm-head-draft --ngram chain --ngram-n 2 --ngram-min 1
 ```
 
 构建与测试：`cmd /c out\qwen4-35b-a3b\build_stage.cmd`（引擎）、`build_dev.cmd`（测试树），
 测试二进制为 `build-dev\tests\ninfer_ple_math_test.exe` 等。
-
-**? vLLM ???? MTP?2026-12-06?P5 ?????** ? `vllm/models/qwen4_exp/nvidia/mtp.py` ? `hyperconnection.py` ?? Qwen4 MTP ??????`hidden_states` ?**??????**?`T, hc*H`??`pre_fc_norm_hidden`??? 8192 RMS????? HC ???????? `fc_hidden`?embedding ?? `pre_fc_norm_embedding ? fc_embedding` ? `prev_block_output`????"??"?`hidden + block_output` ??????????? attn/mlp ???????????????????? mixer ???????? mixer ???? LM head ??????? `mtp_forward_stem`/`mtp_forward_hyper`/`mtp_prefill_chunk` ??????????????????? slice ???????? `workspace::mtp_hyper_roots` ???????????? 35B `--spec mtp --draft-tokens 4` ????? 0/1.3 % ?? **45 %?`6,1,1,1`?**???? 0 ???????? 1?3 ??????????????? position/rope ? MTP KV ?????
-
-**P5 ???????** ??? 16-token ? `--spec mtp` ??? 45%???????????????? 8 ? token ??????`incomplete prompt:` vs `incomplete/truncated`????????????????? logits ?????????? P5 ??????? `--draft-tokens 0/1` ???????????????? 1?3 ? position/rope ? MTP KV ???
-
-**P5 ???????????????2026-12-06??** ???? 35B ???`--draft-tokens 1` ??????????3/3?100%??`--draft-tokens 4` 16 token ? 45%?`6,1,1,1`????????????????????? 8 token ????`The user has sent an incomplete/truncated` vs `The user has sent an incomplete prompt:`???? 100% ????? token ????**???? 0 ?**? argmax????????????????? argmax???????width?2??????? logits ??????????????????????????? 0 ????????? logits dump?????? top-2 margin?????? PLE conv ??????????????????? GDN ??????????
-
-**P5 ?????2026-12-06 ????** ???????**??????**??? dump?`NINFER_DUMP_PREFILL`/`NINFER_DUMP_VERIFY`/`NINFER_DUMP_DECODE`???? `src/models/qwen4_moe/execution/text.cpp` ??? `dump_bf16_tensor`?????????????? logits?P5 ????????????`--spec mtp` ? 35B ???? 0 ?????`--draft-tokens 1` ?? 100% ????????????????? prompt ?? 8 ? token ?????????? 0 ??????? logits ????????? P5 ????????
-
-**P5 ?????2026-12-06??? logits ????** ? `--no-cuda-graph` ?? dump ?????? logits?`run_layers` ??????????? logits?`target_verify_batch_impl` ?????? prompt ??????**? 0 ?? 0 ??????? 0 ? cos=0.999963?top-1 ?? `?user`**??**? 1 ?? 0 ??????? 1 ? cos=0.899011?top-1 `?sent` vs `?has`**?? 1 ?? 1 ? cos=0.7666????????????prompt + `The` + `?user`????**?????width=2??????????????????**????? 0 ?????????????????????????GDN conv/delta ????PLE conv ???????? KV/????????????????????? dump ???

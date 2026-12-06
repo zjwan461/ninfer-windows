@@ -495,6 +495,9 @@ P6 的运行时证据（tiny2 制品，单请求、eager decode）：
 - 证据：35B 上 `--spec mtp --draft-tokens 4` 的接受率为 45%（`6,1,1,1`），`--draft-tokens 1` 连续多轮 100%；`--draft-tokens 1` 的 16-token 复跑与不投机**逐字节一致**（含 75% 接受率的 prompt）。
 - 已知边界：`The capital of France is` 的第 7 个 token 在参考下 top-2 仅差 0.125（bf16 ulp 约 0.0078），投机路径可能选中次优 token——这是精度平局，不是状态错误。
 - 调试钩子已全部删除（`NINFER_DUMP_*`、`[plecv]` / `[plerec]`），构建与 `ninfer_*_test` 全绿。
+- **proposal 头（`--lm-head-draft`）**：制品原本没有 `text.proposal`，引擎规划时报 `selected proposal head is absent from artifact`。转换器 `tools/convert/proposal.py` 的 `add_proposal` 能按 `(token,count)` 频率表生成 indexed 短名单头；本次用 `--proposal --proposal-rows 131072`（`q4_g64_fp16` 头 + `proposal/token_ids` int32）重新转换，制品由 44 434 484 736 B 变为 44 577 615 360 B（新增 2 个 tensor）。`--spec mtp --lm-head-draft --draft-tokens 4` 实测 20 drafted / 9 accepted（45%，与完整 LM head 持平）；launcher 的 `ArtifactInfo.proposal` 自动识别并启用该选项。
+- **`--ngram chain`**：引擎侧 Qwen4 与 Qwen3.8 共用实现（`ngram_pool` / `ngram_policy`，decode 每轮 observe + chain）。默认 `--ngram-n 8` 在短 prompt 上没有命中，所以早期显示 0；用重复句（`The capital of France is Paris. The capital of France is`）配 `--ngram-n 2 --ngram-min 1` 实测 `ngram drafted 10 / accepted 6`（同轮 MTP 46.9%）。chain 的语义是「MTP 草稿 + 历史 n-gram 续写」，只有草稿/历史里出现重复片段后才会产生扩展，这是设计行为而非 Qwen4 缺陷。
+- 制品与发布：proposal 版已合并为单文件并替换 `out/qwen4_35b_a3b_q4e_q8.ninfer`，SHA-256 `6489afa1edf13971db51eed9d929806def041083fce75f8b8baf633f92603721`；README（组件/格式/用法/实测）、`SHA256SUMS`、launcher 档案与 `docs/launcher.md` 同步更新，提交 `0d7c9e16`。
 
 ### 11.9 阶段状态汇总（2026-12-06）
 

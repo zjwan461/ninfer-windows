@@ -104,7 +104,10 @@ __global__ void sparse_attention_rot64_kernel(
             row[tid] = 0.0F;
         }
         __syncthreads();
-        sparse64_rotate_groups(row, tid);
+        // K is un-rotated for the dot product with a natural Q; V stays in the H64 domain while
+        // it is accumulated and the output is rotated once at the end.
+        if (key) { sparse64_rotate_groups(row, tid); }
+        else { __syncthreads(); }
     };
 
     float maximum = -CUDART_INF_F;
@@ -160,7 +163,10 @@ __global__ void sparse_attention_rot64_kernel(
                 const std::int64_t offset =
                     static_cast<std::int64_t>(width) *
                     (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
-                v = __bfloat162float(new_v[offset + tid]);
+                row[tid] = __bfloat162float(new_v[offset + tid]);
+                __syncthreads();
+                sparse64_rotate_groups(row, tid);
+                v = row[tid];
             } else {
                 load_cached_row(index, /*key*/ false);
                 v = row[tid];

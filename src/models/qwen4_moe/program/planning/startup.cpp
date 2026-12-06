@@ -111,18 +111,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
 
-    if (config.qsa.has_value() && plan.kv_storage != KvCacheStorage::BFloat16 &&
-        plan.kv_storage != KvCacheStorage::Fp8E4M3Row256 &&
-        plan.kv_storage != KvCacheStorage::Int8Group64 &&
-        plan.kv_storage != KvCacheStorage::Nvfp4Group16 &&
-        plan.kv_storage != KvCacheStorage::Fp8KeyNvfp4Value) {
-        throw std::invalid_argument(
-            "Qwen4 sparse attention supports bf16, fp8, int8, nvfp4 and k8v4 KV storage; the "
-            "rotated 64-group storages (rk8v4, rk4v4, rk4v4-e8, rk2v4-e8) are not numerically "
-            "validated for the QSA gather path yet, so they are rejected instead of returning "
-            "wrong tokens");
-    }
-
     if (!plan.context_cache.device_state_slots) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }

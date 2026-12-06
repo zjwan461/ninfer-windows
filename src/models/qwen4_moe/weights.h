@@ -1,0 +1,181 @@
+#pragma once
+
+#include "core/weight_view.h"
+#include "ninfer/ops/linear.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace ninfer::models::qwen4_moe {
+
+struct WeightId {
+    std::size_t index                          = std::numeric_limits<std::size_t>::max();
+    friend bool operator==(WeightId, WeightId) = default;
+};
+
+struct WeightUseId {
+    WeightId parameter;
+    std::size_t use_index = std::numeric_limits<std::size_t>::max();
+};
+
+struct WeightUse {
+    std::string input;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    std::optional<float> activation_input_divisor;
+};
+
+struct BoundWeight {
+    std::string name;
+    std::vector<std::string> source_objects;
+    WeightView view;
+    std::vector<WeightUse> uses;
+};
+
+struct AttentionWeights {
+    WeightId query, key, gate, value;
+    WeightId query_norm, key_norm, output;
+    // QSA block indexer (full-attention layers only).
+    WeightId indexer_query, indexer_key, indexer_query_norm, indexer_key_norm;
+};
+
+// Qwen4's gated residual: four 2048-wide streams mixed by rank-256 low-rank gates. The mixer
+// variant has no injection vector because its output replaces the stream instead of adding to it.
+struct HyperWeights {
+    WeightId norm, in_down, in_up, inject;
+};
+
+// All-layers N-gram embedding: the hashed 20.5B-row table stays host-resident, so only its shard
+// tables are bound here alongside the gated projection and its convolution.
+struct PleWeights {
+    WeightId key, value;
+    WeightId norm_key, norm_query, norm_conv, convolution;
+    std::vector<WeightId> shards;
+    std::vector<std::uint64_t> shard_bytes;
+};
+
+struct GdnWeights {
+    WeightId query, key, value, z;
+    WeightId a_projection, b_projection, a_log, dt_bias;
+    WeightId convolution, norm, output;
+};
+
+struct DenseWeights {
+    WeightId gate, up, down;
+};
+
+struct MoeWeights {
+    WeightId router, shared_score;
+    std::vector<DenseWeights> experts;
+    DenseWeights shared;
+};
+
+struct BlockWeights {
+    WeightId input_norm, post_attention_norm;
+    HyperWeights attn_hyper, mlp_hyper;
+    std::optional<PleWeights> ple;
+    std::variant<AttentionWeights, GdnWeights> mixer;
+    std::variant<DenseWeights, MoeWeights> ffn;
+};
+
+struct TextWeights {
+    WeightId token_embedding, output_head, final_norm;
+    WeightUseId output_head_use;
+    HyperWeights hyper;
+    std::vector<BlockWeights> layers;
+    // Prism sign vectors by rotated input width; empty unless the config has prism_hadamard.
+    std::map<std::uint64_t, WeightId> hadamard_signs;
+};
+
+struct MtpWeights {
+    WeightId input_projection, embedding_norm, hidden_norm, final_norm;
+    // Qwen4 form: the stem keeps the two projections separate and reads the wide residual.
+    WeightId fc_embedding, fc_hidden;
+    HyperWeights hyper;
+    BlockWeights layer;
+    WeightId token_embedding, output_head;
+    WeightUseId output_head_use;
+};
+
+struct NormWeights {
+    WeightId weight, bias;
+};
+
+struct VisionBlockWeights {
+    NormWeights norm1, norm2;
+    WeightId query, key, value, query_bias, key_bias, value_bias;
+    WeightId output, output_bias;
+    WeightId fc1, fc1_bias, fc2, fc2_bias;
+};
+
+struct VisionWeights {
+    WeightId patch_embedding, patch_embedding_bias, position_embedding;
+    std::vector<VisionBlockWeights> layers;
+    NormWeights merger_norm;
+    WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
+};
+
+struct DraftAttentionWeights {
+    WeightId query, key, value, context_key, context_value;
+    WeightId query_norm, key_norm, output;
+};
+
+struct DynamicConvWeights {
+    WeightId base_kernel, kernel_projection;
+};
+
+// DSpine's per-layer code-bridge read (hidden -> codes) and write (message -> residual delta).
+struct DraftBridgeWeights {
+    WeightId read, write;
+};
+
+struct DraftBlockWeights {
+    WeightId input_norm, post_attention_norm;
+    DraftAttentionWeights attention;
+    DenseWeights mlp;
+    std::optional<DynamicConvWeights> attention_conv, mlp_conv;
+    std::optional<DraftBridgeWeights> bridge;
+};
+
+struct SelectorWeights {
+    WeightId hidden_projection, predecessor_codebook, successor_codebook;
+};
+
+// The bridge tensors shared by every write and by the last-write refinement.
+struct DSpineBridgeWeights {
+    WeightId codebook;
+    WeightId gate, gate_bias, predecessor, value;
+    WeightId final_read;
+};
+
+struct DraftWeights {
+    WeightId feature_projection, context_norm, final_norm;
+    std::vector<DraftBlockWeights> layers;
+    std::optional<SelectorWeights> selector;
+    std::optional<DSpineBridgeWeights> dspine;
+    WeightId token_embedding, output_head;
+    WeightUseId output_head_use;
+};
+
+struct ProposalWeights {
+    WeightId head;
+    std::optional<WeightId> token_ids;
+    std::uint32_t rows = 0;
+    std::vector<std::int32_t> global_token_ids;
+};
+
+// Handles refer to the frozen model's weight array. No artifact ID lookup is needed in execution.
+struct ModelWeights {
+    TextWeights text;
+    std::optional<VisionWeights> vision;
+    std::optional<MtpWeights> mtp;
+    std::optional<DraftWeights> draft;
+    std::optional<ProposalWeights> proposal;
+};
+
+} // namespace ninfer::models::qwen4_moe

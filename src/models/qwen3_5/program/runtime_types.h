@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/program/program.h"
 
@@ -39,6 +39,8 @@ struct RuntimeTypes {
     using FinishResult               = qwen3_5::FinishResult;
     using AbortResult                = qwen3_5::AbortResult;
     using ReleaseResult              = qwen3_5::ReleaseResult;
+    using RetainedSessionSnapshot   = qwen3_5::RetainedSessionSnapshot;
+    using SessionSnapshotTraffic    = qwen3_5::SessionSnapshotTraffic;
     using Program                    = qwen3_5::Program;
 };
 

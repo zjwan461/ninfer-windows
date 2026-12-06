@@ -1,0 +1,250 @@
+#pragma once
+
+#include "models/load_options.h"
+#include "models/registry.h"
+
+#include <array>
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace ninfer::artifact {
+struct Directory;
+}
+
+namespace ninfer::models::qwen4_moe {
+
+enum class MixerKind { FullAttention, LinearAttention };
+enum class DraftAttentionKind { FullAttention, SlidingAttention };
+
+struct AttentionConfig {
+    std::uint32_t num_attention_heads = 0;
+    std::uint32_t num_key_value_heads = 0;
+    std::uint32_t head_dim            = 0;
+
+    [[nodiscard]] std::uint64_t query_width() const noexcept {
+        return std::uint64_t(num_attention_heads) * head_dim;
+    }
+
+    [[nodiscard]] std::uint64_t key_width() const noexcept {
+        return std::uint64_t(num_key_value_heads) * head_dim;
+    }
+};
+
+struct RopeConfig {
+    float rope_theta            = 0;
+    float partial_rotary_factor = 0;
+    std::array<std::uint32_t, 3> mrope_section{};
+    std::uint32_t rotary_dim = 0;
+    std::vector<std::uint8_t> pair_axes;
+};
+
+struct GdnConfig {
+    std::uint32_t linear_num_key_heads   = 0;
+    std::uint32_t linear_key_head_dim    = 0;
+    std::uint32_t linear_num_value_heads = 0;
+    std::uint32_t linear_value_head_dim  = 0;
+    std::uint32_t linear_conv_kernel_dim = 0;
+
+    [[nodiscard]] std::uint64_t key_width() const noexcept {
+        return std::uint64_t(linear_num_key_heads) * linear_key_head_dim;
+    }
+
+    [[nodiscard]] std::uint64_t value_width() const noexcept {
+        return std::uint64_t(linear_num_value_heads) * linear_value_head_dim;
+    }
+
+    [[nodiscard]] std::uint64_t conv_channels() const;
+};
+
+// Prism Walsh-Hadamard rotation of ternary projection inputs (Bonsai artifacts). Each listed
+// per-layer projection stores rotated weights and consumes H_1024(signs * x) of its input.
+struct PrismHadamardConfig {
+    static constexpr std::uint32_t kBlockSize = 1024;
+    std::map<std::uint64_t, std::string> signs; // input width -> BF16 sign-vector parameter
+    // Per-layer projections ("gdn/query", "mlp/down", ...) and "output_head" (text/output_head).
+    std::set<std::string, std::less<>> rotated_inputs;
+    // text/token_embedding stores rotated t5 rows; the gather applies signs * H_1024 z' / 32.
+    bool embedding_inverse = false;
+};
+
+struct DenseConfig {
+    std::uint32_t intermediate_size = 0;
+};
+
+// Qwen4 keeps a wider residual stream than the mixer width: hc_count streams of hidden_size,
+// mixed into and out of every attention/MoE block by a rank-lowrank gate.
+struct HyperConnectionConfig {
+    std::uint32_t count   = 0;
+    std::uint32_t lowrank = 0;
+
+    [[nodiscard]] std::uint64_t stream_width(std::uint32_t hidden_size) const noexcept {
+        return std::uint64_t(count) * hidden_size;
+    }
+};
+
+// Qwen4 sparse attention: every query selects at most budget/group_size complete key groups of
+// group_size contiguous tokens plus the partial group it sits in.
+struct QsaConfig {
+    std::uint32_t budget      = 0;
+    std::uint32_t group_size  = 0;
+    std::uint32_t head_dim    = 0;
+    std::uint32_t kv_heads    = 0;
+    std::uint32_t query_heads = 0;
+
+    [[nodiscard]] std::uint64_t qk_width() const noexcept {
+        return std::uint64_t(query_heads + kv_heads) * head_dim;
+    }
+
+    [[nodiscard]] std::uint32_t groups() const noexcept { return budget / group_size; }
+};
+
+enum class OutputGate { Silu, Sigmoid };
+
+// Qwen4 N-gram embedding (PLE): shared hashed N-gram table, gated per stream, plus a short
+// depthwise convolution folded into the residual at selected linear-attention layers. The
+// hash metadata is small enough to travel in the artifact config; artifacts have no 64-bit
+// tensor format.
+struct PleConfig {
+    std::uint32_t ngram_size         = 0;
+    std::uint32_t heads_per_ngram    = 0;
+    std::uint64_t vocab_size_base    = 0;
+    std::uint32_t vocab_divisible_by = 0;
+    std::uint32_t split_parts        = 0;
+    std::uint32_t conv_kernel_size   = 0;
+    std::uint32_t embed_dim          = 0;
+    std::vector<std::uint32_t> layers; // 0-based text layer indices
+    std::uint32_t eos_token_id              = 0;
+    std::vector<std::uint64_t> multipliers; // one per n-gram order
+    std::vector<std::uint64_t> head_offsets;
+    std::vector<std::uint64_t> head_vocab_sizes;
+
+    [[nodiscard]] std::uint32_t heads() const noexcept {
+        return (ngram_size - 1) * heads_per_ngram;
+    }
+
+    [[nodiscard]] std::uint32_t head_width() const noexcept { return embed_dim / heads(); }
+
+    [[nodiscard]] std::uint32_t conv_state_length() const noexcept {
+        return (conv_kernel_size - 1) * ngram_size;
+    }
+};
+
+struct MoeConfig {
+    std::uint32_t num_experts                     = 0;
+    std::uint32_t num_experts_per_tok             = 0;
+    std::uint32_t moe_intermediate_size           = 0;
+    std::uint32_t shared_expert_intermediate_size = 0;
+};
+
+struct TextConfig {
+    Architecture architecture             = Architecture::Qwen4Moe;
+    std::uint32_t hidden_size             = 0;
+    std::uint32_t vocab_size              = 0;
+    std::uint32_t num_hidden_layers       = 0;
+    std::uint32_t max_position_embeddings = 0;
+    bool tie_word_embeddings              = false;
+    float rms_norm_eps                    = 0;
+    std::vector<MixerKind> layer_types;
+    std::vector<std::uint32_t> compact_layer_indices;
+    std::uint32_t full_attention_layers   = 0;
+    std::uint32_t linear_attention_layers = 0;
+    std::optional<AttentionConfig> attention;
+    std::optional<RopeConfig> rope_parameters;
+    std::optional<GdnConfig> gdn;
+    std::variant<DenseConfig, MoeConfig> ffn;
+    std::optional<PrismHadamardConfig> prism_hadamard;
+    std::optional<HyperConnectionConfig> hyper_connection;
+    std::optional<QsaConfig> qsa;
+    std::optional<PleConfig> ple;
+    OutputGate gdn_output_gate = OutputGate::Silu;
+
+    [[nodiscard]] std::uint32_t residual_width() const noexcept {
+        return hyper_connection ? hyper_connection->stream_width(hidden_size) : hidden_size;
+    }
+};
+
+struct VisionConfig {
+    std::uint32_t depth                   = 0;
+    std::uint32_t hidden_size             = 0;
+    std::uint32_t intermediate_size       = 0;
+    std::uint32_t num_heads               = 0;
+    std::uint32_t patch_size              = 0;
+    std::uint32_t temporal_patch_size     = 0;
+    std::uint32_t spatial_merge_size      = 0;
+    std::uint32_t num_position_embeddings = 0;
+    std::uint32_t position_grid_side      = 0;
+    [[nodiscard]] std::uint64_t patch_width() const;
+    [[nodiscard]] std::uint64_t merger_width() const;
+};
+
+struct DFlash2Config {
+    std::uint32_t conv_kernel_size = 0;
+    std::uint32_t conv_group_size  = 0;
+    std::uint32_t selector_rank    = 0;
+    std::uint32_t selector_top_k   = 0;
+};
+
+// The DSpine code bridge: a per-layer write that folds a codebook message back into the draft
+// residual stream, plus the serial last-write refinement width.
+struct DSpineCodeBridge {
+    std::uint32_t code_size  = 0;
+    std::uint32_t rank       = 0;
+    std::uint32_t head_topk  = 0;
+    float eps                = 0.F;
+    float kappa              = 0.F; // parsed for the contract; the bridge never applies it
+    bool has_kappa           = false;
+};
+
+struct DSpineConfig {
+    std::uint32_t block_size = 0; // trained block width: anchor + block_size-1 proposals
+    DSpineCodeBridge bridge;
+};
+
+enum class DraftBackend { DFlash, DFlash2, DSpine };
+
+struct DraftConfig {
+    AttentionConfig attention;
+    std::uint32_t intermediate_size       = 0;
+    std::uint32_t num_hidden_layers       = 0;
+    std::uint32_t max_position_embeddings = 0;
+    float rms_norm_eps                    = 0;
+    float rope_theta                      = 0;
+    std::vector<DraftAttentionKind> layer_types;
+    std::optional<std::uint32_t> sliding_window;
+    std::vector<std::uint32_t> target_layer_ids;
+    std::uint32_t mask_token_id = 0;
+    std::optional<DFlash2Config> dflash2;
+    std::optional<DSpineConfig> dspine;
+
+    [[nodiscard]] std::uint32_t local_layer_count() const noexcept {
+        return static_cast<std::uint32_t>(std::count(layer_types.begin(), layer_types.end(),
+                                                     DraftAttentionKind::SlidingAttention));
+    }
+
+    [[nodiscard]] std::uint32_t full_layer_count() const noexcept {
+        return num_hidden_layers - local_layer_count();
+    }
+
+    [[nodiscard]] std::uint32_t compact_layer_index(std::uint32_t layer) const {
+        const auto kind = layer_types.at(layer);
+        return static_cast<std::uint32_t>(
+            std::count(layer_types.begin(), layer_types.begin() + layer, kind));
+    }
+};
+
+struct Config {
+    TextConfig text;
+    std::optional<VisionConfig> vision;
+    bool mtp = false;
+    std::optional<DraftConfig> draft;
+};
+
+[[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
+
+} // namespace ninfer::models::qwen4_moe

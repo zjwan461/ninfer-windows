@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // Small fixed-capacity request execution for every backend.
 
@@ -306,7 +306,7 @@ public:
     // session back (see spill_catalog_slot). The binding lives exactly as long as the catalog
     // entry that owns it - the resource manager's slot-release observer clears it - so it can
     // never outlive its session and be applied to the next one.
-    [[nodiscard]] models::qwen3_5::RetainedSessionSnapshot
+    [[nodiscard]] typename ModelContract::RetainedSessionSnapshot
     save_retained_lane(std::uint32_t slot, std::string_view model_binding,
                        std::string_view expected_digest, std::string_view session_path = {}) {
         std::scoped_lock lock(execution_mutex_);
@@ -401,7 +401,7 @@ public:
     // that receives (path, snapshot) for each spilled session and writes the file off-thread.
     void set_eviction_sink(
         std::string model_binding,
-        std::function<void(std::string, models::qwen3_5::RetainedSessionSnapshot&&)> sink) {
+        std::function<void(std::string, typename ModelContract::RetainedSessionSnapshot&&)> sink) {
         std::scoped_lock lock(execution_mutex_);
         eviction_model_binding_ = std::move(model_binding);
         eviction_sink_          = std::move(sink);
@@ -442,7 +442,7 @@ private:
     // on the Engine's writer thread through the sink. Only sessions bound to a slot file are
     // spilled, and a spill failure never blocks the eviction itself.
     void spill_catalog_slot(std::uint32_t slot,
-                            const models::qwen3_5::ContinuationHandle& handle) noexcept {
+                            const typename ModelContract::ContinuationHandle& handle) noexcept {
         if (!eviction_sink_ || slot >= slot_session_paths_.size() ||
             slot_session_paths_[slot].empty()) {
             return;
@@ -743,7 +743,7 @@ private:
         {
             // Session save/restore copies run outside the context-cache transactions, so the
             // populated transfer stats cannot see them; add the Program's snapshot counters.
-            const models::qwen3_5::SessionSnapshotTraffic traffic =
+            const typename ModelContract::SessionSnapshotTraffic traffic =
                 instance_.program->session_snapshot_traffic();
             snapshot.main_kv_d2h_pages += traffic.main_kv_d2h_pages;
             snapshot.main_kv_h2d_pages += traffic.main_kv_h2d_pages;
@@ -2378,7 +2378,7 @@ private:
     // Auto-save sink installed by the Engine when auto_save_evicted is on; the writer thread
     // that drains it lives in Engine::Impl. Guarded by execution_mutex_.
     std::string eviction_model_binding_;
-    std::function<void(std::string, models::qwen3_5::RetainedSessionSnapshot&&)> eviction_sink_;
+    std::function<void(std::string, typename ModelContract::RetainedSessionSnapshot&&)> eviction_sink_;
     // Fork-local session persistence, guarded by execution_mutex_: the session file each slot
     // is bound to (spill target on eviction) and the digest/checkpoint cache that keeps stats
     // publication from hashing a deep ledger every unit.

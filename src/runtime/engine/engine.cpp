@@ -1,4 +1,4 @@
-#include "ninfer/engine.h"
+﻿#include "ninfer/engine.h"
 
 #include "core/device.h"
 #include "core/nvtx.h"
@@ -25,7 +25,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <utility>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -62,17 +62,20 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 
 } // namespace
 
+using PreparedPromptValue =
+    std::variant<models::qwen3_5::PreparedPrompt, models::qwen4_moe::PreparedPrompt>;
+
 class PreparedPrompt::Impl {
 public:
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         models::qwen3_5::PreparedPrompt prepared)
+         PreparedPromptValue prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    models::qwen3_5::PreparedPrompt value;
+    PreparedPromptValue value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -171,42 +174,65 @@ std::string slot_model_binding(const LoadSummary& load) {
 
 class Engine::Impl {
 public:
-    using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
-    using ScoringCore    = runtime::CausalScoreCore<runtime::ModelInstance>;
-    using Core =
-        std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>>;
+    using GenerationCore    = runtime::EngineCore<runtime::ModelInstance>;
+    using ScoringCore       = runtime::CausalScoreCore<runtime::ModelInstance>;
+    using Qwen4GenerationCore = runtime::EngineCore<runtime::Qwen4MoeInstance>;
+    using Qwen4ScoringCore    = runtime::CausalScoreCore<runtime::Qwen4MoeInstance>;
+    using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
+                              std::unique_ptr<ScoringCore>,
+                              std::unique_ptr<Qwen4GenerationCore>,
+                              std::unique_ptr<Qwen4ScoringCore>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        auto constructed  = runtime::construct_model(options, device);
-        active            = std::move(constructed.instance);
-        load              = std::move(constructed.load);
-        sampling_defaults = active->frontend.sampling_defaults();
+        auto constructed = runtime::construct_model(options, device);
+        active           = std::move(constructed.instance);
+        load             = std::move(constructed.load);
+        sampling_defaults = std::visit(
+            [](const auto& instance) { return instance->frontend.sampling_defaults(); }, active);
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        if (options.purpose == EnginePurpose::CausalScoring) {
-            core = std::make_unique<ScoringCore>(*active, device);
-        } else {
-            core = std::make_unique<GenerationCore>(*active, device, options,
-                                                    std::move(constructed.context_cost));
-        }
+        std::visit(
+            [&](auto& instance) {
+                using Instance = std::remove_cvref_t<decltype(*instance)>;
+                if (options.purpose == EnginePurpose::CausalScoring) {
+                    if constexpr (std::is_same_v<Instance, runtime::Qwen4MoeInstance>) {
+                        core = std::make_unique<Qwen4ScoringCore>(*instance, device);
+                    } else {
+                        core = std::make_unique<ScoringCore>(*instance, device);
+                    }
+                } else {
+                    if constexpr (std::is_same_v<Instance, runtime::Qwen4MoeInstance>) {
+                        core = std::make_unique<Qwen4GenerationCore>(
+                            *instance, device, options, std::move(constructed.context_cost));
+                    } else {
+                        core = std::make_unique<GenerationCore>(
+                            *instance, device, options, std::move(constructed.context_cost));
+                    }
+                }
+            },
+            active);
         if (options.auto_save_evicted) {
             std::visit(
                 [&](auto& constructed_core) {
-                    if constexpr (requires {
-                                      constructed_core->set_eviction_sink(
-                                          std::string(),
-                                          std::function<void(
-                                              std::string,
-                                              models::qwen3_5::RetainedSessionSnapshot&&)>());
-                                  }) {
-                        constructed_core->set_eviction_sink(
-                            slot_model_binding(load),
-                            [this](std::string path,
-                                   models::qwen3_5::RetainedSessionSnapshot&& snapshot) {
-                                enqueue_write(std::move(path), std::move(snapshot));
-                            });
+                    using CoreState = std::remove_cvref_t<decltype(constructed_core)>;
+                    if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                        return;
+                    } else {
+                        using Snapshot = typename CoreState::element_type::ModelContract::
+                            RetainedSessionSnapshot;
+                        if constexpr (requires {
+                                          constructed_core->set_eviction_sink(
+                                              std::string(),
+                                              std::function<void(std::string, Snapshot&&)>());
+                                      }) {
+                            constructed_core->set_eviction_sink(
+                                slot_model_binding(load),
+                                [this](std::string path, Snapshot&& snapshot) {
+                                    enqueue_write(std::move(path), std::move(snapshot));
+                                });
+                        }
                     }
                 },
                 core);
@@ -227,13 +253,16 @@ public:
     // publishes each file with the same write-then-rename discipline as an explicit save.
     struct PendingWrite {
         std::string path;
-        models::qwen3_5::RetainedSessionSnapshot snapshot;
+        std::uint32_t tokens = 0;
+        std::vector<std::uint8_t> bytes;
     };
 
-    void enqueue_write(std::string path, models::qwen3_5::RetainedSessionSnapshot&& snapshot) {
+    template <class Snapshot>
+    void enqueue_write(std::string path, Snapshot&& snapshot) {
         std::unique_lock lock(writer_mutex);
         if (!writer.joinable()) { writer = std::thread([this] { writer_loop(); }); }
-        pending_writes.push_back(PendingWrite{std::move(path), std::move(snapshot)});
+        pending_writes.push_back(PendingWrite{std::move(path), snapshot.tokens,
+                                             std::move(snapshot.bytes)});
         lock.unlock();
         writer_cv.notify_one();
     }
@@ -248,7 +277,7 @@ public:
 
     EngineOptions options;
     DeviceContext device;
-    std::unique_ptr<runtime::ModelInstance> active;
+    runtime::InstanceVariant active;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     Core core;
@@ -274,17 +303,17 @@ private:
 
             SlotAutoSaveEvent event;
             event.path         = item.path;
-            event.tokens       = item.snapshot.tokens;
-            event.bytes        = item.snapshot.bytes.size();
+            event.tokens       = item.tokens;
+            event.bytes        = item.bytes.size();
             const auto started = std::chrono::steady_clock::now();
             try {
                 if (const std::optional<std::uint32_t> deeper =
-                        spill_guard.blocks(item.path, item.snapshot.tokens)) {
+                        spill_guard.blocks(item.path, item.tokens)) {
                     // A stale copy of the session must not roll the file back (D3).
                     event.skipped_behind_tokens = deeper;
                 } else {
-                    write_snapshot_file(item.path, item.snapshot.bytes);
-                    spill_guard.note_spilled(item.path, item.snapshot.tokens);
+                    write_snapshot_file(item.path, item.bytes);
+                    spill_guard.note_spilled(item.path, item.tokens);
                 }
             } catch (const std::exception& error) {
                 event.error = error.what();
@@ -337,16 +366,21 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto prepared      = impl_->active->frontend.prepare(std::move(input), control);
-    PromptSummary info = prepared.summary();
-    const SamplingMode sampling_mode =
-        info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    if (info.prompt_tokens > impl_->active->capacity) {
-        throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
-    }
-    const PromptPreparationStats preparation = prepared.preparation_stats();
-    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode,
-                                                                 std::move(prepared)));
+    return std::visit(
+        [&](auto& instance) -> PreparedPrompt {
+            using Instance = std::remove_cvref_t<decltype(*instance)>;
+            auto prepared  = instance->frontend.prepare(std::move(input), control);
+            PromptSummary info = prepared.summary();
+            const SamplingMode sampling_mode =
+                info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
+            if (info.prompt_tokens > instance->capacity) {
+                throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
+            }
+            const PromptPreparationStats preparation = prepared.preparation_stats();
+            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                info, preparation, sampling_mode, std::move(prepared)));
+        },
+        impl_->active);
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
@@ -354,24 +388,32 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
                                     static_cast<std::uint64_t>(token_ids.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    if (token_ids.size() > impl_->active->capacity) {
-        throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(token_ids.size(), impl_->active->capacity));
-    }
-    auto prepared =
-        impl_->active->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
-    PromptSummary info = prepared.summary();
-    if (info.prompt_tokens > impl_->active->capacity) {
-        throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
-    }
-    const PromptPreparationStats preparation = prepared.preparation_stats();
-    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-        info, preparation, SamplingMode::Thinking, std::move(prepared)));
+    return std::visit(
+        [&](auto& instance) -> PreparedPrompt {
+            using Instance = std::remove_cvref_t<decltype(*instance)>;
+            if (token_ids.size() > instance->capacity) {
+                throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                                   context_capacity_error(token_ids.size(), instance->capacity));
+            }
+            auto prepared = instance->frontend.prepare_tokens(std::move(token_ids),
+                                                             allow_prefix_identity);
+            PromptSummary info = prepared.summary();
+            if (info.prompt_tokens > instance->capacity) {
+                throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+            }
+            const PromptPreparationStats preparation = prepared.preparation_stats();
+            using Prompt = typename Instance::ModelContract::PreparedPrompt;
+            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                info, preparation, SamplingMode::Thinking, std::move(prepared)));
+        },
+        impl_->active);
 }
 
 std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->active->frontend.tokenize_text(text);
+    return std::visit(
+        [&](const auto& instance) { return instance->frontend.tokenize_text(text); },
+        impl_->active);
 }
 
 std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target) {
@@ -392,8 +434,10 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     std::vector<float> result  = std::visit(
         [&](auto& core) -> std::vector<float> {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
-                return core->score(std::move(prompt.impl_->value), first_target);
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Qwen4ScoringCore>>) {
+                using Prompt = typename CoreState::element_type::PreparedPrompt;
+                return core->score(std::get<Prompt>(std::move(prompt.impl_->value)), first_target);
             } else {
                 throw std::logic_error("Engine scoring core is unavailable");
             }
@@ -407,7 +451,9 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
 
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->active->frontend.count_tokens(std::move(input), control);
+    return std::visit(
+        [&](auto& instance) { return instance->frontend.count_tokens(std::move(input), control); },
+        impl_->active);
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -472,12 +518,16 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 throw std::logic_error("Engine core is unavailable");
-            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
+            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>> ||
+                                 std::is_same_v<CoreState,
+                                                std::unique_ptr<Impl::Qwen4ScoringCore>>) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
-                auto submission = core->submit(std::move(prompt.impl_->value), prompt_summary,
-                                               prepare_seconds, std::move(resolved_options),
-                                               consumer_mode, observation, pending_deadline);
+                using Prompt = typename CoreState::element_type::PreparedPrompt;
+                auto submission = core->submit(std::get<Prompt>(std::move(prompt.impl_->value)),
+                                               prompt_summary, prepare_seconds,
+                                               std::move(resolved_options), consumer_mode,
+                                               observation, pending_deadline);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -519,7 +569,9 @@ MemorySummary Engine::memory_summary() const {
 
 MediaCacheSummary Engine::media_cache_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->active->frontend.media_cache_summary();
+    return std::visit(
+        [](const auto& instance) { return instance->frontend.media_cache_summary(); },
+        impl_->active);
 }
 
 bool Engine::healthy() const {
@@ -584,24 +636,32 @@ SlotSaveResult Engine::save_slot(std::uint32_t lane, const std::string& path,
     // A pending auto-save of the same path must not land after this explicit save.
     impl_->drain_writes();
     const std::string binding = slot_model_binding(impl_->load);
-    models::qwen3_5::RetainedSessionSnapshot snapshot = std::visit(
-        [&](auto& core) -> models::qwen3_5::RetainedSessionSnapshot {
-            if constexpr (requires { core->save_retained_lane(lane, binding, expected_digest,
-                                                              path); }) {
-                return core->save_retained_lane(lane, binding, expected_digest, path);
+    std::uint32_t saved_tokens = 0;
+    std::size_t saved_bytes    = 0;
+    std::string saved_digest;
+    std::visit(
+        [&](auto& core) {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Qwen4GenerationCore>>) {
+                using Snapshot =
+                    typename CoreState::element_type::ModelContract::RetainedSessionSnapshot;
+                Snapshot snapshot = core->save_retained_lane(lane, binding, expected_digest, path);
+                Impl::write_snapshot_file(path, snapshot.bytes);
+                impl_->spill_guard.note_authoritative(path, snapshot.tokens);
+                saved_tokens = snapshot.tokens;
+                saved_bytes  = snapshot.bytes.size();
+                saved_digest = std::move(snapshot.session_digest);
             } else {
                 throw std::logic_error("session persistence requires a generation Engine");
             }
         },
         impl_->core);
 
-    Impl::write_snapshot_file(path, snapshot.bytes);
-    impl_->spill_guard.note_authoritative(path, snapshot.tokens);
-
     SlotSaveResult result;
-    result.tokens         = snapshot.tokens;
-    result.bytes          = snapshot.bytes.size();
-    result.session_digest = std::move(snapshot.session_digest);
+    result.tokens         = saved_tokens;
+    result.bytes          = saved_bytes;
+    result.session_digest = std::move(saved_digest);
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;
 }

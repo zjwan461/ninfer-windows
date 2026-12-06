@@ -2,8 +2,11 @@
 #include "artifact/reader.h"
 #include "artifact/formats.h"
 #include "core/startup.h"
+#include "models/registry.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/measurement.h"
+#include "models/qwen4_moe/load.h"
+#include "models/qwen4_moe/measurement.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,46 +140,38 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     }
     return options;
 }
+namespace {
 
-ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
-                             const EngineOptions& options)
-    : model(std::move(source)), parameters(*model),
-      frontend(models::qwen3_5::make_frontend(
-          model->resources(), {.chat_template_path       = options.chat_template_path,
-                               .architecture             = model->config().text.architecture,
-                               .vision_enabled           = options.enable_vision,
-                               .max_context              = options.max_context,
-                               .media_cache_bytes        = options.media_cache_bytes,
-                               .media_live_bytes         = options.media_live_bytes,
-                               .media_preprocess_threads = options.media_preprocess_threads,
-                               .vision_max_tokens        = options.vision_max_tokens})),
-      capacity(options.max_context) {}
+models::Architecture artifact_architecture(const artifact::Reader& reader) {
+    const auto& config = reader.directory().component("text").config;
+    std::string architecture;
+    if (const auto it = config.find("architectures");
+        it != config.end() && it->is_array() && !it->empty()) {
+        architecture = it->front().template get<std::string>();
+    }
+    const std::string model_type = config.value("model_type", std::string{});
+    return models::resolve_architecture(architecture, model_type);
+}
 
-ModelInstance::~ModelInstance() = default;
-
-ConstructedModel construct_model(const EngineOptions& options, DeviceContext& device) {
-    validate_options(options);
-    const auto start = Clock::now();
-    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    artifact::Reader reader(options.artifact_path);
-    inspect.complete();
+template <class Runtime>
+ConstructedModel construct_model_for(const EngineOptions& options, DeviceContext& device,
+                                     const artifact::Reader& reader, Clock::time_point start) {
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    auto plan = models::qwen3_5::plan_load(reader, models::load_options(options));
+    auto plan = Runtime::plan(reader, options);
     binding.complete();
-    auto model =
-        models::qwen3_5::materialize_model(std::move(plan), device, &options.startup_observer);
+    auto model = Runtime::materialize(std::move(plan), device, &options.startup_observer);
     device.synchronize();
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
-    auto instance = std::make_unique<ModelInstance>(std::move(model), options);
+    auto instance = std::make_unique<BasicModelInstance<Runtime>>(std::move(model), options);
     frontend.complete();
     StartupPhaseScope planning(options.startup_observer, StartupPhase::TargetFinalize);
-    const auto signature = models::qwen3_5::prefill_signature(*instance->model);
+    const auto signature = Runtime::prefill_signature(*instance->model);
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
             .prefill_signature = signature},
         options.context_cost.preset_path);
-    auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
+    auto planner = Runtime::make_planner(instance->parameters, device, options);
     auto resolution = resolve_kv_capacity(options.kv_capacity, planner.capacity_curve(),
                                           current_free_device_bytes());
     auto sequence   = std::move(planner).finalize(resolution.main_page_groups);
@@ -187,15 +182,15 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     instance->kv_capacity_resolution = resolution;
     planning.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
-    instance->program = models::qwen3_5::create_program(instance->parameters, std::move(sequence),
-                                                        device, options.startup_observer);
+    instance->program = Runtime::create_program(instance->parameters, std::move(sequence), device,
+                                                options.startup_observer);
     device.synchronize();
     program.complete();
     instance->kv_capacity_resolution.available_after_startup_bytes = current_free_device_bytes();
     const auto& stats = instance->model->storage_stats();
     LoadSummary summary;
-    summary.architecture = models::architecture_name(instance->model->config().text.architecture);
-    summary.model_name   = instance->model->info().name;
+    summary.architecture  = models::architecture_name(instance->model->config().text.architecture);
+    summary.model_name    = instance->model->info().name;
     summary.prefill_signature = signature;
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {
@@ -213,6 +208,58 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);
     return {std::move(instance), std::move(summary), std::move(context_cost.model)};
+}
+
+} // namespace
+
+Qwen3_5Runtime::Frontend Qwen3_5Runtime::make_frontend(const Model& model,
+                                                       const EngineOptions& options) {
+    return models::qwen3_5::make_frontend(
+        model.resources(), {.chat_template_path       = options.chat_template_path,
+                            .architecture             = model.config().text.architecture,
+                            .vision_enabled           = options.enable_vision,
+                            .max_context              = options.max_context,
+                            .media_cache_bytes        = options.media_cache_bytes,
+                            .media_live_bytes         = options.media_live_bytes,
+                            .media_preprocess_threads = options.media_preprocess_threads,
+                            .vision_max_tokens        = options.vision_max_tokens});
+}
+
+std::string Qwen3_5Runtime::prefill_signature(const Model& model) {
+    return models::qwen3_5::prefill_signature(model);
+}
+
+Qwen4MoeRuntime::Frontend Qwen4MoeRuntime::make_frontend(const Model& model,
+                                                         const EngineOptions& options) {
+    return models::qwen4_moe::make_frontend(
+        model.resources(), {.chat_template_path       = options.chat_template_path,
+                            .architecture             = model.config().text.architecture,
+                            .vision_enabled           = options.enable_vision,
+                            .max_context              = options.max_context,
+                            .media_cache_bytes        = options.media_cache_bytes,
+                            .media_live_bytes         = options.media_live_bytes,
+                            .media_preprocess_threads = options.media_preprocess_threads,
+                            .vision_max_tokens        = options.vision_max_tokens});
+}
+
+std::string Qwen4MoeRuntime::prefill_signature(const Model& model) {
+    return models::qwen4_moe::prefill_signature(model);
+}
+
+ConstructedModel construct_model(const EngineOptions& options, DeviceContext& device) {
+    validate_options(options);
+    const auto start = Clock::now();
+    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    artifact::Reader reader(options.artifact_path);
+    inspect.complete();
+    switch (artifact_architecture(reader)) {
+    case models::Architecture::Qwen4Moe:
+        return construct_model_for<Qwen4MoeRuntime>(options, device, reader, start);
+    case models::Architecture::Qwen3_5:
+    case models::Architecture::Qwen3_5Moe:
+        return construct_model_for<Qwen3_5Runtime>(options, device, reader, start);
+    }
+    throw std::invalid_argument("unsupported artifact architecture");
 }
 
 } // namespace ninfer::runtime

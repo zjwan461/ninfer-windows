@@ -13,3 +13,8 @@ include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)
 include(qwen3_5/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
+
+include(qwen4_moe/loading_sources.cmake)
+include(qwen4_moe/frontend_sources.cmake)
+include(qwen4_moe/execution_sources.cmake)
+include(qwen4_moe/program_sources.cmake)

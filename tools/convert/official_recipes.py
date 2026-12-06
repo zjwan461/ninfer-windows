@@ -685,6 +685,67 @@ def _bonsai2_27b_mtp(layer):
     return configure
 
 
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B: q4 routed experts, q8 dense/indexer/PLE table, bf16 hyper-connections."""
+    config = model.components["text"]["config"]
+    if "ple" not in config:
+        raise ValueError("this official recipe requires the Qwen4 PLE topology")
+    _optional(model, recipe)
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if "/ple/" in name:
+            # The 20.5B-row hashed table is read once per token; q8 keeps it near half of bf16.
+            # The small gated-projection tensors stay bf16 so the gate ratio is not quantized.
+            if name.startswith("text/layers/") and "/ple/embedding/shard_" in name:
+                _assign(recipe, name, Q8)
+            continue
+        if "/hyper/" in name or not name.startswith("text/layers/"):
+            continue
+        if not parameter.projection:
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection", "/moe/router",
+                          "/moe/shared_score")):
+            continue
+        if "/moe/experts/" in name:
+            layer = int(name.split("/")[2])
+            format = (Q6 if layer in (34, 38, 39) else Q5) if name.endswith("/down") else Q4
+        else:
+            format = Q8
+        _assign(recipe, name, format)
+
+
+def qwen4_bf16(model, recipe, sources):
+    """Qwen4 reference path: every tensor stays bf16 (no quantization), for differential tests."""
+    if "ple" not in model.components["text"]["config"]:
+        raise ValueError("this recipe requires the Qwen4 PLE topology")
+    _optional(model, recipe)
+
+
+def qwen4_q8(model, recipe, sources):
+    """Qwen4 differential path at product geometry: q8 everywhere (the SparseMoe native bank)."""
+    if "ple" not in model.components["text"]["config"]:
+        raise ValueError("this recipe requires the Qwen4 PLE topology")
+    _optional(model, recipe)
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q8)
+    for name, parameter in model.parameters.items():
+        if "/ple/" in name:
+            if "/ple/embedding/shard_" in name:
+                _assign(recipe, name, Q8)
+            continue
+        if "/moe/router" in name or "/moe/shared_score" in name:
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection", "/gdn/dt_bias")):
+            continue
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if "/moe/experts/" in name:
+            _assign(recipe, name, Q8)
+            continue
+        _assign(recipe, name, Q8)
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -693,6 +754,9 @@ RECIPES = {
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
+    "qwen4_35b_a3b": qwen4_35b_a3b,
+    "qwen4_bf16": qwen4_bf16,
+    "qwen4_q8": qwen4_q8,
     "bonsai2_27b": bonsai2_27b,
     **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
 }

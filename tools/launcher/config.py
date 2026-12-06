@@ -135,6 +135,16 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "preset": "GSQ-RCO IQ2_S · 4080s",
         "note": "最小的一档，质量代价可见；长上下文优先时选它，内置预设覆盖三张卡的 IQ2_S 档",
     },
+    {
+        "label": "Qwen4-35B-A3B q4e/q8（文本+视觉+MTP，单文件 44.4 GB）",
+        "repo": "zjwan461/Qwen4-35B-A3B-NInfer",
+        "filename": "qwen4_35b_a3b_q4e_q8.ninfer",
+        "size_gb": 44.43,  # 44 434 484 736 B
+        "preset": "Qwen4-35B-A3B · 4090",
+        "note": "Qwen4 是 GDN + QSA 稀疏注意力 + 256 专家 MoE + 超连接 + PLE 的混合架构，"
+                "原生 1M 位置；专家 q4（down q5、34/38/39 层 q6）、稠密 q8；权重约 20 GiB，"
+                "需要 ≥24 GB 显存",
+    },
 )
 
 GROUPS: tuple[tuple[str, str], ...] = (
@@ -1544,6 +1554,34 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 device_state_slots=3,
                 host_state_slots=4,
                 host_kv_mib=4096,
+            )
+        )
+    qwen4 = resolve_artifact("qwen4_35b_a3b_q4e_q8.ninfer", roots)
+    qwen4 = (
+        qwen4
+        if qwen4.lower().endswith(".ninfer")
+        else str(Path(qwen4) / "qwen4_35b_a3b_q4e_q8.ninfer")
+    )
+    # Qwen4 的稀疏注意力按 bf16 K + fp16 V 存储，KV 压缩档不适用（--kv-dtype bf16）；
+    # 权重约 20 GiB，16 GB 档放不下，所以只给 24 GB 以上的两档。上下文按每 token
+    # 约 20 KiB KV（10 个全注意力层 × 2 KV 头 × 256 维 × K/V）估：32 GB 卡 131 k×1、
+    # 48 GB 卡 262 k×2 留出足够余量。
+    for card, engine, card_overrides in (
+        ("4080s", engine_4080s,
+         {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
+        ("4090", engine_4090,
+         {"max_context": 131072, "max_concurrency": 1, "prefill_chunk": 1024}),
+    ):
+        presets.append(
+            profile(
+                f"Qwen4-35B-A3B · {card}", engine, qwen4,
+                model_id="qwen4-35b-a3b",
+                default_max_tokens=32768,
+                kv_dtype="bf16",
+                spec="mtp",
+                draft_tokens=3,
+                vision=True,
+                **card_overrides,
             )
         )
     return presets

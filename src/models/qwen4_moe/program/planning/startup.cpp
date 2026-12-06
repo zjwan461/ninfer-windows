@@ -111,6 +111,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
 
+    if (config.qsa.has_value() && plan.kv_storage != KvCacheStorage::BFloat16) {
+        throw std::invalid_argument(
+            "Qwen4 sparse attention stores K as bf16 and V as fp16; use --kv-dtype bf16");
+    }
+
     if (!plan.context_cache.device_state_slots) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }

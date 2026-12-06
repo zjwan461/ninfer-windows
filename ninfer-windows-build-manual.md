@@ -294,7 +294,7 @@ hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir <m
 :: Qwen4-35B-A3B（约 44.6 GB，含视觉 + MTP + 索引式 proposal 头，1M 位置；本 fork 产物）
 hf download zjwan461/Qwen4-35B-A3B-NInfer qwen4_35b_a3b_q4e_q8.ninfer --local-dir <model-dir>
 ```
-> Qwen4 的 `.ninfer` 需要本 fork 的引擎（上游 NInfer 读不了 Qwen4 的 MoE/hyper-connection/PLE 绑定）；下载后请用模型卡上的 SHA-256 核对单文件（`6489afa1…92603721`）。其余 artifact 同样以各自模型卡上的校验值为准。
+> Qwen4 的 `.ninfer` 需要本 fork 的引擎（上游 NInfer 读不了 Qwen4 的 MoE/hyper-connection/PLE 绑定）；下载后请用模型卡上的 SHA-256 核对单文件（`5dc5b396…4241cf2e`）。其余 artifact 同样以各自模型卡上的校验值为准。
 
 ---
 
@@ -339,7 +339,7 @@ build-4080s\apps\ninfer-serve.exe <model-dir>\qwen4_35b_a3b_q4e_q8.ninfer ^
   --spec mtp --draft-tokens 3 --lm-head-draft --ngram chain
 ```
 - Qwen4 的 artifact 自带索引式 proposal 头（131072 行），`--lm-head-draft` 才可用；不加则只用 MTP。`--ngram chain` 在 Qwen4 上同样可用（MTP 提案 + n-gram 续写）。`--ngram-n` 默认 8，短 prompt 下通常匹配不到后缀，可显式 `--ngram-n 2 --ngram-min 1` 观察。
-- `--kv-dtype bf16` 是 Qwen4 稀疏 attention 的硬要求（K 存 bf16、V 存 fp16）；不要换成 `rk4v4-e8` 等压缩档。
+- `--kv-dtype bf16` 是 Qwen4 的硬要求（K 存 bf16、V 存 fp16）；引擎在启动期会拒绝其它 KV 档位（`Qwen4 sparse attention stores K as bf16 and V as fp16; use --kv-dtype bf16`）。
 - 显存：设备权重约 20 GiB（PLE 的 21.76 GB 哈希表常驻主机），24 GB 卡可跑，16 GB 卡不适用。
 
 ---

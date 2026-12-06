@@ -375,7 +375,11 @@ def build_model(
     config["ple"]["hashing"] = _ple_hashing(base, config)
     records: dict = {"text": {"config": config}}
     if "vision" in selected:
-        records["vision"] = {"config": vision_config(base.config, config), "target": "text"}
+        vision = vision_config(base.config, config)
+        # The shared builder names the tower after the Qwen3.5 text family; Qwen4's
+        # vision tower is the same architecture under its own model_type.
+        vision["model_type"] = "qwen4_moe_vision"
+        records["vision"] = {"config": vision, "target": "text"}
     if "mtp" in selected:
         records["mtp"] = {"config": {"architectures": [MTP_ARCH]}, "target": "text"}
     refs, resources, count, special = load_resources(

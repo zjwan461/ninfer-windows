@@ -70,10 +70,28 @@ void require_sparse_storage(const PagedKVBatchLayerView& cache, const char* op) 
                 std::string(op) + ": rk4v4 storage needs packed i4 keys/values and fp16 scales");
         }
         return;
+    case KvCacheStorage::RK4V4E8:
+        // The E8 lattice shapes the encoder only: the stored codes are the same packed i4 pairs.
+        if (cache.k_pages.dtype != DType::U8 || cache.v_pages.dtype != DType::U8 ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(
+                std::string(op) + ": rk4v4-e8 storage needs packed i4 keys/values and fp16 scales");
+        }
+        return;
+    case KvCacheStorage::RK2V4E8:
+        if (cache.k_pages.dtype != DType::U8 || cache.v_pages.dtype != DType::U8 ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(
+                std::string(op) + ": rk2v4-e8 storage needs 2-bit E8-root keys, packed i4 values "
+                                  "and fp16 scales");
+        }
+        return;
     default:
         throw std::invalid_argument(std::string(op) +
-                                    ": only bf16, fp8, int8, nvfp4, k8v4, rk8v4 and rk4v4 KV "
-                                    "storage are supported");
+                                    ": only bf16, fp8, int8, nvfp4, k8v4, rk8v4, rk4v4, "
+                                    "rk4v4-e8 and rk2v4-e8 KV storage are supported");
     }
 }
 

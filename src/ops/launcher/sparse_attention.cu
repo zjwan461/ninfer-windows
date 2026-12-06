@@ -71,11 +71,14 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
         case KvCacheStorage::Nvfp4Group16: launch.template operator()<SparseKvMode::Nvfp4>(); break;
         case KvCacheStorage::Fp8KeyNvfp4Value: launch.template operator()<SparseKvMode::K8v4>(); break;
         case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64: {
+        case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
+        case KvCacheStorage::RK4V4E8:
+        case KvCacheStorage::RK2V4E8: {
             require(width == 256, "sparse_attention: rk8v4/rk4v4 need head width 256");
             const bool int8_key = cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
-            const auto launch_rotated = [&]<bool KInt8>() {
-                sparse_attention_rot64_kernel<KInt8><<<grid, kThreads, 0, stream>>>(
+            const bool e8_root  = cache.storage == KvCacheStorage::RK2V4E8;
+            const auto launch_rotated = [&]<bool KInt8, bool KE8Root>() {
+                sparse_attention_rot64_kernel<KInt8, KE8Root><<<grid, kThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(new_k.data),
                     static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes,
@@ -84,10 +87,12 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
                     cache.block_tables.ne[0], rows_ptr, rows, tokens, heads, kv_heads, width, scale,
                     static_cast<__nv_bfloat16*>(out.data));
             };
-            if (int8_key) {
-                launch_rotated.template operator()<true>();
+            if (e8_root) {
+                launch_rotated.template operator()<false, true>();
+            } else if (int8_key) {
+                launch_rotated.template operator()<true, false>();
             } else {
-                launch_rotated.template operator()<false>();
+                launch_rotated.template operator()<false, false>();
             }
             break;
         }

@@ -5,8 +5,11 @@
 // byte) and V as packed signed 4-bit codes, all under the same H64. Unlike fp8 (which rotates Q
 // once because the H256 is applied to the whole row), the H64 here acts within each 64-group, so
 // a rotated row is decoded into shared memory and un-rotated group by group before the dot
-// product. E8 lattice variants (rk4v4-e8, rk2v4-e8) are not implemented for the sparse gather.
+// product. rk4v4-e8 stores the same packed signed 4-bit code pairs (the E8 lattice only shapes the
+// encoder), so it shares the rk4v4 decode; rk2v4-e8 stores 2-byte E8-root codes (root, log-radius
+// and axis) per 8 dimensions and decodes them with the E8 root table before the same un-rotation.
 
+#include "ops/kernel/e8_root_codec.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -43,7 +46,7 @@ __device__ __forceinline__ void sparse64_rotate_groups(float* vector, std::int32
     __syncthreads();
 }
 
-template <bool KInt8>
+template <bool KInt8, bool KE8Root = false>
 __global__ void sparse_attention_rot64_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
     const std::int32_t* selection, const std::int32_t* positions, const std::uint8_t* cache_k,
@@ -81,7 +84,14 @@ __global__ void sparse_attention_rot64_kernel(
         const float s = __half2float(key ? k_scale[sparse64_plane_offset(page, kv, off, g, 4, kv_heads)]
                                          : v_scale[sparse64_plane_offset(page, kv, off, g, 4, kv_heads)]);
         if (tid < width) {
-            if (key && KInt8) {
+            if (key && KE8Root) {
+                // rk2v4-e8 keys: one (root, log-radius/axis) byte pair per 8 dimensions.
+                const auto* pair = codes + sparse64_plane_offset(page, kv, off, (tid >> 3) * 2, 64, kv_heads);
+                std::int8_t decoded[8];
+                e8_root_decode_8d_fast(static_cast<std::uint8_t>(pair[0]),
+                                       static_cast<std::uint8_t>(pair[1]), decoded);
+                row[tid] = static_cast<float>(decoded[tid & 7]) * s;
+            } else if (key && KInt8) {
                 row[tid] = static_cast<float>(static_cast<std::int8_t>(
                                codes[sparse64_plane_offset(page, kv, off, tid, 256, kv_heads)])) *
                            s;

@@ -1,0 +1,225 @@
+#pragma once
+
+// Storage-aware cached-row decode for the QSA sparse attention gather. The bf16 kernel lives in
+// sparse_attention.cuh; this header adds the row-scaled fp8, group-scaled int8, NVFP4 and k8v4
+// formats. Plane geometry follows paged_kv_storage_layout(): codes and scales are page-major with
+// the leading extents below. Every rotated format stores H256(K) and/or H256(V) and rotates Q once
+// per (query, head); a rotated V is un-rotated on the accumulated output.
+//
+// nvfp4 and k8v4 are implemented from the dense-path codecs (nvfp4_group16_codec.cuh) but are not
+// yet validated on this sm_89 machine; they are expected to be qualified on an sm_120a card.
+
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <math_constants.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace ninfer::ops::detail {
+
+enum class SparseKvMode : int { Fp8 = 0, Int8 = 1, Nvfp4 = 2, K8v4 = 3 };
+
+__device__ __forceinline__ std::int64_t sparse_plane_offset(std::int32_t page, std::int32_t kv_head,
+                                                             std::int32_t page_offset,
+                                                             std::int32_t d, std::int32_t width,
+                                                             std::int32_t kv_heads) {
+    return static_cast<std::int64_t>(width) * 64 * (kv_head + kv_heads * page) +
+           static_cast<std::int64_t>(width) * page_offset + d;
+}
+
+__device__ __forceinline__ float sparse_fp8_code_value(std::uint8_t code, __half scale) {
+    __nv_fp8_e4m3 value;
+    value.__x = code;
+    return static_cast<float>(value) * __half2float(scale);
+}
+
+__device__ __forceinline__ float sparse_int8_code_value(std::int8_t code, __half scale) {
+    return static_cast<float>(code) * __half2float(scale);
+}
+
+__device__ __forceinline__ float sparse_nvfp4_code_value(std::uint8_t packed, bool high_nibble,
+                                                         std::uint8_t scale_byte) {
+    const float2 pair = decode_nvfp4_e2m1x2(packed);
+    return (high_nibble ? pair.y : pair.x) * decode_nvfp4_e4m3(scale_byte);
+}
+
+template <SparseKvMode Mode>
+__device__ __forceinline__ bool sparse_rotates_v() {
+    return Mode == SparseKvMode::Nvfp4 || Mode == SparseKvMode::K8v4;
+}
+
+template <SparseKvMode Mode>
+__device__ __forceinline__ bool sparse_rotates_q() {
+    return Mode != SparseKvMode::Int8;
+}
+
+// One block per (query, head). D <= 256 and blockDim.x == 256.
+template <SparseKvMode Mode>
+__global__ void sparse_attention_quant_kernel(
+    const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
+    const std::int32_t* selection, const std::int32_t* positions, const std::uint8_t* cache_k,
+    const std::uint8_t* cache_v, const std::uint8_t* cache_k_scale,
+    const std::uint8_t* cache_v_scale, const std::int32_t* tables, std::int32_t table_stride,
+    const std::int32_t* table_rows, std::int32_t rows, std::int32_t tokens, std::int32_t heads,
+    std::int32_t kv_heads, std::int32_t width, float scale, __nv_bfloat16* out) {
+    __shared__ float reduction[256];
+    __shared__ float qrow[256];
+    const std::int32_t t     = blockIdx.x;
+    const std::int32_t h     = blockIdx.y;
+    const std::int32_t tid   = threadIdx.x;
+    const std::int32_t group = heads / kv_heads;
+    const std::int32_t kv    = h / group;
+    const std::int32_t pos   = positions[t];
+    const std::int32_t first = positions[0];
+    const std::int32_t* block_table =
+        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    const std::int64_t q_base =
+        static_cast<std::int64_t>(width) * (h + static_cast<std::int64_t>(heads) * t);
+
+    // The H256 normalization is 2^-4; the transform is its own inverse.
+    const auto rotate = [&](float* vector) {
+        for (std::int32_t stride = 1; stride < 256; stride <<= 1) {
+            if ((tid & stride) == 0) {
+                const float low    = vector[tid];
+                const float high   = vector[tid | stride];
+                vector[tid]        = __fadd_rn(low, high);
+                vector[tid | stride] = __fsub_rn(low, high);
+            }
+            __syncthreads();
+        }
+        vector[tid] = __fmul_rn(vector[tid], 0x1p-4f);
+        __syncthreads();
+    };
+
+    qrow[tid] = tid < width ? __bfloat162float(q[q_base + tid]) : 0.0F;
+    __syncthreads();
+    if (sparse_rotates_q<Mode>()) { rotate(qrow); }
+    const float q_value = qrow[tid];
+
+    const auto in_chunk = [&](std::int32_t index) {
+        return index >= first && index < first + tokens;
+    };
+    const auto cached_dot = [&](std::int32_t index) -> float {
+        if (tid >= width) { return 0.0F; }
+        const std::int32_t page = block_table[index >> 6];
+        const std::int32_t off  = index & 63;
+        float k_native          = 0.0F;
+        float k_scale           = 1.0F;
+        if constexpr (Mode == SparseKvMode::Fp8 || Mode == SparseKvMode::K8v4) {
+            k_native = [&] {
+                __nv_fp8_e4m3 value;
+                value.__x = cache_k[sparse_plane_offset(page, kv, off, tid, width, kv_heads)];
+                return static_cast<float>(value);
+            }();
+            k_scale = __half2float(reinterpret_cast<const __half*>(
+                cache_k_scale)[sparse_plane_offset(page, kv, off, 0, 1, kv_heads)]);
+        } else if constexpr (Mode == SparseKvMode::Int8) {
+            k_native = static_cast<float>(static_cast<std::int8_t>(
+                cache_k[sparse_plane_offset(page, kv, off, tid, width, kv_heads)]));
+            k_scale = __half2float(reinterpret_cast<const __half*>(
+                cache_k_scale)[sparse_plane_offset(page, kv, off, tid >> 6, 4, kv_heads)]);
+        } else {
+            const std::uint8_t packed =
+                cache_k[sparse_plane_offset(page, kv, off, tid >> 1, 128, kv_heads)];
+            const std::uint8_t nibble_scale = cache_k_scale
+                [sparse_plane_offset(page, kv, off, tid >> 4, 16, kv_heads)];
+            return q_value *
+                   sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
+        }
+        return q_value * k_native * k_scale;
+    };
+
+    float maximum = -CUDART_INF_F;
+    for (std::int32_t r = 0; r < rows; ++r) {
+        const std::int32_t index = selection[r + static_cast<std::int64_t>(rows) * t];
+        if (index < 0 || index > pos) { continue; }
+        if (in_chunk(index)) {
+            const std::int64_t offset =
+                static_cast<std::int64_t>(width) *
+                (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
+            reduction[tid] = tid < width ? q_value * __bfloat162float(new_k[offset + tid]) : 0.0F;
+        } else {
+            reduction[tid] = cached_dot(index);
+        }
+        __syncthreads();
+        for (std::int32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) { reduction[tid] += reduction[tid + s]; }
+            __syncthreads();
+        }
+        maximum = reduction[0] * scale > maximum ? reduction[0] * scale : maximum;
+    }
+    if (maximum == -CUDART_INF_F) {
+        if (tid < width) { out[q_base + tid] = __float2bfloat16(0.0F); }
+        return;
+    }
+
+    float total       = 0.0F;
+    float accumulated = 0.0F;
+    for (std::int32_t r = 0; r < rows; ++r) {
+        const std::int32_t index = selection[r + static_cast<std::int64_t>(rows) * t];
+        if (index < 0 || index > pos) { continue; }
+        if (in_chunk(index)) {
+            const std::int64_t offset =
+                static_cast<std::int64_t>(width) *
+                (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
+            reduction[tid] =
+                tid < width ? q_value * __bfloat162float(new_k[offset + tid]) : 0.0F;
+        } else {
+            reduction[tid] = cached_dot(index);
+        }
+        __syncthreads();
+        for (std::int32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < s) { reduction[tid] += reduction[tid + s]; }
+            __syncthreads();
+        }
+        const float weight = __expf(reduction[0] * scale - maximum);
+        total += weight;
+        float v = 0.0F;
+        if (tid < width) {
+            if (in_chunk(index)) {
+                const std::int64_t offset =
+                    static_cast<std::int64_t>(width) *
+                    (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
+                v = __bfloat162float(new_v[offset + tid]);
+            } else {
+                const std::int32_t page = block_table[index >> 6];
+                const std::int32_t off  = index & 63;
+                if constexpr (Mode == SparseKvMode::Fp8) {
+                    __nv_fp8_e4m3 value;
+                    value.__x = cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)];
+                    v = static_cast<float>(value) *
+                        __half2float(reinterpret_cast<const __half*>(
+                            cache_v_scale)[sparse_plane_offset(page, kv, off, 0, 1, kv_heads)]);
+                } else if constexpr (Mode == SparseKvMode::Int8) {
+                    v = static_cast<float>(static_cast<std::int8_t>(
+                            cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)])) *
+                        __half2float(reinterpret_cast<const __half*>(
+                            cache_v_scale)[sparse_plane_offset(page, kv, off, tid >> 6, 4,
+                                                               kv_heads)]);
+                } else {
+                    const std::uint8_t packed =
+                        cache_v[sparse_plane_offset(page, kv, off, tid >> 1, 128, kv_heads)];
+                    const std::uint8_t nibble_scale = cache_v_scale
+                        [sparse_plane_offset(page, kv, off, tid >> 4, 16, kv_heads)];
+                    v = sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
+                }
+            }
+        }
+        accumulated += weight * v;
+        __syncthreads();
+    }
+    if (tid < width) {
+        qrow[tid] = total > 0.0F ? accumulated / total : 0.0F;
+    } else {
+        qrow[tid] = 0.0F;
+    }
+    __syncthreads();
+    if (sparse_rotates_v<Mode>()) { rotate(qrow); }
+    if (tid < width) { out[q_base + tid] = __float2bfloat16(qrow[tid]); }
+}
+
+} // namespace ninfer::ops::detail

@@ -1,6 +1,9 @@
-﻿#include "ops/launcher/sparse_attention.h"
+#include "ops/launcher/sparse_attention.h"
 
+#include "ops/kv_cache/append/launch.h"
 #include "ops/kernel/sparse_attention.cuh"
+#include "ops/kernel/sparse_attention_quant.cuh"
+#include "ops/kernel/sparse_attention_rot64.cuh"
 
 #include <stdexcept>
 
@@ -22,6 +25,10 @@ void kv_cache_append_launch(const Tensor& new_k, const Tensor& new_v, const Tens
     require(tokens > 0, "kv_cache_append: empty chunk");
     require(new_k.ne[0] == width && new_k.ne[1] == kv_heads && new_k.ne[2] == tokens,
             "kv_cache_append: new_k shape mismatch");
+    if (cache.storage != KvCacheStorage::BFloat16) {
+        kv_cache_append_batch_launch(new_k, new_v, positions, Tensor{}, table_rows, cache, stream);
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads));
     kv_cache_append_bf16_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(new_k.data), static_cast<const __nv_bfloat16*>(new_v.data),
@@ -41,6 +48,53 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
     require(selection.ne[0] > 0, "sparse_attention: empty selection");
     const std::int32_t rows = selection.ne[0];
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
+    if (cache.storage != KvCacheStorage::BFloat16) {
+        const auto* k_codes  = static_cast<const std::uint8_t*>(cache.k_pages.data);
+        const auto* v_codes  = static_cast<const std::uint8_t*>(cache.v_pages.data);
+        const auto* k_scale  = static_cast<const std::uint8_t*>(cache.k_scale_pages.data);
+        const auto* v_scale  = static_cast<const std::uint8_t*>(cache.v_scale_pages.data);
+        const auto* tables   = static_cast<const std::int32_t*>(cache.block_tables.data);
+        const auto* rows_ptr = static_cast<const std::int32_t*>(table_rows.data);
+        const auto* sel      = static_cast<const std::int32_t*>(selection.data);
+        const auto* pos      = static_cast<const std::int32_t*>(positions.data);
+        const auto launch = [&]<SparseKvMode Mode>() {
+            sparse_attention_quant_kernel<Mode><<<grid, kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data),
+                static_cast<const __nv_bfloat16*>(new_k.data),
+                static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes,
+                k_scale, v_scale, tables, cache.block_tables.ne[0], rows_ptr, rows, tokens, heads,
+                kv_heads, width, scale, static_cast<__nv_bfloat16*>(out.data));
+        };
+        switch (cache.storage) {
+        case KvCacheStorage::Fp8E4M3Row256: launch.template operator()<SparseKvMode::Fp8>(); break;
+        case KvCacheStorage::Int8Group64: launch.template operator()<SparseKvMode::Int8>(); break;
+        case KvCacheStorage::Nvfp4Group16: launch.template operator()<SparseKvMode::Nvfp4>(); break;
+        case KvCacheStorage::Fp8KeyNvfp4Value: launch.template operator()<SparseKvMode::K8v4>(); break;
+        case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64: {
+            require(width == 256, "sparse_attention: rk8v4/rk4v4 need head width 256");
+            const bool int8_key = cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
+            const auto launch_rotated = [&]<bool KInt8>() {
+                sparse_attention_rot64_kernel<KInt8><<<grid, kThreads, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const __nv_bfloat16*>(new_k.data),
+                    static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes,
+                    static_cast<const __half*>(cache.k_scale_pages.data),
+                    static_cast<const __half*>(cache.v_scale_pages.data), tables,
+                    cache.block_tables.ne[0], rows_ptr, rows, tokens, heads, kv_heads, width, scale,
+                    static_cast<__nv_bfloat16*>(out.data));
+            };
+            if (int8_key) {
+                launch_rotated.template operator()<true>();
+            } else {
+                launch_rotated.template operator()<false>();
+            }
+            break;
+        }
+        default: throw std::invalid_argument("sparse_attention: unsupported KV-cache storage");
+        }
+        return;
+    }
     sparse_attention_bf16_kernel<<<grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(new_k.data),
         static_cast<const __nv_bfloat16*>(new_v.data),

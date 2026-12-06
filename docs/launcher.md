@@ -117,6 +117,9 @@ Qwen4-35B-A3B 来自 `zjwan461/Qwen4-35B-A3B-NInfer`，是 GDN + QSA 稀疏注�
 只给 24 GB 以上的两档（`--kv-dtype bf16`，稀疏注意力按 bf16 K + fp16 V 存储；`--spec mtp
 --draft-tokens 3`，35B 实测接受率 45 %–75 %；勾选「lm-head 草稿」用 artifact 内的
 proposal 头（等价 `--lm-head-draft`），`--ngram chain` 则把 MTP 草稿与历史 n-gram 续写串联）。
+除 bf16 外，QSA 稀疏路径也支持 `--kv-dtype fp8`、`int8`、`nvfp4`、`k8v4`、`rk8v4`、`rk4v4`
+（fp8/int8 已在 4080 SUPER 上与 bf16 对齐到同一 token；nvfp4 及以上需要 sm_120a 或有 5090 级显卡
+再验收）；`rk4v4-e8`/`rk2v4-e8` 的 E8 格码解码尚未接入，会以明确错误拒绝。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：

@@ -14,6 +14,69 @@ void require_bf16(const Tensor& tensor, const char* label) {
     }
 }
 
+void require_sparse_storage(const PagedKVBatchLayerView& cache, const char* op) {
+    switch (cache.storage) {
+    case KvCacheStorage::BFloat16:
+        if (cache.k_pages.dtype != DType::BF16 || cache.v_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(std::string(op) +
+                                        ": bf16 storage needs bf16 keys and fp16 values");
+        }
+        return;
+    case KvCacheStorage::Fp8E4M3Row256:
+        if ((cache.k_pages.dtype != DType::FP8_E4M3FN && cache.k_pages.dtype != DType::U8) ||
+            (cache.v_pages.dtype != DType::FP8_E4M3FN && cache.v_pages.dtype != DType::U8) ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(std::string(op) +
+                                        ": fp8 storage needs e4m3 codes and fp16 scales");
+        }
+        return;
+    case KvCacheStorage::Int8Group64:
+        if (cache.k_pages.dtype != DType::I8 || cache.v_pages.dtype != DType::I8 ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(std::string(op) +
+                                        ": int8 storage needs i8 codes and fp16 scales");
+        }
+        return;
+    case KvCacheStorage::Nvfp4Group16:
+        if (cache.k_pages.dtype != DType::U8 || cache.v_pages.dtype != DType::U8 ||
+            cache.k_scale_pages.dtype != DType::U8 || cache.v_scale_pages.dtype != DType::U8) {
+            throw std::invalid_argument(std::string(op) +
+                                        ": nvfp4 storage needs packed e2m1 codes and e4m3 scales");
+        }
+        return;
+    case KvCacheStorage::Fp8KeyNvfp4Value:
+        if ((cache.k_pages.dtype != DType::FP8_E4M3FN && cache.k_pages.dtype != DType::U8) ||
+            cache.k_scale_pages.dtype != DType::FP16 || cache.v_pages.dtype != DType::U8 ||
+            cache.v_scale_pages.dtype != DType::U8) {
+            throw std::invalid_argument(
+                std::string(op) + ": k8v4 storage needs fp8 keys and packed nvfp4 values");
+        }
+        return;
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        if (cache.k_pages.dtype != DType::I8 || cache.v_pages.dtype != DType::U8 ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(
+                std::string(op) + ": rk8v4 storage needs i8 keys, packed i4 values and fp16 scales");
+        }
+        return;
+    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
+        if (cache.k_pages.dtype != DType::U8 || cache.v_pages.dtype != DType::U8 ||
+            cache.k_scale_pages.dtype != DType::FP16 ||
+            cache.v_scale_pages.dtype != DType::FP16) {
+            throw std::invalid_argument(
+                std::string(op) + ": rk4v4 storage needs packed i4 keys/values and fp16 scales");
+        }
+        return;
+    default:
+        throw std::invalid_argument(std::string(op) +
+                                    ": only bf16, fp8, int8, nvfp4, k8v4, rk8v4 and rk4v4 KV "
+                                    "storage are supported");
+    }
+}
+
 } // namespace
 
 void kv_cache_append(const Tensor& new_k, const Tensor& new_v, const Tensor& positions,
@@ -24,13 +87,11 @@ void kv_cache_append(const Tensor& new_k, const Tensor& new_v, const Tensor& pos
     if (positions.dtype != DType::I32) {
         throw std::invalid_argument("kv_cache_append positions must be i32");
     }
-    if (cache.storage != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument("kv_cache_append: only the bf16 cache storage is supported");
+    if (cache.storage != KvCacheStorage::BFloat16 &&
+        (cache.k_scale_pages.data == nullptr || cache.v_scale_pages.data == nullptr)) {
+        throw std::invalid_argument("kv_cache_append: quantized cache scales are not bound");
     }
-    if (cache.k_pages.dtype != DType::BF16 || cache.v_pages.dtype != DType::FP16) {
-        throw std::invalid_argument(
-            "kv_cache_append: cache planes must be bf16 keys and fp16 values");
-    }
+    require_sparse_storage(cache, "kv_cache_append");
     const std::int32_t width    = new_k.ne[0];
     const std::int32_t kv_heads = new_k.ne[1];
     const std::int32_t tokens   = new_k.ne[2];
@@ -89,11 +150,10 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     if (selection.ne[1] != tokens || positions.ne[0] != tokens) {
         throw std::invalid_argument("sparse_attention: selection/positions length mismatch");
     }
-    if (cache.storage != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument("sparse_attention: only the bf16 cache storage is supported");
-    }
-    if (cache.k_pages.dtype != DType::BF16 || cache.v_pages.dtype != DType::FP16) {
-        throw std::invalid_argument("sparse_attention: cache planes must be bf16 keys and fp16 values");
+    require_sparse_storage(cache, "sparse_attention");
+    if (cache.storage != KvCacheStorage::BFloat16 &&
+        (cache.k_scale_pages.data == nullptr || cache.v_scale_pages.data == nullptr)) {
+        throw std::invalid_argument("sparse_attention: quantized cache scales are not bound");
     }
     if (cache.head_dim != width || cache.num_kv_heads != geometry.kv_heads) {
         throw std::invalid_argument("sparse_attention: cache geometry does not match the op");

@@ -111,9 +111,16 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
 
-    if (config.qsa.has_value() && plan.kv_storage != KvCacheStorage::BFloat16) {
+    if (config.qsa.has_value() && plan.kv_storage != KvCacheStorage::BFloat16 &&
+        plan.kv_storage != KvCacheStorage::Fp8E4M3Row256 &&
+        plan.kv_storage != KvCacheStorage::Int8Group64 &&
+        plan.kv_storage != KvCacheStorage::Nvfp4Group16 &&
+        plan.kv_storage != KvCacheStorage::Fp8KeyNvfp4Value &&
+        plan.kv_storage != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+        plan.kv_storage != KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) {
         throw std::invalid_argument(
-            "Qwen4 sparse attention stores K as bf16 and V as fp16; use --kv-dtype bf16");
+            "Qwen4 sparse attention supports bf16, fp8, int8, nvfp4, k8v4, rk8v4 and rk4v4 KV "
+            "storage; other --kv-dtype values are not implemented for the QSA gather path");
     }
 
     if (!plan.context_cache.device_state_slots) {

@@ -107,8 +107,15 @@ start-launcher.bat
 
 「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
 Bonsai 2 27B、Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2）、Qwen3.8-27B + DSpine、
-Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）；也可以选「自定义」填任意
+Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）、Qwen4-35B-A3B；也可以选「自定义」填任意
 `owner/name` + 仓库内文件名。
+
+Qwen4-35B-A3B 来自 `zjwan461/Qwen4-35B-A3B-NInfer`，是 GDN + QSA 稀疏注意力 + 256 专家 MoE
++ 超连接（hyper-connection）+ PLE 的混合架构，原生支持 1M 位置。下载项是一个自包含的单文件
+`qwen4_35b_a3b_q4e_q8.ninfer`（44.43 GB，专家 q4（down q5、34/38/39 层 q6）、稠密 q8，v3
+容器不再分片），放在下载根目录即可加载。权重约 20 GiB，16 GB 卡放不下；内置预设
+只给 24 GB 以上的两档（`--kv-dtype bf16`，稀疏注意力按 bf16 K + fp16 V 存储；`--spec mtp
+--draft-tokens 3`，35B 实测接受率 45 %–75 %）。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：

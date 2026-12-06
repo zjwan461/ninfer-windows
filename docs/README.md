@@ -70,6 +70,7 @@ other references own narrower contracts:
 | [GGUF block formats](maintainer/gguf-blocks.md) | ggml block matrices kept in place: formats, kernels, the GSQ-RCO recipe, mapping directions, the draft head and the Vision tower |
 | [GSQ-RCO open issues](maintainer/gsq-rco-open-issues.md) | unfinished items of the GGUF block support: speculative equivalence, non-ASCII prompts, long-context quality, MoE |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
+| [Qwen4-35B-A3B compatibility](maintainer/qwen4-35b-a3b-compatibility.md) | analysis only: checkpoint facts, QSA/indexer, Hyper-Connection, PLE, front-end parity and the adaptation plan |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [DSpine draft](maintainer/dspine.md) | code-bridge rounding contract, block-causal draft block, last-write refinement and backend state |
 | [Resource scheduling and context cache](maintainer/resource-scheduling-and-context-cache.md) | candidate selection, retention, materialization and Device/Host checkpoint policy |

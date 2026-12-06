@@ -20,6 +20,9 @@ CMakeUserPresets.json
 __pycache__/
 *.pyc
 .pytest_cache/
+# pytest's per-user tmp_path roots and pip's temporary build dirs
+pytest-of-*/
+pip-*/
 .venv/
 .venv-*/
 venv/

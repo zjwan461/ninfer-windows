@@ -23,7 +23,7 @@ cd /d <repo>
 set "CUDA_PATH=<cuda-path>"
 set "PATH=%CUDA_PATH%\bin;%PATH%"
 
-:: 2) configure + build（示例：80 SM 档 = RTX 4080 SUPER，输出到 build-4080s；128 SM 档 = RTX 4090 见 §3 第 3 步）
+:: 2) configure + build（示例：80 SM 档 = RTX 4080 SUPER，输出到 build-4080s；128 SM 档 = RTX 4090 见 §3 第 3 步 A-2）
 cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
@@ -36,15 +36,18 @@ cmake --build build-4080s -j
 
 首次 configure 会由 vcpkg 按仓库 manifest 拉取并编译 `curl / ffmpeg / pkgconf`（**1~2 小时**，全程最慢环节，请勿中断）；之后增量编译 NInfer 本体约 20~40 分钟。
 
+> 需要单元测试时，在 configure 命令里加 `-DBUILD_TESTING=ON` 即可，测试会和 exe 建进**同一个** `build-4080s` 目录（产物在 `build-4080s\tests\`），不必另建 `build`/`dev` 树；基准同理加 `-DNINFER_BUILD_BENCHMARKS=ON`（见 §5）。
+
 ---
 
-## 1. 三个构建档位（先搞清要建哪个）
+## 1. 构建档位（先搞清要建哪个）
 
 | 档位 | 架构 | `NINFER_TARGET_SM_COUNT` | 建议输出目录 | 用途 |
 |---|---|---|---:|---|
 | `release`（默认） | `sm_89` | 128 | `build-4090`（或 `build`） | RTX 4090 基线；无测试/基准 |
-| `dev` | `sm_89` | 128 | `build` | RTX 4090 基线 + 测试 + 基准 |
-| `release-4080s` | `sm_89` | 80 | `build-4080s` | RTX 4080 SUPER 优化档（作者的 4080 SUPER 为 32 GB 显存版） |
+| `release` + `-DBUILD_TESTING=ON` | `sm_89` | 128 | `build-4090` | RTX 4090 基线 + 测试（同一棵树） |
+| `dev` | `sm_89` | 128 | `build` | RTX 4090 基线 + 测试 + 基准（仅 `CMakePresets.json` 的现成组合；测试也可以放在任意档位） |
+| `release-4080s` | `sm_89` | 80 | `build-4080s` | RTX 4080 SUPER 优化档（作者的 4080 SUPER 为 32 GB 显存版）；加 `-DBUILD_TESTING=ON` 即带上测试 |
 | `release-5060ti` | `sm_120a` | 36 | `build-5060ti` | RTX 5060 Ti 16 GB（Blackwell，CC 12.0） |
 
 > 架构由 `CMAKE_CUDA_ARCHITECTURES` 选择（`89` 或 `120a`），`NINFER_TARGET_SM_COUNT` 只决定 attention wave 几何按多少 SM 编译。合法值必须是**偶数且在 [32, 128]**，否则 configure 期报错。128 / 80 / 36 三档分别对应 RTX 4090 / 4080 SUPER / 5060 Ti；SM 档位与卡不匹配只损失波次利用率，不影响正确性，而架构与卡不匹配会在启动时被拒绝。
@@ -142,18 +145,19 @@ cmake -S . -B build-4090 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_CUDA_COMPILER="%CUDA_PATH%/bin/nvcc.exe"
 ```
 
-**A-3 · dev 档（128 SM + 测试 + 基准）：**
+**A-3 · 带测试/基准的 4080S 档（`build-4080s` 同树，推荐用于开发）：**
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DCMAKE_CUDA_ARCHITECTURES=89 ^
-  -DNINFER_TARGET_SM_COUNT=128 ^
+  -DNINFER_TARGET_SM_COUNT=80 ^
   -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
   -DCMAKE_CUDA_COMPILER="%CUDA_PATH%/bin/nvcc.exe" ^
   -DBUILD_TESTING=ON -DNINFER_BUILD_BENCHMARKS=ON ^
   -DPython3_EXECUTABLE="<python.exe 全路径>"
 ```
+> `-DBUILD_TESTING=ON` 只增加构建目标，不改变引擎语义；测试产物落在 `build-4080s\tests\`，`ctest --test-dir build-4080s` 即可跑。128 SM 版把 `-B build-4090 -DNINFER_TARGET_SM_COUNT=128` 同理替换即可（preset `dev` 是 128 SM + 测试 + 基准的现成组合，输出仍到 `build/`）。
 
 **A-4 · 36 SM 档（RTX 5060 Ti 16 GB，`sm_120a`）：**
 ```bat
@@ -172,6 +176,7 @@ cmake -S . -B build-5060ti -G Ninja -DCMAKE_BUILD_TYPE=Release ^
 - `-DNINFER_TARGET_SM_COUNT`：**128 = RTX 4090**（不传即默认 128），**80 = RTX 4080 SUPER**，**36 = RTX 5060 Ti 16 GB**。卡与档位要配套；不同档位建议分别建到 `build-4090` / `build-4080s` / `build-5060ti`。
 - **MSVC 默认关闭 NVFP4 W4A4 TMA**（`NINFER_BUILD_NVFP4_TMA=OFF`）：MSVC 不接受按值传递 128 字节对齐的 `CUtensorMap` 形参（C2719），对应两个 TMA 启动单元会被排除，A4 产物自动降级为 A16 运行；Bonsai（三元权重）不受影响。换用能接受该形参的工具链时可加 `-DNINFER_BUILD_NVFP4_TMA=ON`。
 - `-DPython3_EXECUTABLE`：仅测试需要，指向装了依赖的 Python 3。
+- 测试与基准：`-DBUILD_TESTING=ON` 把测试建进**同一个**构建目录（`<build-dir>\tests\`），`-DNINFER_BUILD_BENCHMARKS=ON` 才额外建 `bench/`；两者都可加在任意档位，不会改变引擎产物。同一个 build 目录里**重复执行** configure 时参数是叠加的，所以给已有目录补开关时，只需再跑一次带 `-DBUILD_TESTING=ON` 的 configure 再 build。
 
 #### 用法 B：具名 preset + 本机覆盖
 
@@ -263,6 +268,7 @@ build-4080s\apps\ninfer-serve.exe                 HTTP 服务（OpenAI + Anthrop
 build-4080s\apps\ninfer-perplexity.exe            困惑度评测
 build-4080s\apps\start-bonsai-rtx4080s.bat       启动脚本（80 SM 档；构建后自动随 exe 落位）
 build-4080s\apps\start-qwen38-rtx4080s.bat       启动脚本（80 SM 档；构建后自动随 exe 落位）
+build-4080s\tests\ninfer_*_test.exe              单元测试（仅 -DBUILD_TESTING=ON 时生成）
 ```
 > 启动脚本**按编译期档位各一份**（`start-bonsai-rtx4090.bat` / `start-qwen38-rtx4090.bat` 对应 128 SM，`-rtx4080s` 对应 80 SM，`start-bonsai-rtx5060ti.bat` 对应 36 SM），由 `apps/CMakeLists.txt` 的 `ninfer-serve` **POST_BUILD** 步骤按 `NINFER_TARGET_SM_COUNT` 自动把匹配的那几份拷到 exe 同目录（脚本内 `%~dp0ninfer-serve.exe` 由此解析）。各档脚本只差 `--prefill-chunk`（1408 / 1024 / 768）和 5060 Ti 档的 16 GB 上下文默认值。它们属于本 fork 的本地文件，缺失时不报错；本 fork 的打包脚本 `scripts/package-release.ps1` 也会按档带上对应几份（上游的 v040/v050/v060 脚本保持原样，不涉及这些 bat）。
 
@@ -284,8 +290,11 @@ hf download zjwan461/bonsai2-27b-ninfer bonsai2-27b-vl-mtp.ninfer --local-dir <m
 
 :: Qwen3.8-27B int8-prefill 版（约 19 GiB，1.7-1.9x 更快 prefill）
 hf download jgamboa/Qwen3.8-27B-NInfer-4090 qwen3_8_27b_a8.ninfer --local-dir <model-dir>
+
+:: Qwen4-35B-A3B（约 44.6 GB，含视觉 + MTP + 索引式 proposal 头，1M 位置；本 fork 产物）
+hf download zjwan461/Qwen4-35B-A3B-NInfer qwen4_35b_a3b_q4e_q8.ninfer --local-dir <model-dir>
 ```
-> 每个 artifact 请用其 HuggingFace 模型卡上的校验值核对。
+> Qwen4 的 `.ninfer` 需要本 fork 的引擎（上游 NInfer 读不了 Qwen4 的 MoE/hyper-connection/PLE 绑定）；下载后请用模型卡上的 SHA-256 核对单文件（`6489afa1…92603721`）。其余 artifact 同样以各自模型卡上的校验值为准。
 
 ---
 
@@ -314,28 +323,50 @@ build-4080s\apps\ninfer-serve.exe <model-dir>\bonsai2-27b-vl-mtp.ninfer ^
 - Bonsai 的思考/输出预算（`--default-thinking-budget 32768 --default-max-tokens 65536`）是**模型相关参数**，4090 / 4080S / 5060 Ti 三份 Bonsai 启动脚本与对应的 launcher 预设保持一致；随卡变化的只有 `--prefill-chunk`、上下文/并发以及 5060 Ti 档的 `--host-kv-mib`。
 - 以上是 80 SM 档（RTX 4080 SUPER）的保守参数。**这些参数是按作者的卡写的——该机为 32 GB 显存版 4080 SUPER**（零售 AD103 卡通常 16 GB）：`--max-context 131072` 与 `--max-concurrency 2` 都吃显存，**16 GB 的标准 4080 SUPER 请相应下调**（对照 `--prefill-chunk 1024` 与本段参数，先把 `--max-context` 降下来即可跑通）。128 SM 档（RTX 4090）用 `build-4090\apps\` 下的二进制与 `start-*-rtx4090.bat`，参数可同样按显存余量自行调高 `--max-concurrency` 等上限。5060 Ti 档用 `build-5060ti\apps\` 下的二进制与 `start-bonsai-rtx5060ti.bat`（16 GB：`--max-context 131072 --max-concurrency 2 --prefill-chunk 768`；thinking 保持开启并保留深度思考空间：`--default-thinking-budget 32768 --default-max-tokens 65536`——预算是上限而非目标，简单问题仍会提前收口，难问题最多约 10 分钟；`--host-kv-mib 2048` 避免 8 GiB 主机 KV 在 32 GB 内存机器上 pin 失败；若启动时 CUDA Graph 预留 OOM，加 `--no-cuda-graph`）。各档脚本的具体差异写在各自文件头注释里（`--prefill-chunk` 随 SM 档；4080S 的 Qwen3.8 档还把 `--max-context` 提到了 131072，原因就是 32 GB 显存）。
 
+**Qwen4-35B-A3B（本 fork 新增架构）：**
+```bat
+:: CLI（26 个 prompt token 约 1.3 s prefill；decode 约 42-60 tok/s，MTP 接受率 45-75 %）
+build-4080s\apps\ninfer.exe <model-dir>\qwen4_35b_a3b_q4e_q8.ninfer ^
+  --prompt "The capital of France is" ^
+  --max-context 8192 --max-new 64 --greedy ^
+  --kv-dtype bf16 --spec mtp --draft-tokens 3 --lm-head-draft
+
+:: 起服务（Qwen4 带 PLE，引擎会自动关闭 CUDA Graph；KV 固定 bf16）
+build-4080s\apps\ninfer-serve.exe <model-dir>\qwen4_35b_a3b_q4e_q8.ninfer ^
+  --host 127.0.0.1 --port 8081 --model-id qwen4-35b-a3b ^
+  --max-context 131072 --kv-capacity auto --kv-dtype bf16 --max-concurrency 1 ^
+  --prefill-chunk 1024 ^
+  --spec mtp --draft-tokens 3 --lm-head-draft --ngram chain
+```
+- Qwen4 的 artifact 自带索引式 proposal 头（131072 行），`--lm-head-draft` 才可用；不加则只用 MTP。`--ngram chain` 在 Qwen4 上同样可用（MTP 提案 + n-gram 续写）。`--ngram-n` 默认 8，短 prompt 下通常匹配不到后缀，可显式 `--ngram-n 2 --ngram-min 1` 观察。
+- `--kv-dtype bf16` 是 Qwen4 稀疏 attention 的硬要求（K 存 bf16、V 存 fp16）；不要换成 `rk4v4-e8` 等压缩档。
+- 显存：设备权重约 20 GiB（PLE 的 21.76 GB 哈希表常驻主机），24 GB 卡可跑，16 GB 卡不适用。
+
 ---
 
-## 5. 测试与基准（dev 档）
+## 5. 测试与基准（同一棵 `build-4080s` 树）
+
+前提：configure 时带了 `-DBUILD_TESTING=ON`（基准再要 `-DNINFER_BUILD_BENCHMARKS=ON`）。测试是自包含的 C++ oracle 测试，不需要外部框架。
 
 ```bat
-:: 全量
-ctest --test-dir build --output-on-failure
+:: 全量（从构建树的 CTest 清单跑，132 个测试）
+ctest --test-dir build-4080s --output-on-failure
 
 :: 只跑关键 kernel oracle 单测
-ctest --test-dir build -R "^ninfer_softmax_attention_test$" --output-on-failure
-build\tests\ninfer_softmax_attention_test --rk4v4-e8-only
+ctest --test-dir build-4080s -R "^ninfer_softmax_attention_test$" --output-on-failure
+build-4080s\tests\ninfer_softmax_attention_test --rk4v4-e8-only
 
 :: 打印误差统计（诊断用，不改判定）
 set NINFER_OP_REPORT_STATS=1
-ctest --test-dir build -V -R "^ninfer_(rmsnorm|softmax_attention)_test$"
+ctest --test-dir build-4080s -V -R "^ninfer_(rmsnorm|softmax_attention)_test$"
 
 :: 长上下文 attention 基准（128 vs 80 对照用）
-build\bench\ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4 ^
+build-4080s\bench\ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4 ^
   --kv-dtype int8 --batch 1 --tokens 1024 --context 8192,32768,65536,131072 ^
   --mapping fragmented --execution eager --cache cold --warmup 5 --repeat 21
 ```
-这些是**独立数学 oracle 对比**，改 wave 几何不应影响通过与否。
+> 直接双击/运行单个测试也可以，例如 `build-4080s\tests\ninfer_ple_math_test.exe`（输出 `OK ple`）、`infer_qwen4_config_test.exe`（`ok`）。测试会把临时文件写到系统 `%TEMP%`，可用 `set TEMP=%CD%\out\tmp` 之类改到仓库内。
+> 这些是**独立数学 oracle 对比**，改 wave 几何不应影响通过与否。
 
 ---
 
@@ -362,8 +393,10 @@ findstr /C:"NINFER_TARGET_SM_COUNT=80" build-4080s\compile_commands.json
 | `NINFER_TARGET_SM_COUNT must be an even integer in [32, 128]` | SM 值非法 | 用 128 / 80 / 36（偶数且在该区间） |
 | 首次 configure 卡很久 | vcpkg 在编 FFmpeg | 正常，**1~2 小时**；别中断 |
 | 找不到 Windows SDK | 未进入 VS 编译环境 | 用「x64 Native Tools」提示符（会正确设置 `WindowsSdkDir`） |
+| `ctest` 显示 “No tests were found” | configure 时没带 `-DBUILD_TESTING=ON`（或跑错构建目录） | 重新 configure 加开关、再 build；测试在 `<build-dir>\tests\`，用 `ctest --test-dir <build-dir>` |
+| `LNK1104: 无法打开文件 …\tests\infer_*_test.exe` | 上一次测试进程没退出、占着 exe | 关掉/杀掉残留的 `infer_*_test.exe` 进程再 build |
 | 改过 CUDA 编译器后报错 | 旧 build 目录绑定了旧编译器 | 删掉 build 目录重新 configure |
-| `max_context exceeds the configured position capacity` | `--max-context` 超过了 artifact 声明的位置容量（Qwen3.8 / Bonsai 都是 **262144**，因果 attention 的分块几何也以 262144 keys 为上限） | 把 `--max-context` 设在 262144 以内；要冲顶就把 `--max-concurrency` 降到 1 并去掉 host spill 档 |
+| `max_context exceeds the configured position capacity` | `--max-context` 超过了 artifact 声明的位置容量（Qwen3.8 / Bonsai 都是 **262144**，因果 attention 的分块几何也以 262144 keys 为上限；Qwen4 是 **1,048,576**，但 1M 全量 prefill 的吞吐受 indexer top-k 限制） | 把 `--max-context` 设在声明容量以内；要冲顶就把 `--max-concurrency` 降到 1 并去掉 host spill 档 |
 | 请求期报 `context_length_exceeded`（而启动正常） | `--kv-capacity auto` 按实测显存解出的 KV 容量小于 `--max-context` | 看启动日志 `KV <tokens>, ..., auto \| pages a/b`；调低 `--max-context` / 并发，或减小 `--host-kv-mib` 对显存的占用 |
 | 运行时报缺 DLL | app-local 部署没生效，或 exe 被拷离了同目录 DLL | 先 `dir <build-dir>\apps\*.dll` 看 exe 同目录是否已有依赖；确实缺了才按 §3 第 5 步的兜底命令加 PATH |
 | 链接报 LIBCMT 冲突 | 手动改了链接选项 | 恢复仓库默认（`/NODEFAULTLIB:LIBCMT` 已在 CMakeLists 中） |
@@ -412,7 +445,7 @@ if not "%ERRORLEVEL%"=="0" type build.log
 popd
 endlocal
 ```
-> 它假定你已经在 VS 的编译环境里（「x64 Native Tools」提示符），并且 `VCPKG_ROOT` 已设置；`CUDA_PATH` 未设置时会回退到 CUDA 的默认安装位置。
+> 它假定你已经在 VS 的编译环境里（「x64 Native Tools」提示符），并且 `VCPKG_ROOT` 已设置；`CUDA_PATH` 未设置时会回退到 CUDA 的默认安装位置。要带测试，把 cmake 那一行的 `-DCMAKE_CUDA_COMPILER=...` 改成 `-DCMAKE_CUDA_COMPILER=... ^` 并加一行 `-DBUILD_TESTING=ON`（对同一个 `BUILD_DIR` 重复执行 configure 即叠加开关）。
 
 两档的调用示例：
 
@@ -429,7 +462,7 @@ build-sm89.bat                    :: 默认 128 档，输出到 build-sm128
 - [ ] `<build-dir>\apps\ninfer.exe`、`ninfer-serve.exe`、`ninfer-perplexity.exe` 三个 exe 均生成。
 - [ ] `ninfer.exe --help` 正常；能加载 `.ninfer` 并输出文本。
 - [ ] `findstr /C:"NINFER_TARGET_SM_COUNT=<档位>" <build-dir>\compile_commands.json` 命中（80 档查 80，128 档查 128）。
-- [ ] dev 档 `ctest` 全绿（尤其 `ninfer_softmax_attention_test`，含 `--rk4v4-e8-only`）。
+- [ ] 带 `-DBUILD_TESTING=ON` 的档位 `ctest --test-dir <build-dir>` 全绿（尤其 `ninfer_softmax_attention_test`，含 `--rk4v4-e8-only`；Qwen4 相关可另跑 `ninfer_ple_math_test`/`ninfer_qwen4_config_test`）。
 - [ ] 回归锚点（模型相关，仅当用同款 artifact 时适用）：Bonsai 2 27B 困惑度 ≈ 5.8549；长上下文检索输出 `ORCHID=493817; COLOR=COBALT`。
 - [ ] 起服务连续 40 分钟不崩、`/monitor` 正常。
 
@@ -437,34 +470,33 @@ build-sm89.bat                    :: 默认 128 档，输出到 build-sm128
 
 ---
 
-## 10. 发布打包（可选，sm_89 两档一起出）
+## 10. 发布打包（可选，一卡一包）
 
-`NINFER_TARGET_SM_COUNT` 是**编译期常量**，所以 4090（128 SM）与 4080S（80 SM）各需一份二进制。打包脚本一次把两档收进同一个压缩包的两个子目录。RTX 5060 Ti 档是独立的 `sm_120a` 构建，不在这份 sm_89 打包脚本的覆盖范围内，需要单独打包/发布。
+`NINFER_TARGET_SM_COUNT` 是**编译期常量**，所以 4090（128 SM）、4080S（80 SM）、5060 Ti（36 SM，`sm_120a`）各需一份二进制。打包脚本**一次只打一张卡**（GitHub 单个 release 资产上限 2 GiB），并默认尝试三档；缺哪一档的构建目录会直接报错（pack-only 契约）。用 `-Cards` 只打已建好的那一档：
 
-前置：两档都已编译完成。128 档放 `build-4090`（脚本也接受默认目录 `build`），80 档放 `build-4080s`（即 §1 的 `-DNINFER_TARGET_SM_COUNT=80`）。然后：
+    :: 只打当前机器建好的 80 SM 档
+    powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx4080s
 
-    powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
+    :: 三档都建好后可以逐卡打全
+    powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx4090
+    powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx4080s
+    powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Cards rtx5060ti
 
-产物（`dist/` 已被 `.gitignore` 忽略）：
+前置：对应档位已编译完成——128 档放 `build-4090`（或 `build`），80 档放 `build-4080s`，36 档放 `build-5060ti`。产物（`dist/` 已被 `.gitignore` 忽略，`<tag>` 取仓库根 `VERSION`，当前 `0.8.4`）：
 
-    dist\ninfer-windows-sm89-x64-0.7.0\
-      sm128-rtx4090\      exe + vcpkg DLL + VERSION + start-*.bat   （RTX 4090）
-      sm80-rtx4080s\      exe + vcpkg DLL + VERSION + start-*-rtx4080s.bat  （RTX 4080 SUPER）
-      README.md           哪张卡用哪个子目录
-      WINDOWS_PORT.md     本 fork 的移植说明
-      ninfer-windows-build-manual.md
-      LICENSE / VERSION
-      SHA256SUMS.txt      包内所有文件的哈希
-    dist\ninfer-windows-sm89-x64-0.7.0.zip
-    dist\SHA256SUMS-v0.7.0-sm89.txt   zip 自身的哈希
+    dist\ninfer-windows-sm89-rtx4090-x64-0.8.4.zip      (sm128-rtx4090/)
+    dist\ninfer-windows-sm89-rtx4080s-x64-0.8.4.zip     (sm80-rtx4080s/)
+    dist\ninfer-windows-sm120-rtx5060ti-x64-0.8.4.zip   (sm36-rtx5060ti/)
+
+每个包内是该卡自己的子目录（exe + app-local DLL + VERSION + 该档的 `start-*.bat`），加上 `README.md`（哪张卡用哪个子目录）、`WINDOWS_PORT.md`、`ninfer-windows-build-manual.md`、`LICENSE`、`VERSION`、`SHA256SUMS.txt`。另生成 `dist\SHA256SUMS-v<tag>-<arch>.txt` 记录 zip 自身哈希。
 
 要点：
 
 - **只打包，不编译**：缺构建目录或 exe 会直接报错，不在这里触发重编。
-- **档位自检**：打包前用 `compile_commands.json` 断言该目录确实是 `NINFER_TARGET_SM_COUNT=128/80`，防止把 80 档标成 4090。
-- 启动脚本**按档分两份**并放进**各自的子目录**（不是根目录）：`sm128-rtx4090\` 放 `start-*-rtx4090.bat`，`sm80-rtx4080s\` 放 `start-*-rtx4080s.bat`（脚本靠 `%~dp0ninfer-serve.exe` 找同目录的 exe，所以不能只放根目录一份）。
+- **档位自检**：打包前用 `compile_commands.json` 断言该目录确实是 `NINFER_TARGET_SM_COUNT=128/80/36`，防止把 80 档标成 4090。
+- 启动脚本**按档分份**并放进**各自的子目录**（不是根目录）：`sm128-rtx4090\` 放 `start-*-rtx4090.bat`，`sm80-rtx4080s\` 放 `start-*-rtx4080s.bat`，`sm36-rtx5060ti\` 放 `start-*-rtx5060ti.bat`（脚本靠 `%~dp0ninfer-serve.exe` 找同目录的 exe，所以不能只放根目录一份）。
 - 启动脚本的模型路径是**参数**而非硬编码：`start-bonsai-rtx4080s.bat <model.ninfer>`；不给参数时依次取 `NINFER_MODEL` → `NINFER_MODEL_DIR\<默认文件名>` → `models\<默认文件名>`，模型之后的参数原样透传（另可用 `NINFER_SERVE_ARGS`、`NINFER_SERVER`）。
-- `VERSION` 由脚本按包写：仓库根的 `VERSION` 是产品级标签（`0.7.0-sm89`），包内每个档位再戳上自己的卡名（`0.7.0-rtx4080s`），界面角标读的就是它。
+- `VERSION` 由脚本按包写：仓库根的 `VERSION` 是产品级标签（`0.8.4`），包内每个档位再戳上自己的卡名（`0.8.4-rtx4080s`），界面角标读的就是它。
 - 孪生的 Bash 脚本 `scripts/package-release.sh` 打 Linux 版（仓库要求每个 `.ps1` 都有 `.sh` 配对）。
 
 ---
@@ -477,8 +509,8 @@ build-sm89.bat                    :: 默认 128 档，输出到 build-sm128
 
 | 正文占位符 | 作者机器上的值 |
 |---|---|
-| `<repo>` | `E:\workspaces\ai\ninfer-windows` |
-| `<vcpkg-root>` | `E:\workspaces\c\vcpkg` |
+| `<repo>` | `E:\workspaces\ai\ninfer-sm89-windows` |
+| `<vcpkg-root>` | `D:\workspaces\c\vcpkg` |
 | `<cuda-path>` | `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4` |
 | `<model-dir>` | `E:\LLM` |
 | `<vcvars64.bat>` | `C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat` |
@@ -494,36 +526,37 @@ build-sm89.bat                    :: 默认 128 档，输出到 build-sm128
 | CUDA Toolkit | 13.4（机器上另装了 12.4，构建时必须显式钉死 13.4） |
 | 驱动 | 617.14 |
 | CMake / Ninja | 随 VS 提供（CMake 3.31.6 / Ninja 1.12.1） |
-| 构建档 | `build-4080s`（`NINFER_TARGET_SM_COUNT=80`） |
+| 构建档 | `build-4080s`（`NINFER_TARGET_SM_COUNT=80`，`-DBUILD_TESTING=ON` 同树构建测试，测试在 `build-4080s\tests\`） |
 
 ### 11.2 同一套命令，把值填进去
 
 ```bat
 :: 0) vcpkg
-if not exist E:\workspaces\c mkdir E:\workspaces\c
-git clone https://github.com/microsoft/vcpkg E:\workspaces\c\vcpkg
-E:\workspaces\c\vcpkg\bootstrap-vcpkg.bat
-setx VCPKG_ROOT E:\workspaces\c\vcpkg
+if not exist D:\workspaces\c mkdir D:\workspaces\c
+git clone https://github.com/microsoft/vcpkg D:\workspaces\c\vcpkg
+D:\workspaces\c\vcpkg\bootstrap-vcpkg.bat
+setx VCPKG_ROOT D:\workspaces\c\vcpkg
 
 :: 1) 编译环境（或用开始菜单的「x64 Native Tools Command Prompt for VS 2022」）
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-cd /d E:\workspaces\ai\ninfer-windows
+cd /d E:\workspaces\ai\ninfer-sm89-windows
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
 set "PATH=%CUDA_PATH%\bin;%PATH%"
 
-:: 2) configure + build（80 SM 档 / RTX 4080 SUPER）
+:: 2) configure + build（80 SM 档 / RTX 4080 SUPER；测试与 exe 同树）
 cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-  -DCMAKE_TOOLCHAIN_FILE=E:/workspaces/c/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+  -DCMAKE_TOOLCHAIN_FILE=D:/workspaces/c/vcpkg/scripts/buildsystems/vcpkg.cmake ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DCMAKE_CUDA_ARCHITECTURES=89 ^
   -DNINFER_TARGET_SM_COUNT=80 ^
   -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
-  -DCMAKE_CUDA_COMPILER="%CUDA_PATH%/bin/nvcc.exe"
-cmake --build build-4080s -j
+  -DCMAKE_CUDA_COMPILER="%CUDA_PATH%/bin/nvcc.exe" ^
+  -DBUILD_TESTING=ON
+cmake --build build-4080s -j 10
 
 :: 3) 直接运行即可：DLL 已由 app-local 复制到 build-4080s\apps\（见 §3 第 5 步）
 ::    仅当 exe 被拷到别处 / app-local 被关掉时，才需要这行兜底：
-:: set "PATH=E:\workspaces\ai\ninfer-windows\build-4080s\vcpkg_installed\x64-windows\bin;%CUDA_PATH%\bin;%PATH%"
+:: set "PATH=E:\workspaces\ai\ninfer-sm89-windows\build-4080s\vcpkg_installed\x64-windows\bin;%CUDA_PATH%\bin;%PATH%"
 ```
 
 一键脚本的等价调用（§8，可选）：

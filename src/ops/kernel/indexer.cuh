@@ -1,0 +1,451 @@
+#pragma once
+
+// Implements: include/ninfer/ops/indexer.h
+// Match: contiguous token-major storage (element (channel, token) at token * channels + channel),
+// statement-order FP32 arithmetic.
+
+#include "ops/common/warp.cuh"
+
+#include <cuda_bf16.h>
+
+#include <cstdint>
+
+namespace ninfer::ops {
+
+__global__ void indexer_cos_sin_kernel(const std::int32_t* positions, float* cos, float* sin,
+                                       std::int32_t rotary, std::int32_t tokens, float theta) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t half  = rotary / 2;
+    const std::int32_t i     = static_cast<std::int32_t>(threadIdx.x);
+    if (token >= tokens || i >= half) { return; }
+    const float frequency =
+        powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rotary));
+    const float angle = static_cast<float>(positions[token]) * frequency;
+    const float c     = cosf(angle);
+    const float s     = sinf(angle);
+    cos[static_cast<std::int64_t>(token) * rotary + i] = c;
+    cos[static_cast<std::int64_t>(token) * rotary + i + half] = c;
+    sin[static_cast<std::int64_t>(token) * rotary + i] = s;
+    sin[static_cast<std::int64_t>(token) * rotary + i + half] = s;
+}
+
+__global__ void indexer_copy_columns_kernel(const __nv_bfloat16* src, std::int32_t src_offset,
+                                            std::int32_t columns, __nv_bfloat16* dst,
+                                            std::int32_t dst_offset, std::int32_t channels,
+                                            std::int32_t src_columns, std::int32_t dst_columns,
+                                            std::int64_t elements) {
+    const std::int64_t index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) { return; }
+    const std::int32_t channel = static_cast<std::int32_t>(index / columns);
+    const std::int32_t column  = static_cast<std::int32_t>(index % columns);
+    dst[static_cast<std::int64_t>(dst_offset + column) * channels + channel] =
+        src[static_cast<std::int64_t>(src_offset + column) * channels + channel];
+    (void)src_columns;
+    (void)dst_columns;
+}
+
+__global__ void indexer_group_mean_kernel(const __nv_bfloat16* __restrict__ x,
+                                          __nv_bfloat16* out, std::int32_t channels,
+                                          std::int32_t group, std::int32_t groups) {
+    const std::int32_t g       = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t channel = static_cast<std::int32_t>(threadIdx.x);
+    if (g >= groups || channel >= channels) { return; }
+    float sum = 0.0f;
+    for (std::int32_t k = 0; k < group; ++k) {
+        sum += __bfloat162float(
+            x[static_cast<std::int64_t>(g * group + k) * channels + channel]);
+    }
+    out[static_cast<std::int64_t>(g) * channels + channel] =
+        __float2bfloat16(sum / static_cast<float>(group));
+}
+
+__global__ void indexer_rope_apply_kernel(const __nv_bfloat16* __restrict__ x,
+                                          const float* __restrict__ cos,
+                                          const float* __restrict__ sin, __nv_bfloat16* out,
+                                          std::int32_t rotate, std::int32_t half,
+                                          std::int32_t tokens) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t i     = static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (token >= tokens || i >= half) { return; }
+    const std::int64_t base = static_cast<std::int64_t>(token) * rotate;
+    const std::int64_t low  = base + i;
+    const std::int64_t high = base + i + half;
+    const float c           = cos[static_cast<std::int64_t>(token) * (2 * half) + i];
+    const float s           = sin[static_cast<std::int64_t>(token) * (2 * half) + i];
+    const float a           = __bfloat162float(x[low]);
+    const float b           = __bfloat162float(x[high]);
+    out[low]                = __float2bfloat16(a * c - b * s);
+    out[high]               = __float2bfloat16(b * c + a * s);
+}
+
+__global__ void indexer_rope_copy_kernel(const __nv_bfloat16* x, __nv_bfloat16* out,
+                                         std::int64_t elements) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) { out[i] = x[i]; }
+}
+
+__global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
+                                      const __nv_bfloat16* __restrict__ k, float* scores,
+                                      std::int32_t heads, std::int32_t head_dim,
+                                      std::int32_t tokens, std::int32_t groups, float scale) {
+    const std::int32_t g     = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.y);
+    if (g >= groups || token >= tokens) { return; }
+    float total = 0.0f;
+    for (std::int32_t head = 0; head < heads; ++head) {
+        float sum                = 0.0f;
+        const std::int64_t qbase = static_cast<std::int64_t>(token) * (heads * head_dim) +
+                                   head * head_dim;
+        const std::int64_t kbase = static_cast<std::int64_t>(g) * head_dim;
+        for (std::int32_t c = 0; c < head_dim; ++c) {
+            sum += __bfloat162float(q[qbase + c]) * __bfloat162float(k[kbase + c]);
+        }
+        // The reference applies relu per head and sums the heads afterwards.
+        if (sum > 0.0f) { total += sum; }
+    }
+    scores[static_cast<std::int64_t>(token) * groups + g] = total * scale;
+}
+
+__global__ void indexer_topk_kernel(const float* __restrict__ scores, std::int32_t groups,
+                                    std::int32_t tokens, std::int32_t k, std::int32_t* selection) {
+    constexpr std::int32_t kCapacity = 1024;
+    const std::int32_t token         = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid           = static_cast<std::int32_t>(threadIdx.x);
+    __shared__ float values[kCapacity];
+    __shared__ std::int32_t indices[kCapacity];
+    for (std::int32_t i = tid; i < kCapacity; i += blockDim.x) {
+        values[i]  = -1.0f;
+        indices[i] = -1;
+    }
+    __syncthreads();
+    if (tid != 0) { return; }
+
+    const float* row    = scores + static_cast<std::int64_t>(token) * groups;
+    std::int32_t filled = 0;
+    for (std::int32_t g = 0; g < groups; ++g) {
+        const float value = row[g];
+        if (filled < k) {
+            values[filled]  = value;
+            indices[filled] = g;
+            ++filled;
+            if (filled == k) {
+                for (std::int32_t i = 1; i < k; ++i) {
+                    const float v      = values[i];
+                    const std::int32_t index = indices[i];
+                    std::int32_t j     = i;
+                    while (j > 0 && values[j - 1] < v) {
+                        values[j]  = values[j - 1];
+                        indices[j] = indices[j - 1];
+                        --j;
+                    }
+                    values[j]  = v;
+                    indices[j] = index;
+                }
+            }
+            continue;
+        }
+        if (value <= values[k - 1]) { continue; }
+        std::int32_t j = k - 1;
+        while (j > 0 && values[j - 1] < value) {
+            values[j]  = values[j - 1];
+            indices[j] = indices[j - 1];
+            --j;
+        }
+        values[j]  = value;
+        indices[j] = g;
+    }
+    for (std::int32_t i = 1; i < filled; ++i) {
+        const float v            = values[i];
+        const std::int32_t index = indices[i];
+        std::int32_t j           = i;
+        while (j > 0 && values[j - 1] < v) {
+            values[j]  = values[j - 1];
+            indices[j] = indices[j - 1];
+            --j;
+        }
+        values[j]  = v;
+        indices[j] = index;
+    }
+    for (std::int32_t i = 0; i < k; ++i) {
+        selection[static_cast<std::int64_t>(token) * k + i] = indices[i];
+    }
+}
+
+__global__ void indexer_group_mean_f32_kernel(const float* __restrict__ x, float* out,
+                                              std::int32_t channels, std::int32_t group,
+                                              std::int32_t groups) {
+    const std::int32_t g       = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t channel = static_cast<std::int32_t>(threadIdx.x);
+    if (g >= groups || channel >= channels) { return; }
+    float sum = 0.0f;
+    for (std::int32_t k = 0; k < group; ++k) {
+        sum += x[static_cast<std::int64_t>(g * group + k) * channels + channel];
+    }
+    out[static_cast<std::int64_t>(g) * channels + channel] = sum / static_cast<float>(group);
+}
+
+// First element of every group (reference rope uses the group-start token's cos/sin).
+__global__ void indexer_group_first_f32_kernel(const float* __restrict__ x, float* out,
+                                              std::int32_t channels, std::int32_t group,
+                                              std::int32_t groups) {
+    const std::int32_t g       = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t channel = static_cast<std::int32_t>(threadIdx.x);
+    if (g >= groups || channel >= channels) { return; }
+    out[static_cast<std::int64_t>(g) * channels + channel] =
+        x[static_cast<std::int64_t>(g * group) * channels + channel];
+}
+
+// Unit-offset RMSNorm per head, then partial rope on the first `rotary` channels of each head.
+__global__ void indexer_norm_rope_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __nv_bfloat16* __restrict__ weight,
+                                         const float* __restrict__ cos,
+                                         const float* __restrict__ sin, __nv_bfloat16* out,
+                                         std::int32_t head_dim, std::int32_t rotary,
+                                         std::int32_t tokens, float eps) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t head  = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t i     = static_cast<std::int32_t>(threadIdx.x);
+    if (token >= tokens || i >= head_dim) { return; }
+
+    const std::int64_t base =
+        (static_cast<std::int64_t>(token) * static_cast<std::int64_t>(gridDim.y) + head) *
+        head_dim;
+    __shared__ float squares[1024];
+    const float v    = __bfloat162float(x[base + i]);
+    squares[i]       = v * v;
+    __syncthreads();
+    for (std::int32_t stride = static_cast<std::int32_t>(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (i < stride) { squares[i] += squares[i + stride]; }
+        __syncthreads();
+    }
+    const float rstd = rsqrtf(squares[0] / static_cast<float>(head_dim) + eps);
+    float y          = v * (1.0f + __bfloat162float(weight[i])) * rstd;
+
+    const std::int32_t half = rotary / 2;
+    if (i < half) {
+        const std::int32_t high = i + half;
+        const float yh          = __bfloat162float(x[base + high]) *
+                                  (1.0f + __bfloat162float(weight[high])) * rstd;
+        const float c = cos[static_cast<std::int64_t>(token) * rotary + i];
+        const float s = sin[static_cast<std::int64_t>(token) * rotary + i];
+        out[base + i]    = __float2bfloat16(y * c - yh * s);
+        out[base + high] = __float2bfloat16(yh * c + y * s);
+    } else if (i >= rotary) {
+        out[base + i] = __float2bfloat16(y);
+    }
+}
+
+// Top-k over pools that are complete at the query's absolute position.
+__global__ void indexer_topk_masked_kernel(const float* __restrict__ scores,
+                                           const std::int32_t* __restrict__ positions,
+                                           std::int32_t ratio, std::int32_t groups,
+                                           std::int32_t tokens, std::int32_t k,
+                                           std::int32_t* selection) {
+    constexpr std::int32_t kCapacity = 1024;
+    const std::int32_t token         = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid           = static_cast<std::int32_t>(threadIdx.x);
+    __shared__ float values[kCapacity];
+    __shared__ std::int32_t indices[kCapacity];
+    for (std::int32_t i = tid; i < kCapacity; i += blockDim.x) {
+        values[i]  = -1.0f;
+        indices[i] = -1;
+    }
+    __syncthreads();
+    if (tid != 0) { return; }
+
+    const float* row    = scores + static_cast<std::int64_t>(token) * groups;
+    const std::int32_t position = positions[token];
+    const std::int32_t last_complete = (position + 1) / ratio;
+    std::int32_t filled = 0;
+    for (std::int32_t g = 0; g < groups && g < last_complete; ++g) {
+        const float value = row[g];
+        if (filled < k) {
+            std::int32_t j = filled;
+            while (j > 0 && values[j - 1] < value) {
+                values[j]  = values[j - 1];
+                indices[j] = indices[j - 1];
+                --j;
+            }
+            values[j]  = value;
+            indices[j] = g;
+            ++filled;
+            continue;
+        }
+        if (value <= values[k - 1]) { continue; }
+        std::int32_t j = k - 1;
+        while (j > 0 && values[j - 1] < value) {
+            values[j]  = values[j - 1];
+            indices[j] = indices[j - 1];
+            --j;
+        }
+        values[j]  = value;
+        indices[j] = g;
+    }
+    for (std::int32_t i = 1; i < filled; ++i) {
+        const float v            = values[i];
+        const std::int32_t index = indices[i];
+        std::int32_t j           = i;
+        while (j > 0 && values[j - 1] < v) {
+            values[j]  = values[j - 1];
+            indices[j] = indices[j - 1];
+            --j;
+        }
+        values[j]  = v;
+        indices[j] = index;
+    }
+    for (std::int32_t i = 0; i < k; ++i) {
+        selection[static_cast<std::int64_t>(token) * k + i] = indices[i];
+    }
+}
+
+
+// Radix select over the 32-bit sortable image of the scores.  Four-bit digits keep the
+// per-thread histogram in registers while the pass count stays bounded (8 passes); the
+// previous insertion kernel was O(capacity * k) per row and dominated the 1M prefill.
+__device__ __forceinline__ std::uint32_t indexer_sortable(float value) {
+    const std::uint32_t bits = __float_as_uint(value);
+    return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+__global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ scores,
+                                                 const std::int32_t* __restrict__ positions,
+                                                 std::int32_t ratio, std::int32_t groups,
+                                                 std::int32_t tokens, std::int32_t k,
+                                                 std::int32_t* selection) {
+    __shared__ std::int32_t histogram[16];
+    __shared__ std::uint32_t prefix;
+    __shared__ std::int32_t remaining;
+    __shared__ std::int32_t filled;
+
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
+    const float* row         = scores + static_cast<std::int64_t>(token) * groups;
+    const std::int32_t last  = min(groups, (positions[token] + 1) / ratio);
+    const std::int32_t want  = min(k, last);
+    std::int32_t* out        = selection + static_cast<std::int64_t>(token) * k;
+    for (std::int32_t i = tid; i < k; i += blockDim.x) { out[i] = -1; }
+    __syncthreads();
+    if (want <= 0) { return; }
+    if (tid == 0) {
+        prefix    = 0u;
+        remaining = want;
+        filled    = 0;
+    }
+    __syncthreads();
+
+    for (std::int32_t pass = 0; pass < 8; ++pass) {
+        const std::int32_t shift = 28 - 4 * pass;
+        const std::uint64_t high_mask =
+            pass == 0 ? 0ull : (~0ull << (shift + 4)) & 0xFFFFFFFFull;
+        for (std::int32_t b = tid; b < 16; b += blockDim.x) { histogram[b] = 0; }
+        __syncthreads();
+        std::int32_t local[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (std::int32_t g = tid; g < last; g += blockDim.x) {
+            const std::uint32_t bits = indexer_sortable(row[g]);
+            if ((static_cast<std::uint64_t>(bits) & high_mask) !=
+                (static_cast<std::uint64_t>(prefix) & high_mask)) {
+                continue;
+            }
+            ++local[(bits >> shift) & 0xF];
+        }
+        for (std::int32_t b = 0; b < 16; ++b) {
+            if (local[b] != 0) { atomicAdd(&histogram[b], local[b]); }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            std::int32_t above = 0;
+            for (std::int32_t digit = 15; digit >= 0; --digit) {
+                const std::int32_t count = histogram[digit];
+                if (above + count >= remaining) {
+                    prefix |= static_cast<std::uint32_t>(digit) << shift;
+                    remaining -= above;
+                    break;
+                }
+                above += count;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Everything strictly above `prefix` is selected; the remaining slots are filled from the
+    // scores exactly equal to it (ties take whichever rows the threads reach first).
+    for (std::int32_t g = tid; g < last; g += blockDim.x) {
+        if (indexer_sortable(row[g]) <= prefix) { continue; }
+        const std::int32_t slot = atomicAdd(&filled, 1);
+        if (slot < want) { out[slot] = g; }
+    }
+    __syncthreads();
+    const std::int32_t needed = remaining;
+    for (std::int32_t g = tid; g < last && needed > 0; g += blockDim.x) {
+        if (indexer_sortable(row[g]) != prefix) { continue; }
+        const std::int32_t slot = atomicAdd(&filled, 1);
+        if (slot < want) { out[slot] = g; }
+    }
+    __syncthreads();
+
+    // Downstream ranks are part of the engine contract (the masked path asserts sorted
+    // order), so finish with a bitonic sort: descending by score, ties by ascending index.
+    std::int32_t width = 1;
+    while (width < k) { width <<= 1; }
+    __shared__ float sort_values[1024];
+    __shared__ std::int32_t sort_indices[1024];
+    for (std::int32_t i = tid; i < width; i += blockDim.x) {
+        if (i < want) {
+            sort_indices[i] = out[i];
+            sort_values[i]  = sort_indices[i] >= 0 ? row[sort_indices[i]] : -1.0f;
+        } else {
+            sort_indices[i] = -1;
+            sort_values[i]  = -1.0f;
+        }
+    }
+    __syncthreads();
+    for (std::int32_t merge = 2; merge <= width; merge <<= 1) {
+        for (std::int32_t stride = merge >> 1; stride > 0; stride >>= 1) {
+            for (std::int32_t i = tid; i < width; i += blockDim.x) {
+                const std::int32_t partner = i ^ stride;
+                if (partner <= i) { continue; }
+                const bool descending = (i & merge) == 0;
+                const float vi        = sort_values[i];
+                const float vp        = sort_values[partner];
+                const std::int32_t ii = sort_indices[i];
+                const std::int32_t ip = sort_indices[partner];
+                const bool i_after_p  = vi < vp || (vi == vp && ii > ip);
+                const bool p_after_i  = vp < vi || (vp == vi && ip > ii);
+                if ((descending && i_after_p) || (!descending && p_after_i)) {
+                    sort_values[i]        = vp;
+                    sort_indices[i]       = ip;
+                    sort_values[partner]  = vi;
+                    sort_indices[partner] = ii;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (std::int32_t i = tid; i < k; i += blockDim.x) { out[i] = sort_indices[i]; }
+}
+
+} // namespace ninfer::ops
+
+__global__ void indexer_selection_kernel(const std::int32_t* __restrict__ pools,
+                                         const std::int32_t* __restrict__ positions,
+                                         std::int32_t ratio, std::int32_t budget,
+                                         std::int32_t capacity, std::int32_t* __restrict__ out) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    if (threadIdx.x != 0) { return; }
+    const std::int32_t position      = positions[token];
+    const std::int32_t last_complete = (position + 1) / ratio;
+    std::int32_t row = 0;
+    for (std::int32_t rank = 0; rank < budget; ++rank) {
+        const std::int32_t pool = pools[static_cast<std::int64_t>(token) * budget + rank];
+        if (pool < 0) { break; }
+        for (std::int32_t j = 0; j < ratio && row < capacity; ++j) {
+            out[static_cast<std::int64_t>(token) * capacity + row++] = pool * ratio + j;
+        }
+    }
+    for (std::int32_t t = last_complete * ratio; t <= position && row < capacity; ++t) {
+        out[static_cast<std::int64_t>(token) * capacity + row++] = t;
+    }
+    while (row < capacity) {
+        out[static_cast<std::int64_t>(token) * capacity + row++] = -1;
+    }
+}

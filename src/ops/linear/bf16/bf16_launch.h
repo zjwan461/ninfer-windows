@@ -11,4 +11,7 @@ namespace ninfer::ops::detail {
 
 using Bf16Launch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
+// Extent-driven fallback for geometry without a tuned schedule.
+void launch_bf16_generic(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+
 } // namespace ninfer::ops::detail

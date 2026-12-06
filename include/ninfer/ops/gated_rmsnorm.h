@@ -7,10 +7,11 @@
 namespace ninfer::ops {
 
 /**
- * Applies RMS normalization over ne[0] and an elementwise SiLU gate. For each logical row r:
+ * Applies RMS normalization over ne[0] and an elementwise SiLU (or, with `sigmoid_gate`,
+ * sigmoid) gate. For each logical row r:
  *
  *   inv_r    = 1 / sqrt((1/D) * sum_d x[d,r]^2 + eps)
- *   ideal[d,r] = x[d,r] * inv_r * weight[d] * SiLU(z[d,r]).
+ *   ideal[d,r] = x[d,r] * inv_r * weight[d] * act(z[d,r]),  act = SiLU or sigmoid.
  *
  * `x`, `z`, and `out` are same-shaped contiguous BF16 tensors, `weight` is contiguous BF16 [D],
  * and eps is positive and finite. This form does not apply a unit offset to weight. Inputs and
@@ -21,6 +22,6 @@ namespace ninfer::ops {
  * side effect.
  */
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, bool sigmoid_gate = false);
 
 } // namespace ninfer::ops

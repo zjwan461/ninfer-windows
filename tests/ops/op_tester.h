@@ -153,6 +153,38 @@ inline std::vector<double> from_device_bf16(const void* device, std::size_t n) {
     return o;
 }
 
+// fp16 (IEEE binary16) -> double, used by cache layouts whose value plane is
+// fp16 (see PagedKVVectorLayout for KvCacheStorage::BFloat16).
+inline double fp16_to_f64(std::uint16_t h) {
+    const int sign     = (h >> 15) & 1;
+    const int exponent = (h >> 10) & 0x1F;
+    const int mantissa = h & 0x3FF;
+    double value       = 0.0;
+    if (exponent == 0) {
+        value = std::ldexp(static_cast<double>(mantissa), -24);
+    } else if (exponent == 31) {
+        value = mantissa == 0 ? std::numeric_limits<double>::infinity()
+                              : std::numeric_limits<double>::quiet_NaN();
+    } else {
+        value = std::ldexp(1.0 + static_cast<double>(mantissa) / 1024.0, exponent - 15);
+    }
+    return sign != 0 ? -value : value;
+}
+
+inline std::vector<double> from_device_fp16(const DeviceBuffer& d, std::size_t n) {
+    const std::vector<std::uint16_t> b = from_device<std::uint16_t>(d, n);
+    std::vector<double> o(n);
+    for (std::size_t i = 0; i < n; ++i) o[i] = fp16_to_f64(b[i]);
+    return o;
+}
+
+inline std::vector<double> from_device_fp16(const void* device, std::size_t n) {
+    const std::vector<std::uint16_t> b = from_device<std::uint16_t>(device, n);
+    std::vector<double> o(n);
+    for (std::size_t i = 0; i < n; ++i) o[i] = fp16_to_f64(b[i]);
+    return o;
+}
+
 inline std::vector<double> from_device_f32(const DeviceBuffer& d, std::size_t n) {
     const std::vector<float> f = from_device<float>(d, n);
     std::vector<double> o(n);

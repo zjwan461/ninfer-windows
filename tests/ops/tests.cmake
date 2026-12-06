@@ -4,6 +4,7 @@ set(ninfer_op_tests
   silu_mul
   residual_add
   sigmoid_mul
+  hyper
   rmsnorm
   rmsnorm_pack_tail
   gated_rmsnorm
@@ -30,6 +31,18 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+ninfer_add_op_test(ninfer_ple_math_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_sparse_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_attention.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_indexer_ops_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_indexer.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_hadamard_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hadamard.cpp"

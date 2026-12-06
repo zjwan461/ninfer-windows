@@ -37,7 +37,11 @@ Q8Launch select_q8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return entry.select(t);
     }
-    throw std::invalid_argument("q8 linear: unsupported shape");
+    // Shapes outside the tuned table (Qwen4 geometry) use the generic schedules, which read the
+    // live extents from the tensors. Tuning entries can replace this fallback as they land.
+    if (t <= 13) return launch_q8_simt_r8_c4;
+    if (t <= 128) return launch_q8_mma_r32_c128;
+    return launch_q8_mma_r64_c128;
 }
 
 Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy) {

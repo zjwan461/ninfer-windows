@@ -1,5 +1,6 @@
 // ninfer::ops - rmsnorm wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/rmsnorm.h"
+#include <cstdio>
 #include "ninfer/ops/gated_rmsnorm.h"
 
 #include "ops/launcher/rmsnorm.h" // detail::rmsnorm_launch
@@ -48,7 +49,7 @@ void require_same_shape(const Tensor& a, const Tensor& b, const char* b_label) {
 namespace {
 
 void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                  const Tensor* z, Tensor& out, cudaStream_t stream) {
+                  const Tensor* z, Tensor& out, cudaStream_t stream, bool sigmoid_gate = false) {
     if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || out.dtype != DType::BF16 ||
         (z != nullptr && z->dtype != DType::BF16)) {
         throw std::invalid_argument("rmsnorm: x/weight/z/out must be BF16");
@@ -83,7 +84,7 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
         throw std::invalid_argument("rmsnorm: x/weight/z/out data must be non-null");
     }
 
-    detail::rmsnorm_launch(x, weight, eps, unit_offset, z, out, stream);
+    detail::rmsnorm_launch(x, weight, eps, unit_offset, z, out, stream, sigmoid_gate);
 }
 
 } // namespace
@@ -94,8 +95,8 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
 }
 
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
-                   cudaStream_t stream) {
-    rmsnorm_impl(x, weight, eps, false, &z, out, stream);
+                   cudaStream_t stream, bool sigmoid_gate) {
+    rmsnorm_impl(x, weight, eps, false, &z, out, stream, sigmoid_gate);
 }
 
 } // namespace ninfer::ops

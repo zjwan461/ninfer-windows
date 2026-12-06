@@ -1,0 +1,123 @@
+#include "ops/launcher/indexer.h"
+
+#include "ops/kernel/indexer.cuh"
+
+#include <cuda_runtime.h>
+
+namespace ninfer::ops::detail {
+namespace {
+
+constexpr std::int32_t kBlock = 256;
+
+std::int32_t ceil_div(std::int32_t value, std::int32_t divisor) {
+    return (value + divisor - 1) / divisor;
+}
+
+} // namespace
+
+void indexer_cos_sin_launch(const Tensor& positions, float theta, std::int32_t rotary, Tensor& cos,
+                            Tensor& sin, cudaStream_t stream) {
+    const std::int32_t tokens = positions.ne[0];
+    indexer_cos_sin_kernel<<<tokens, rotary / 2, 0, stream>>>(
+        static_cast<const std::int32_t*>(positions.data), static_cast<float*>(cos.data),
+        static_cast<float*>(sin.data), rotary, tokens, theta);
+}
+
+void indexer_copy_columns_launch(const Tensor& src, std::int32_t src_offset, std::int32_t columns,
+                                 Tensor& dst, std::int32_t dst_offset, cudaStream_t stream) {
+    const std::int32_t channels = src.ne[0];
+    const std::int64_t elements = static_cast<std::int64_t>(channels) * columns;
+    indexer_copy_columns_kernel<<<static_cast<std::int32_t>(ceil_div(
+                                      static_cast<std::int32_t>(elements), kBlock)),
+                                  kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src.data), src_offset, columns,
+        static_cast<__nv_bfloat16*>(dst.data), dst_offset, channels, src.ne[1], dst.ne[1],
+        elements);
+}
+
+void indexer_group_mean_launch(const Tensor& x, std::int32_t group, Tensor& out,
+                               cudaStream_t stream) {
+    const std::int32_t groups = out.ne[1];
+    indexer_group_mean_kernel<<<groups, x.ne[0], 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), x.ne[0],
+        group, groups);
+}
+
+void indexer_rope_apply_launch(const Tensor& x, std::int32_t rotate, std::int32_t rotary,
+                               const Tensor& cos, const Tensor& sin, Tensor& out,
+                               cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    const std::int32_t half   = rotary / 2;
+    const std::int64_t total  = static_cast<std::int64_t>(x.ne[0]) * tokens;
+    cudaMemcpyAsync(out.data, x.data, static_cast<std::size_t>(total) * sizeof(std::uint16_t),
+                    cudaMemcpyDeviceToDevice, stream);
+    const dim3 grid(static_cast<unsigned>(ceil_div(half, kBlock)), static_cast<unsigned>(tokens));
+    indexer_rope_apply_kernel<<<grid, kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const float*>(cos.data),
+        static_cast<const float*>(sin.data), static_cast<__nv_bfloat16*>(out.data), rotate, half,
+        tokens);
+}
+
+void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
+                           std::int32_t head_dim, std::int32_t tokens, std::int32_t groups,
+                           float scale, cudaStream_t stream) {
+    (void)q;
+    (void)k;
+    const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(tokens));
+    indexer_scores_kernel<<<grid, 1, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+        static_cast<float*>(scores.data), heads, head_dim, tokens, groups, scale);
+}
+
+void indexer_topk_launch(const Tensor& scores, std::int32_t k, Tensor& selection,
+                         cudaStream_t stream) {
+    const std::int32_t tokens = scores.ne[1];
+    indexer_topk_kernel<<<tokens, kBlock, 0, stream>>>(
+        static_cast<const float*>(scores.data), scores.ne[0], tokens, k,
+        static_cast<std::int32_t*>(selection.data));
+}
+
+void indexer_group_mean_f32_launch(const Tensor& x, std::int32_t group, Tensor& out,
+                                   cudaStream_t stream) {
+    const std::int32_t channels = x.ne[0];
+    const std::int32_t groups   = out.ne[1];
+    indexer_group_mean_f32_kernel<<<groups, channels, 0, stream>>>(
+        static_cast<const float*>(x.data), static_cast<float*>(out.data), channels, group, groups);
+}
+
+void indexer_group_first_launch(const Tensor& x, std::int32_t group, Tensor& out,
+                                cudaStream_t stream) {
+    const std::int32_t channels = x.ne[0];
+    const std::int32_t groups   = out.ne[1];
+    const dim3 grid(static_cast<unsigned>(groups));
+    indexer_group_first_f32_kernel<<<grid, static_cast<unsigned>(channels), 0, stream>>>(
+        static_cast<const float*>(x.data), static_cast<float*>(out.data), channels, group, groups);
+}
+
+void indexer_norm_rope_launch(const Tensor& x, const Tensor& weight, const Tensor& cos,
+                              const Tensor& sin, std::int32_t heads, std::int32_t head_dim,
+                              std::int32_t rotary, float eps, Tensor& out, cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
+    indexer_norm_rope_kernel<<<grid, head_dim, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+        static_cast<const float*>(cos.data), static_cast<const float*>(sin.data),
+        static_cast<__nv_bfloat16*>(out.data), head_dim, rotary, tokens, eps);
+}
+
+void indexer_topk_masked_launch(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
+                                std::int32_t k, Tensor& selection, cudaStream_t stream) {
+    const std::int32_t tokens = scores.ne[1];
+    indexer_topk_masked_radix_kernel<<<tokens, kBlock, 0, stream>>>(
+        static_cast<const float*>(scores.data), static_cast<const std::int32_t*>(positions.data),
+        ratio, scores.ne[0], tokens, k, static_cast<std::int32_t*>(selection.data));
+}
+
+void indexer_selection_launch(const Tensor& pools, const Tensor& positions, std::int32_t ratio,
+                              std::int32_t budget, Tensor& out, cudaStream_t stream) {
+    const std::int32_t tokens = out.ne[1];
+    indexer_selection_kernel<<<tokens, kBlock, 0, stream>>>(
+        static_cast<const std::int32_t*>(pools.data), static_cast<const std::int32_t*>(positions.data),
+        ratio, budget, out.ne[0], static_cast<std::int32_t*>(out.data));
+}
+} // namespace ninfer::ops::detail

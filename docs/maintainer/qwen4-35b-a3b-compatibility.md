@@ -161,7 +161,7 @@ Qwen4 的 MTP 与引擎现有实现结构不同（`load/mtp.cpp:8-12` vs 参考�
 
 - KV 预算：10 层 × 2 KV head × 256 维 = 1024 值/token/layer；BF16 20.5KB/token（1M=20.5GB）、FP8-row256 10.3KB（10.3GB）、INT8-G64 10.6KB。32GB 卡在 1M 时只剩 ~2GB 余量（q4 主干 19.3GB + PLE 0（主机）+ workspace 3GB），**必须 FP8/INT8 且偏紧**；sm_89 不支持 NVFP4（`src/ops/nvfp4_sm86_stubs.cpp:18,22` 直接抛 `requires an sm_120a GPU`）。
 - QSA 稀疏 gather 的 KV 存储支持（`src/ops/kernel/sparse_attention_quant.cuh`、`sparse_attention_rot64.cuh`、`ops/wrapper/sparse_attention.cpp`）：bf16、fp8（`--kv-dtype fp8`）、int8、nvfp4、k8v4、rk8v4、rk4v4 均已有解码与分派；`rk4v4-e8`/`rk2v4-e8` 的 E8 格码解码尚未接入，`--kv-dtype` 会在启动时明确拒绝。fp8/k8v4/nvfp4 的 K 与 rk* 的 K/V 在写缓存前做了 Hadamard 旋转，gather 端分别做"旋转 Q 一次"与"按 64-group 反旋转"，与稠密路径保持一致。
-- 已在 RTX 4080 SUPER（sm_89）上用 2601-token 提示核对：bf16/int8/fp8 生成同一 token id（561），KV payload 80.0 MiB → 41.2/40.3 MiB；nvfp4/k8v4/rk8v4/rk4v4 在 sm_89 上只能做启动/短序列冒烟（用户将在 5090 上验收）。
+- 已在 RTX 4080 SUPER（sm_89）上核对端点：2063 / 2573 / 4023 token 三个长度（后两者已进入 QSA 稀疏路径），bf16 / int8 / fp8 生成的 token id 都是 **760**；KV payload 160.0 MiB → int8 82.5 MiB / fp8 80.6 MiB。nvfp4/k8v4 在本机被 sm_120a 门槛明确拒绝，rk8v4/rk4v4 只做了启动/短序列冒烟（用户将在 5090 上验收）。`rk4v4-e8`/`rk2v4-e8` 的 8-bit root + 8-bit log-radius/axis 圆柱码本在 `UDPSendToFailed/ninfer-4090` 的 `feat/rtx-4090-sm89-native` 分支（`src/ops/kernel/e8_root_codec.cuh`、`gqa_attention_prefill_i8.cuh`），移植尚未完成，当前由 `--kv-dtype` 明确拒绝。
 - 因此建议先交付 128k/262k，把 1M 作为后续项，并且需要"KV 溢出到主机"（已有 `HostKVExtentStore`，`program/storage/host_kv_store.h`，但 PCIe 带宽会主导长上下文解码）。
 
 ### G8 转换器（中）

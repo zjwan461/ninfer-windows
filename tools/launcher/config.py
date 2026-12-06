@@ -136,14 +136,14 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "最小的一档，质量代价可见；长上下文优先时选它，内置预设覆盖三张卡的 IQ2_S 档",
     },
     {
-        "label": "Qwen4-35B-A3B q4e/q8（文本+视觉+MTP，单文件 44.4 GB）",
+        "label": "Qwen4-35B-A3B q4e/q8（文本+视觉+MTP，单文件 44.6 GB）",
         "repo": "zjwan461/Qwen4-35B-A3B-NInfer",
         "filename": "qwen4_35b_a3b_q4e_q8.ninfer",
-        "size_gb": 44.43,  # 44 434 484 736 B
+        "size_gb": 44.58,  # 44 577 615 360 B
         "preset": "Qwen4-35B-A3B · 4090",
         "note": "Qwen4 是 GDN + QSA 稀疏注意力 + 256 专家 MoE + 超连接 + PLE 的混合架构，"
                 "原生 1M 位置；专家 q4（down q5、34/38/39 层 q6）、稠密 q8；权重约 20 GiB，"
-                "需要 ≥24 GB 显存",
+                "需要 ≥24 GB 显存；支持 --lm-head-draft（131 072 行 proposal 头）与 --ngram chain",
     },
 )
 

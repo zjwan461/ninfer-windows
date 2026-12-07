@@ -112,6 +112,29 @@ __launch_bounds__(256) __global__
 }
 
 } // namespace ninfer::ops
+// Appends a round's normalized columns to a rewound-history ring. The ring slot comes from the
+// token's *device* position, so the op is capture-safe: a CUDA Graph may replay it at any
+// frontier. `kept` never exceeds the ring width, so no two tokens map to the same slot.
+__launch_bounds__(256) __global__
+    void ple_history_record_kernel(const __nv_bfloat16* normed, const std::int32_t* positions,
+                                   __nv_bfloat16* history, std::int32_t channels,
+                                   std::int32_t tokens, std::int32_t history_columns) {
+    const std::int32_t kept        = tokens < history_columns ? tokens : history_columns;
+    const std::int32_t first_token = tokens - kept;
+    const std::int32_t column      = static_cast<std::int32_t>(blockIdx.y);
+    if (column >= kept) { return; }
+    const std::int32_t token = first_token + column;
+    std::int32_t slot        = positions[token] % history_columns;
+    if (slot < 0) { slot += history_columns; }
+    const __nv_bfloat16* source = normed + static_cast<std::int64_t>(token) * channels;
+    __nv_bfloat16* target       = history + static_cast<std::int64_t>(slot) * channels;
+    for (std::int32_t channel = static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         channel < channels;
+         channel += static_cast<std::int32_t>(blockDim.x) * gridDim.x) {
+        target[channel] = source[channel];
+    }
+}
+
 // Rebuilds the conv state after speculative verification: restore the pre-round snapshot, then
 // fold the licensed tokens (columns 1..count-1 of the round). Column 0 repeats the pending
 // anchor that the previous round already folded, so folding it again would duplicate one token

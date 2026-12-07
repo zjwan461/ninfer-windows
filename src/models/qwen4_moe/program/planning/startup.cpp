@@ -974,10 +974,16 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->speculative_backend = inputs.speculative_backend;
     impl->proposal_head       = inputs.proposal_head;
     impl->features            = inputs.features;
-    // PLE needs its host-computed n-gram embedding staged before every round, which cannot happen
-    // inside a capture; Qwen4 PLE models therefore run eager decode until round-input staging is
-    // captured explicitly.
-    impl->use_cuda_graph      = inputs.use_cuda_graph && !inputs.parameters->model.config().text.ple.has_value();
+    // Qwen4 still runs eager. The round body is now free of host-side frontier values (the PLE
+    // ring slot is device-computed, the indexer rewind and the PLE window live in the Program),
+    // but two blockers remain before a capture is correct:
+    //   1. the PLE staging buffers must be pre-allocated with stable addresses, because the graph
+    //      bakes them (`startup failed | preparing CUDA graphs | text/layers/ple: the round has no
+    //      staged n-gram embedding` is the probe hitting a plane-less plan);
+    //   2. the indexer appends pools and sizes its scores from the host-side pool count, so it has
+    //      to become device-counted and fixed-capacity first (see §12.6 of the model notes).
+    impl->use_cuda_graph = inputs.use_cuda_graph && !inputs.parameters->model.config().text.ple.has_value();
+    impl->qsa_dense           = inputs.qsa_dense;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->device              = inputs.device;
     impl->context_cache       = inputs.context_cache;
@@ -1086,6 +1092,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .features            = models::load_options(options),
         .use_cuda_graph      = options.use_cuda_graph,
         .causal_scoring      = options.purpose == EnginePurpose::CausalScoring,
+        .qsa_dense           = options.qsa_dense,
         .device              = options.device,
         .context_cache       = options.context_cache,
     };

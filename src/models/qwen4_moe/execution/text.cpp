@@ -1208,14 +1208,28 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        ops::causal_softmax_attention(
-            q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
-            a_batch, s);
+        if (active_sparse_selection_ != nullptr && active_sequence_batch_ == 1) {
+            // Qwen4 runs one sequence per round (PLE), so the gather reads that sequence's KV row
+            // and the round's columns are laid out exactly like a prefill chunk.
+            ops::sparse_attention(
+                qn, kn, v, *active_sparse_selection_, cache_positions.view({T}),
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(
+                    1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_text_kv_->batch_layer_view(fidx), kv_table_rows, work_, a, s);
+        } else {
+            ops::causal_softmax_attention(
+                q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(
+                    1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+                a_batch, s);
+        }
 
         } else if (active_sparse_selection_ != nullptr) {
         const PagedKVBatchLayerView sparse_cache_view = batch_text_kv_->batch_layer_view(fidx);
@@ -1519,6 +1533,14 @@ void TextContext::ple_inject(const PleParameters& ple, Tensor& wide, Phase phase
     Tensor output = workspace::matrix(work_, DType::BF16, R, T);
     ops::ple_conv(gated, normed, ple.convolution, state, output, config.ngram_size, S, H,
                   ctx_.stream);
+    if (ple_plan_->runtime != nullptr) {
+        // Keep the rewind ring current so a continuation checkpoint that sits a few tokens behind
+        // this round's end can still rebuild the convolution history at its own frontier. The
+        // slot comes from the device positions, so a captured round body stays valid.
+        const Tensor& history_positions =
+            active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+        record_ple_history(*ple_plan_->runtime, normed, history_positions, ctx_.stream);
+    }
     if (phase != Phase::Prefill && ple_plan_->record.data != nullptr &&
         ple_plan_->snapshot.data != nullptr && ple_plan_->record.ne[1] >= T) {
         // Speculative verification folds every column into the state; keep the pre-round copy and
@@ -1614,7 +1636,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 hyper_input(block.attn_hyper, *current, scratch.normed, scratch.weight_logits,
                             scratch.low, scratch.mixed, scratch.inject, ph);
 
-                if (full && prefill && config_.qsa.has_value() && indexer_sequence_ != nullptr) {
+                if (full && config_.qsa.has_value() && indexer_sequence_ != nullptr &&
+                    indexer_sequence_->sparse_allowed) {
                     const auto* attention = std::get_if<AttentionParameters>(&block.mixer);
                     if (attention != nullptr && attention->indexer.has_value()) {
                         const Tensor& index_positions =
@@ -1628,7 +1651,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                         indexer_prefill(
                             *attention->indexer, *config_.qsa, rope.rope_theta,
                             static_cast<std::int32_t>(rope.rotary_dim), config_.rms_norm_eps,
-                            scratch.mixed, index_positions,
+                            scratch.mixed, index_positions, round_start_,
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)],
                             selection, work_, ctx_.stream);
                         const auto& indexer_layer =

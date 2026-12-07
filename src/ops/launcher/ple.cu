@@ -69,6 +69,20 @@ void ple_conv_state_update_launch(const Tensor& normed, Tensor& state, std::int3
         channels, tokens, state_length);
 }
 
+void ple_history_record_launch(const Tensor& normed, const Tensor& positions, Tensor& history,
+                               std::int32_t channels, std::int32_t tokens,
+                               std::int32_t history_columns, cudaStream_t stream) {
+    constexpr int kBlock = 256;
+    const std::int32_t kept = tokens < history_columns ? tokens : history_columns;
+    if (kept <= 0) { return; }
+    const dim3 grid(static_cast<unsigned>((channels + kBlock - 1) / kBlock),
+                    static_cast<unsigned>(kept));
+    ple_history_record_kernel<<<grid, kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(normed.data),
+        static_cast<const std::int32_t*>(positions.data), static_cast<__nv_bfloat16*>(history.data),
+        channels, tokens, history_columns);
+}
+
 void ple_conv_state_commit_launch(const Tensor& snapshot, const Tensor& record,
                                   const Tensor& counts, Tensor& state, std::int32_t channels,
                                   std::int32_t state_length, cudaStream_t stream) {

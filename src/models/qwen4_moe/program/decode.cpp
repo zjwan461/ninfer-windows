@@ -40,6 +40,10 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                          &state.text_cache);
 
         card.set_ple_plan(&state.ple_plan);
+        if (state.indexer != nullptr) {
+            card.set_indexer_sequence(state.indexer);
+            card.set_round_start(state.round_start);
+        }
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -361,6 +365,17 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 position, nullptr);
         }
 
+        if (lanes.size() == 1) {
+            // A verify round compresses the columns it may not keep; rewind first so this round's
+            // pools are anchored where the sequence really is. Eager on purpose: a captured body
+            // must not depend on host-side frontier offsets.
+            SequenceState& only = active_sequence(lanes.front());
+            if (!execution::rewind_indexer_sequence(only.indexer,
+                                                    static_cast<std::int32_t>(maximum_frontier),
+                                                    device.stream)) {
+                only.indexer.sparse_allowed = false;
+            }
+        }
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
@@ -370,11 +385,17 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             *ordinary_host_ingress,
             *ordinary_host_egress,
             state_images->continuation_hidden_store(),
-            std::move(ple_plan)};
+            std::move(ple_plan),
+            lanes.size() == 1 ? &active_sequence(lanes.front()).indexer : nullptr,
+            lanes.size() == 1 ? static_cast<std::int32_t>(maximum_frontier) : 0};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
+        if (lanes.size() == 1) {
+            execution::advance_ple_history(active_sequence(lanes.front()).ple,
+                                           static_cast<std::int32_t>(maximum_frontier) + 1);
+        }
         submit_range.reset();
         timing.begin_wait();
         {
@@ -595,12 +616,33 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                   *mtp_host_ingress,
                                                   *mtp_host_egress,
                                                   state_images->continuation_hidden_store(),
-                                                  std::move(ple_plan)};
+                                                  std::move(ple_plan),
+                                                  lanes.size() == 1
+                                                      ? &active_sequence(lanes.front()).indexer
+                                                      : nullptr,
+                                                  lanes.size() == 1
+                                                      ? static_cast<std::int32_t>(
+                                                            active_sequence(lanes.front())
+                                                                .execution_frontier)
+                                                      : 0};
 
         mark_workspace_usage(workspace_plan.mtp_round);
         mtp_round_width = width;
+        if (lanes.size() == 1) {
+            SequenceState& only = active_sequence(lanes.front());
+            if (!execution::rewind_indexer_sequence(
+                    only.indexer, static_cast<std::int32_t>(only.execution_frontier),
+                    device.stream)) {
+                only.indexer.sparse_allowed = false;
+            }
+        }
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()), width,
                                     draft_window, envelopes, executable);
+        if (lanes.size() == 1) {
+            SequenceState& only = active_sequence(lanes.front());
+            execution::advance_ple_history(
+                only.ple, static_cast<std::int32_t>(only.execution_frontier) + width - 1);
+        }
         submit_range.reset();
         timing.begin_wait();
         {

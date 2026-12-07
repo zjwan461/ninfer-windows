@@ -220,6 +220,10 @@ struct EngineOptions {
     bool enable_vision                     = false;
     std::uint32_t vision_max_tokens        = 8192;
     bool use_cuda_graph                    = true;
+    // Qwen4 QSA: the shipped path selects the indexer's top-k pools (the checkpoint's own
+    // attention). `--qsa-dense` reads the whole causal mask instead: cheaper per decode step, but
+    // it is not the selection the reference model makes.
+    bool qsa_dense = false;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
     StartupObserver startup_observer;

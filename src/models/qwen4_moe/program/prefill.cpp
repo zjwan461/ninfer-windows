@@ -70,6 +70,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                         state.state_destination_slot, state.mtp_proposal_extent);
     card.set_ple_plan(&state.ple_plan);
     card.set_indexer_sequence(state.indexer);
+    card.set_round_start(static_cast<std::int32_t>(state.text_kv_base));
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
@@ -95,6 +96,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                         state.state_destination_slot, state.mtp_proposal_extent);
     card.set_ple_plan(&state.ple_plan);
     card.set_indexer_sequence(state.indexer);
+    card.set_round_start(static_cast<std::int32_t>(state.text_kv_base));
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
@@ -318,6 +320,77 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 transaction.reserved_states[0]   = {};
                 transaction.reserved_state_count = 0;
             }
+        }
+
+        // Qwen4 keeps two pieces of sequence state outside the StateImage and the paged KV: the
+        // indexer's compressed-key pools and the PLE convolution history. Both are owned by this
+        // sequence object, so a consumed continuation already carries them, a fork has to copy
+        // them from its source, and a recycled lane has to drop them. Skipping either half makes
+        // the same prompt produce different tokens depending on what ran in the lane before.
+        {
+            const auto& text = parameters.model.config().text;
+            const bool private_source =
+                preserving_source && transaction.has_source &&
+                transaction.source_index < continuation_capacity &&
+                continuation_slots[transaction.source_index].role ==
+                    ContinuationSlotRole::Catalogued;
+            const bool shared_source =
+                preserving_source && !private_source && transaction.has_shared_source &&
+                transaction.shared_source_index < shared_prefix_capacity &&
+                shared_prefix_slots[transaction.shared_source_index].role ==
+                    SharedPrefixSlotRole::Catalogued;
+            const bool consuming_source = transaction.has_source && !preserving_source;
+            if (text.qsa.has_value() && text.rope_parameters.has_value()) {
+                std::int32_t full_layers = 0;
+                for (const MixerKind kind : text.layer_types) {
+                    if (kind == MixerKind::FullAttention) { ++full_layers; }
+                }
+                execution::prepare_indexer_sequence(
+                    sequence.indexer, *text.qsa, full_layers,
+                    static_cast<std::int32_t>(text.rope_parameters->rotary_dim));
+            }
+            if (consuming_source) {
+                // The lane owns the continuation object itself; its state is the prefix's state.
+                // A shorter resume frontier still has to cut the pools back to the prefix, and the
+                // PLE history has to be rewound to that frontier.
+                if (!execution::rewind_indexer_sequence(sequence.indexer,
+                                                        static_cast<std::int32_t>(base),
+                                                        device.stream)) {
+                    sequence.indexer.sparse_allowed = false;
+                }
+                const bool ple_ok = execution::rewind_ple_state(
+                    sequence.ple, static_cast<std::int32_t>(base), device.stream);
+                if (!ple_ok) { execution::reset_ple_state(sequence.ple); }
+            } else if (private_source) {
+                const SequenceState& source = continuation_states[transaction.source_index];
+                if (source.indexer.layers.size() == sequence.indexer.layers.size()) {
+                    execution::copy_indexer_sequence(source.indexer, sequence.indexer,
+                                                     device.stream);
+                    const bool indexer_ok = execution::rewind_indexer_sequence(
+                        sequence.indexer, static_cast<std::int32_t>(base), device.stream);
+                    if (!indexer_ok) { sequence.indexer.sparse_allowed = false; }
+                } else {
+                    sequence.indexer.sparse_allowed = false;
+                }
+                execution::copy_ple_state(source.ple, sequence.ple, device.stream);
+                const bool ple_ok = execution::rewind_ple_state(
+                    sequence.ple, static_cast<std::int32_t>(base), device.stream);
+                if (!ple_ok) {
+                    // The retained history no longer covers this prefix: start the fork with a
+                    // zeroed one rather than silently folding the wrong tokens.
+                    execution::reset_ple_state(sequence.ple);
+                }
+            } else {
+                execution::reset_indexer_sequence(sequence.indexer);
+                execution::reset_ple_state(sequence.ple);
+                if (shared_source) {
+                    // A shared prefix retains only its StateImage and KV, so this sequence
+                    // continues without that prefix's pools or PLE history. Attend densely
+                    // instead of selecting from pools this Program does not own.
+                    sequence.indexer.sparse_allowed = false;
+                }
+            }
+            if (qsa_dense) { sequence.indexer.sparse_allowed = false; }
         }
 
         if (!preserving_source) {
@@ -1032,27 +1105,40 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 staged.cursor >= staged.prompt_tokens) {
                 throw std::logic_error("staged MTP bridge is outside the reusable suffix");
             }
-            mark_workspace_usage(workspace_plan.mtp_prefill);
-            const Tensor& previous_hidden = sequence.tail_hidden;
-            const execution::MtpBridgeInput bridge{
-                .previous_hidden = &previous_hidden,
-                .position        = checked_i32(staged.base - 1, "MTP bridge position"),
-                .rope_position   = prompt_rope_position(staged.prompt, staged.base - 1),
-            };
-            if (staged.vision) {
-                execution::mtp_bridge_multimodal(schedule_state, staged.prompt, *staged.vision,
-                                                 bridge);
+            // Qwen4's MTP stem reads the *wide* (hc_count x hidden) residual of the trunk, while a
+            // continuation checkpoint only keeps the collapsed hidden that sampling needs. The
+            // bridge therefore has nothing to stand on for a reused prefix: keep the inherited MTP
+            // frontier instead of folding the wrong stream in. Drafts from that window are simply
+            // less likely to be accepted; every one of them is still verified by the target, so
+            // the sampled tokens cannot change.
+            const bool wide_trunk = parameters.model.config().text.hyper_connection.has_value();
+            if (wide_trunk) {
+                sequence.mtp_kv_valid = staged.base;
+                commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
+                staged.mtp_bridge = MtpBridgeMode::None;
             } else {
-                Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
-                const TokenId token = staged.prompt.token_ids[staged.base];
-                CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),
-                                           cudaMemcpyHostToDevice, device.stream));
-                execution::mtp_bridge_and_propose(schedule_state, bridge_token, previous_hidden,
-                                                  bridge.position, bridge.rope_position, false);
+                mark_workspace_usage(workspace_plan.mtp_prefill);
+                const Tensor& previous_hidden = sequence.tail_hidden;
+                const execution::MtpBridgeInput bridge{
+                    .previous_hidden = &previous_hidden,
+                    .position        = checked_i32(staged.base - 1, "MTP bridge position"),
+                    .rope_position   = prompt_rope_position(staged.prompt, staged.base - 1),
+                };
+                if (staged.vision) {
+                    execution::mtp_bridge_multimodal(schedule_state, staged.prompt, *staged.vision,
+                                                     bridge);
+                } else {
+                    Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
+                    const TokenId token = staged.prompt.token_ids[staged.base];
+                    CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),
+                                               cudaMemcpyHostToDevice, device.stream));
+                    execution::mtp_bridge_and_propose(schedule_state, bridge_token, previous_hidden,
+                                                      bridge.position, bridge.rope_position, false);
+                }
+                sequence.mtp_kv_valid = staged.base;
+                commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
+                staged.mtp_bridge = MtpBridgeMode::None;
             }
-            sequence.mtp_kv_valid = staged.base;
-            commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
-            staged.mtp_bridge = MtpBridgeMode::None;
         }
 
         if (staged.cursor < staged.prompt_tokens) {
@@ -1097,13 +1183,16 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 timing.pause();
                 if (const auto& indexer_config = parameters.model.config().text;
                     indexer_config.qsa.has_value() && indexer_config.rope_parameters.has_value()) {
+                    // `start_sequence` owns the cache lifecycle: a forked or recycled sequence
+                    // arrives here with the geometry already prepared and the contents either
+                    // copied from its source or cleared.
                     if (sequence.indexer.layers.empty()) {
                         std::int32_t full_layers = 0;
                         for (const MixerKind kind : indexer_config.layer_types) {
                             if (kind == MixerKind::FullAttention) { ++full_layers; }
                         }
-                        sequence.indexer = execution::make_indexer_sequence(
-                            *indexer_config.qsa, 0, full_layers,
+                        execution::prepare_indexer_sequence(
+                            sequence.indexer, *indexer_config.qsa, full_layers,
                             static_cast<std::int32_t>(indexer_config.rope_parameters->rotary_dim));
                     }
                     schedule_state.indexer = &sequence.indexer;
@@ -1144,6 +1233,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
                 if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
+                execution::advance_ple_history(sequence.ple,
+                                               static_cast<std::int32_t>(staged.cursor) +
+                                                   static_cast<std::int32_t>(result.processed_tokens));
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
@@ -1212,16 +1304,26 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (staged.mtp_bridge != MtpBridgeMode::AfterExactHit) {
                     throw std::logic_error("zero-suffix MTP reuse has no exact-hit bridge");
                 }
-                mark_workspace_usage(workspace_plan.mtp_prefill);
-                const auto bridge_rope =
-                    prompt_rope_position(staged.prompt, staged.prompt_tokens - 1);
-                execution::mtp_bridge_and_propose(
-                    schedule_state, io.token, sequence.tail_hidden,
-                    checked_i32(staged.prompt_tokens - 1, "MTP full-prefix bridge position"),
-                    bridge_rope, staged.initial_mtp_extent != 0);
-                sequence.mtp_kv_valid = staged.prompt_tokens;
-                commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
-                staged.mtp_bridge = MtpBridgeMode::None;
+                // Same missing input as the suffix bridge: Qwen4's MTP stem reads the wide trunk
+                // residual, and a continuation checkpoint only keeps the collapsed hidden that
+                // sampling needs. Keep the inherited frontier instead of folding the wrong stream
+                // in; the window's drafts are proposals that the target verifies.
+                if (parameters.model.config().text.hyper_connection.has_value()) {
+                    sequence.mtp_kv_valid = staged.prompt_tokens;
+                    commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
+                    staged.mtp_bridge = MtpBridgeMode::None;
+                } else {
+                    mark_workspace_usage(workspace_plan.mtp_prefill);
+                    const auto bridge_rope =
+                        prompt_rope_position(staged.prompt, staged.prompt_tokens - 1);
+                    execution::mtp_bridge_and_propose(
+                        schedule_state, io.token, sequence.tail_hidden,
+                        checked_i32(staged.prompt_tokens - 1, "MTP full-prefix bridge position"),
+                        bridge_rope, staged.initial_mtp_extent != 0);
+                    sequence.mtp_kv_valid = staged.prompt_tokens;
+                    commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
+                    staged.mtp_bridge = MtpBridgeMode::None;
+                }
             }
         }
 

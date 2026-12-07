@@ -333,6 +333,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             options.vision_max_tokens = static_cast<std::uint32_t>(val);
             options.enable_vision     = true;
+        } else if (arg == "--qsa-dense") {
+            options.qsa_dense = true;
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {

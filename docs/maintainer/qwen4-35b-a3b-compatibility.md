@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B 兼容性分析
 
-状态：分析分支 `analysis/qwen4-35b-a3b`（自 `main` @ `3deb40cc` 拉出），未改引擎代码。
+状态：`analysis/qwen4-35b-a3b` 分支。**§1–§10 是适配前的可行性分析（保留作背景）；实现、当前状态与验收证据以 §12 为准。** 中间几节（§11.x）是当时的过程记录，其中若干条已被后续提交推翻，阅读时以 §12 的表格为权威。
 分析对象：ModelScope `Qwen/Qwen4-35B-A3B` 的实际 checkpoint（`config.json`、`model.safetensors.index.json`、分片头、tokenizer 资源），以及公开的参考实现 `transformers` 主线的 `modeling_qwen4_moe.py`。
 
 结论先说：**能适配，但不是"加个 recipe"级别的适配，而是一次架构扩展。** 语言主干有 78% 的计算块与现有 Qwen3.5-35B-A3B 同构（GDN + MoE 逐层复用），但多了三个必须实现的新部件——QSA 块稀疏注意力（含 indexer）、Hyper-Connection 四流残差、N-gram/PLE 残差——以及一处语义变更（RMSNorm 的 `1+w` 与 GDN 输出门的 sigmoid）。前端（tokenizer 与 chat template）反而是最省事的一块，本文已用实际资源验证过。
@@ -583,3 +583,93 @@ $env:TEMP='E:\workspaces\ai\ninfer-sm89-windows\out\qwen4-35b-a3b\tmp'; $env:TMP
 
 构建与测试：`cmd /c out\qwen4-35b-a3b\build_stage.cmd`（引擎）、`build_dev.cmd`（测试树），
 测试二进制为 `build-dev\tests\ninfer_ple_math_test.exe` 等。
+
+---
+
+## 12. 当前实现状态（2026-12-07 收尾，取代 §11.x 的过程记录）
+
+### 12.1 阶段状态
+
+| 阶段 | 状态 | 主要证据 |
+|---|---|---|
+| P0 架构/配置/转换器/前端/位置容量解耦 | 完成 | `ninfer_qwen4_config_test`；`max_position_embeddings=1048576` 不被夹断 |
+| P1 制品与加载 | 完成 | 44 577 615 360 B 单文件，SHA-256 `5dc5b396…c1cf2e`；20.0 GiB 设备权重 |
+| P2 超连接 + PLE | 完成 | `ninfer_hyper_test`、`ninfer_ple_math_test`；主机表 21.76 GB 常驻 |
+| P3 稠密 QSA 等价 | 完成 | ≤2048 与参考同一数学（选择退化为全选） |
+| P4 稀疏 QSA/索引器 | 完成 | prefill 2052/3072/4096 token 与 HF cosine 0.9998；1080/86 行选择表逐元素一致 |
+| P5 MTP | 完成 | `--spec mtp` 端到端无损；接受率 47 %（draft=3） |
+| P6 1M 容量 | 容量可用，性能未实测 | `--max-context 1048576` 可规划；1M 仍需 FP8/INT8 KV |
+| P7 专家 host 驻留 | 暂停 | §10.8 |
+
+### 12.2 本轮修复（都有实测复现）
+
+| 问题 | 根因 | 修法 |
+|---|---|---|
+| **前缀复用结果与冷启动不一致** | ① `IndexerSequence`（压缩键/尾部）与 `PleRuntime`（conv 历史）不随 checkpoint 走：回收的 lane 继承上一个请求、fork 时丢失；② PLE conv state 是 **channel-major**（`state[channel*9+slot]`），按 token-major 回写等于转置 | 两份状态各加一个 32 列 rewind ring（`indexer.cpp`/`ple_stage.cpp`）；`start_sequence` 按 Root/私有 fork/consume 三种情况复位、拷贝、回卷；回卷失败一律降级稠密而不是用错的池子 |
+| **decode 不跑索引器** | 索引器只在 prefill 分支调用，decode/verify 落到稠密注意力 | `run_layers` 每轮（含 verify）都压缩本轮列并产出 selection；`attn_mix` 在 batch=1 时走 `sparse_attention`；每轮开头把索引器回卷到本轮起点，丢弃上一轮被拒的草稿 |
+| **`reasoning_effort` 契约不匹配** | 前端是 qwen3.5 的逐字副本，仍接受 `none/minimal/medium/max` 并原样传给只认四档的模板 | `none→off`、`minimal→low`、`medium→high`、`max→xhigh`，`off` 直通（`template_contract.h`） |
+| **工具定义键序** | 模板 `tojson` 输出客户端键序 | 按 `type, function{name, description, parameters}` 规范化后再渲染，其余成员保序 |
+| **MTP + 复用 500** | Qwen4 的 MTP stem 要主干 **宽残差**（8192），而 continuation checkpoint 只存了采样用的 2048 隐状态 | 复用时不再调用 MTP bridge（保留继承的 MTP frontier）：草稿只影响接受率，抽样 token 不变 |
+| **shared prefix 静默改结果** | 共享项只保留 StateImage + KV，Qwen4 的 PLE 历史/索引器池子是每序列的 | Qwen4 不再产生 shared 候选，复用只走私有 continuation |
+| launcher 预设 | 4080S 档 `max_concurrency=2`（PLE 只支持单请求）且 KV 按 bf16 放不下 | 两档并发固定 1；4080S 262k、4090 65k |
+| 缺失的测试 | `test_ple_hash.cpp` 未注册；量化 KV 的稀疏 gather 无 oracle | 注册 PLE 哈希；新增 `ninfer_qwen4_template_contract_test`、`ninfer_qwen4_persistent_state_test` |
+
+### 12.3 新开关：`--qsa-dense`
+
+Qwen4 的稀疏选择是模型语义的一部分，但要为它每层每步跑索引器。两者都自洽，**混用**才不一致（原实现是 prefill 稀疏 + decode 稠密）：
+
+| 模式 | 语义 | 6k 上下文解码（H20 MIG 7g 切片，仅参考） |
+|---|---|---|
+| 默认（稀疏选择） | 与 checkpoint 一致 | 22.2 tok/s |
+| `--qsa-dense` | 读全部因果掩码，快，但不是模型的选路 | 79.6 tok/s |
+
+≤2048 token 时两者完全相同（选择退化为全选）。长上下文只有稀疏可行（1M 时稠密每 token 要读 ~20 GB KV），且 1M 还需要 FP8/INT8 KV 才装得下。
+
+### 12.4 已知边界
+
+- **并发固定 1**：PLE 的主机侧 n-gram staging 只实现单请求（`batched decode input staging is not implemented`）。
+- **无 CUDA Graph**：PLE 每轮要主机侧哈希/取行，Qwen4 全程 eager。
+- **shared prefix 复用关闭**（见 12.2）：同一前缀的多次请求仍能命中私有 continuation（turn closure / long anchor）。
+- **MTP + 复用**不重建 draft 窗口的 MTP KV，接受率会低于冷启动（实测冷启动 47 %）。
+- 稀疏 gather 的九档 KV 存储只在真实制品上做过端到端对照，仓库内只有 bf16 的 op 级 oracle。
+- 段落 §11.5/§11.6 的部分结论已被本轮推翻（例如"decode 走稀疏 gather"当时并不成立）。
+
+### 12.5 验收命令
+
+```bash
+# 模型层与前端契约
+ctest --test-dir build-verify -R 'qwen4' --output-on-failure
+
+# 端到端：同一 prompt 连发两次，第二次应命中 turn closure 且输出逐字节相同
+ninfer-serve out/qwen4_35b_a3b_q4e_q8.ninfer --max-context 16384 --port 8099 --kv-dtype bf16
+curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
+     -d @request.json | jq -r '.content[0].thinking'
+```
+
+### 12.6 CUDA Graph 为什么对 Qwen4 关闭，以及打开它需要什么
+
+`startup.cpp` 里 `use_cuda_graph = inputs.use_cuda_graph && !text.ple`：Qwen4 的每一轮 body 里有两处
+**主机侧位置**，捕获后会被固化，重放时用的就是错的偏移：
+
+1. **PLE rewind ring 的写偏移**：`record_ple_history` 用 `start_position % 32` 算 slot，再 `cudaMemcpyAsync`
+   到 `history + slot * channels`。位置随轮次变化，捕获后就固定了。
+2. **索引器的追加偏移**：`indexer_prefill` 用 `cache.groups`（主机计数）决定 `keys` 的写入列、打分范围与
+   top-k 的 `top_groups`；`selection` 的行数也随它变化。
+
+第 1 条只要一个"由 device 上的 position 算 slot"的小算子即可（`ops::scatter` 已能按 device 索引写列，
+缺的只是 `pos % 32` 这一步）。
+
+第 2 条是结构性的：要和 llama.cpp 一样，把池化键放进**带固定容量的设备缓冲**，用 device 计数追加
+（`new_pool_rep`/`scatter_pooled`），打分与 top-k 都对整个容量做、再用 mask 屏蔽未使用的池子，
+这样图与 frontier 无关。llama.cpp 的 `llama-memory-hybrid-idx` 就是这套（池化键存在 KV 的额外行里，
+`kpool_row = 2: raw key | pooled key`），并且把 **PLE conv 历史放进 recurrent cache 的一行**，
+于是 checkpoint/移位/换出全都自动正确。
+
+改造顺序（未做）：
+
+1. `ops::ple_history_record`：device 位置 → slot，替代主机 memcpy（body 先做到与 frontier 无关）。
+2. 索引器改用设备侧计数与固定容量打分/mask；`selection` 形状固定为 `budget + ratio - 1` 行。
+3. 把 `rewind_indexer_sequence` / `history_frontier` 记账从 body 移到 Program（每轮之前/之后）。
+4. 重新打开 `use_cuda_graph`，并且把 `select_graph_profile` 的"未覆盖即抛"改成"未覆盖退回 eager"。
+
+在此之前 Qwen4 全程 eager：≤2048 的对话只差图带来的启动开销，长上下文还要叠加稀疏索引器的每步成本。

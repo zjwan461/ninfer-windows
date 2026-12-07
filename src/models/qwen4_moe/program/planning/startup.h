@@ -85,7 +85,9 @@ struct SequencePlanningInputs {
     models::LoadOptions features;
     bool use_cuda_graph = true;
     bool causal_scoring = false;
-    int device          = 0;
+    // Read the whole causal mask instead of the indexer's selected pools.
+    bool qsa_dense = false;
+    int device     = 0;
     ContextCacheOptions context_cache;
 };
 
@@ -111,7 +113,9 @@ struct SequencePlanImpl {
     models::LoadOptions features;
     bool use_cuda_graph = true;
     bool causal_scoring = false;
-    int device          = 0;
+    // Read the whole causal mask instead of the indexer's selected pools.
+    bool qsa_dense = false;
+    int device     = 0;
     ContextCacheOptions context_cache;
     PersistentLayout persistent;
     WorkspacePlan workspace;

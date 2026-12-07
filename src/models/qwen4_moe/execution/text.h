@@ -100,6 +100,11 @@ public:
     // current prefill chunk and selects the pools each query attends to.
     void set_indexer_sequence(IndexerSequence* sequence) noexcept { indexer_sequence_ = sequence; }
 
+    // Absolute cache position of the round's first column. The indexer compresses pools on a grid
+    // anchored at position zero, so every round (prefill chunk, decode step, verify window) needs
+    // its own origin.
+    void set_round_start(std::int32_t position) noexcept { round_start_ = position; }
+
     void set_prefill_split_frontier(std::int64_t position) noexcept {
         prefill_split_frontier_ = position;
     }
@@ -297,6 +302,7 @@ private:
     const PlePlan* ple_plan_ = nullptr;
 
     IndexerSequence* indexer_sequence_ = nullptr;
+    std::int32_t round_start_         = 0;
 
     // Qwen4 MTP: the draft stem normalizes the 8192-wide residual of the main model, so the
     // last run_layers call hands it over here (the Program never exposes the wide stream).

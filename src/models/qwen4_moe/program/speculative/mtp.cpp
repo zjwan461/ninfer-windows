@@ -101,6 +101,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache, &state.mtp_cache);
         if (state.ple_plan.valid) { card.set_ple_plan(&state.ple_plan); }
+        if (state.indexer != nullptr) {
+            card.set_indexer_sequence(state.indexer);
+            card.set_round_start(state.round_start);
+        }
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.base_frontiers.slice(0, 0, batch_size);
         Tensor budgets            = frame.remaining_budgets.slice(0, 0, batch_size);

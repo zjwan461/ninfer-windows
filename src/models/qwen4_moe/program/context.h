@@ -69,6 +69,10 @@ struct OrdinaryBatchContext {
     Tensor& continuation_hidden_store;
     // PLE input staged by the Program before the batch runs.
     execution::PlePlan ple_plan;
+    // QSA indexer state of the single sequence this round serves (null with several lanes: the
+    // sparse gather reads one KV row). `round_start` is that sequence's frontier.
+    execution::IndexerSequence* indexer = nullptr;
+    std::int32_t round_start            = 0;
 };
 
 struct MtpBatchContext {
@@ -81,6 +85,8 @@ struct MtpBatchContext {
     Tensor& continuation_hidden_store;
     // PLE input staged by the Program for this target verification round.
     execution::PlePlan ple_plan;
+    execution::IndexerSequence* indexer = nullptr;
+    std::int32_t round_start            = 0;
 };
 
 struct DFlashBatchContext {

@@ -45,7 +45,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       prefill_chunk(plan.prefill_chunk), draft_window(plan.draft_window),
       verify_window(plan.verify_window), ngram(plan.ngram), speculative_backend(plan.speculative_backend), kv_storage(plan.kv_storage),
       proposal_head(plan.proposal_head), vision_enabled(plan.features.vision),
-      use_cuda_graph(plan.use_cuda_graph), causal_scoring(plan.causal_scoring),
+      use_cuda_graph(plan.use_cuda_graph), qsa_dense(plan.qsa_dense),
+      causal_scoring(plan.causal_scoring),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       text_kv_bytes(plan.persistent.decoder.text_kv.payload_bytes()),
       mtp_kv_bytes(plan.persistent.decoder.mtp_kv ? plan.persistent.decoder.mtp_kv->payload_bytes()

@@ -593,6 +593,8 @@ public:
     const ProposalHead proposal_head;
     const bool vision_enabled;
     const bool use_cuda_graph;
+    // Qwen4 QSA: attend densely instead of following the indexer's selection (product switch).
+    const bool qsa_dense;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;
     const std::size_t text_kv_bytes;

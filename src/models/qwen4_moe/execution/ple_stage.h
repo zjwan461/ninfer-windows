@@ -14,6 +14,8 @@
 
 namespace ninfer::models::qwen4_moe::execution {
 
+struct PleRuntime;
+
 // One round of the hashed n-gram embedding, staged before the round body runs (inside a CUDA
 // Graph the host cannot hash or gather).
 struct PlePlan {
@@ -21,8 +23,16 @@ struct PlePlan {
     Tensor state;     // [hc_count*hidden, conv_state_length] BF16 device, carried across rounds
     Tensor snapshot;  // [hc_count*hidden, conv_state_length] BF16 device, pre-round state copy
     Tensor record;    // [hc_count*hidden, tokens] BF16 device, per-column normalized values
+    // The sequence's runtime, so the body can extend the rewind history it owns.
+    PleRuntime* runtime = nullptr;
+    std::int32_t start_position = 0;
     bool valid = false;
 };
+
+// Number of normalized columns kept so a continuation can rewind its PLE history to a resume
+// frontier a few tokens behind the sequence's own end (a turn-closure checkpoint sits on the
+// user-content boundary, before the control tokens). Must exceed the conv state length.
+inline constexpr std::int32_t kPleHistoryColumns = 32;
 
 // Per-sequence PLE state: the causal-conv state plus the staging buffers for one round. The
 // Program owns one instance per sequence; nothing here is shared between sequences.
@@ -34,6 +44,15 @@ struct PleRuntime {
     std::int32_t embedding_width = 0;
     std::int32_t record_tokens   = 0;
     bool state_ready             = false;
+    // Ring of the most recent normalized columns, addressed by absolute position modulo
+    // `kPleHistoryColumns`. Every position below `history_frontier` has been written once, so the
+    // ring holds exactly the columns of `[history_valid_from, history_frontier)`.
+    DeviceBuffer history;
+    std::int32_t history_frontier   = 0;
+    std::int32_t history_valid_from = 0;
+    // Geometry of `state`, needed to rebuild it from the ring.
+    std::int32_t state_width = 0;
+    std::int32_t conv_length = 0;
 };
 
 // Hashes the round's token ids (with the n-gram context of the previous tokens) and materializes
@@ -44,5 +63,30 @@ struct PleRuntime {
                                 const PleConfig& config, std::span<const TokenId> ids,
                                 std::span<const TokenId> context, std::int32_t start_position,
                                 cudaStream_t stream);
+
+// Forgets the carried convolution state: the next round starts as if no token had ever been
+// folded. A recycled lane must call this so a previous request cannot leak into the new one.
+void reset_ple_state(PleRuntime& runtime) noexcept;
+
+// Carries the convolution state of a retained continuation onto the sequence that forks it.
+// Without it the first `conv_state_length` positions of the fork read a zeroed history and the
+// PLE contribution of those tokens differs from the continuation it was forked from.
+void copy_ple_state(const PleRuntime& source, PleRuntime& destination, cudaStream_t stream);
+
+// Rewinds the convolution state to `positions`, i.e. to the history of a resume frontier that sits
+// behind the sequence's own end. Returns false when the ring no longer covers that position; the
+// caller then starts from a zeroed history instead of a silently wrong one.
+[[nodiscard]] bool rewind_ple_state(PleRuntime& runtime, std::int32_t positions,
+                                    cudaStream_t stream);
+
+// Appends one round's normalized columns to the rewind ring. Called by the PLE body; the
+// `start_position` comes from the staged plan.
+void record_ple_history(PleRuntime& runtime, const Tensor& normed, const Tensor& positions,
+                        cudaStream_t stream);
+
+// Advances the ring's usable window to `end_position` after a committed round. The Program owns
+// this because a captured round body must not touch host state.
+void advance_ple_history(PleRuntime& runtime, std::int32_t end_position) noexcept;
+
 
 } // namespace ninfer::models::qwen4_moe::execution

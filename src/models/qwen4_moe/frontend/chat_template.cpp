@@ -2,6 +2,7 @@
 
 #include "models/qwen4_moe/frontend/media_cache.h"
 #include "models/qwen4_moe/frontend/prompt_layout.h"
+#include "models/qwen4_moe/frontend/template_contract.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -82,16 +83,20 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     }
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
-        if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+        if (!effort.is_string()) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        const auto rendered = detail::qwen4_reasoning_effort(effort.get_ref<const std::string&>());
+        if (!rendered) {
+            throw std::invalid_argument("invalid reasoning_effort template parameter");
+        }
+        const bool thinking = *rendered != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
+        context["reasoning_effort"] = *rendered;
+        // The protocol's 'none' (Qwen4's 'off') is an explicit disable; other efforts keep the
+        // template's own selection.
         if (!thinking) context["enable_thinking"] = false;
     }
     context.update(special_tokens);
@@ -239,7 +244,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (!options.tool_jsons.empty()) {
         context["tools"] = Json::array();
         for (std::size_t i = 0; i < options.tool_jsons.size(); ++i) {
-            context["tools"].push_back(Json::parse(options.tool_jsons[i]));
+            context["tools"].push_back(detail::canonical_tool(Json::parse(options.tool_jsons[i])));
             tool_tags.push_back(tag("/tools/" + std::to_string(i)));
         }
     }

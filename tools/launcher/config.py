@@ -1562,15 +1562,17 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         if qwen4.lower().endswith(".ninfer")
         else str(Path(qwen4) / "qwen4_35b_a3b_q4e_q8.ninfer")
     )
-    # Qwen4 的稀疏注意力按 bf16 K + fp16 V 存储，KV 压缩档不适用（--kv-dtype bf16）；
-    # 权重约 20 GiB，16 GB 档放不下，所以只给 24 GB 以上的两档。上下文按每 token
-    # 约 20 KiB KV（10 个全注意力层 × 2 KV 头 × 256 维 × K/V）估：32 GB 卡 131 k×1、
-    # 48 GB 卡 262 k×2 留出足够余量。
+    # Qwen4 的 KV 是 bf16 K + fp16 V，每 token 约 20 KiB（10 个全注意力层 × 2 KV 头 × 256 维 ×
+    # K/V），`--kv-dtype` 只能选 bf16 系列以外的档位都已接线，但 bf16 是唯一端到端验证过的；
+    # 权重约 20 GiB，16 GB 档放不下。PLE 的主机侧 n-gram staging 目前只实现单请求
+    # （`batched decode input staging is not implemented`），所以并发固定为 1：32 GB 卡按
+    # 20 GiB + 262 k × 20 KiB ≈ 26.7 GB 留出工作区余量；24 GB 卡 131 k 会到 24.1 GB，
+    # 取 65 k 留出余量。
     for card, engine, card_overrides in (
         ("4080s", engine_4080s,
-         {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
+         {"max_context": 262144, "max_concurrency": 1, "prefill_chunk": 1024}),
         ("4090", engine_4090,
-         {"max_context": 131072, "max_concurrency": 1, "prefill_chunk": 1024}),
+         {"max_context": 65536, "max_concurrency": 1, "prefill_chunk": 1024}),
     ):
         presets.append(
             profile(

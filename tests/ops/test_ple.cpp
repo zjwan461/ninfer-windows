@@ -210,12 +210,60 @@ int run_conv() {
     return failures;
 }
 
+
+// The rewind ring is addressed by the token's absolute position on the device, so a captured
+// round can replay at any frontier. Exercise a run that wraps the ring: the newest `H` tokens must
+// land in their own slots and the older ones must be overwritten.
+int run_history_record() {
+    constexpr std::int32_t kChannels = 5;
+    constexpr std::int32_t kTokens   = 7;
+    constexpr std::int32_t kRing     = 4;
+
+    std::vector<float> normed(static_cast<std::size_t>(kChannels) * kTokens);
+    fill_uniform(normed, 1701u, -2.0f, 2.0f);
+    round_to_bf16(normed);
+    const std::vector<std::int32_t> positions{11, 12, 13, 14, 15, 16, 17};
+    std::vector<float> ring(static_cast<std::size_t>(kChannels) * kRing, 0.0f);
+
+    GuardedDeviceBuffer normed_device(normed.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer positions_device(positions.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer ring_device(ring.size() * sizeof(std::uint16_t));
+    const auto normed_bits = encode_bf16(normed);
+    normed_device.copy_from_host(normed_bits.data(), normed_device.bytes());
+    positions_device.copy_from_host(positions.data(), positions_device.bytes());
+    ring_device.copy_from_host(ring.data(), ring_device.bytes());
+
+    Tensor normed_tensor(normed_device.data(), DType::BF16, {kChannels, kTokens});
+    Tensor positions_tensor(positions_device.data(), DType::I32, {kTokens});
+    Tensor ring_tensor(ring_device.data(), DType::BF16, {kChannels, kRing});
+    ops::ple_history_record(normed_tensor, positions_tensor, ring_tensor, nullptr);
+    cuda_synchronize();
+
+    // Only the newest kRing tokens are kept; slot = position mod kRing.
+    std::vector<double> expected(ring.size(), 0.0);
+    for (std::int32_t token = kTokens - kRing; token < kTokens; ++token) {
+        const std::int32_t slot = positions[static_cast<std::size_t>(token)] % kRing;
+        for (std::int32_t channel = 0; channel < kChannels; ++channel) {
+            expected[static_cast<std::size_t>(slot) * kChannels + channel] =
+                static_cast<double>(normed[static_cast<std::size_t>(token) * kChannels + channel]);
+        }
+    }
+    int failures = verify_pointwise("ple_history_record",
+                                    from_device_bf16(ring_device.data(), ring.size()), expected,
+                                    {/*absolute*/ 0.0, /*relative*/ 0.0});
+    failures += normed_device.verify_guards("ple_history_record normed");
+    failures += positions_device.verify_guards("ple_history_record positions");
+    failures += ring_device.verify_guards("ple_history_record ring");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = run_gate();
     failures += run_scale();
     failures += run_conv();
+    failures += run_history_record();
     if (failures == 0) {
         std::cout << "OK ple\n";
     }

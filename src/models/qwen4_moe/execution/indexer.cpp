@@ -24,26 +24,158 @@ IndexerSequence make_indexer_sequence(const QsaConfig& qsa, std::int32_t max_gro
         throw std::invalid_argument("make_indexer_sequence: invalid geometry");
     }
     IndexerSequence sequence;
-    sequence.layers.resize(static_cast<std::size_t>(full_layers));
-    const std::size_t key_bytes =
-        static_cast<std::size_t>(qsa.head_dim) * static_cast<std::size_t>(max_groups) * 2;
-    const std::size_t tail_columns = static_cast<std::size_t>(qsa.group_size);
+    prepare_indexer_sequence(sequence, qsa, full_layers, rotary);
     for (auto& layer : sequence.layers) {
         layer.capacity_groups = max_groups;
         layer.groups          = 0;
-        if (max_groups > 0) { layer.keys = DeviceBuffer(key_bytes); }
-        layer.tail_k          = DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) * tail_columns * 2);
-        layer.tail_cos        = DeviceBuffer(static_cast<std::size_t>(rotary) * tail_columns * 4);
-        layer.tail_sin        = DeviceBuffer(static_cast<std::size_t>(rotary) * tail_columns * 4);
-        layer.tail            = 0;
+        if (max_groups > 0) {
+            layer.keys = DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) *
+                                      static_cast<std::size_t>(max_groups) * 2);
+        }
     }
     return sequence;
 }
 
+void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
+                              std::int32_t full_layers, std::int32_t rotary) {
+    if (qsa.head_dim <= 0 || qsa.group_size <= 0 || full_layers < 0 || rotary <= 0) {
+        throw std::invalid_argument("prepare_indexer_sequence: invalid geometry");
+    }
+    const std::size_t tail_columns = static_cast<std::size_t>(qsa.group_size);
+    if (static_cast<std::int32_t>(sequence.layers.size()) != full_layers) {
+        sequence.layers.clear();
+        sequence.layers.resize(static_cast<std::size_t>(full_layers));
+    }
+    for (auto& layer : sequence.layers) {
+        if (layer.head_dim != 0 &&
+            (layer.head_dim != qsa.head_dim || layer.rotary != rotary ||
+             layer.ratio != qsa.group_size)) {
+            throw std::logic_error("prepare_indexer_sequence: cache geometry changed");
+        }
+        layer.head_dim = qsa.head_dim;
+        layer.rotary   = rotary;
+        layer.ratio    = qsa.group_size;
+        if (layer.tail_k.p == nullptr) {
+            layer.tail_k = DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) * tail_columns * 2);
+            layer.tail_cos = DeviceBuffer(static_cast<std::size_t>(rotary) * tail_columns * 4);
+            layer.tail_sin = DeviceBuffer(static_cast<std::size_t>(rotary) * tail_columns * 4);
+            layer.tail     = 0;
+            layer.token_k =
+                DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) * kIndexerHistoryTokens * 2);
+            layer.token_cos =
+                DeviceBuffer(static_cast<std::size_t>(rotary) * kIndexerHistoryTokens * 4);
+            layer.token_sin =
+                DeviceBuffer(static_cast<std::size_t>(rotary) * kIndexerHistoryTokens * 4);
+            layer.history_frontier   = 0;
+            layer.history_valid_from = 0;
+        }
+    }
+}
+
+void reset_indexer_sequence(IndexerSequence& sequence) noexcept {
+    sequence.sparse_allowed = true;
+    for (auto& layer : sequence.layers) {
+        layer.groups             = 0;
+        layer.tail               = 0;
+        layer.history_frontier   = 0;
+        layer.history_valid_from = 0;
+    }
+}
+
+void copy_indexer_sequence(const IndexerSequence& source, IndexerSequence& destination,
+                           cudaStream_t stream) {
+    if (source.layers.size() != destination.layers.size()) {
+        throw std::logic_error("copy_indexer_sequence: layer count mismatch");
+    }
+    for (std::size_t index = 0; index < source.layers.size(); ++index) {
+        const auto& from = source.layers[index];
+        auto& to         = destination.layers[index];
+        if (to.head_dim != from.head_dim || to.rotary != from.rotary || to.ratio != from.ratio) {
+            throw std::logic_error("copy_indexer_sequence: cache geometry mismatch");
+        }
+        to.groups = from.groups;
+        to.tail   = from.tail;
+        if (from.groups > 0) {
+            const std::size_t bytes = static_cast<std::size_t>(from.head_dim) *
+                                      static_cast<std::size_t>(from.groups) * 2;
+            if (to.capacity_groups < from.groups) {
+                to.keys            = DeviceBuffer(bytes);
+                to.capacity_groups = from.groups;
+            }
+            cudaMemcpyAsync(to.keys.p, from.keys.p, bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+        if (from.tail > 0) {
+            if (from.tail > from.ratio) {
+                throw std::logic_error("copy_indexer_sequence: carried tail exceeds one pool");
+            }
+            const std::size_t key_bytes = static_cast<std::size_t>(from.head_dim) *
+                                          static_cast<std::size_t>(from.ratio) * 2;
+            const std::size_t system_bytes = static_cast<std::size_t>(from.rotary) *
+                                             static_cast<std::size_t>(from.ratio) * 4;
+            cudaMemcpyAsync(to.tail_k.p, from.tail_k.p, key_bytes, cudaMemcpyDeviceToDevice,
+                            stream);
+            cudaMemcpyAsync(to.tail_cos.p, from.tail_cos.p, system_bytes, cudaMemcpyDeviceToDevice,
+                            stream);
+            cudaMemcpyAsync(to.tail_sin.p, from.tail_sin.p, system_bytes, cudaMemcpyDeviceToDevice,
+                            stream);
+        }
+        if (from.token_k.p != nullptr && from.token_k.bytes != 0) {
+            if (to.token_k.bytes != from.token_k.bytes) {
+                to.token_k   = DeviceBuffer(from.token_k.bytes);
+                to.token_cos = DeviceBuffer(from.token_cos.bytes);
+                to.token_sin = DeviceBuffer(from.token_sin.bytes);
+            }
+            cudaMemcpyAsync(to.token_k.p, from.token_k.p, from.token_k.bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(to.token_cos.p, from.token_cos.p, from.token_cos.bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(to.token_sin.p, from.token_sin.p, from.token_sin.bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+        }
+        to.history_frontier   = from.history_frontier;
+        to.history_valid_from = from.history_valid_from;
+    }
+}
+
+bool rewind_indexer_sequence(IndexerSequence& sequence, std::int32_t positions,
+                             cudaStream_t stream) {
+    if (positions < 0) { return false; }
+    for (auto& layer : sequence.layers) {
+        if (layer.ratio <= 0) { return false; }
+        if (positions > layer.history_frontier) { return false; }
+        const std::int32_t groups = positions / layer.ratio;
+        const std::int32_t tail   = positions - groups * layer.ratio;
+        if (tail > 0) {
+            const std::int32_t first = positions - tail;
+            if (first < layer.history_valid_from) { return false; }
+            if (layer.token_k.p == nullptr) { return false; }
+            Tensor ring_k(layer.token_k.p, DType::BF16, {layer.head_dim, kIndexerHistoryTokens});
+            Tensor ring_cos(layer.token_cos.p, DType::FP32, {layer.rotary, kIndexerHistoryTokens});
+            Tensor ring_sin(layer.token_sin.p, DType::FP32, {layer.rotary, kIndexerHistoryTokens});
+            Tensor tail_k(layer.tail_k.p, DType::BF16, {layer.head_dim, layer.ratio});
+            Tensor tail_cos(layer.tail_cos.p, DType::FP32, {layer.rotary, layer.ratio});
+            Tensor tail_sin(layer.tail_sin.p, DType::FP32, {layer.rotary, layer.ratio});
+            const std::int32_t slot = first % kIndexerHistoryTokens;
+            const std::int32_t run  = std::min(tail, kIndexerHistoryTokens - slot);
+            ops::indexer_copy_columns(ring_k, slot, run, tail_k, 0, stream);
+            ops::indexer_copy_columns(ring_cos, slot, run, tail_cos, 0, stream);
+            ops::indexer_copy_columns(ring_sin, slot, run, tail_sin, 0, stream);
+            if (tail > run) {
+                ops::indexer_copy_columns(ring_k, 0, tail - run, tail_k, run, stream);
+                ops::indexer_copy_columns(ring_cos, 0, tail - run, tail_cos, run, stream);
+                ops::indexer_copy_columns(ring_sin, 0, tail - run, tail_sin, run, stream);
+            }
+        }
+        layer.groups = groups;
+        layer.tail   = tail;
+    }
+    return true;
+}
+
 void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, float theta,
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
-                     IndexerLayerCache& cache, Tensor& selection, WorkspaceArena& workspace,
-                     cudaStream_t stream) {
+                     std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
+                     WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t tokens = hidden.ne[1];
     const std::int32_t ratio  = qsa.group_size;
     if (tokens <= 0 || ratio <= 0) {
@@ -98,6 +230,32 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     ops::indexer_copy_columns(k, 0, tokens, k_all, carried, stream);
     ops::indexer_copy_columns(cos, 0, tokens, cos_all, carried, stream);
     ops::indexer_copy_columns(sin, 0, tokens, sin_all, carried, stream);
+
+    // Keep the token ring current: a resume frontier inside this chunk rebuilds its carried
+    // partial pool from these columns, so the pools of the resumed chunk stay anchored to the
+    // same absolute token positions the original sequence used.
+    {
+        const std::int32_t kept  = std::min(total, kIndexerHistoryTokens);
+        const std::int32_t begin = start_position - carried;
+        const std::int32_t first = begin + total - kept;
+        Tensor ring_k(cache.token_k.p, DType::BF16, {head_dim, kIndexerHistoryTokens});
+        Tensor ring_cos(cache.token_cos.p, DType::FP32, {rotary, kIndexerHistoryTokens});
+        Tensor ring_sin(cache.token_sin.p, DType::FP32, {rotary, kIndexerHistoryTokens});
+        const std::int32_t slot = ((first % kIndexerHistoryTokens) + kIndexerHistoryTokens) %
+                                  kIndexerHistoryTokens;
+        const std::int32_t run = std::min(kept, kIndexerHistoryTokens - slot);
+        ops::indexer_copy_columns(k_all, total - kept, run, ring_k, slot, stream);
+        ops::indexer_copy_columns(cos_all, total - kept, run, ring_cos, slot, stream);
+        ops::indexer_copy_columns(sin_all, total - kept, run, ring_sin, slot, stream);
+        if (kept > run) {
+            ops::indexer_copy_columns(k_all, total - kept + run, kept - run, ring_k, 0, stream);
+            ops::indexer_copy_columns(cos_all, total - kept + run, kept - run, ring_cos, 0, stream);
+            ops::indexer_copy_columns(sin_all, total - kept + run, kept - run, ring_sin, 0, stream);
+        }
+        cache.history_frontier = std::max(cache.history_frontier, begin + total);
+        cache.history_valid_from =
+            std::max(cache.history_valid_from, cache.history_frontier - kIndexerHistoryTokens);
+    }
 
     if (pools == 0) {
         // Not even one complete pool yet: carry every token and leave the selection empty.

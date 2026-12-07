@@ -67,6 +67,26 @@ void ple_conv(const Tensor& gated, const Tensor& normed, const Tensor& weight, T
                             state_size, stream);
 }
 
+void ple_history_record(const Tensor& normed, const Tensor& positions, Tensor& history,
+                        cudaStream_t stream) {
+    if (normed.dtype != DType::BF16 || history.dtype != DType::BF16) {
+        throw std::invalid_argument("ple_history_record: normed/history must be BF16");
+    }
+    if (positions.dtype != DType::I32) {
+        throw std::invalid_argument("ple_history_record: positions must be I32");
+    }
+    const std::int32_t channels = normed.ne[0];
+    const std::int32_t tokens   = normed.ne[1];
+    const std::int32_t columns  = history.ne[1];
+    if (channels <= 0 || tokens <= 0 || columns <= 0 || history.ne[0] != channels) {
+        throw std::invalid_argument("ple_history_record: shape mismatch");
+    }
+    if (positions.ne[0] != tokens) {
+        throw std::invalid_argument("ple_history_record: positions length does not match the round");
+    }
+    detail::ple_history_record_launch(normed, positions, history, channels, tokens, columns, stream);
+}
+
 void ple_conv_state_update(const Tensor& normed, Tensor& state, std::int32_t streams,
                            std::int32_t hidden, cudaStream_t stream) {
     require_bf16(normed, "ple_conv_state normed");

@@ -543,23 +543,12 @@ PreparedContextCache prepare_context_cache(
                             *message_boundaries[after], engine_order++);
         }
     }
-    if (hints.allow_engine_automatic_shared_prefixes) {
-        if (engine_tool_marker_index && *engine_tool_marker_index < cache_boundaries.size() &&
-            cache_boundaries[*engine_tool_marker_index]) {
-            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineStructural,
-                            *cache_boundaries[*engine_tool_marker_index], engine_order++);
-        }
-        if (leading_boundary && *leading_boundary < message_boundaries.size() &&
-            message_boundaries[*leading_boundary]) {
-            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineStructural,
-                            *message_boundaries[*leading_boundary], engine_order++);
-        }
-        add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                        SharedCandidateEvidence::EngineObserved, full_prompt_frontier,
-                        engine_order);
-    }
+    // Qwen4 never offers a shared prefix. A shared entry retains only the StateImage and the
+    // paged KV, while this architecture also carries per-sequence state that cannot be shared:
+    // the PLE convolution history and the indexer's compressed-key pools. Continuing one of those
+    // prefixes silently changes the tokens the same prompt produces (measured: the first generated
+    // token differs), so reuse stays on the private continuation paths, which do restore it.
+    (void)hints.allow_engine_automatic_shared_prefixes;
     return out;
 }
 

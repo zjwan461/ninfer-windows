@@ -1,15 +1,119 @@
 #include "models/qwen4_moe/execution/ple_stage.h"
 
+#include "core/device.h"
 #include "core/dtype.h"
 #include "models/qwen4_moe/execution/ple_gather.h"
 #include "models/qwen4_moe/execution/ple_hash.h"
+#include "ninfer/ops/ple.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
 namespace ninfer::models::qwen4_moe::execution {
+
+namespace {
+
+// The conv state is stored channel-major (`state[channel * conv_length + slot]`, see
+// ple_conv_state_update_kernel), while the rewind ring keeps whole columns in token order. These
+// helpers own both conversions so the ring never has to know the state's layout.
+
+void copy_column_run(const void* source, void* destination, std::size_t column_bytes,
+                     std::int32_t columns, cudaStream_t stream) {
+    if (columns <= 0) { return; }
+    cudaMemcpyAsync(destination, source, column_bytes * static_cast<std::size_t>(columns),
+                    cudaMemcpyDeviceToDevice, stream);
+}
+
+} // namespace
+
+void reset_ple_state(PleRuntime& runtime) noexcept {
+    // The staged embedding, replay record and snapshot are per-round scratch and are rebuilt by
+    // `stage_ple`; only the carried convolution state and its rewind ring survive a round.
+    runtime.state_ready        = false;
+    runtime.history_frontier   = 0;
+    runtime.history_valid_from = 0;
+}
+
+void copy_ple_state(const PleRuntime& source, PleRuntime& destination, cudaStream_t stream) {
+    if (!source.state_ready || source.state.p == nullptr || source.state.bytes == 0) {
+        reset_ple_state(destination);
+        return;
+    }
+    if (destination.state.bytes != source.state.bytes) {
+        destination.state = DeviceBuffer(source.state.bytes);
+    }
+    cudaMemcpyAsync(destination.state.p, source.state.p, source.state.bytes,
+                    cudaMemcpyDeviceToDevice, stream);
+    destination.state_ready = true;
+    // The rewind ring travels with the state: a fork may resume a few tokens behind the source.
+    if (source.history.p != nullptr && source.history.bytes != 0) {
+        if (destination.history.bytes != source.history.bytes) {
+            destination.history = DeviceBuffer(source.history.bytes);
+        }
+        cudaMemcpyAsync(destination.history.p, source.history.p, source.history.bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    destination.history_frontier   = source.history_frontier;
+    destination.history_valid_from = source.history_valid_from;
+    destination.state_width        = source.state_width;
+    destination.conv_length        = source.conv_length;
+}
+
+void record_ple_history(PleRuntime& runtime, const Tensor& normed, const Tensor& positions,
+                        cudaStream_t stream) {
+    if (normed.data == nullptr || normed.ne[1] <= 0) { return; }
+    const std::int32_t channels = normed.ne[0];
+    const std::size_t ring_bytes =
+        static_cast<std::size_t>(channels) * kPleHistoryColumns * 2;
+    if (runtime.history.p == nullptr || runtime.history.bytes != ring_bytes) {
+        runtime.history = DeviceBuffer(ring_bytes);
+    }
+    if (positions.data == nullptr || positions.ne[0] != normed.ne[1]) {
+        throw std::invalid_argument("record_ple_history: positions do not cover the round");
+    }
+    Tensor ring(runtime.history.p, DType::BF16, {channels, kPleHistoryColumns});
+    // Device-side slots keep a captured round body valid at any frontier; the usable window is
+    // advanced by `advance_ple_history` once the round is committed.
+    ops::ple_history_record(normed, positions, ring, stream);
+}
+
+void advance_ple_history(PleRuntime& runtime, std::int32_t end_position) noexcept {
+    runtime.history_frontier   = std::max(runtime.history_frontier, end_position);
+    runtime.history_valid_from =
+        std::max(runtime.history_valid_from, runtime.history_frontier - kPleHistoryColumns);
+}
+
+bool rewind_ple_state(PleRuntime& runtime, std::int32_t positions, cudaStream_t stream) {
+    if (!runtime.state_ready || runtime.state.p == nullptr || runtime.history.p == nullptr) {
+        return false;
+    }
+    if (runtime.conv_length <= 0 || runtime.state_width <= 0) { return false; }
+    if (positions < runtime.conv_length || positions > runtime.history_frontier) { return false; }
+    const std::int32_t first = positions - runtime.conv_length;
+    if (first < runtime.history_valid_from) { return false; }
+    const auto channels = static_cast<std::size_t>(runtime.state_width);
+    const auto conv     = static_cast<std::size_t>(runtime.conv_length);
+    std::vector<std::uint16_t> ring(channels * kPleHistoryColumns);
+    CUDA_CHECK(cudaMemcpyAsync(ring.data(), runtime.history.p, runtime.history.bytes,
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Reassemble the window in the state's own channel-major layout.
+    std::vector<std::uint16_t> window(channels * conv);
+    for (std::size_t slot = 0; slot < conv; ++slot) {
+        const std::int32_t position = first + static_cast<std::int32_t>(slot);
+        const auto source_slot = static_cast<std::size_t>(
+            ((position % kPleHistoryColumns) + kPleHistoryColumns) % kPleHistoryColumns);
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            window[channel * conv + slot] = ring[source_slot * channels + channel];
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(runtime.state.p, window.data(), runtime.state.bytes,
+                               cudaMemcpyHostToDevice, stream));
+    return true;
+}
 
 PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig& config,
                   std::span<const TokenId> ids, std::span<const TokenId> context,
@@ -57,13 +161,27 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
     const std::int32_t residual_width = ple.key.weight.n;
     const std::size_t state_bytes = static_cast<std::size_t>(residual_width) *
                                     static_cast<std::size_t>(state_length) * 2;
+    runtime.state_width = residual_width;
+    runtime.conv_length = state_length;
     if (runtime.state.bytes != state_bytes) {
         runtime.state = DeviceBuffer(state_bytes);
         runtime.state_ready = false;
     }
+    // Everything before `start_position` is committed by construction (the Program only advances a
+    // sequence after a successful commit), so the ring covers exactly `[position - ring, position)`
+    // even when the previous round recorded rejected drafts.
     if (start_position == 0 || !runtime.state_ready) {
         runtime.state.fill(0);
         runtime.state_ready = true;
+        if (start_position == 0) {
+            runtime.history_frontier   = 0;
+            runtime.history_valid_from = 0;
+        }
+    }
+    if (start_position != 0) {
+        runtime.history_frontier = start_position;
+        runtime.history_valid_from =
+            std::max(runtime.history_valid_from, start_position - kPleHistoryColumns);
     }
     Tensor state(runtime.state.p, DType::BF16, {residual_width, state_length});
 
@@ -81,11 +199,13 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
     }
 
     PlePlan plan;
-    plan.embedding = embedding;
-    plan.state     = state;
-    plan.snapshot  = Tensor(runtime.snapshot.p, DType::BF16, {residual_width, state_length});
-    plan.record    = Tensor(runtime.record.p, DType::BF16, {residual_width, tokens});
-    plan.valid     = true;
+    plan.embedding      = embedding;
+    plan.state          = state;
+    plan.snapshot       = Tensor(runtime.snapshot.p, DType::BF16, {residual_width, state_length});
+    plan.record         = Tensor(runtime.record.p, DType::BF16, {residual_width, tokens});
+    plan.runtime        = &runtime;
+    plan.start_position = start_position;
+    plan.valid          = true;
     return plan;
 }
 

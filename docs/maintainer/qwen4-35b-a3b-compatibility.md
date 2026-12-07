@@ -665,7 +665,18 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 `kpool_row = 2: raw key | pooled key`），并且把 **PLE conv 历史放进 recurrent cache 的一行**，
 于是 checkpoint/移位/换出全都自动正确。
 
-改造顺序（未做）：
+改造进度（2026-12-07）：
+
+- 已完成：`ops::ple_history_record` 用 device 上的 position 算 ring slot（`test_ple.cpp` 有回绕用例）；
+  `rewind_indexer_sequence` 与 `advance_ple_history` 从 round body 挪到 Program；
+  `--qsa-dense` 的开关终于从 `SequencePlanningInputs` 传进了 `SequencePlanImpl`（之前是空转）。
+- 试开图暴露了第一个真实阻塞：capture 的探针 round 没有 PlePlan，`text/layers/1 verify columns=1`
+  直接报 `the round has no staged n-gram embedding`。图的 body 会固化 PLE staging 的**地址**，所以
+  这些缓冲必须在启动期一次性分配、后续所有轮次复用同一地址（现在它们是 `PleRuntime` 里的
+  `DeviceBuffer`，按轮次懒分配）。
+- 仍待做：PLE staging 预分配 + 以"借用"方式交给序列；索引器改设备计数/固定容量/mask；然后才能开图。
+
+原改造顺序：
 
 1. `ops::ple_history_record`：device 位置 → slot，替代主机 memcpy（body 先做到与 frontier 无关）。
 2. 索引器改用设备侧计数与固定容量打分/mask；`selection` 形状固定为 `budget + ratio - 1` 行。

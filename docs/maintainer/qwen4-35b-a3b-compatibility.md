@@ -676,6 +676,19 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
   `DeviceBuffer`，按轮次懒分配）。
 - 仍待做：PLE staging 预分配 + 以"借用"方式交给序列；索引器改设备计数/固定容量/mask；然后才能开图。
 
+具体设计（下一步直接照做）：
+
+1. `ProgramImpl` 持有一份 `PleScratch`（`embedding[embed_dim, max_round]`、`state[R, conv]`、
+   `snapshot[R, conv]`、`record[R, max_round]`、`history[R, 32]`），在持久布局里一次性分配，
+   地址在整个 Program 生命周期内不变。
+2. `PleRuntime` 把这五个缓冲改成**非拥有视图**（`void* + bytes`），`stage_ple` 里的
+   `fill`/`copy_from_host` 换成 `cudaMemsetAsync`/`cudaMemcpyAsync`；序列创建时 `bind` 到
+   `PleScratch`。这样图里固化的地址与每轮实际写入的地址一致。
+3. `prepare_graphs()` 里给 capture 用的 `state` 装一份**合成 PlePlan**：tensor 指向 PleScratch、
+   `valid=true`、`runtime` 指向一个合成的 `PleRuntime`（`state_ready=true`，`history` 已绑定），
+   这样探针 round 能过，并且捕获下来的 body 里会包含 ring 写入（否则复用在图下会丢环）。
+4. 之后再处理索引器（见下），最后才把 `use_cuda_graph` 的 `!ple` 条件去掉。
+
 原改造顺序：
 
 1. `ops::ple_history_record`：device 位置 → slot，替代主机 memcpy（body 先做到与 frontier 无关）。

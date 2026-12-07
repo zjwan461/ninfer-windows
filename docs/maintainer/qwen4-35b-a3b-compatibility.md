@@ -700,6 +700,13 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 且**不需要动态并行**——kernel 的 grid 固定、循环上界从 device 上的计数读、越界 block 立即退出，
 于是计算量仍与实际池数成正比：
 
+> 一个必须先解决的前提：`prepare_graphs()` 构造的 capture 上下文里 `indexer` 是 `nullptr`
+> （`OrdinaryBatchContext{MtpBatchContext}` 的最后两个字段默认值是 `nullptr / 0`），
+> 所以**捕获下来的图里根本没有索引器这一段**。这正是 `qsa_uses_indexer` 那个例外必须存在的原因
+> ——不是因为"保守"，而是因为放开的瞬间图会在重放时用上一轮的陈旧选择。要让稀疏进图，除了下面五步，
+> 还要先把一份**程序级、地址固定**的 `IndexerSequence`（每层 keys 按 `capacity/ratio` 预分配）
+> 交给 capture 上下文，并让真实序列复用同一组地址（与 PLE 的 `PleScratch` 同样的做法）。
+
 1. `keys` 改成**固定容量**：`ceil(capacity/ratio)+1`，启动期分配（与 PLE 同样的做法），
    `indexer_prefill` 里不再 grow。
 2. 每层加一个 device 计数 `I32[2] = {groups, tail}`；`indexer_copy_columns` 增加"设备偏移"版本

@@ -693,13 +693,34 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
    这样探针 round 能过，并且捕获下来的 body 里会包含 ring 写入（否则复用在图下会丢环）。
 4. 之后再处理索引器（见下），最后才把 `use_cuda_graph` 的 `!ple` 条件去掉。
 
-### 12.7 稀疏路径进图的做法（下一步）
+### 12.7 开图实测（H20 MIG 7g 切片，同一窗口配对；绝对值受共享机器干扰，比率可参考）
+
+| 上下文 | 模式 | 图 | decode |
+|---|---|---|---|
+| 27 token | 稠密 | 开 | **90.2 tok/s** |
+| 27 token | 稠密 | 关 | 50.9 tok/s（1.77×） |
+| ~1k | 稠密 | 开 | **89.9 tok/s** |
+| ~1k | 稠密 | 关 | 66.3 tok/s（1.36×） |
+| 6k | 稠密 | 开 | **78.7 tok/s** |
+| 6k | 稠密 | 关 | 67.9 tok/s（1.16×） |
+| 6k | 稀疏（默认） | 关（eager） | 32.5 tok/s |
+
+结论：短上下文收益最大（每 token 的 kernel 数多、单 kernel 短），6k 时收益被算力摊薄到 16%。
+稀疏路线仍 eager，是当前最大的缺口。
+
+### 12.8 稀疏路径进图的做法（下一步）
 
 稀疏路线的 body 里还剩三类主机侧取值：`cache.tail`（0..ratio-1）、`cache.groups`（随轮增长）、
 以及由它们算出的 `pools` / `tail` / `top_groups`。三类都可以按 llama.cpp/vLLM 的办法设备化，
 且**不需要动态并行**——kernel 的 grid 固定、循环上界从 device 上的计数读、越界 block 立即退出，
 于是计算量仍与实际池数成正比：
 
+> 架构约束（比下面的五步更根本）：图的 kernel 节点固化的是**指针**，而索引器池是**每序列**的
+> （continuation 复用要求保留序列的池子在被复用前不能被覆盖）。所以要么像 llama.cpp 那样把池子
+> 放进**按槽位寻址**的共享缓冲（图里读 device 上的行号，而不是指针），要么**每个序列激活时单独
+> capture** 一份图。前者是正确做法，后者是权宜（每次换序列要重捕 ~50 ms）。PLE 没有这个问题，
+> 因为它的平面是程序级的单例（并发固定为 1）。
+>
 > 一个必须先解决的前提：`prepare_graphs()` 构造的 capture 上下文里 `indexer` 是 `nullptr`
 > （`OrdinaryBatchContext{MtpBatchContext}` 的最后两个字段默认值是 `nullptr / 0`），
 > 所以**捕获下来的图里根本没有索引器这一段**。这正是 `qsa_uses_indexer` 那个例外必须存在的原因

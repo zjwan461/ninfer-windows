@@ -118,6 +118,64 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 
 } // namespace
 
+void ProgramImpl::prepare_ple_scratch() {
+    const auto& ple = parameters.model.config().text.ple;
+    if (!ple.has_value()) { return; }
+    const std::int32_t channels =
+        static_cast<std::int32_t>(parameters.model.config().text.residual_width());
+    const std::int32_t conv = static_cast<std::int32_t>(ple->conv_state_length());
+    const std::int32_t max_round =
+        static_cast<std::int32_t>(std::max({std::uint32_t{1}, prefill_chunk, verify_window + 1U}));
+    const std::size_t state_bytes     = static_cast<std::size_t>(channels) * conv * 2;
+    const std::size_t round_bytes     = static_cast<std::size_t>(channels) * max_round * 2;
+    const std::size_t history_bytes   = static_cast<std::size_t>(channels) *
+                                      execution::kPleHistoryColumns * 2;
+    ple_state_storage     = DeviceBuffer(state_bytes);
+    ple_embedding_storage = DeviceBuffer(round_bytes);
+    ple_snapshot_storage  = DeviceBuffer(state_bytes);
+    ple_record_storage    = DeviceBuffer(round_bytes);
+    ple_history_storage   = DeviceBuffer(history_bytes);
+    ple_scratch.state     = {ple_state_storage.p, state_bytes};
+    ple_scratch.embedding = {ple_embedding_storage.p, round_bytes};
+    ple_scratch.snapshot  = {ple_snapshot_storage.p, state_bytes};
+    ple_scratch.record    = {ple_record_storage.p, round_bytes};
+    ple_scratch.history   = {ple_history_storage.p, history_bytes};
+
+    execution::bind_ple_scratch(ple_capture_runtime, ple_scratch);
+    ple_capture_runtime.state_width       = channels;
+    ple_capture_runtime.conv_length       = conv;
+    ple_capture_runtime.state_ready       = true;
+    ple_capture_runtime.history_frontier  = static_cast<std::int32_t>(capacity);
+    ple_capture_runtime.history_valid_from = 0;
+    // The probe must not read whatever an earlier run left in the planes.
+    CUDA_CHECK(cudaMemsetAsync(ple_state_storage.p, 0, state_bytes, device.stream));
+    CUDA_CHECK(cudaMemsetAsync(ple_snapshot_storage.p, 0, state_bytes, device.stream));
+    CUDA_CHECK(cudaMemsetAsync(ple_history_storage.p, 0, history_bytes, device.stream));
+    device.synchronize();
+}
+
+execution::PlePlan ProgramImpl::capture_ple_plan(std::int32_t tokens) const {
+    const auto& ple = parameters.model.config().text.ple;
+    if (!ple.has_value() || ple_scratch.state.p == nullptr) { return {}; }
+    const std::int32_t channels =
+        static_cast<std::int32_t>(parameters.model.config().text.residual_width());
+    const std::int32_t conv = static_cast<std::int32_t>(ple->conv_state_length());
+    if (!ple_scratch.embedding || ple_scratch.embedding.bytes <
+            static_cast<std::size_t>(channels) * static_cast<std::size_t>(tokens) * 2) {
+        return {};
+    }
+    const std::int32_t embed_width = static_cast<std::int32_t>(parameters.model.config().text.hidden_size);
+    execution::PlePlan plan;
+    plan.embedding = Tensor(ple_scratch.embedding.p, DType::BF16, {embed_width, tokens});
+    plan.state     = Tensor(ple_scratch.state.p, DType::BF16, {channels, conv});
+    plan.snapshot  = Tensor(ple_scratch.snapshot.p, DType::BF16, {channels, conv});
+    plan.record    = Tensor(ple_scratch.record.p, DType::BF16, {channels, tokens});
+    plan.runtime   = const_cast<execution::PleRuntime*>(&ple_capture_runtime);
+    plan.start_position = 0;
+    plan.valid          = true;
+    return plan;
+}
+
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
@@ -325,7 +383,8 @@ void ProgramImpl::prepare_graphs() {
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
-            *ordinary_host_egress, state_images->continuation_hidden_store(), {}};
+            *ordinary_host_egress, state_images->continuation_hidden_store(),
+            capture_ple_plan(1)};
         const GraphExecutionProfile code_warm = ordinary_profiles.front();
         prepare_representative(code_warm.min, 1);
         device.synchronize();
@@ -361,7 +420,9 @@ void ProgramImpl::prepare_graphs() {
                                              *io.mtp_decode,
                                              *mtp_host_ingress,
                                              *mtp_host_egress,
-                                             state_images->continuation_hidden_store()};
+                                             state_images->continuation_hidden_store(),
+                                             capture_ple_plan(static_cast<std::int32_t>(
+                                                 draft_window + 1U))};
         const GraphExecutionProfile code_warm = planned_profiles.front();
         mtp_state.execution.replay_records = round_replay_records(draft_window + 1U);
         prepare_representative(code_warm.min, 1);

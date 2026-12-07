@@ -349,6 +349,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                     sequence.indexer, *text.qsa, full_layers,
                     static_cast<std::int32_t>(text.rope_parameters->rotary_dim));
             }
+            // Point the sequence at the program's fixed PLE planes before any branch touches
+            // them: a captured graph refers to those addresses, not to per-sequence allocations.
+            execution::bind_ple_scratch(sequence.ple, ple_scratch);
             if (consuming_source) {
                 // The lane owns the continuation object itself; its state is the prefix's state.
                 // A shorter resume frontier still has to cut the pools back to the prefix, and the

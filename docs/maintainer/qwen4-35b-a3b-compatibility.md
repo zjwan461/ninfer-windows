@@ -670,6 +670,10 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 - 已完成：`ops::ple_history_record` 用 device 上的 position 算 ring slot（`test_ple.cpp` 有回绕用例）；
   `rewind_indexer_sequence` 与 `advance_ple_history` 从 round body 挪到 Program；
   `--qsa-dense` 的开关终于从 `SequencePlanningInputs` 传进了 `SequencePlanImpl`（之前是空转）。
+- **已开图（部分）**：`use_cuda_graph` 不再一律排斥 PLE，改成"索引器不参与时才开"——即 `--qsa-dense`
+  或 `max_context <= 预算(2048)`。实测（27 token prompt，128 新 token，同一窗口）：
+  **开图 90.2 tok/s / eager 50.9 tok/s（1.77×）**，`CUDA graphs ready | 9.7s`；同一 prompt 开图与
+  eager 的 32 个 token 完全一致，1k 上下文复用 3/3 输出相同。
 - 试开图暴露了第一个真实阻塞：capture 的探针 round 没有 PlePlan，`text/layers/1 verify columns=1`
   直接报 `the round has no staged n-gram embedding`。图的 body 会固化 PLE staging 的**地址**，所以
   这些缓冲必须在启动期一次性分配、后续所有轮次复用同一地址（现在它们是 `PleRuntime` 里的

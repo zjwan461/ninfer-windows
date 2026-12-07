@@ -26,7 +26,10 @@ using ninfer::DType;
 using ninfer::Tensor;
 using ninfer::models::qwen4_moe::QsaConfig;
 using ninfer::models::qwen4_moe::execution::IndexerSequence;
+using ninfer::models::qwen4_moe::execution::PleBuffer;
 using ninfer::models::qwen4_moe::execution::PleRuntime;
+using ninfer::models::qwen4_moe::execution::PleScratch;
+using ninfer::models::qwen4_moe::execution::bind_ple_scratch;
 using ninfer::models::qwen4_moe::execution::kIndexerHistoryTokens;
 using ninfer::models::qwen4_moe::execution::kPleHistoryColumns;
 using ninfer::models::qwen4_moe::execution::prepare_indexer_sequence;
@@ -43,12 +46,12 @@ void expect(bool condition, const std::string& message) {
     std::cerr << "FAIL: " << message << '\n';
 }
 
-void upload(DeviceBuffer& destination, const void* source, std::size_t bytes) {
-    cudaMemcpy(destination.p, source, bytes, cudaMemcpyHostToDevice);
+void upload(void* destination, const void* source, std::size_t bytes) {
+    cudaMemcpy(destination, source, bytes, cudaMemcpyHostToDevice);
 }
 
-void download(void* destination, const DeviceBuffer& source, std::size_t bytes) {
-    cudaMemcpy(destination, source.p, bytes, cudaMemcpyDeviceToHost);
+void download(void* destination, const void* source, std::size_t bytes) {
+    cudaMemcpy(destination, source, bytes, cudaMemcpyDeviceToHost);
 }
 
 // The conv state stores `state[channel * conv_length + slot]` (see ple_conv_state_update_kernel),
@@ -58,9 +61,13 @@ void test_ple_rewind() {
     constexpr std::int32_t kConvLength = 4;
     const std::size_t column_bytes     = kChannels * 2;
 
+    PleScratch scratch;
+    DeviceBuffer state_storage(kChannels * kConvLength * 2);
+    DeviceBuffer history_storage(kChannels * kPleHistoryColumns * 2);
+    scratch.state   = {state_storage.p, state_storage.bytes};
+    scratch.history = {history_storage.p, history_storage.bytes};
     PleRuntime runtime;
-    runtime.state = DeviceBuffer(kChannels * kConvLength * 2);
-    runtime.history = DeviceBuffer(kChannels * kPleHistoryColumns * 2);
+    bind_ple_scratch(runtime, scratch);
     runtime.state_width   = kChannels;
     runtime.conv_length   = kConvLength;
     runtime.state_ready   = true;
@@ -74,13 +81,13 @@ void test_ple_rewind() {
                 static_cast<std::uint16_t>(position * 10 + channel);
         }
     }
-    upload(runtime.history, ring.data(), ring.size() * 2);
+    upload(runtime.history.p, ring.data(), ring.size() * 2);
     runtime.history_frontier   = kPleHistoryColumns;
     runtime.history_valid_from = 0;
 
     expect(rewind_ple_state(runtime, 9, nullptr), "rewind to a covered position succeeds");
     std::vector<std::uint16_t> state(kChannels * kConvLength, 0);
-    download(state.data(), runtime.state, state.size() * 2);
+    download(state.data(), runtime.state.p, state.size() * 2);
     bool layout_ok = true;
     for (std::int32_t slot = 0; slot < kConvLength; ++slot) {
         for (std::int32_t channel = 0; channel < kChannels; ++channel) {
@@ -130,9 +137,9 @@ void test_indexer_rewind() {
             sin[static_cast<std::size_t>(slot) * layer.rotary + channel] = position * 2.0F;
         }
     }
-    upload(layer.token_k, keys.data(), keys.size() * 2);
-    upload(layer.token_cos, cos.data(), cos.size() * 4);
-    upload(layer.token_sin, sin.data(), sin.size() * 4);
+    upload(layer.token_k.p, keys.data(), keys.size() * 2);
+    upload(layer.token_cos.p, cos.data(), cos.size() * 4);
+    upload(layer.token_sin.p, sin.data(), sin.size() * 4);
     layer.history_frontier   = kIndexerHistoryTokens;
     layer.history_valid_from = 0;
     layer.groups             = kIndexerHistoryTokens / layer.ratio;
@@ -144,11 +151,11 @@ void test_indexer_rewind() {
            "partial-pool rewind splits groups and carry, got " +
                std::to_string(layer.groups) + "/" + std::to_string(layer.tail));
     std::vector<std::uint16_t> carry(layer.head_dim, 0);
-    download(carry.data(), layer.tail_k, carry.size() * 2);
+    download(carry.data(), layer.tail_k.p, carry.size() * 2);
     expect(carry[0] == 10 * 10 + 0 && carry[1] == 10 * 10 + 1,
            "the carried key is the token ring's column for position 10");
     std::vector<float> carry_cos(layer.rotary, 0.0F);
-    download(carry_cos.data(), layer.tail_cos, carry_cos.size() * 4);
+    download(carry_cos.data(), layer.tail_cos.p, carry_cos.size() * 4);
     expect(carry_cos[0] == 10.0F, "the carried cos/sin follow the same position");
 
     expect(rewind_indexer_sequence(sequence, 12, nullptr), "rewind to a pool boundary succeeds");

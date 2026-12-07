@@ -34,26 +34,55 @@ struct PlePlan {
 // user-content boundary, before the control tokens). Must exceed the conv state length.
 inline constexpr std::int32_t kPleHistoryColumns = 32;
 
-// Per-sequence PLE state: the causal-conv state plus the staging buffers for one round. The
-// Program owns one instance per sequence; nothing here is shared between sequences.
+// Non-owning view of one PLE plane. The Program owns the storage (`PleScratch`) so every round -
+// and every captured CUDA Graph - refers to the same addresses.
+struct PleBuffer {
+    void* p           = nullptr;
+    std::size_t bytes = 0;
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return p != nullptr && bytes != 0;
+    }
+    template <typename T>
+    [[nodiscard]] T* as() const noexcept {
+        return static_cast<T*>(p);
+    }
+};
+
+// The five PLE planes, bound once per program. Capture bakes these addresses, so the Program
+// allocates them before `prepare_graphs` and nothing here may be reallocated afterwards.
+struct PleScratch {
+    PleBuffer state;     // [channels, conv_length]
+    PleBuffer embedding; // [channels, max_round_tokens]
+    PleBuffer snapshot;  // [channels, conv_length]
+    PleBuffer record;    // [channels, max_round_tokens]
+    PleBuffer history;   // [channels, kPleHistoryColumns]
+};
+
+// Per-sequence PLE state: the causal-conv state plus the staging planes for one round. The Program
+// owns one instance per sequence; the planes are views into the program's `PleScratch`.
 struct PleRuntime {
-    DeviceBuffer state;
-    DeviceBuffer embedding;
-    DeviceBuffer snapshot;
-    DeviceBuffer record;
+    PleBuffer state;
+    PleBuffer embedding;
+    PleBuffer snapshot;
+    PleBuffer record;
     std::int32_t embedding_width = 0;
     std::int32_t record_tokens   = 0;
     bool state_ready             = false;
     // Ring of the most recent normalized columns, addressed by absolute position modulo
     // `kPleHistoryColumns`. Every position below `history_frontier` has been written once, so the
     // ring holds exactly the columns of `[history_valid_from, history_frontier)`.
-    DeviceBuffer history;
+    PleBuffer history;
     std::int32_t history_frontier   = 0;
     std::int32_t history_valid_from = 0;
     // Geometry of `state`, needed to rebuild it from the ring.
     std::int32_t state_width = 0;
     std::int32_t conv_length = 0;
 };
+
+// Points a sequence at the program's fixed planes. Must run before the first round so the
+// addresses a captured graph refers to are the ones the rounds write.
+void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept;
 
 // Hashes the round's token ids (with the n-gram context of the previous tokens) and materializes
 // the per-token embedding from the host-resident shards, staging it into device memory. When

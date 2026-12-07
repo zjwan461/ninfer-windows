@@ -974,15 +974,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->speculative_backend = inputs.speculative_backend;
     impl->proposal_head       = inputs.proposal_head;
     impl->features            = inputs.features;
-    // Qwen4 still runs eager. The round body is now free of host-side frontier values (the PLE
-    // ring slot is device-computed, the indexer rewind and the PLE window live in the Program),
-    // but two blockers remain before a capture is correct:
-    //   1. the PLE staging buffers must be pre-allocated with stable addresses, because the graph
-    //      bakes them (`startup failed | preparing CUDA graphs | text/layers/ple: the round has no
-    //      staged n-gram embedding` is the probe hitting a plane-less plan);
-    //   2. the indexer appends pools and sizes its scores from the host-side pool count, so it has
-    //      to become device-counted and fixed-capacity first (see §12.6 of the model notes).
-    impl->use_cuda_graph = inputs.use_cuda_graph && !inputs.parameters->model.config().text.ple.has_value();
+    // The round body no longer depends on host-side frontier values: the PLE ring slot is
+    // device-computed, its planes are allocated once with stable addresses, and the indexer rewind
+    // and PLE window moved into the Program. The indexer itself still appends pools and sizes its
+    // scores from the host-side pool count, so a capture is only correct where that path is
+    // inactive: dense attention, or a context that never leaves the selection budget.
+    const auto& graph_text = inputs.parameters->model.config().text;
+    const bool qsa_uses_indexer = graph_text.qsa.has_value() && !inputs.qsa_dense &&
+                                  inputs.capacity > graph_text.qsa->budget;
+    impl->use_cuda_graph = inputs.use_cuda_graph && !qsa_uses_indexer;
     impl->qsa_dense           = inputs.qsa_dense;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->device              = inputs.device;

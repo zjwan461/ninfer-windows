@@ -605,6 +605,18 @@ public:
     const std::size_t graph_allowance_bytes;
     const WorkspacePlan workspace_plan;
 
+    // PLE planes, allocated once so a captured round body keeps referring to the same addresses:
+    // the graph bakes pointers, and the hashed staging happens outside the body.
+    DeviceBuffer ple_state_storage;
+    DeviceBuffer ple_embedding_storage;
+    DeviceBuffer ple_snapshot_storage;
+    DeviceBuffer ple_record_storage;
+    DeviceBuffer ple_history_storage;
+    execution::PleScratch ple_scratch;
+    // Synthetic runtime for the capture probe: it owns nothing, it only gives the captured body a
+    // valid `runtime` so the ring write is part of the graph instead of being skipped.
+    execution::PleRuntime ple_capture_runtime;
+
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;
@@ -1194,6 +1206,10 @@ private:
     void release_sequence_state_strict(SequenceState& sequence) noexcept;
     void release_sequence_state(SequenceState& sequence) noexcept;
     void prepare_graphs();
+    // Sizes the PLE planes and points every sequence at them (see `ple_scratch`).
+    void prepare_ple_scratch();
+    // A plan for the capture probe: real planes, synthetic bookkeeping.
+    [[nodiscard]] execution::PlePlan capture_ple_plan(std::int32_t tokens) const;
     void install_sampling(SequenceState& sequence, RequestControl& request,
                           const ops::SamplingConfig& config);
     void set_device_i32(Tensor& tensor, std::int32_t value);

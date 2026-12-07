@@ -29,6 +29,14 @@ void copy_column_run(const void* source, void* destination, std::size_t column_b
 
 } // namespace
 
+void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept {
+    runtime.state     = scratch.state;
+    runtime.embedding = scratch.embedding;
+    runtime.snapshot  = scratch.snapshot;
+    runtime.record    = scratch.record;
+    runtime.history   = scratch.history;
+}
+
 void reset_ple_state(PleRuntime& runtime) noexcept {
     // The staged embedding, replay record and snapshot are per-round scratch and are rebuilt by
     // `stage_ple`; only the carried convolution state and its rewind ring survive a round.
@@ -42,16 +50,16 @@ void copy_ple_state(const PleRuntime& source, PleRuntime& destination, cudaStrea
         reset_ple_state(destination);
         return;
     }
-    if (destination.state.bytes != source.state.bytes) {
-        destination.state = DeviceBuffer(source.state.bytes);
+    if (destination.state.bytes < source.state.bytes) {
+        throw std::logic_error("copy_ple_state: the destination state plane is too small");
     }
     cudaMemcpyAsync(destination.state.p, source.state.p, source.state.bytes,
                     cudaMemcpyDeviceToDevice, stream);
     destination.state_ready = true;
     // The rewind ring travels with the state: a fork may resume a few tokens behind the source.
     if (source.history.p != nullptr && source.history.bytes != 0) {
-        if (destination.history.bytes != source.history.bytes) {
-            destination.history = DeviceBuffer(source.history.bytes);
+        if (destination.history.bytes < source.history.bytes) {
+            throw std::logic_error("copy_ple_state: the destination history plane is too small");
         }
         cudaMemcpyAsync(destination.history.p, source.history.p, source.history.bytes,
                         cudaMemcpyDeviceToDevice, stream);
@@ -68,8 +76,8 @@ void record_ple_history(PleRuntime& runtime, const Tensor& normed, const Tensor&
     const std::int32_t channels = normed.ne[0];
     const std::size_t ring_bytes =
         static_cast<std::size_t>(channels) * kPleHistoryColumns * 2;
-    if (runtime.history.p == nullptr || runtime.history.bytes != ring_bytes) {
-        runtime.history = DeviceBuffer(ring_bytes);
+    if (!runtime.history || runtime.history.bytes < ring_bytes) {
+        throw std::logic_error("record_ple_history: the program has no PLE history plane");
     }
     if (positions.data == nullptr || positions.ne[0] != normed.ne[1]) {
         throw std::invalid_argument("record_ple_history: positions do not cover the round");
@@ -147,14 +155,15 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
 
     const std::size_t embedding_bytes =
         static_cast<std::size_t>(width) * static_cast<std::size_t>(tokens) * 2;
-    if (runtime.embedding.bytes != embedding_bytes) {
-        runtime.embedding        = DeviceBuffer(embedding_bytes);
-        runtime.embedding_width  = tokens;
+    if (!runtime.embedding || runtime.embedding.bytes < embedding_bytes) {
+        throw std::logic_error("stage_ple: the program's PLE embedding plane is too small");
     }
+    runtime.embedding_width = tokens;
     PinnedHostBuffer pinned(embedding_bytes);
     ple_gather_host(ple, rows.data(), tables.heads(), tokens,
                     static_cast<std::uint16_t*>(pinned.data()));
-    runtime.embedding.copy_from_host(pinned.data(), embedding_bytes);
+    CUDA_CHECK(cudaMemcpyAsync(runtime.embedding.p, pinned.data(), embedding_bytes,
+                               cudaMemcpyHostToDevice, stream));
     Tensor embedding(runtime.embedding.p, DType::BF16, {width, tokens});
 
     const std::int32_t state_length  = (config.conv_kernel_size - 1) * config.ngram_size;
@@ -163,15 +172,14 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
                                     static_cast<std::size_t>(state_length) * 2;
     runtime.state_width = residual_width;
     runtime.conv_length = state_length;
-    if (runtime.state.bytes != state_bytes) {
-        runtime.state = DeviceBuffer(state_bytes);
-        runtime.state_ready = false;
+    if (!runtime.state || runtime.state.bytes < state_bytes) {
+        throw std::logic_error("stage_ple: the program's PLE state plane is too small");
     }
     // Everything before `start_position` is committed by construction (the Program only advances a
     // sequence after a successful commit), so the ring covers exactly `[position - ring, position)`
     // even when the previous round recorded rejected drafts.
     if (start_position == 0 || !runtime.state_ready) {
-        runtime.state.fill(0);
+        CUDA_CHECK(cudaMemsetAsync(runtime.state.p, 0, state_bytes, stream));
         runtime.state_ready = true;
         if (start_position == 0) {
             runtime.history_frontier   = 0;
@@ -185,18 +193,15 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
     }
     Tensor state(runtime.state.p, DType::BF16, {residual_width, state_length});
 
-    if (runtime.snapshot.bytes != state_bytes) {
-        runtime.snapshot = DeviceBuffer(state_bytes);
+    if (!runtime.snapshot || runtime.snapshot.bytes < state_bytes) {
+        throw std::logic_error("stage_ple: the program's PLE snapshot plane is too small");
     }
     const std::size_t record_bytes = static_cast<std::size_t>(residual_width) *
                                      static_cast<std::size_t>(tokens) * 2;
-    if (runtime.record.bytes != record_bytes) {
-        runtime.record        = DeviceBuffer(record_bytes);
-        runtime.record_tokens = tokens;
+    if (!runtime.record || runtime.record.bytes < record_bytes) {
+        throw std::logic_error("stage_ple: the program's PLE record plane is too small");
     }
-    if (runtime.record_tokens != tokens) {
-        throw std::logic_error("stage_ple: the replay record does not cover the round");
-    }
+    runtime.record_tokens = tokens;
 
     PlePlan plan;
     plan.embedding      = embedding;

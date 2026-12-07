@@ -693,6 +693,26 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
    这样探针 round 能过，并且捕获下来的 body 里会包含 ring 写入（否则复用在图下会丢环）。
 4. 之后再处理索引器（见下），最后才把 `use_cuda_graph` 的 `!ple` 条件去掉。
 
+### 12.7 稀疏路径进图的做法（下一步）
+
+稀疏路线的 body 里还剩三类主机侧取值：`cache.tail`（0..ratio-1）、`cache.groups`（随轮增长）、
+以及由它们算出的 `pools` / `tail` / `top_groups`。三类都可以按 llama.cpp/vLLM 的办法设备化，
+且**不需要动态并行**——kernel 的 grid 固定、循环上界从 device 上的计数读、越界 block 立即退出，
+于是计算量仍与实际池数成正比：
+
+1. `keys` 改成**固定容量**：`ceil(capacity/ratio)+1`，启动期分配（与 PLE 同样的做法），
+   `indexer_prefill` 里不再 grow。
+2. 每层加一个 device 计数 `I32[2] = {groups, tail}`；`indexer_copy_columns` 增加"设备偏移"版本
+   （池写入、tail 搬运用），`groups`/`tail` 的更新也在同一个 kernel 里做。
+3. `indexer_scores` 改成 grid 覆盖整个容量、每块先读 device 上的 `groups`，`g >= groups` 的块直接
+   返回；`scores` 形状用 `[capacity, tokens]`（T 由图档固定）。
+4. `indexer_topk_masked` 增加 `groups` 设备入参：候选里 `g >= groups` 的池子排除；
+   `top_groups` 固定为 `budget/ratio`（不足时由 mask 处理），`selection` 行数本来就是常量。
+5. `rewind_indexer_sequence` 已经是主机侧、在 Program 里调用，保持不动（它在 body 之外）。
+
+做完这五步才可以把 `qsa_uses_indexer` 的例外去掉、让稀疏路线也进图，并按 12.6 的方式量
+≤2k / 6k 的 tok/s。
+
 原改造顺序：
 
 1. `ops::ple_history_record`：device 位置 → slot，替代主机 memcpy（body 先做到与 frontier 无关）。

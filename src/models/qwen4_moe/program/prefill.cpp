@@ -393,6 +393,12 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                     sequence.indexer.sparse_allowed = false;
                 }
             }
+            // When the whole context fits inside the selection budget every pool is selected,
+            // so the sparse gather computes exactly the dense causal attention - only slower, and
+            // with the indexer's per-round cost on top. Attend densely there.
+            if (text.qsa.has_value() && capacity <= text.qsa->budget) {
+                sequence.indexer.sparse_allowed = false;
+            }
             if (qsa_dense) { sequence.indexer.sparse_allowed = false; }
         }
 

@@ -705,6 +705,11 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 | 6k | 稠密 | 关 | 67.9 tok/s（1.16×） |
 | 6k | 稀疏（默认） | 关（eager） | 32.5 tok/s |
 
+补充：`capacity <= budget`（即 `max_context <= 2048`）时整段上下文永远在预算内，稀疏选择必然保留全部
+因果前缀，因此**稠密与稀疏是同一套数学**。这类部署现在直接走稠密（并因此可以进图），279 token 的
+同一 prompt 实测 **85.4 tok/s（cap 2048，稠密+图）vs 55.7 tok/s（cap 8192，稀疏 eager）**，生成的
+6 个 token 完全一致。
+
 结论：短上下文收益最大（每 token 的 kernel 数多、单 kernel 短），6k 时收益被算力摊薄到 16%。
 稀疏路线仍 eager，是当前最大的缺口。
 

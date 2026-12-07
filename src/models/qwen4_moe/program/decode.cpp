@@ -99,6 +99,16 @@ DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint3
 DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
                                              const char* label);
 
+DecodeGraphProfile* find_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
+                                       std::uint32_t frontier) {
+    const auto it = std::find_if(
+        family.profiles.begin(), family.profiles.end(), [&](const DecodeGraphProfile& profile) {
+            return profile.batch_size == batch_size && profile.min_execution_frontier <= frontier &&
+                   frontier <= profile.max_execution_frontier;
+        });
+    return it == family.profiles.end() ? nullptr : &*it;
+}
+
 DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
                                          std::uint32_t frontier, const char* label) {
     const auto it = std::find_if(
@@ -316,11 +326,14 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
         if (use_cuda_graph) {
-            DecodeGraphProfile& profile =
-                select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
-                                     maximum_frontier, "ordinary batch");
-            executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
-            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            // A frontier outside the captured ranges runs eager: coverage is an optimization, not a
+            // correctness requirement, and a request that outgrew the plan must still complete.
+            if (DecodeGraphProfile* profile = find_graph_profile(
+                    ordinary_graphs, static_cast<std::uint32_t>(lanes.size()), maximum_frontier)) {
+                executable = &install_graph_profile(ordinary_graphs, *profile, "ordinary batch");
+                envelope   = {profile->min_execution_frontier + 1,
+                              profile->max_execution_frontier + 1};
+            }
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {

@@ -23,9 +23,11 @@
 #include "ninfer/ops/gdn_gating.h"
 #include "ninfer/ops/hyper_inject.h"
 #include "ninfer/ops/hyper_mix.h"
+#include "ninfer/ops/hyper_mix_gated.h"
 #include "ninfer/ops/mul_scalar.h"
 #include "ninfer/ops/repeat_streams.h"
 #include "ninfer/ops/scaled_sigmoid.h"
+#include "ninfer/ops/silu_scaled.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear.h"
@@ -1455,13 +1457,12 @@ void TextContext::hyper_input(const HyperConnectionParameters& hyper, const Tens
     // storage is token-major, so the streams of one token are contiguous runs of `H`.
     ops::rmsnorm_grouped(residual, hyper.norm, config_.rms_norm_eps, true, normed, H, s);
     ops::linear(normed, hyper.in_down.weight, low, hyper.in_down.policy, work_, s);
-    // Reference: silu(in_down(normed) / hc_count) 閳?the mean is folded into the silu input, not
+    // Reference: silu(in_down(normed) / hc_count) — the mean is folded into the silu input, not
     // scaled after the up projection.
-    ops::mul_scalar(low, 1.0F / static_cast<float>(cfg.count), s);
-    ops::sigmoid_mul(low, low, s);
+    ops::silu_scaled(low, 1.0F / static_cast<float>(cfg.count), s);
     ops::linear(low, hyper.in_up.weight, weight_logits, hyper.in_up.policy, work_, s);
-    ops::scaled_sigmoid(weight_logits, 1.0F, s);
-    ops::hyper_mix(weight_logits, normed, mixed, cfg.count, s);
+    // The sigmoid gate is applied inside the mixer (one launch instead of scaled_sigmoid+hyper_mix).
+    ops::hyper_mix_gated(weight_logits, normed, mixed, cfg.count, s);
     if (with_inject) {
         ops::linear(normed, hyper.inject.weight, inject, hyper.inject.policy, work_, s);
     }

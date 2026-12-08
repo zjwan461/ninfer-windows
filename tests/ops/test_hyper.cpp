@@ -3,6 +3,8 @@
 #include "ninfer/ops/mul_scalar.h"
 #include "ninfer/ops/repeat_streams.h"
 #include "ninfer/ops/scaled_sigmoid.h"
+#include "ninfer/ops/silu_scaled.h"
+#include "ninfer/ops/hyper_mix_gated.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -210,6 +212,80 @@ int run_scaled_sigmoid(const char* label, std::int32_t count, float scale) {
     return failures;
 }
 
+int run_silu_scaled(const char* label, std::int32_t count, float scale) {
+    std::vector<float> x(count);
+    fill_uniform(x, 5501u, -8.0f, 8.0f);
+    round_to_bf16(x);
+    std::vector<double> expected(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double z = static_cast<double>(x[i]) * static_cast<double>(scale);
+        expected[i]    = z / (1.0 + std::exp(-z));
+    }
+    const auto bits = encode_bf16(x);
+
+    GuardedDeviceBuffer device(count * sizeof(std::uint16_t));
+    device.copy_from_host(bits.data(), device.bytes());
+    Tensor tensor(device.data(), DType::BF16, {count});
+    ops::silu_scaled(tensor, scale, nullptr);
+    cuda_synchronize();
+
+    int failures = verify_pointwise(label, from_device_bf16(device.data(), count), expected,
+                                    bf16_criterion());
+    failures += device.verify_guards(label);
+    return failures;
+}
+
+std::vector<double> hyper_mix_gated_oracle(const std::vector<float>& weights,
+                                           const std::vector<float>& streams,
+                                           std::int32_t hidden, std::int32_t streams_count,
+                                           std::int32_t tokens) {
+    std::vector<double> expected(static_cast<std::size_t>(hidden) * tokens);
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        for (std::int32_t d = 0; d < hidden; ++d) {
+            double sum = 0.0;
+            for (std::int32_t i = 0; i < streams_count; ++i) {
+                const std::size_t offset =
+                    static_cast<std::size_t>(i * hidden + d + t * streams_count * hidden);
+                const double gate = 1.0 / (1.0 + std::exp(-static_cast<double>(weights[offset])));
+                sum += gate * static_cast<double>(streams[offset]);
+            }
+            expected[static_cast<std::size_t>(d + t * hidden)] = sum / streams_count;
+        }
+    }
+    return expected;
+}
+
+int run_hyper_mix_gated(const char* label, std::int32_t hidden, std::int32_t tokens,
+                        std::int32_t streams_count) {
+    const std::size_t wide = static_cast<std::size_t>(streams_count) * hidden * tokens;
+    std::vector<float> weights(wide), streams(wide);
+    fill_uniform(weights, 5601u, -6.0f, 6.0f);
+    fill_uniform(streams, 5602u, -4.0f, 4.0f);
+    round_to_bf16(weights);
+    round_to_bf16(streams);
+    const auto expected = hyper_mix_gated_oracle(weights, streams, hidden, streams_count, tokens);
+
+    GuardedDeviceBuffer device_w(wide * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_s(wide * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_out(static_cast<std::size_t>(hidden) * tokens *
+                                   sizeof(std::uint16_t));
+    device_w.copy_from_host(encode_bf16(weights).data(), device_w.bytes());
+    device_s.copy_from_host(encode_bf16(streams).data(), device_s.bytes());
+    device_out.fill(0);
+
+    Tensor w_tensor(device_w.data(), DType::BF16, {streams_count * hidden, tokens});
+    Tensor s_tensor(device_s.data(), DType::BF16, {streams_count * hidden, tokens});
+    Tensor out_tensor(device_out.data(), DType::BF16, {hidden, tokens});
+    ops::hyper_mix_gated(w_tensor, s_tensor, out_tensor, streams_count, nullptr);
+    cuda_synchronize();
+
+    int failures = verify_pointwise(label, from_device_bf16(device_out.data(), expected.size()),
+                                    expected, bf16_criterion());
+    failures += device_w.verify_guards(label);
+    failures += device_s.verify_guards(label);
+    failures += device_out.verify_guards(label);
+    return failures;
+}
 int run_repeat_streams(const char* label, std::int32_t rows, std::int32_t tokens,
                        std::int32_t stream_count) {
     const std::int32_t row_elements = rows * tokens;
@@ -262,6 +338,10 @@ int main() {
     failures += run_hyper_inject("hyper_inject 4x64x48", 64, 48, 4);
     failures += run_scaled_sigmoid("scaled_sigmoid [8192,1]", 8192, 0.125f);
     failures += run_scaled_sigmoid("scaled_sigmoid [8192,17]", 8192 * 17, 0.125f);
+    failures += run_silu_scaled("silu_scaled [8192,1]", 8192, 0.25f);
+    failures += run_silu_scaled("silu_scaled [8192,17]", 8192 * 17, 0.25f);
+    failures += run_hyper_mix_gated("hyper_mix_gated 4x2048x1", 2048, 1, 4);
+    failures += run_hyper_mix_gated("hyper_mix_gated 4x64x48", 64, 48, 4);
     failures += run_repeat_streams("repeat_streams 2048x17x4", 2048, 17, 4);
     failures += run_repeat_streams("repeat_streams 64x48x4", 64, 48, 4);
     std::cout << (failures ? "FAIL" : "OK") << " hyper\n";

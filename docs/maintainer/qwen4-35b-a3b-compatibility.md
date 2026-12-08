@@ -800,3 +800,6 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 | 稠密 + `--qsa-dense` | 73–86 tok/s |
 
 结论仍然是：**6k 用稠密，长上下文用稀疏**。稀疏的字节优势要到 32k+ 才压过 gather 的模式损失。
+
+**怎么测**：`tools/bench/qwen4_sparse_dense_sweep.py` 在同一 prompt 上交替跑两条路线、重复取最优，
+输出比率而不是绝对值——共享机器上同一份代码 20 分钟内能漂 2 倍，绝对值不可搬运，比率可以。

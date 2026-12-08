@@ -48,6 +48,8 @@
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sparse_attention.h"
+
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 
@@ -1208,7 +1210,9 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        if (active_sparse_selection_ != nullptr && active_sequence_batch_ == 1) {
+        static const bool kAttendDenseProbe = ::getenv("NINFER_QWEN4_ATTEND_DENSE") != nullptr;
+        if (active_sparse_selection_ != nullptr && active_sequence_batch_ == 1 &&
+            !kAttendDenseProbe) {
             // Qwen4 runs one sequence per round (PLE), so the gather reads that sequence's KV row
             // and the round's columns are laid out exactly like a prefill chunk.
             ops::sparse_attention(

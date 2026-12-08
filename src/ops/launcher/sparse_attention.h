@@ -20,4 +20,14 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
                              std::int32_t width, std::int32_t heads, std::int32_t kv_heads,
                              std::int32_t tokens, float scale, Tensor& out, cudaStream_t stream);
 
+// Chunked path for the bf16 cache with a 256-wide head: per (token, KV head, chunk) partials in
+// `part_m`/`part_l` ([tokens, kv_heads, chunks, 16]) and `part_acc` (same, then 256 floats each).
+void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
+                                   const Tensor& selection, const Tensor& positions,
+                                   const PagedKVBatchLayerView& cache, const Tensor& table_rows,
+                                   std::int32_t tokens, std::int32_t heads,
+                                   std::int32_t kv_heads, std::int32_t chunks, float scale,
+                                   Tensor& part_m, Tensor& part_l, Tensor& part_acc, Tensor& out,
+                                   cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

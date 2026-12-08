@@ -178,6 +178,28 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     }
     detail::kv_cache_append_launch(new_k, new_v, positions, cache, table_rows, width,
                                    geometry.kv_heads, tokens, stream);
+    // One block per (query, head) leaves the GPU idle on a decode round; the cells are cut into
+    // chunks so a block serves a whole chunk and every query head that shares its KV head.
+    // Must match the kernel's kChunkCells / kChunkMaxGroup.
+    constexpr std::int32_t kCells    = 64;
+    constexpr std::int32_t kMaxGroup = 16;
+    const std::int32_t rows          = selection.ne[0];
+    const std::int32_t group         = heads / geometry.kv_heads;
+    if (cache.storage == KvCacheStorage::BFloat16 && width == 256 && tokens <= 4 &&
+        rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
+        const std::int32_t chunks = (rows + kCells - 1) / kCells;
+        const std::size_t slots   = static_cast<std::size_t>(tokens) *
+                                  static_cast<std::size_t>(geometry.kv_heads) *
+                                  static_cast<std::size_t>(chunks) *
+                                  static_cast<std::size_t>(kMaxGroup);
+        Tensor part_m      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_l      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_acc    = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        detail::sparse_attention_chunk_launch(q, new_k, new_v, selection, positions, cache,
+                                              table_rows, tokens, heads, geometry.kv_heads, chunks,
+                                              scale, part_m, part_l, part_acc, out, stream);
+        return;
+    }
     detail::sparse_attention_launch(q, new_k, new_v, selection, positions, cache, table_rows, width,
                                     heads, geometry.kv_heads, tokens, scale, out, stream);
 }

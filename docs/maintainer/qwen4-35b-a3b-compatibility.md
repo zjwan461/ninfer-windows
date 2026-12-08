@@ -941,9 +941,9 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 ### 16.5 确定性：量化 decode 路径本身不可重复（重要更正）
 
 - 用旧的 simple kernel（不启用任何新路径）重复跑 int8：6 次里 5 次输出 `760 1156 3162 290`，1 次输出 `760 1156 682 3106`；bf16 则 5/5 稳定为 `760 1156 682`。
-- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：量化 KV 的 decode 路径（append/量化或页缓存复用）本身存在非确定性，与 gather kernel 无关。新增的 int8 chunk kernel 同样复现这两类结果（`760 1156 682 3106` 与 `760 1156 3162 290` 交替出现），而引擎 summary 每次都是 `kv cache dtype int8-group64`，因此不是 dtype 映射问题。
-- 量化 append 侧的事实：`src/ops/kv_cache/append/kernel.cuh:169-223` 对每个 (token, kv_head) 写 4 个 64 维分组、每组一个 scale；gather 读同一组 leading-4 scale 槽。下一步先核对 dense prompt store 是否同样写满 4 组、以及页缓存是否在首次使用前被清零。
-- fp8 同样受影响，且 fp8 的一次测量给出 74 tok/s（与 int8 chunk 同档），说明 dtype 到存储的映射或路径选择需要单独核对。
+- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：非确定性属于量化 gather 的输入读取方式。精确根因（2026-12-09 定位并修复）：simple kernel 对 **in-chunk 行**直接读调用方的 `new_k`/`new_v`（attention 的中间投影缓冲），而它的输出写 `out`；当上下文较大时 `out` 与这些中间缓冲落在同一段复用 workspace 上，kernel 内不同 block 的"写 out / 读 new_k"互相踩踏，结果取决于 block 调度顺序，于是同一输入出现两族结果。
+- 修复：量化 gather 的 in-chunk 行也改读 **append 之后的 paged cache**（kernel 已有 `cached_dot`；新增 `cached_v` 复用同一解码路径），彻底不再读 `new_k`/`new_v`。修复后 4093-token、`--max-new 8` 的 int8 simple 路径 **6/6 稳定**，且与 bf16 的 8 个 token 完全一致（`760 1156 682 3106 264 6784 11173 1414`）。
+- 剩余问题：int8 chunk kernel 仍有约 1/3 的运行漂移（`760 1156 3162 290 ...`），怀疑同一类 workspace 复用竞争落在 `part_acc` 与 `out` 之间（chunk kernel 先写 partials、merge 再读 partials 并写 out）。下一轮把 partials 放到独立的 attention scratch（`startup.cpp` 已按 `last` 预留）后再验证，通过后 chunk 路径转正。
 - 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；这也是 P1（int8 提容量）的前置条件。
 
 ### 16.6 尚未落地的融合

@@ -100,9 +100,7 @@ __global__ void sparse_attention_quant_kernel(
     if (sparse_rotates_q<Mode>()) { rotate(qrow); }
     const float q_value = qrow[tid];
 
-    const auto in_chunk = [&](std::int32_t index) {
-        return index >= first && index < first + tokens;
-    };
+
     const auto cached_dot = [&](std::int32_t index) -> float {
         if (tid >= width) { return 0.0F; }
         const std::int32_t page = block_table[index >> 6];
@@ -132,19 +130,39 @@ __global__ void sparse_attention_quant_kernel(
         }
         return q_value * k_native * k_scale;
     };
+    // Cached V read. Every selected row at or below the query is already in the paged cache (the
+    // op appends the chunk before attending), so the authoritative quantized copy is used instead
+    // of the caller's transient `new_v` buffer.
+    const auto cached_v = [&](std::int32_t index) -> float {
+        if (tid >= width) { return 0.0F; }
+        const std::int32_t page = block_table[index >> 6];
+        const std::int32_t off  = index & 63;
+        if constexpr (Mode == SparseKvMode::Fp8) {
+            __nv_fp8_e4m3 value;
+            value.__x = cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)];
+            return static_cast<float>(value) *
+                   __half2float(reinterpret_cast<const __half*>(
+                       cache_v_scale)[sparse_plane_offset(page, kv, off, 0, 1, kv_heads)]);
+        } else if constexpr (Mode == SparseKvMode::Int8) {
+            return static_cast<float>(static_cast<std::int8_t>(
+                       cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)])) *
+                   __half2float(reinterpret_cast<const __half*>(
+                       cache_v_scale)[sparse_plane_offset(page, kv, off, tid >> 6, 4, kv_heads)]);
+        } else {
+            const std::uint8_t packed =
+                cache_v[sparse_plane_offset(page, kv, off, tid >> 1, 128, kv_heads)];
+            const std::uint8_t nibble_scale =
+                cache_v_scale[sparse_plane_offset(page, kv, off, tid >> 4, 16, kv_heads)];
+            return sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
+        }
+    };
 
     float maximum = -CUDART_INF_F;
     for (std::int32_t r = 0; r < rows; ++r) {
         const std::int32_t index = selection[r + static_cast<std::int64_t>(rows) * t];
         if (index < 0 || index > pos) { continue; }
-        if (in_chunk(index)) {
-            const std::int64_t offset =
-                static_cast<std::int64_t>(width) *
-                (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
-            reduction[tid] = tid < width ? q_value * __bfloat162float(new_k[offset + tid]) : 0.0F;
-        } else {
-            reduction[tid] = cached_dot(index);
-        }
+        reduction[tid] = cached_dot(index);
+
         __syncthreads();
         for (std::int32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
             if (tid < s) { reduction[tid] += reduction[tid + s]; }
@@ -162,15 +180,8 @@ __global__ void sparse_attention_quant_kernel(
     for (std::int32_t r = 0; r < rows; ++r) {
         const std::int32_t index = selection[r + static_cast<std::int64_t>(rows) * t];
         if (index < 0 || index > pos) { continue; }
-        if (in_chunk(index)) {
-            const std::int64_t offset =
-                static_cast<std::int64_t>(width) *
-                (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
-            reduction[tid] =
-                tid < width ? q_value * __bfloat162float(new_k[offset + tid]) : 0.0F;
-        } else {
-            reduction[tid] = cached_dot(index);
-        }
+        reduction[tid] = cached_dot(index);
+
         __syncthreads();
         for (std::int32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
             if (tid < s) { reduction[tid] += reduction[tid + s]; }
@@ -178,37 +189,8 @@ __global__ void sparse_attention_quant_kernel(
         }
         const float weight = __expf(reduction[0] * scale - maximum);
         total += weight;
-        float v = 0.0F;
-        if (tid < width) {
-            if (in_chunk(index)) {
-                const std::int64_t offset =
-                    static_cast<std::int64_t>(width) *
-                    (kv + static_cast<std::int64_t>(kv_heads) * (index - first));
-                v = __bfloat162float(new_v[offset + tid]);
-            } else {
-                const std::int32_t page = block_table[index >> 6];
-                const std::int32_t off  = index & 63;
-                if constexpr (Mode == SparseKvMode::Fp8) {
-                    __nv_fp8_e4m3 value;
-                    value.__x = cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)];
-                    v = static_cast<float>(value) *
-                        __half2float(reinterpret_cast<const __half*>(
-                            cache_v_scale)[sparse_plane_offset(page, kv, off, 0, 1, kv_heads)]);
-                } else if constexpr (Mode == SparseKvMode::Int8) {
-                    v = static_cast<float>(static_cast<std::int8_t>(
-                            cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)])) *
-                        __half2float(reinterpret_cast<const __half*>(
-                            cache_v_scale)[sparse_plane_offset(page, kv, off, tid >> 6, 4,
-                                                               kv_heads)]);
-                } else {
-                    const std::uint8_t packed =
-                        cache_v[sparse_plane_offset(page, kv, off, tid >> 1, 128, kv_heads)];
-                    const std::uint8_t nibble_scale = cache_v_scale
-                        [sparse_plane_offset(page, kv, off, tid >> 4, 16, kv_heads)];
-                    v = sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
-                }
-            }
-        }
+        const float v = cached_v(index);
+
         accumulated += weight * v;
         __syncthreads();
     }
@@ -300,6 +282,32 @@ __global__ void __launch_bounds__(256) sparse_attention_quant_split_kernel(
             return q_value * sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
         }
         return q_value * k_native * k_scale;
+    };
+    // Cached V read. Every selected row at or below the query is already in the paged cache (the
+    // op appends the chunk before attending), so the authoritative quantized copy is used instead
+    // of the caller's transient `new_v` buffer.
+    const auto cached_v = [&](std::int32_t index) -> float {
+        if (tid >= width) { return 0.0F; }
+        const std::int32_t page = block_table[index >> 6];
+        const std::int32_t off  = index & 63;
+        if constexpr (Mode == SparseKvMode::Fp8) {
+            __nv_fp8_e4m3 value;
+            value.__x = cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)];
+            return static_cast<float>(value) *
+                   __half2float(reinterpret_cast<const __half*>(
+                       cache_v_scale)[sparse_plane_offset(page, kv, off, 0, 1, kv_heads)]);
+        } else if constexpr (Mode == SparseKvMode::Int8) {
+            return static_cast<float>(static_cast<std::int8_t>(
+                       cache_v[sparse_plane_offset(page, kv, off, tid, width, kv_heads)])) *
+                   __half2float(reinterpret_cast<const __half*>(
+                       cache_v_scale)[sparse_plane_offset(page, kv, off, tid >> 6, 4, kv_heads)]);
+        } else {
+            const std::uint8_t packed =
+                cache_v[sparse_plane_offset(page, kv, off, tid >> 1, 128, kv_heads)];
+            const std::uint8_t nibble_scale =
+                cache_v_scale[sparse_plane_offset(page, kv, off, tid >> 4, 16, kv_heads)];
+            return sparse_nvfp4_code_value(packed, (tid & 1) != 0, nibble_scale);
+        }
     };
 
     float maximum = -CUDART_INF_F;

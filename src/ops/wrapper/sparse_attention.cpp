@@ -184,22 +184,78 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     constexpr std::int32_t kMaxGroup = 16;
     const std::int32_t rows          = selection.ne[0];
     const std::int32_t group         = heads / geometry.kv_heads;
-    if (cache.storage == KvCacheStorage::BFloat16 && width == 256 && tokens <= 4 &&
-        rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
-        const std::int32_t chunks = (rows + kCells - 1) / kCells;
-        const std::size_t slots   = static_cast<std::size_t>(tokens) *
+    if (cache.storage == KvCacheStorage::BFloat16 && width == 256 && rows >= 2 * kCells &&
+        group > 0 && group <= kMaxGroup) {
+        // One chunked launch per token tile keeps the bump-arena partials bounded while a
+        // prefill chunk (hundreds of queries) still gets `chunks` blocks per query instead of the
+        // single serial block-per-query gather.  The kernel indexes tokens relative to the slice
+        // so the tile is just a pointer offset on every token-major tensor.
+        constexpr std::int32_t kTile = 32;
+        const std::int32_t chunks    = (rows + kCells - 1) / kCells;
+        const std::int32_t tile      = std::min(tokens, kTile);
+        const std::size_t slots      = static_cast<std::size_t>(tile) *
                                   static_cast<std::size_t>(geometry.kv_heads) *
                                   static_cast<std::size_t>(chunks) *
                                   static_cast<std::size_t>(kMaxGroup);
-        Tensor part_m      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
-        Tensor part_l      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
-        Tensor part_acc    = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
-        detail::sparse_attention_chunk_launch(q, new_k, new_v, selection, positions, cache,
-                                              table_rows, tokens, heads, geometry.kv_heads, chunks,
-                                              scale, part_m, part_l, part_acc, out, stream);
+        const std::size_t partial_bytes = static_cast<std::size_t>(slots) * sizeof(float);
+        const std::size_t acc_bytes     = partial_bytes * 256;
+        const std::size_t q_bytes =
+            static_cast<std::size_t>(tokens) * heads * width * sizeof(std::uint16_t);
+        const std::size_t kv_bytes =
+            static_cast<std::size_t>(tokens) * geometry.kv_heads * width * sizeof(std::uint16_t);
+        const std::size_t selection_bytes =
+            static_cast<std::size_t>(tokens) * rows * sizeof(std::int32_t);
+        const std::size_t positions_bytes = static_cast<std::size_t>(tokens) * sizeof(std::int32_t);
+        const auto overlaps = [](const void* p, std::size_t n, const void* q, std::size_t m) {
+            const auto a = reinterpret_cast<std::uintptr_t>(p);
+            const auto b = reinterpret_cast<std::uintptr_t>(q);
+            return a < b + m && b < a + n;
+        };
+        Tensor part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        const auto clashes = [&](const Tensor& t, std::size_t bytes) {
+            return overlaps(part_m.data, partial_bytes, t.data, bytes) ||
+                   overlaps(part_l.data, partial_bytes, t.data, bytes) ||
+                   overlaps(part_acc.data, acc_bytes, t.data, bytes);
+        };
+        while (clashes(q, q_bytes) || clashes(new_k, kv_bytes) || clashes(new_v, kv_bytes) ||
+               clashes(selection, selection_bytes) || clashes(positions, positions_bytes) ||
+               clashes(out, q_bytes)) {
+            part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+            part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+            part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        }
+        const std::size_t q_stride   = sizeof(std::uint16_t) * static_cast<std::size_t>(heads) * width;
+        const std::size_t kv_stride  = sizeof(std::uint16_t) * static_cast<std::size_t>(geometry.kv_heads) * width;
+        const std::size_t sel_stride = sizeof(std::int32_t) * static_cast<std::size_t>(rows);
+        const std::size_t pos_stride = sizeof(std::int32_t);
+        auto* q_base   = static_cast<std::uint8_t*>(q.data);
+        auto* k_base   = static_cast<std::uint8_t*>(new_k.data);
+        auto* v_base   = static_cast<std::uint8_t*>(new_v.data);
+        auto* sel_base = static_cast<std::uint8_t*>(selection.data);
+        auto* pos_base = static_cast<std::uint8_t*>(positions.data);
+        auto* out_base       = static_cast<std::uint8_t*>(out.data);
+        for (std::int32_t first = 0; first < tokens; first += tile) {
+            const std::int32_t count = std::min(tile, tokens - first);
+            Tensor q_t{q_base + static_cast<std::size_t>(first) * q_stride, DType::BF16,
+                       {width, heads, count}};
+            Tensor k_t{k_base + static_cast<std::size_t>(first) * kv_stride, DType::BF16,
+                       {width, geometry.kv_heads, count}};
+            Tensor v_t{v_base + static_cast<std::size_t>(first) * kv_stride, DType::BF16,
+                       {width, geometry.kv_heads, count}};
+            Tensor sel_t{sel_base + static_cast<std::size_t>(first) * sel_stride,
+                         DType::I32, {rows, count}};
+            Tensor pos_t{pos_base + static_cast<std::size_t>(first) * pos_stride,
+                         DType::I32, {count}};
+            Tensor out_t{out_base + static_cast<std::size_t>(first) * q_stride, DType::BF16,
+                         {width, heads, count}};
+            detail::sparse_attention_chunk_launch(q_t, k_t, v_t, sel_t, pos_t, cache, table_rows,
+                                                  count, heads, geometry.kv_heads, chunks, scale,
+                                                  part_m, part_l, part_acc, out_t, stream);
+        }
         return;
-    }
-    if (cache.storage == KvCacheStorage::Int8Group64 && width == 256 && tokens <= 4 &&
+    }    if (cache.storage == KvCacheStorage::Int8Group64 && width == 256 && tokens <= 4 &&
         rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
         const std::int32_t chunks = (rows + kCells - 1) / kCells;
         const std::size_t slots   = static_cast<std::size_t>(tokens) *

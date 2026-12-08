@@ -949,3 +949,38 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 ### 16.6 尚未落地的融合
 
 - residual+norm 融合（hyper 输出直接跨层进下一层 RMSNorm）与 GDN/attention 子层融合都未实现；下一步优先做 GDN 段与 attention 段的输入/输出融合，继续用 A/B 二进制做端到端验收。
+## 17. P1 prefill：bf16 稀疏 gather 的 token 切块（2026-12-09）
+
+### 17.1 归因
+
+`nsys profile --trace=cuda,nvtx` + `nsys stats --report cuda_gpu_kern_sum`（4071-token prompt、bf16、`--max-new 1 --no-cuda-graph`，prefill GPU 时间合计约 2.2 s）显示：
+
+| kernel | 占比 | 实例 | 平均 |
+|---|---|---|---|
+| `sparse_attention_bf16_kernel` | **52.4%** | 20 | 57.9 ms |
+| `indexer_scores_kernel` | 11.6% | 40 | 6.4 ms |
+| `bf16_linear_generic_kernel` | 8.6% | 16 | 11.9 ms |
+| `sparse_moe_prefill_q4_gate_up` | 4.6% | 160 | 0.66 ms |
+| q8 rowsplit GEMM（三档合计） | ~12% | 750 | — |
+
+稀疏 gather 之所以慢：它沿用 decode 的"每 (token, 每 KV head) 一个 block、块内串行扫 2048+ selected 行"结构，prefill 的 1024 个 query 只有 `tokens×kv_heads` 个 block，完全喂不满 GPU。
+
+### 17.2 改动
+
+`src/ops/wrapper/sparse_attention.cpp` 的 bf16 分支不再限制 `tokens <= 4`：按 `kTile = 32` 个 token 一片循环，对 `q/new_k/new_v/selection/positions/out` 做指针偏移构造 `Tensor` 视图，每片调用已有的 `sparse_attention_chunk_launch`（grid `(tokens, kv_heads, chunks)`，64 行一块 + merge）。partials 的分配沿用"与所有输入/输出不相交"的推进循环，峰值按 32 token 计（≈16 MiB），prefill 不会撑爆 decode workspace。
+
+### 17.3 结果（4071-token，`--max-new 8 --greedy --no-cuda-graph`，3 次）
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| prefill | 1.08–1.11k tok/s | **1.46–1.50k tok/s（+33–38%）** |
+| decode | 77.5 tok/s | 77.4–77.9 tok/s |
+| generated ids | `561 3841 13477 37550 33075 888 279 15217` | 完全一致（3/3 确定） |
+
+复测 profile：`sparse_attention_chunk_kernel` 从 1.16 s 降到 **0.149 s（12.2%）**。prefill 的新大头是 `indexer_scores_kernel`（20.4%，249 ms / 40 次，均值 6.2 ms）与 `bf16_linear_generic_kernel`（15.5%，其中一次 67 ms 的大 GEMM 是 lm_head/split 输出的单 token 投影），两者是 P1 下一刀。
+
+### 17.4 下一刀
+
+- `indexer_scores_kernel`：把 `relu(Σ_heads q·k)·scale` 改成 tensor-core GEMM + relu/sum 后处理（现在每个 (query, group) 逐 head 累加点积，40 次 × 6.2 ms 偏高）。
+- `bf16_linear_generic_kernel` 的 67 ms 实例：定位后换成 q8 或 split 输出 GEMM；若它只在单 token 上调用，考虑与 lm_head 的 draft/正式投影合并。
+- 再做 chunked prefill 与 decode 的交织（Strata 的已知短板即未做 chunked prefill 交织，我们同样没有）；收益需要先有稳定的 prefill 归因。

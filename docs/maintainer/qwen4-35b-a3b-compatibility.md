@@ -936,15 +936,15 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - 按 bf16 `sparse_attention_chunk_kernel` 的结构新增 `sparse_attention_chunk_int8_kernel`（`src/ops/kernel/sparse_attention_quant.cuh`）：grid `(tokens, kv_heads, chunks)`，每块服务一个 KV head 组，cell 从 append 后的 paged cache 解码，partials 与 merge 复用 bf16 的布局。
 - 实测 **int8 46 → 79 tok/s**（与 bf16 的 78–80 同档），量化损失基本消失。
 - 首版在第 3 个 decode 步非法访存崩溃（`--max-new 2` 正常、`--max-new 4` 必崩）。根因已定位并修复：scale 平面是 `__half` 数组，内核按 uint8 指针做字节偏移加法，导致 `__half` 读取落在奇地址（`compute-sanitizer` 报 cache 分配内的 misaligned access，随后 `recurrent.cu:66 cudaErrorUnknown` 是 sticky 后续错误）；改为先转 `__half*` 再按其元素偏移索引后，4 步 decode 可稳定完成、76–80 tok/s。修复提交见 `fix(ops): align the int8 chunked gather scale reads`。
-- 该路径仍以 `NINFER_INT8_CHUNK=1` 作为实验开关（默认关闭），等待 §16.5 的确定性结论后再决定是否转正。
+- 该路径已**转正（默认启用）**：确定性根因见 §16.5，修复后 4093-token、`--max-new 8` 连续 5 次输出完全一致，且与 bf16 的 8 个 token 逐 token 相同（`561 3841 13477 37550 33075 888 279 15217`）；decode 73.6–77.7 tok/s（bf16 77.5），即 int8 KV 以 bf16 的速度运行、显存减半。`NINFER_INT8_CHUNK` 开关已移除。
 
-### 16.5 确定性：量化 decode 路径本身不可重复（重要更正）
+### 16.5 确定性：bump workspace 与 partials 重叠（最终根因）
 
-- 用旧的 simple kernel（不启用任何新路径）重复跑 int8：6 次里 5 次输出 `760 1156 3162 290`，1 次输出 `760 1156 682 3106`；bf16 则 5/5 稳定为 `760 1156 682`。
-- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：非确定性属于量化 gather 的输入读取方式。精确根因（2026-12-09 定位并修复）：simple kernel 对 **in-chunk 行**直接读调用方的 `new_k`/`new_v`（attention 的中间投影缓冲），而它的输出写 `out`；当上下文较大时 `out` 与这些中间缓冲落在同一段复用 workspace 上，kernel 内不同 block 的"写 out / 读 new_k"互相踩踏，结果取决于 block 调度顺序，于是同一输入出现两族结果。
-- 修复：量化 gather 的 in-chunk 行也改读 **append 之后的 paged cache**（kernel 已有 `cached_dot`；新增 `cached_v` 复用同一解码路径），彻底不再读 `new_k`/`new_v`。修复后 4093-token、`--max-new 8` 的 int8 simple 路径 **6/6 稳定**，且与 bf16 的 8 个 token 完全一致（`760 1156 682 3106 264 6784 11173 1414`）。
-- 剩余问题：int8 chunk kernel 仍有约 1/3 的运行漂移（`760 1156 3162 290 ...`），怀疑同一类 workspace 复用竞争落在 `part_acc` 与 `out` 之间（chunk kernel 先写 partials、merge 再读 partials 并写 out）。下一轮把 partials 放到独立的 attention scratch（`startup.cpp` 已按 `last` 预留）后再验证，通过后 chunk 路径转正。
-- 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；这也是 P1（int8 提容量）的前置条件。
+- 最终根因不是 kernel 归约顺序，而是 **decode workspace 是 bump arena**：chunk kernel 的 `part_m/part_l/part_acc` 在 `workspace.alloc` 后可能落在 `out` 的字节区间内，甚至与 `q`/`new_k`/`new_v` 重叠。地址探针实测 `out=0x1816020300`、`part_acc=0x1816024500`（out 区 64 KiB，part_acc 起点就在其中），因此 kernel 写 partials 时会覆盖输入，merge 再读 partials 时又读到别的 block 已写入的 out 数据——漂移比例取决于 block 调度，表现为"约 1/3 的运行换一个 token"。
+- 修复（`src/ops/wrapper/sparse_attention.cpp`）：分配 partials 后检查其字节区间是否与 `q`/`new_k`/`new_v`/`selection`/`positions`/`out` 任一重叠，重叠就继续 `alloc` 推进游标直到不相交。修复后 int8 chunk 5/5 稳定并与 bf16 一致（见 §16.4）。
+- 之前的 "in-chunk 行改读 cache" 修复仍然有效且必要（量化 gather 不再依赖调用方的瞬态缓冲），但它单独不足以消除漂移；两者叠加后量化 decode 才可重复。
+- **fp8 仍未收敛**：simple 路径 3 次里 1 次漂移、decode ~44 tok/s。fp8 暂不作为产品 dtype（见 §11.5 的"实验"标注），下一步把 int8 chunk 结构推广到 fp8 后再验证。
+- 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；int8 已满足，fp8 尚未。
 
 ### 16.6 尚未落地的融合
 

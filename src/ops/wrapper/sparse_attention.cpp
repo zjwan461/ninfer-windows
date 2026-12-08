@@ -199,7 +199,7 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                                               scale, part_m, part_l, part_acc, out, stream);
         return;
     }
-    if (std::getenv("NINFER_INT8_CHUNK") != nullptr && cache.storage == KvCacheStorage::Int8Group64 && width == 256 && tokens <= 4 &&
+    if (cache.storage == KvCacheStorage::Int8Group64 && width == 256 && tokens <= 4 &&
         rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
         const std::int32_t chunks = (rows + kCells - 1) / kCells;
         const std::size_t slots   = static_cast<std::size_t>(tokens) *
@@ -209,7 +209,40 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
         Tensor part_m      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
         Tensor part_l      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
         Tensor part_acc    = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
-        detail::sparse_attention_chunk_int8_launch(q, cache, selection, positions, table_rows, tokens,
+        // The decode workspace is a bump arena that also holds the attention roots, so a freshly
+        // allocated partials block can land inside `out`.  Writing the partials there makes the
+        // merge read values another block already overwrote, which showed up as a
+        // one-run-in-three drift.  Advance the cursor until every partials block is disjoint from
+        // `out`.
+        const std::size_t out_bytes =
+            static_cast<std::size_t>(out.ne[0]) * static_cast<std::size_t>(out.ne[1]) *
+            static_cast<std::size_t>(out.ne[2]) * sizeof(std::uint16_t);
+        const std::size_t partial_bytes = static_cast<std::size_t>(slots) * sizeof(float);
+        const std::size_t acc_bytes = partial_bytes * 256;
+        const auto overlaps = [](const void* p, std::size_t n, const void* q, std::size_t m) {
+            const auto a = reinterpret_cast<std::uintptr_t>(p);
+            const auto b = reinterpret_cast<std::uintptr_t>(q);
+            return a < b + m && b < a + n;
+        };
+        const std::size_t q_bytes =
+            static_cast<std::size_t>(tokens) * heads * width * sizeof(std::uint16_t);
+        const std::size_t kv_bytes =
+            static_cast<std::size_t>(tokens) * geometry.kv_heads * width * sizeof(std::uint16_t);
+        const std::size_t selection_bytes =
+            static_cast<std::size_t>(tokens) * selection.ne[0] * sizeof(std::int32_t);
+        const std::size_t positions_bytes = static_cast<std::size_t>(tokens) * sizeof(std::int32_t);
+        const auto clashes = [&](const Tensor& t, std::size_t bytes) {
+            return overlaps(part_m.data, partial_bytes, t.data, bytes) ||
+                   overlaps(part_l.data, partial_bytes, t.data, bytes) ||
+                   overlaps(part_acc.data, acc_bytes, t.data, bytes);
+        };
+        while (clashes(q, q_bytes) || clashes(new_k, kv_bytes) || clashes(new_v, kv_bytes) ||
+               clashes(selection, selection_bytes) || clashes(positions, positions_bytes) ||
+               clashes(out, out_bytes)) {
+            part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+            part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+            part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        }        detail::sparse_attention_chunk_int8_launch(q, cache, selection, positions, table_rows, tokens,
                                                    heads, geometry.kv_heads, chunks, scale, part_m,
                                                    part_l, part_acc, out, stream);
         return;

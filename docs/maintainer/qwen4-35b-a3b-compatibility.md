@@ -990,3 +990,10 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - 实测（4071-token，`--max-new 8`，3 次）：prefill **1.46–1.50k → 1.57–1.63k tok/s**；ids 与 bf16 参考逐 token 一致（3/3）；decode 75.3–78.1 tok/s。profile 中 `indexer_scores_kernel` 从 249 ms 降到 ~20–35 ms（已不在前 7）。
 - 当前 prefill 时间分布（约 0.98 s GPU）：`bf16_linear_generic_kernel` 19%（其中一次 **63.5 ms** 的大实例，疑似 lm_head / 首 token 大 GEMM）、`sparse_attention_chunk_kernel` 15%（149 ms）、MoE gate_up 11%（107 ms）、q8 rowsplit GEMM 合计 ~27%。
 - 下一步：先确认那个 63.5 ms 的 `bf16_linear_generic` 实例（grid/形状），若是 lm_head 则换 q8 或 split 输出 GEMM；随后 MoE 的 gate_up/down（107+53 ms）与 q8 GEMM 的 tile 利用率。
+### 17.6 通用 bf16 linear 的分块（2026-12-09）
+
+- `src/ops/linear/bf16/shapes/generic.cu` 增加 `bf16_linear_tiled_kernel`：块级 64 输出行 × 64 token、K 步 32 的 shared-memory 分块 GEMM，每线程 4×4 输出；`tokens >= 16` 时启用，decode 宽度仍走原 gemv 路径（`OK BF16_A16 Linear`）。
+- 动机：Qwen4 的 PLE/hyper 一次性投影（`8192←2048`、`2048→2048`、`8192→256`、`256→8192`，每个 prefill chunk 各一次）此前走"一线程一输出、x 按行重复读"的朴素 kernel，17 GFLOP 的形状只有 ~0.27 TFLOPS（单次 63.5 ms）。
+- 实测（4071-token，`--max-new 8`，3 次）：prefill **1.57–1.63k → 1.69–1.75k tok/s**；ids 3/3 与 bf16 参考逐 token 一致；decode 77.0–78.1 tok/s。profile 中该 kernel 已跌出前 5。
+- 当前 prefill 分布（约 0.85 s GPU）：sparse chunk 17.5%（149 ms）、MoE gate_up 13.1%（111 ms）、q8 rowsplit GEMM 合计 **33%**（110+96+72 ms）、MoE down ~5%。
+- 下一步：q8 rowsplit 的 tile 利用率（33% 的最大项）与 MoE gate_up/down（合计 ~19%）；再评估 chunked prefill 与 decode 交织。

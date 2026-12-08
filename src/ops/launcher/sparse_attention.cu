@@ -49,17 +49,31 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
     const std::int32_t rows = selection.ne[0];
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
                     static_cast<unsigned>(chunks));
-    sparse_attention_chunk_kernel<<<grid, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(new_k.data),
-        static_cast<const __nv_bfloat16*>(new_v.data),
-        static_cast<const std::int32_t*>(selection.data),
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const __nv_bfloat16*>(cache.k_pages.data),
-        static_cast<const __half*>(cache.v_pages.data),
-        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, chunks,
-        scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
-        static_cast<float*>(part_acc.data));
+    const std::int32_t group = heads / kv_heads;
+    const auto launch = [&]<int kGroup>() {
+        sparse_attention_chunk_kernel<kGroup><<<grid, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data),
+            static_cast<const __nv_bfloat16*>(new_k.data),
+            static_cast<const __nv_bfloat16*>(new_v.data),
+            static_cast<const std::int32_t*>(selection.data),
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const __nv_bfloat16*>(cache.k_pages.data),
+            static_cast<const __half*>(cache.v_pages.data),
+            static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+            static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads,
+            chunks, scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
+            static_cast<float*>(part_acc.data));
+    };
+    switch (group) {
+    case 1: launch.template operator()<1>(); break;
+    case 2: launch.template operator()<2>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 8: launch.template operator()<8>(); break;
+    case 12: launch.template operator()<12>(); break;
+    case 16: launch.template operator()<16>(); break;
+    default: throw std::invalid_argument("sparse_attention: unsupported query-head group");
+    }
     const dim3 merge_grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
     sparse_attention_merge_kernel<<<merge_grid, kThreads, 0, stream>>>(
         static_cast<const float*>(part_m.data), static_cast<const float*>(part_l.data),

@@ -144,6 +144,7 @@ constexpr int kChunkHeadDim  = 256;
 constexpr int kChunkMaxGroup = 16;
 constexpr int kChunkBatch     = 8; // rows staged per barrier
 
+template <int kGroup>
 __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
     const std::int32_t* selection, const std::int32_t* positions, const __nv_bfloat16* cache_k,
@@ -161,7 +162,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     const std::int32_t tid   = threadIdx.x;
     const std::int32_t lane  = tid & 31;
     const std::int32_t warp  = tid >> 5;
-    const std::int32_t group = heads / kv_heads;
+    constexpr std::int32_t group = kGroup;
     const std::int32_t chunk_base = chunk * kChunkCells;
     const std::int32_t chunk_size = min(kChunkCells, rows - chunk_base);
     const std::int64_t slot =
@@ -173,7 +174,6 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
         }
         return;
     }
-    if (group <= 0 || group > kChunkMaxGroup) { return; }
     const std::int32_t first_head     = kv * group;
     const std::int32_t pos            = positions[t];
     const std::int32_t first_position = positions[0];

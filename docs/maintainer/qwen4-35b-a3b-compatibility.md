@@ -1048,32 +1048,39 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 | 生成 token ids | `561 3841 13477 37550 33075 888 279 15217` | 完全一致 |
 
 `ninfer_rmsnorm_test` 输出 `OK rmsnorm`。展开只改变 FP32 求和的结合顺序，bf16 归一化输出在 1 ULP 内，采样结果不变。
-## 18. P7 可行性测量（2026-12-09）
 
-P7 的目标是 16 GB 产品线（专家常驻主机、设备只放热缓存）。先把两端的数据打通：
 
-**主机↔设备带宽**（`out\p7\pcie_probe.cu`，256 MiB 传输、10 次平均、RTX 4080 SUPER）：
 
-| 方向 | 带宽 |
-|---|---|
-| H2D（pinned） | 23.9 GB/s |
-| D2H（pinned） | 26.2 GB/s |
-| H2D（pageable） | 11.7 GB/s |
 
-**每 token 的专家字节数**（当前 q8 制品，256 专家/层、top-8、40 层）：单专家 gate/up 512×2048 + down 2048×512 ≈ 3.5 MB，8 专家 ≈ 28 MB/层，40 层 ≈ **1.12 GB/token**。
+## 18. P7 CPU 专家内核（2026-12-09）
 
-**结论**：按 23.9 GB/s 纯拷贝，每 token 需要 47 ms——比当前 decode（12 ms）慢 4 倍。所以 P7 不能是"host 常驻 + 需要时拷到设备"，必须二选一或组合：
+P7 面向 16 GB 产品线：专家权重以 host 驻留（binder 已支持 `Residency::Host`），设备侧保留 LRU 热缓存，溢出部分由 CPU 就地计算。本节的结论来自 4080S 上的测量。
 
-1. **CPU 就地计算命中的专家**：主机上跑 AVX-512/AVX2 的 q4/q8 GEMM（每 token 每层只有 8 个专家、M=1），把结果 H2D（每层 8×2048 bf16 = 32 KB，可忽略）；
-2. **设备热缓存**：16 GB 只能放约 55% 的 q4 专家（24 GB 总量），LRU 命中率决定 H2D 量；命中率 70% 时每 token 拷 ~340 MB ≈ 14 ms，仍需与 CPU 路径叠加。
+### 18.1 为什么必须 CPU 就地计算
 
-P7 的骨架因此定为：artifact 里专家以 host 驻留（binder 已支持 `Residency::Host`）+ 设备 LRU 槽位 + CPU q4/q8 GEMM 内核 + 逐层路由后的双路派发；验收标准是端到端 tok/s 与 16 GB 显存占用。
-### 18.1 CPU 专家内核的存储布局（从 GPU 实现核对）
+`out/p7/pcie_probe.cu` 实测：H2D pinned **23.9 GB/s**、D2H **26.2 GB/s**、pageable H2D 11.7 GB/s。q4 制品每个 token 的专家权重约 1.12 GB（单专家 ≈3.5 MB × 8 × 40 层），纯 H2D 需 **47 ms/token**，而当前 decode 约 12 ms/token。因此"每 token 把专家搬上卡"不可行，只有"命中设备缓存的专家走 GPU、其余走 CPU"这一条双路。
 
-P7 的 CPU q4/q6 GEMV 必须逐字节复刻 artifact 的 RowSplit 存储：
+### 18.2 CPU GEMV 基线（已实现）
 
-- **Q4_G64_FP16**：每行 `k/2` 个代码字节（低 4 位 = 偶数 k、高 4 位 = 奇数 k，按 4 位二补码解码 `((nibble ^ 8) - 8)`），每 64 个权重一个 FP16 缩放，缩放平面与代码平面分开（`weight.qdata` / `weight.scales`）。
-- **Q6_G64_FP16**：每 64 权重组 = 32 个代码字节 + 16 个高位平面字节 + 2 字节 FP16 缩放；每 8 个权重是一个 chunk（4 个代码字节 + 2 个高位字节），第 `lane` 个代码字节对应权重对 `(2·lane, 2·lane+1)`，高 2 位来自 `high[lane>>1]` 的 `(lane&1)*4` 起始两位，解码为 `((q | (high2<<4)) ^ 0x20) - 0x20` 再乘组缩放。
-- 代码平面与高位平面在行内是各自连续的（kernel 分别从 `codes + group*kCodeBytesPerGroup` 与 `high + group*kHighBytesPerGroup` 取数），缩放平面独立。
+`src/ops/sparse_moe/cpu/expert_gemv_cpu.{h,cpp}` 实现 q4_g64 / q6_g64 / q8_g32 的单 token GEMV，逐字节按 artifact 的 RowSplit 平面解码，FP32 累加；`tests/ops/test_expert_gemv_cpu.cpp` 用已知重打包装的精确 oracle 校验三档布局（`OK expert_gemv_cpu`）。
 
-P7 的 CPU 基线先实现 Q4_G64 与 Q8_G32 两档 GEMV（布局已核对），再补 Q6；验收方式是"已知权重打包 → CPU 解码点积 vs 直接浮点点积"的精确 oracle，之后与 GPU 结果对表。
+`out/p7/bench_cpu_gemv.cpp` 在 4096×2048 q4（单专家 gate_up 规模）上测得：
+
+| 线程 | 时间 | GFLOP/s |
+|---|---|---|
+| 1 | 6.53 ms | 2.6 |
+| 4 | 1.84 ms | 9.1 |
+| 16 | 1.26 ms | 13.3 |
+
+标量基线的瓶颈是逐权重依赖链与 nibble 解包，尚未做 AVX2/AVX-512 向量化；按 Qwen4 每 token 约 2.0 GFLOP 的专家计算量，标量 CPU 单路需要数十毫秒，只能承担小比例溢出。P7 后续工作：SIMD 解码（q4/q6/q8），再与设备 LRU 命中率一起做端到端调度。
+
+## 19. P2 MTP 与 CUDA Graph 的现状（2026-12-09）
+
+之前"初版 MTP 不接受 CUDA Graph 捕获"的判断已不成立：当前 `decode_mtp_batch` 有独立的 `mtp_graphs`/`mtp_wide_graphs` 图族，默认（不加 `--no-cuda-graph`）就能捕获。实测（q4e-q8 制品，`--spec mtp --draft-tokens 1`，短 prompt 128 token）：
+
+- decode **84.7 → 136.7 tok/s**（+61%），acceptance 98.4%、1.98 tok/round，贪婪 ids 与主模型逐 token 相同。
+- 4071-token prompt、32 token：**83.0 → 105.3 tok/s**（+27%），acceptance 57.9%。
+- **但**该长上下文场景下第 12 个 token 起贪婪 ids 与主模型分叉（前 11 个相同），说明验证轮的接受/回写存在缺陷，暂不可作为默认路径。
+- 另发现：`--max-context` 较小（如 1200）时 MTP 启动即失败——`preparing CUDA graphs` 阶段在 capture 中 `cudaMalloc`（`cudaErrorStreamCaptureUnsupported`），需要把 MTP 验证轮的工作区改为 plan 期预分配。
+
+结论：P2 的收益已经量化（短上下文 +61%、长上下文 +27%），但正确性与小容量启动两个缺陷必须先修复，才允许关闭 P2。

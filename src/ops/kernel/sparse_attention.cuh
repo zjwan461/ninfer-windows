@@ -92,6 +92,8 @@ __global__ void sparse_attention_bf16_kernel(const __nv_bfloat16* q, const __nv_
         __syncthreads();
         float total = 0.0F;
         for (std::int32_t warp = 0; warp < warps; ++warp) { total += reduction[warp]; }
+        // Every thread has read the partials before the next key overwrites them.
+        __syncthreads();
         return total;
     };
 

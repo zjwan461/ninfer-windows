@@ -40,6 +40,10 @@ ninfer_add_op_test(ninfer_sparse_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_attention.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_sparse_attention_wide_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_attention_wide.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_indexer_ops_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_indexer.cpp"
   LIBRARIES ninfer_ops)

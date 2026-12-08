@@ -389,6 +389,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             if (!execution::rewind_indexer_sequence(only.indexer,
                                                     static_cast<std::int32_t>(maximum_frontier),
                                                     device.stream)) {
+                if (std::getenv("NINFER_TRACE_INDEXER") != nullptr) { std::fprintf(stderr, "[indexer] rewind failed"); }
                 only.indexer.sparse_allowed = false;
             }
         }
@@ -653,6 +654,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             if (!execution::rewind_indexer_sequence(
                     only.indexer, static_cast<std::int32_t>(only.execution_frontier),
                     device.stream)) {
+                if (std::getenv("NINFER_TRACE_INDEXER") != nullptr) { std::fprintf(stderr, "[indexer] rewind failed"); }
                 only.indexer.sparse_allowed = false;
             }
         }

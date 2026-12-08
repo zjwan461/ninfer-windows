@@ -979,10 +979,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     // and PLE window moved into the Program. The indexer itself still appends pools and sizes its
     // scores from the host-side pool count, so a capture is only correct where that path is
     // inactive: dense attention, or a context that never leaves the selection budget.
+    // A capture also bakes the per-lane PLE planes, which only exist once Qwen4 can batch several
+    // requests at all (see the guards in decode.cpp/text.cpp), so graphs stay single-request.
     const auto& graph_text = inputs.parameters->model.config().text;
     const bool qsa_uses_indexer = graph_text.qsa.has_value() && !inputs.qsa_dense &&
                                   inputs.capacity > graph_text.qsa->budget;
-    impl->use_cuda_graph = inputs.use_cuda_graph && !qsa_uses_indexer;
+    impl->use_cuda_graph = inputs.use_cuda_graph && !qsa_uses_indexer &&
+                           (!graph_text.ple.has_value() || inputs.max_concurrency == 1);
     impl->qsa_dense           = inputs.qsa_dense;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->device              = inputs.device;

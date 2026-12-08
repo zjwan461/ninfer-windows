@@ -154,4 +154,46 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
         scale, static_cast<__nv_bfloat16*>(out.data));
 }
 
+
+void sparse_attention_quant_split_launch(const Tensor& q, const Tensor& new_k,
+                                         const Tensor& new_v, const Tensor& selection,
+                                         const Tensor& positions,
+                                         const PagedKVBatchLayerView& cache,
+                                         const Tensor& table_rows, std::int32_t width,
+                                         std::int32_t heads, std::int32_t kv_heads,
+                                         std::int32_t tokens, std::int32_t splits, float scale,
+                                         Tensor& part_m, Tensor& part_l, Tensor& part_acc,
+                                         Tensor& out, cudaStream_t stream) {
+    require(splits > 0, "sparse_attention: empty split count");
+    const std::int32_t rows = selection.ne[0];
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads),
+                    static_cast<unsigned>(splits));
+    const auto* k_codes  = static_cast<const std::uint8_t*>(cache.k_pages.data);
+    const auto* v_codes  = static_cast<const std::uint8_t*>(cache.v_pages.data);
+    const auto* k_scale  = static_cast<const std::uint8_t*>(cache.k_scale_pages.data);
+    const auto* v_scale  = static_cast<const std::uint8_t*>(cache.v_scale_pages.data);
+    const auto* tables   = static_cast<const std::int32_t*>(cache.block_tables.data);
+    const auto* rows_ptr = static_cast<const std::int32_t*>(table_rows.data);
+    const auto* sel      = static_cast<const std::int32_t*>(selection.data);
+    const auto* pos      = static_cast<const std::int32_t*>(positions.data);
+    const auto launch = [&]<SparseKvMode Mode>() {
+        sparse_attention_quant_split_kernel<Mode><<<grid, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data),
+            static_cast<const __nv_bfloat16*>(new_k.data),
+            static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes, k_scale,
+            v_scale, tables, cache.block_tables.ne[0], rows_ptr, rows, tokens, heads, kv_heads,
+            width, splits, scale, static_cast<float*>(part_m.data),
+            static_cast<float*>(part_l.data), static_cast<float*>(part_acc.data));
+    };
+    switch (cache.storage) {
+    case KvCacheStorage::Fp8E4M3Row256: launch.template operator()<SparseKvMode::Fp8>(); break;
+    case KvCacheStorage::Int8Group64: launch.template operator()<SparseKvMode::Int8>(); break;
+    default: throw std::invalid_argument("sparse_attention: split path needs fp8 or int8 storage");
+    }
+    const dim3 merge_grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
+    sparse_attention_quant_merge_kernel<<<merge_grid, kThreads, 0, stream>>>(
+        static_cast<const float*>(part_m.data), static_cast<const float*>(part_l.data),
+        static_cast<const float*>(part_acc.data), heads, splits, tokens, width,
+        static_cast<__nv_bfloat16*>(out.data));
+}
 } // namespace ninfer::ops::detail

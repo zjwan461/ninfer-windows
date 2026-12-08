@@ -138,7 +138,6 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                       AttentionHeadGeometry geometry, float scale,
                       const PagedKVBatchLayerView& cache, const Tensor& table_rows,
                       WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
-    (void)workspace;
     require_bf16(q, "sparse_attention q");
     require_bf16(new_k, "sparse_attention new_k");
     require_bf16(new_v, "sparse_attention new_v");
@@ -198,6 +197,21 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
         detail::sparse_attention_chunk_launch(q, new_k, new_v, selection, positions, cache,
                                               table_rows, tokens, heads, geometry.kv_heads, chunks,
                                               scale, part_m, part_l, part_acc, out, stream);
+        return;
+    }
+    if (std::getenv("NINFER_SPLIT_KV") != nullptr && (cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
+         cache.storage == KvCacheStorage::Int8Group64) &&
+        width == 256 && tokens <= 4 && rows >= 2 * kCells) {
+        const std::int32_t splits = (rows + kCells - 1) / kCells;
+        const std::size_t slots =
+            static_cast<std::size_t>(tokens) * static_cast<std::size_t>(heads) *
+            static_cast<std::size_t>(splits);
+        Tensor part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        detail::sparse_attention_quant_split_launch(
+            q, new_k, new_v, selection, positions, cache, table_rows, width, heads,
+            geometry.kv_heads, tokens, splits, scale, part_m, part_l, part_acc, out, stream);
         return;
     }
     detail::sparse_attention_launch(q, new_k, new_v, selection, positions, cache, table_rows, width,

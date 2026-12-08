@@ -907,3 +907,30 @@ decode 宸蹭笌 V100 鎸佸钩锛?*prefill 鍙湁 V100 瀹炴祴鍊肩殑 0.
 ### 15.4 下一刀
 fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o_proj + residual` 合为一次输出变换；
 再评估 GDN 的 projection/conv/delta 合并。每刀保持 A/B 等价性与端到端收益记录。
+
+## 16. P4 解码速度：融合与 KV 量化后续（2026-12-09）
+
+### 16.1 已落地
+
+- `ops::hyper_mix_gated` 与 `ops::attn_hyper`（`include/ninfer/ops/attn_hyper.h`）接入 `attn_mix`，单层 hyper 从 6 次通用 elementwise 降为 2 次（`hyper_input` + `attn_hyper`），相同环境 3 次取最好：**69.3 → 75.4 tok/s（+8.8%）**，256-token greedy ids 与未融合版逐 token 一致；提交见 §15。
+
+### 16.2 KV 量化在 4093-token 上下文下的真实代价
+
+| KV dtype | decode (tok/s) | 相对 bf16 |
+|---|---|---|
+| bf16 | 77.9 | 1.00 |
+| int8-group64 | 46.4 | 0.60 |
+| fp8-e4m3-row256 | 46.2 | 0.59 |
+
+结论：QSA 稀疏路径的量化 gather 走的是"一个 block 扫全部 selected 行"的简单 kernel；长上下文下该 kernel 的并行度不足，把 §11.5 的容量收益在速度上全部吃掉。P4 的主要工作因此是**改写量化稀疏 gather 的并行结构**，而非继续调 attention 融合。
+
+### 16.3 量化稀疏 gather 的 block 内切分（实验，默认关闭）
+
+- 新增 `sparse_attention_quant_split_kernel` + `sparse_attention_quant_merge_kernel`（`src/ops/kernel/sparse_attention_quant.cuh`），把每个 (token, head) 的 selected 行切成 64 行一块并行算 online softmax，再用 merge kernel 归并；`src/ops/launcher/sparse_attention.cu` 提供 `sparse_attention_quant_split_launch`。
+- 实测：int8 **46.4 → 74.5 tok/s**，fp8 同量级，量化相对 bf16 的损失从 40% 降到 ~4%。
+- **已知缺陷（未解决）**：同一输入重复运行时第 3 个生成 token 会漂移（`3162` / `682` / `3106` 三种结果都出现过；bf16 路径稳定）。`compute-sanitizer --tool racecheck` 报 0 个 hazard，`cudaStreamSynchronize` 插入到 split kernel 之前只能推迟漂移点（第 15 token），未能消除。当前怀疑点是 split 路径与 append/页表/workspace 复用的交互，而不是 kernel 内归约顺序。
+- 因此该路径默认关闭，只能通过 `NINFER_SPLIT_KV=1` 启用（实验开关，非产品行为）；默认 int8/fp8 仍走确定性简单 kernel。下一步应把 bf16 的 `sparse_attention_chunk_kernel` 结构（tokens×kv_heads×chunks + merge，已被验证确定性）移植到量化存储，而不是继续修正当前 split 方案。
+
+### 16.4 尚未落地的融合
+
+- residual+norm 融合（hyper 输出直接跨层进下一层 RMSNorm）与 GDN/attention 子层融合都未实现；下一步优先做 GDN 段与 attention 段的输入/输出融合，继续用 A/B 二进制做端到端验收。

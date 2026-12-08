@@ -32,6 +32,9 @@ foreach(op IN LISTS ninfer_op_tests)
     LIBRARIES ninfer_ops)
 endforeach()
 
+ninfer_add_op_test(ninfer_expert_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_ple_math_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple.cpp"
   LIBRARIES ninfer_ops)

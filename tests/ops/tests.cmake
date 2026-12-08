@@ -35,6 +35,9 @@ endforeach()
 ninfer_add_op_test(ninfer_expert_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_expert_gemv_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_gemv_cpu.cpp"
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_ple_math_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple.cpp"
   LIBRARIES ninfer_ops)

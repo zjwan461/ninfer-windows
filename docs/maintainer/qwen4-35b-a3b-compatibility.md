@@ -1048,3 +1048,23 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 | 生成 token ids | `561 3841 13477 37550 33075 888 279 15217` | 完全一致 |
 
 `ninfer_rmsnorm_test` 输出 `OK rmsnorm`。展开只改变 FP32 求和的结合顺序，bf16 归一化输出在 1 ULP 内，采样结果不变。
+## 18. P7 可行性测量（2026-12-09）
+
+P7 的目标是 16 GB 产品线（专家常驻主机、设备只放热缓存）。先把两端的数据打通：
+
+**主机↔设备带宽**（`out\p7\pcie_probe.cu`，256 MiB 传输、10 次平均、RTX 4080 SUPER）：
+
+| 方向 | 带宽 |
+|---|---|
+| H2D（pinned） | 23.9 GB/s |
+| D2H（pinned） | 26.2 GB/s |
+| H2D（pageable） | 11.7 GB/s |
+
+**每 token 的专家字节数**（当前 q8 制品，256 专家/层、top-8、40 层）：单专家 gate/up 512×2048 + down 2048×512 ≈ 3.5 MB，8 专家 ≈ 28 MB/层，40 层 ≈ **1.12 GB/token**。
+
+**结论**：按 23.9 GB/s 纯拷贝，每 token 需要 47 ms——比当前 decode（12 ms）慢 4 倍。所以 P7 不能是"host 常驻 + 需要时拷到设备"，必须二选一或组合：
+
+1. **CPU 就地计算命中的专家**：主机上跑 AVX-512/AVX2 的 q4/q8 GEMM（每 token 每层只有 8 个专家、M=1），把结果 H2D（每层 8×2048 bf16 = 32 KB，可忽略）；
+2. **设备热缓存**：16 GB 只能放约 55% 的 q4 专家（24 GB 总量），LRU 命中率决定 H2D 量；命中率 70% 时每 token 拷 ~340 MB ≈ 14 ms，仍需与 CPU 路径叠加。
+
+P7 的骨架因此定为：artifact 里专家以 host 驻留（binder 已支持 `Residency::Host`）+ 设备 LRU 槽位 + CPU q4/q8 GEMM 内核 + 逐层路由后的双路派发；验收标准是端到端 tok/s 与 16 GB 显存占用。

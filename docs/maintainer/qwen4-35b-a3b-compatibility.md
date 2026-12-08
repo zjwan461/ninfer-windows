@@ -943,7 +943,7 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - 最终根因不是 kernel 归约顺序，而是 **decode workspace 是 bump arena**：chunk kernel 的 `part_m/part_l/part_acc` 在 `workspace.alloc` 后可能落在 `out` 的字节区间内，甚至与 `q`/`new_k`/`new_v` 重叠。地址探针实测 `out=0x1816020300`、`part_acc=0x1816024500`（out 区 64 KiB，part_acc 起点就在其中），因此 kernel 写 partials 时会覆盖输入，merge 再读 partials 时又读到别的 block 已写入的 out 数据——漂移比例取决于 block 调度，表现为"约 1/3 的运行换一个 token"。
 - 修复（`src/ops/wrapper/sparse_attention.cpp`）：分配 partials 后检查其字节区间是否与 `q`/`new_k`/`new_v`/`selection`/`positions`/`out` 任一重叠，重叠就继续 `alloc` 推进游标直到不相交。修复后 int8 chunk 5/5 稳定并与 bf16 一致（见 §16.4）。
 - 之前的 "in-chunk 行改读 cache" 修复仍然有效且必要（量化 gather 不再依赖调用方的瞬态缓冲），但它单独不足以消除漂移；两者叠加后量化 decode 才可重复。
-- **fp8 仍未收敛**：simple 路径 3 次里 1 次漂移、decode ~44 tok/s。fp8 暂不作为产品 dtype（见 §11.5 的"实验"标注），下一步把 int8 chunk 结构推广到 fp8 后再验证。
+- **fp8 仍未收敛**：simple 路径 3 次里 1 次漂移、decode ~44 tok/s。已在 Qwen4 启动时拒绝 fp8 KV（错误信息 `fp8 KV storage is experimental for Qwen4`），仅 `NINFER_EXPERIMENTAL_FP8_KV=1` 可绕过；下一步把 int8 chunk 结构推广到 fp8 后再考虑放开。
 - 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；int8 已满足，fp8 尚未。
 
 ### 16.6 尚未落地的融合

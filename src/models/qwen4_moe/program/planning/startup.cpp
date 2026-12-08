@@ -942,7 +942,15 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
 #if NINFER_TARGET_COMPUTE_CAPABILITY < 120
     // Upstream's NVFP4-valued KV modes need FP4 tensor cores; the Ada build carries their
     // kernels only as stubs (ops/nvfp4_sm86_stubs.cpp), so refuse them before any allocation.
-    if (options.kv_cache == KvCacheStorage::Nvfp4Group16 ||
+    // The Qwen4 sparse gather has no deterministic fp8 decode yet: repeats drift once per
+    // three runs at long context.  Keep fp8 behind the explicit experimental switch until the
+    // chunked gather covers it; int8 is the supported quantized dtype.
+    if (options.kv_cache == KvCacheStorage::Fp8E4M3Row256 &&
+        std::getenv("NINFER_EXPERIMENTAL_FP8_KV") == nullptr) {
+        throw std::invalid_argument(
+            "fp8 KV storage is experimental for Qwen4 (sparse gather determinism pending); use "
+            "int8 or bf16, or set NINFER_EXPERIMENTAL_FP8_KV=1 to opt in");
+    }    if (options.kv_cache == KvCacheStorage::Nvfp4Group16 ||
         options.kv_cache == KvCacheStorage::Fp8KeyNvfp4Value) {
         throw std::invalid_argument(
             "nvfp4 and k8v4 KV-cache storage require compute capability 12.0");

@@ -1245,6 +1245,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 execution::advance_ple_history(sequence.ple,
                                                static_cast<std::int32_t>(staged.cursor) +
                                                    static_cast<std::int32_t>(result.processed_tokens));
+                execution::unstage_ple_state(sequence.ple, device.stream);
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;

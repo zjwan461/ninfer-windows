@@ -62,17 +62,20 @@ struct PleScratch {
 // Per-sequence PLE state: the causal-conv state plus the staging planes for one round. The Program
 // owns one instance per sequence; the planes are views into the program's `PleScratch`.
 struct PleRuntime {
-    PleBuffer state;
+    // The convolution state and the rewind ring belong to the sequence, so a continuation keeps
+    // them while another request runs. The round body writes `state_stage`/`history_stage` instead
+    // (the program's planes, whose addresses a captured graph bakes), and the Program copies
+    // between the two around every round.
+    DeviceBuffer state;
+    DeviceBuffer history;
+    PleBuffer state_stage;
+    PleBuffer history_stage;
     PleBuffer embedding;
     PleBuffer snapshot;
     PleBuffer record;
     std::int32_t embedding_width = 0;
     std::int32_t record_tokens   = 0;
     bool state_ready             = false;
-    // Ring of the most recent normalized columns, addressed by absolute position modulo
-    // `kPleHistoryColumns`. Every position below `history_frontier` has been written once, so the
-    // ring holds exactly the columns of `[history_valid_from, history_frontier)`.
-    PleBuffer history;
     std::int32_t history_frontier   = 0;
     std::int32_t history_valid_from = 0;
     // Geometry of `state`, needed to rebuild it from the ring.
@@ -83,6 +86,11 @@ struct PleRuntime {
 // Points a sequence at the program's fixed planes. Must run before the first round so the
 // addresses a captured graph refers to are the ones the rounds write.
 void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept;
+
+// Copies the sequence's own state and ring into the program's staging planes (before a round) and
+// back (after it). The body only ever touches the staging planes.
+void stage_ple_state(PleRuntime& runtime, cudaStream_t stream);
+void unstage_ple_state(PleRuntime& runtime, cudaStream_t stream);
 
 // Hashes the round's token ids (with the n-gram context of the previous tokens) and materializes
 // the per-token embedding from the host-resident shards, staging it into device memory. When

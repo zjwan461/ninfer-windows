@@ -61,13 +61,10 @@ void test_ple_rewind() {
     constexpr std::int32_t kConvLength = 4;
     const std::size_t column_bytes     = kChannels * 2;
 
-    PleScratch scratch;
-    DeviceBuffer state_storage(kChannels * kConvLength * 2);
-    DeviceBuffer history_storage(kChannels * kPleHistoryColumns * 2);
-    scratch.state   = {state_storage.p, state_storage.bytes};
-    scratch.history = {history_storage.p, history_storage.bytes};
+    // The state and the ring belong to the sequence; only the staging planes are program-owned.
     PleRuntime runtime;
-    bind_ple_scratch(runtime, scratch);
+    runtime.state   = DeviceBuffer(kChannels * kConvLength * 2);
+    runtime.history = DeviceBuffer(kChannels * kPleHistoryColumns * 2);
     runtime.state_width   = kChannels;
     runtime.conv_length   = kConvLength;
     runtime.state_ready   = true;

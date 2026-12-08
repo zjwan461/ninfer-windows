@@ -406,8 +406,10 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
         if (lanes.size() == 1) {
-            execution::advance_ple_history(active_sequence(lanes.front()).ple,
+            SequenceState& only = active_sequence(lanes.front());
+            execution::advance_ple_history(only.ple,
                                            static_cast<std::int32_t>(maximum_frontier) + 1);
+            execution::unstage_ple_state(only.ple, device.stream);
         }
         submit_range.reset();
         timing.begin_wait();
@@ -655,6 +657,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             SequenceState& only = active_sequence(lanes.front());
             execution::advance_ple_history(
                 only.ple, static_cast<std::int32_t>(only.execution_frontier) + width - 1);
+            execution::unstage_ple_state(only.ple, device.stream);
         }
         submit_range.reset();
         timing.begin_wait();

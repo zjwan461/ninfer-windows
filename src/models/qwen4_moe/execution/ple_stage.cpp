@@ -30,11 +30,33 @@ void copy_column_run(const void* source, void* destination, std::size_t column_b
 } // namespace
 
 void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept {
-    runtime.state     = scratch.state;
-    runtime.embedding = scratch.embedding;
-    runtime.snapshot  = scratch.snapshot;
-    runtime.record    = scratch.record;
-    runtime.history   = scratch.history;
+    runtime.state_stage   = scratch.state;
+    runtime.history_stage = scratch.history;
+    runtime.embedding     = scratch.embedding;
+    runtime.snapshot      = scratch.snapshot;
+    runtime.record        = scratch.record;
+}
+
+void stage_ple_state(PleRuntime& runtime, cudaStream_t stream) {
+    if (runtime.state.p != nullptr && runtime.state_stage.p != nullptr) {
+        cudaMemcpyAsync(runtime.state_stage.p, runtime.state.p, runtime.state.bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    if (runtime.history.p != nullptr && runtime.history_stage.p != nullptr) {
+        cudaMemcpyAsync(runtime.history_stage.p, runtime.history.p, runtime.history.bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+}
+
+void unstage_ple_state(PleRuntime& runtime, cudaStream_t stream) {
+    if (runtime.state.p != nullptr && runtime.state_stage.p != nullptr) {
+        cudaMemcpyAsync(runtime.state.p, runtime.state_stage.p, runtime.state.bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    if (runtime.history.p != nullptr && runtime.history_stage.p != nullptr) {
+        cudaMemcpyAsync(runtime.history.p, runtime.history_stage.p, runtime.history.bytes,
+                        cudaMemcpyDeviceToDevice, stream);
+    }
 }
 
 void reset_ple_state(PleRuntime& runtime) noexcept {
@@ -76,13 +98,13 @@ void record_ple_history(PleRuntime& runtime, const Tensor& normed, const Tensor&
     const std::int32_t channels = normed.ne[0];
     const std::size_t ring_bytes =
         static_cast<std::size_t>(channels) * kPleHistoryColumns * 2;
-    if (!runtime.history || runtime.history.bytes < ring_bytes) {
+    if (!runtime.history_stage || runtime.history_stage.bytes < ring_bytes) {
         throw std::logic_error("record_ple_history: the program has no PLE history plane");
     }
     if (positions.data == nullptr || positions.ne[0] != normed.ne[1]) {
         throw std::invalid_argument("record_ple_history: positions do not cover the round");
     }
-    Tensor ring(runtime.history.p, DType::BF16, {channels, kPleHistoryColumns});
+    Tensor ring(runtime.history_stage.p, DType::BF16, {channels, kPleHistoryColumns});
     // Device-side slots keep a captured round body valid at any frontier; the usable window is
     // advanced by `advance_ple_history` once the round is committed.
     ops::ple_history_record(normed, positions, ring, stream);
@@ -172,14 +194,25 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
                                     static_cast<std::size_t>(state_length) * 2;
     runtime.state_width = residual_width;
     runtime.conv_length = state_length;
-    if (!runtime.state || runtime.state.bytes < state_bytes) {
+    if (!runtime.state_stage || runtime.state_stage.bytes < state_bytes) {
         throw std::logic_error("stage_ple: the program's PLE state plane is too small");
+    }
+    if (runtime.state.p == nullptr || runtime.state.bytes < state_bytes) {
+        runtime.state = DeviceBuffer(state_bytes);
+        runtime.state_ready = false;
+    }
+    const std::size_t ring_bytes =
+        static_cast<std::size_t>(residual_width) * kPleHistoryColumns * 2;
+    if (runtime.history.p == nullptr || runtime.history.bytes < ring_bytes) {
+        runtime.history          = DeviceBuffer(ring_bytes);
+        runtime.history_frontier = 0;
+        runtime.history_valid_from = 0;
     }
     // Everything before `start_position` is committed by construction (the Program only advances a
     // sequence after a successful commit), so the ring covers exactly `[position - ring, position)`
     // even when the previous round recorded rejected drafts.
     if (start_position == 0 || !runtime.state_ready) {
-        CUDA_CHECK(cudaMemsetAsync(runtime.state.p, 0, state_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(runtime.state_stage.p, 0, state_bytes, stream));
         runtime.state_ready = true;
         if (start_position == 0) {
             runtime.history_frontier   = 0;
@@ -191,7 +224,7 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
         runtime.history_valid_from =
             std::max(runtime.history_valid_from, start_position - kPleHistoryColumns);
     }
-    Tensor state(runtime.state.p, DType::BF16, {residual_width, state_length});
+    Tensor state(runtime.state_stage.p, DType::BF16, {residual_width, state_length});
 
     if (!runtime.snapshot || runtime.snapshot.bytes < state_bytes) {
         throw std::logic_error("stage_ple: the program's PLE snapshot plane is too small");
@@ -203,9 +236,13 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
     }
     runtime.record_tokens = tokens;
 
+    // The body writes the staging planes; bring them up to date with the sequence first.
+    stage_ple_state(runtime, stream);
+
     PlePlan plan;
     plan.embedding      = embedding;
     plan.state          = state;
+    plan.runtime        = &runtime;
     plan.snapshot       = Tensor(runtime.snapshot.p, DType::BF16, {residual_width, state_length});
     plan.record         = Tensor(runtime.record.p, DType::BF16, {residual_width, tokens});
     plan.runtime        = &runtime;

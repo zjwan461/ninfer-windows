@@ -106,6 +106,19 @@ __global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
     scores[static_cast<std::int64_t>(token) * groups + g] = total * scale;
 }
 
+__global__ void indexer_copy_columns_f32_kernel(const float* __restrict__ src,
+                                                std::int32_t src_offset, float* __restrict__ dst,
+                                                std::int32_t dst_offset, std::int32_t columns,
+                                                std::int32_t channels) {
+    const std::int64_t total = static_cast<std::int64_t>(columns) * channels;
+    const std::int64_t idx =
+        static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const std::int32_t channel = static_cast<std::int32_t>(idx % channels);
+    const std::int32_t column  = static_cast<std::int32_t>(idx / channels);
+    dst[static_cast<std::int64_t>(dst_offset + column) * channels + channel] =
+        src[static_cast<std::int64_t>(src_offset + column) * channels + channel];
+}
 // Tiled bf16 scores: stage the (32-token x heads*128) q block and the (32-group x 128) k block in
 // shared memory.  The scalar kernel re-read 2 KiB of q/k per output; this reads each block once.
 constexpr std::int32_t kScoresTile    = 32;

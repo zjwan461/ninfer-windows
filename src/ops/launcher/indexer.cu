@@ -35,6 +35,18 @@ void indexer_copy_columns_launch(const Tensor& src, std::int32_t src_offset, std
         elements);
 }
 
+void indexer_copy_columns_f32_launch(const Tensor& src, std::int32_t src_offset,
+                                     std::int32_t columns, Tensor& dst, std::int32_t dst_offset,
+                                     cudaStream_t stream) {
+    const std::int32_t channels = src.ne[0];
+    const std::int64_t total    = static_cast<std::int64_t>(columns) * channels;
+    if (total == 0) { return; }
+    constexpr int kThreads = 256;
+    const int blocks       = static_cast<int>((total + kThreads - 1) / kThreads);
+    indexer_copy_columns_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const float*>(src.data), src_offset, static_cast<float*>(dst.data), dst_offset,
+        columns, channels);
+}
 void indexer_group_mean_launch(const Tensor& x, std::int32_t group, Tensor& out,
                                cudaStream_t stream) {
     const std::int32_t groups = out.ne[1];

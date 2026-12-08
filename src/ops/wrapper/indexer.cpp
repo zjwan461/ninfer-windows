@@ -51,16 +51,9 @@ void indexer_copy_columns(const Tensor& src, std::int32_t src_offset, std::int32
         throw std::invalid_argument("indexer_copy_columns: shape or range mismatch");
     }
     if (src.dtype == DType::FP32) {
-        // The column-copy kernel is BF16-typed; an FP32 column is contiguous, so copy per column.
-        const std::size_t column_bytes = static_cast<std::size_t>(src.ne[0]) * sizeof(float);
-        for (std::int32_t column = 0; column < columns; ++column) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<float*>(dst.data) +
-                    static_cast<std::int64_t>(dst_offset + column) * src.ne[0],
-                static_cast<const float*>(src.data) +
-                    static_cast<std::int64_t>(src_offset + column) * src.ne[0],
-                column_bytes, cudaMemcpyDeviceToDevice, stream));
-        }
+        // Batched: one kernel instead of one memcpy per column (the FP32 key cache is copied every
+        // full-attention layer of every chunk, so a per-column loop is tens of thousands of copies).
+        detail::indexer_copy_columns_f32_launch(src, src_offset, columns, dst, dst_offset, stream);
         return;
     }
     detail::indexer_copy_columns_launch(src, src_offset, columns, dst, dst_offset, stream);

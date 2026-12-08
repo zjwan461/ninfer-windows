@@ -11,6 +11,10 @@ namespace ninfer::ops::detail {
 void indexer_cos_sin_launch(const Tensor& positions, float theta, std::int32_t rotary, Tensor& cos,
                             Tensor& sin, cudaStream_t stream);
 
+void indexer_copy_columns_f32_launch(const Tensor& src, std::int32_t src_offset,
+                                     std::int32_t columns, Tensor& dst, std::int32_t dst_offset,
+                                     cudaStream_t stream);
+
 void indexer_copy_columns_launch(const Tensor& src, std::int32_t src_offset, std::int32_t columns,
                                  Tensor& dst, std::int32_t dst_offset, cudaStream_t stream);
 

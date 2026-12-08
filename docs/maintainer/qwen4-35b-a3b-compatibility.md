@@ -1004,3 +1004,18 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - 实测（4071-token，3 次）：prefill **1.69–1.75k → 2.27–2.28k tok/s**；ids 3/3 与 bf16 参考一致；decode 79.6–80.1 tok/s。`cudaMemcpyAsync` 调用数降到 1 184 次（13.9 ms）。
 - 与 P0 基线相比：prefill **1.08k → 2.27k tok/s（+110%）**，已接近 1×V100 的 2 498 tok/s 量级。
 - 剩余 gap：`cudaLaunchKernel` 7 355 次（750 ms API）与 `cudaEventSynchronize` 574 ms（单次最大 572 ms）。后者对应 MoE prefill 每层把 `route_job_count` 读回主机来构建 job 列表，属 host 往返；下一步要么把 job 构建放到 GPU（persistent/scan kernel），要么用 device-side 动态并行/图，减少每层同步。
+### 17.8 prefill 的 1.1 s 一次性会话开销（2026-12-09）
+
+按 prompt 长度扫描（`--max-context 8192 --max-new 1 --no-cuda-graph`）：
+
+| prompt tokens | prefill 墙钟 | prefill 速率 |
+|---|---|---|
+| 301 | 1.09 s | 277 tok/s |
+| 401 | 1.14 s | 351 tok/s |
+| 1 001 | 1.24 s | 807 tok/s |
+| 2 049 | 1.37 s | 1.50k tok/s |
+| 4 071 | 1.81 s | 2.25k tok/s |
+
+墙钟随 token 数的斜率约 **0.17 ms/token（≈5.8k tok/s 的纯 chunk 计算）**，截距是 **≈1.0 s 的一次性会话准备**。nsys 的 NVTX 分解（301-token 请求）证实：`ninfer:prefill` 1.25 s 中 `prefill.chunk`（真正的层计算）只有 **105 ms**，其余约 1.15 s 在一次 `ninfer:program.submit` 里，且伴随一个 **458 ms 的 `cudaEventSynchronize`**（`context_completion_`，materialization 路径）与 97 ms 的 `cudaStreamSynchronize`。
+
+结论：P1 的 pure-chunk 吞吐已经达到 ~5.8k tok/s，短 prompt 的 2.27k 是被一次性会话开销拖下来的。下一步优化从「GEMM tile」转向「首请求会话准备」：定位 `program.submit` 的 458 ms 等待（materialization 的 `context_completion_`）与 prefix 规划/`stage_ple` 的 host 成本。

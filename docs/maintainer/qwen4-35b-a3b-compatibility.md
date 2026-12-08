@@ -935,12 +935,15 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 
 - 按 bf16 `sparse_attention_chunk_kernel` 的结构新增 `sparse_attention_chunk_int8_kernel`（`src/ops/kernel/sparse_attention_quant.cuh`）：grid `(tokens, kv_heads, chunks)`，每块服务一个 KV head 组，cell 从 append 后的 paged cache 解码，partials 与 merge 复用 bf16 的布局。
 - 实测 **int8 46 → 79 tok/s**（与 bf16 的 78–80 同档），量化损失基本消失。
-- 但该 kernel 在第 3 个 decode 步会非法访存崩溃（`--max-new 2` 正常，`--max-new 4` 必崩），暂以 `NINFER_INT8_CHUNK=1` 作为实验开关，默认关闭。
+- 首版在第 3 个 decode 步非法访存崩溃（`--max-new 2` 正常、`--max-new 4` 必崩）。根因已定位并修复：scale 平面是 `__half` 数组，内核按 uint8 指针做字节偏移加法，导致 `__half` 读取落在奇地址（`compute-sanitizer` 报 cache 分配内的 misaligned access，随后 `recurrent.cu:66 cudaErrorUnknown` 是 sticky 后续错误）；改为先转 `__half*` 再按其元素偏移索引后，4 步 decode 可稳定完成、76–80 tok/s。修复提交见 `fix(ops): align the int8 chunked gather scale reads`。
+- 该路径仍以 `NINFER_INT8_CHUNK=1` 作为实验开关（默认关闭），等待 §16.5 的确定性结论后再决定是否转正。
 
 ### 16.5 确定性：量化 decode 路径本身不可重复（重要更正）
 
 - 用旧的 simple kernel（不启用任何新路径）重复跑 int8：6 次里 5 次输出 `760 1156 3162 290`，1 次输出 `760 1156 682 3106`；bf16 则 5/5 稳定为 `760 1156 682`。
-- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：量化 KV 的 decode 路径（append/量化或页缓存复用）本身存在非确定性，与 gather kernel 无关。fp8 同样受影响，且 fp8 的一次测量给出 74 tok/s（与 int8 chunk 同档），说明 dtype 到存储的映射或路径选择需要单独核对。
+- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：量化 KV 的 decode 路径（append/量化或页缓存复用）本身存在非确定性，与 gather kernel 无关。新增的 int8 chunk kernel 同样复现这两类结果（`760 1156 682 3106` 与 `760 1156 3162 290` 交替出现），而引擎 summary 每次都是 `kv cache dtype int8-group64`，因此不是 dtype 映射问题。
+- 量化 append 侧的事实：`src/ops/kv_cache/append/kernel.cuh:169-223` 对每个 (token, kv_head) 写 4 个 64 维分组、每组一个 scale；gather 读同一组 leading-4 scale 槽。下一步先核对 dense prompt store 是否同样写满 4 组、以及页缓存是否在首次使用前被清零。
+- fp8 同样受影响，且 fp8 的一次测量给出 74 tok/s（与 int8 chunk 同档），说明 dtype 到存储的映射或路径选择需要单独核对。
 - 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；这也是 P1（int8 提容量）的前置条件。
 
 ### 16.6 尚未落地的融合

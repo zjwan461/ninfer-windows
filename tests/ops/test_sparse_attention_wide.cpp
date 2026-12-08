@@ -24,9 +24,9 @@ constexpr std::int32_t kWidth  = 256;
 constexpr std::int32_t kHeads  = 8;
 constexpr std::int32_t kKv     = 2;
 constexpr std::int32_t kGroup  = kHeads / kKv;
-constexpr std::int32_t kPages  = 2;
+constexpr std::int32_t kPages  = 3; // 130 rows span three pages
 constexpr std::int32_t kCells  = 64; // cells per cache page
-constexpr std::int32_t kRows   = 128;
+constexpr std::int32_t kRows   = 130; // not a whole number of chunks
 constexpr std::int32_t kTokens = 1;
 constexpr std::int32_t kPos    = kRows - 1; // the live row is the last selected cell
 
@@ -111,7 +111,7 @@ int run_wide() {
     std::vector<std::int32_t> selection(kRows);
     for (std::int32_t r = 0; r < kRows; ++r) { selection[static_cast<std::size_t>(r)] = r; }
     const std::vector<std::int32_t> positions{kPos};
-    const std::vector<std::int32_t> table{0, 1};
+    const std::vector<std::int32_t> table{0, 1, 2};
 
     DeviceBuffer q_d      = to_device_bf16(q);
     DeviceBuffer k_d      = to_device_bf16(k_chunk);

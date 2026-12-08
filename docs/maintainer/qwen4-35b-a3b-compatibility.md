@@ -1,577 +1,577 @@
-# Qwen4-35B-A3B 兼容性分析
+# Qwen4-35B-A3B 鍏煎鎬у垎鏋?
 
-状态：`analysis/qwen4-35b-a3b` 分支。**§1–§10 是适配前的可行性分析（保留作背景）；实现、当前状态与验收证据以 §12 为准。** 中间几节（§11.x）是当时的过程记录，其中若干条已被后续提交推翻，阅读时以 §12 的表格为权威。
-分析对象：ModelScope `Qwen/Qwen4-35B-A3B` 的实际 checkpoint（`config.json`、`model.safetensors.index.json`、分片头、tokenizer 资源），以及公开的参考实现 `transformers` 主线的 `modeling_qwen4_moe.py`。
+鐘舵€侊細`analysis/qwen4-35b-a3b` 鍒嗘敮銆?*搂1鈥撀?0 鏄€傞厤鍓嶇殑鍙鎬у垎鏋愶紙淇濈暀浣滆儗鏅級锛涘疄鐜般€佸綋鍓嶇姸鎬佷笌楠屾敹璇佹嵁浠?搂12 涓哄噯銆?* 涓棿鍑犺妭锛埪?1.x锛夋槸褰撴椂鐨勮繃绋嬭褰曪紝鍏朵腑鑻ュ共鏉″凡琚悗缁彁浜ゆ帹缈伙紝闃呰鏃朵互 搂12 鐨勮〃鏍间负鏉冨▉銆?
+鍒嗘瀽瀵硅薄锛歁odelScope `Qwen/Qwen4-35B-A3B` 鐨勫疄闄?checkpoint锛坄config.json`銆乣model.safetensors.index.json`銆佸垎鐗囧ご銆乼okenizer 璧勬簮锛夛紝浠ュ強鍏紑鐨勫弬鑰冨疄鐜?`transformers` 涓荤嚎鐨?`modeling_qwen4_moe.py`銆?
 
-结论先说：**能适配，但不是"加个 recipe"级别的适配，而是一次架构扩展。** 语言主干有 78% 的计算块与现有 Qwen3.5-35B-A3B 同构（GDN + MoE 逐层复用），但多了三个必须实现的新部件——QSA 块稀疏注意力（含 indexer）、Hyper-Connection 四流残差、N-gram/PLE 残差——以及一处语义变更（RMSNorm 的 `1+w` 与 GDN 输出门的 sigmoid）。前端（tokenizer 与 chat template）反而是最省事的一块，本文已用实际资源验证过。
+缁撹鍏堣锛?*鑳介€傞厤锛屼絾涓嶆槸"鍔犱釜 recipe"绾у埆鐨勯€傞厤锛岃€屾槸涓€娆℃灦鏋勬墿灞曘€?* 璇█涓诲共鏈?78% 鐨勮绠楀潡涓庣幇鏈?Qwen3.5-35B-A3B 鍚屾瀯锛圙DN + MoE 閫愬眰澶嶇敤锛夛紝浣嗗浜嗕笁涓繀椤诲疄鐜扮殑鏂伴儴浠垛€斺€擰SA 鍧楃█鐤忔敞鎰忓姏锛堝惈 indexer锛夈€丠yper-Connection 鍥涙祦娈嬪樊銆丯-gram/PLE 娈嬪樊鈥斺€斾互鍙婁竴澶勮涔夊彉鏇达紙RMSNorm 鐨?`1+w` 涓?GDN 杈撳嚭闂ㄧ殑 sigmoid锛夈€傚墠绔紙tokenizer 涓?chat template锛夊弽鑰屾槸鏈€鐪佷簨鐨勪竴鍧楋紝鏈枃宸茬敤瀹為檯璧勬簮楠岃瘉杩囥€?
 
-在 RTX 4080 SUPER 32GB（sm_89）上，合理目标是 q4 主干 + 主机驻留 PLE + ≤262k 上下文；1M 上下文需要 FP8/INT8 KV 且仍偏紧。16GB 的 5060 Ti 装不下 q4 主干，不支持该模型。
+鍦?RTX 4080 SUPER 32GB锛坰m_89锛変笂锛屽悎鐞嗙洰鏍囨槸 q4 涓诲共 + 涓绘満椹荤暀 PLE + 鈮?62k 涓婁笅鏂囷紱1M 涓婁笅鏂囬渶瑕?FP8/INT8 KV 涓斾粛鍋忕揣銆?6GB 鐨?5060 Ti 瑁呬笉涓?q4 涓诲共锛屼笉鏀寔璇ユā鍨嬨€?
 
 ---
 
-## 1. 规格核对（来自实际 checkpoint）
+## 1. 瑙勬牸鏍稿锛堟潵鑷疄闄?checkpoint锛?
 
-| 项目 | 值 | 来源 |
+| 椤圭洰 | 鍊?| 鏉ユ簮 |
 |---|---|---|
-| 架构 | `Qwen4MoeForConditionalGeneration` / `qwen4_moe`（文本 `qwen4_moe_text`，视觉 `qwen4_moe_vision`） | `out/qwen4-35b-a3b/config.json` |
-| 总参数 | 56.82B（BF16 113.65GB / 33 分片，每片 3.84GB） | `model.safetensors.index.json` `metadata.total_size=113646523896` |
-| 激活参数 | ~3B | 256 专家 top-8 + 1 共享 |
-| 层数 | 40 = 10 组 ×（3× GDN + 1× QSA） | `layer_types` 逐层显式给出 |
-| 隐藏维 / 残差宽 | 2048 / **8192**（`hc_count=4` 四流残差） | `hidden_size`, `hc_count`, `hc_lowrank=256` |
-| QSA | 16 Q / 2 KV，`head_dim 256`，partial-rotary 0.25，mRoPE `[11,11,10]` | config |
-| indexer | 4 Q / 1 KV，`indexer_head_dim 128`，按 4 token 一组打分，选 512 组（2048 token） | config + 参考实现 |
-| GDN | 16 key / 32 value head，`head_dim 128`，conv kernel 4 | config |
-| MoE | 256 路由专家 top-8 + 1 共享，`moe_intermediate 512` | config |
-| PLE | 20.48B 参数，128 个 ngram 分片，`ple_layer_ids [2]`（权重在 `layers.1.ple`），`ple_embed_dim 2048` | config + 分片头实测 |
-| 词表 / 位置 | 248320 / 1048576 | config |
-| 视觉塔 | depth 27、hidden 1152、inter 4304、16 heads、patch 16、merge 2×2 | config，与 Qwen3.5 视觉塔几何一致 |
-| MTP | 1 层，独立 `fc_embedding`/`fc_hidden`，自带 QSA + HC，3 draft | config + 张量表 |
+| 鏋舵瀯 | `Qwen4MoeForConditionalGeneration` / `qwen4_moe`锛堟枃鏈?`qwen4_moe_text`锛岃瑙?`qwen4_moe_vision`锛?| `out/qwen4-35b-a3b/config.json` |
+| 鎬诲弬鏁?| 56.82B锛圔F16 113.65GB / 33 鍒嗙墖锛屾瘡鐗?3.84GB锛?| `model.safetensors.index.json` `metadata.total_size=113646523896` |
+| 婵€娲诲弬鏁?| ~3B | 256 涓撳 top-8 + 1 鍏变韩 |
+| 灞傛暟 | 40 = 10 缁?脳锛?脳 GDN + 1脳 QSA锛?| `layer_types` 閫愬眰鏄惧紡缁欏嚭 |
+| 闅愯棌缁?/ 娈嬪樊瀹?| 2048 / **8192**锛坄hc_count=4` 鍥涙祦娈嬪樊锛?| `hidden_size`, `hc_count`, `hc_lowrank=256` |
+| QSA | 16 Q / 2 KV锛宍head_dim 256`锛宲artial-rotary 0.25锛宮RoPE `[11,11,10]` | config |
+| indexer | 4 Q / 1 KV锛宍indexer_head_dim 128`锛屾寜 4 token 涓€缁勬墦鍒嗭紝閫?512 缁勶紙2048 token锛?| config + 鍙傝€冨疄鐜?|
+| GDN | 16 key / 32 value head锛宍head_dim 128`锛宑onv kernel 4 | config |
+| MoE | 256 璺敱涓撳 top-8 + 1 鍏变韩锛宍moe_intermediate 512` | config |
+| PLE | 20.48B 鍙傛暟锛?28 涓?ngram 鍒嗙墖锛宍ple_layer_ids [2]`锛堟潈閲嶅湪 `layers.1.ple`锛夛紝`ple_embed_dim 2048` | config + 鍒嗙墖澶村疄娴?|
+| 璇嶈〃 / 浣嶇疆 | 248320 / 1048576 | config |
+| 瑙嗚濉?| depth 27銆乭idden 1152銆乮nter 4304銆?6 heads銆乸atch 16銆乵erge 2脳2 | config锛屼笌 Qwen3.5 瑙嗚濉斿嚑浣曚竴鑷?|
+| MTP | 1 灞傦紝鐙珛 `fc_embedding`/`fc_hidden`锛岃嚜甯?QSA + HC锛? draft | config + 寮犻噺琛?|
 
-参数预算（用于显存规划）：
+鍙傛暟棰勭畻锛堢敤浜庢樉瀛樿鍒掞級锛?
 
-| 组成 | 参数量 | BF16 | q8 | q5 | q4 |
+| 缁勬垚 | 鍙傛暟閲?| BF16 | q8 | q5 | q4 |
 |---|---|---|---|---|---|
-| 主干（40 层 + embed + head） | 36.34B | 72.7GB | 38.6GB | 23.9GB | 19.3GB |
+| 涓诲共锛?0 灞?+ embed + head锛?| 36.34B | 72.7GB | 38.6GB | 23.9GB | 19.3GB |
 | PLE | 20.48B | 41.0GB | 21.8GB | 13.4GB | 10.9GB |
 | MTP | ~0.8B | 1.6GB | 0.9GB | 0.5GB | 0.4GB |
-| 视觉塔 | ~0.44B | 0.9GB | 0.5GB | 0.3GB | 0.2GB |
+| 瑙嗚濉?| ~0.44B | 0.9GB | 0.5GB | 0.3GB | 0.2GB |
 
-逐层参数（约 8.52 亿/层）：路由 0.52M + 专家 805.3M + 共享专家 3.15M + 共享门 2K + GDN 33.7M 或 QSA 37.0M + 两个 Hyper-Connection 各 4.3M。
+閫愬眰鍙傛暟锛堢害 8.52 浜?灞傦級锛氳矾鐢?0.52M + 涓撳 805.3M + 鍏变韩涓撳 3.15M + 鍏变韩闂?2K + GDN 33.7M 鎴?QSA 37.0M + 涓や釜 Hyper-Connection 鍚?4.3M銆?
 
 ---
 
-## 2. 与现有 Qwen3.5 路径的关系
+## 2. 涓庣幇鏈?Qwen3.5 璺緞鐨勫叧绯?
 
-现有引擎实现 `Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM`，其 35B-A3B 实例的几何与 Qwen4 主干几乎一致（`docs/maintainer/qwen3_5-model.md:26-72`）：hidden 2048、40 层、10 全注意力/30 GDN、256 专家 top-8、路由+共享宽 512、词表 248320、视觉塔同几何。**逐层的 GDN 与 MoE 数学可以原样复用**，包括：
+鐜版湁寮曟搸瀹炵幇 `Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM`锛屽叾 35B-A3B 瀹炰緥鐨勫嚑浣曚笌 Qwen4 涓诲共鍑犱箮涓€鑷达紙`docs/maintainer/qwen3_5-model.md:26-72`锛夛細hidden 2048銆?0 灞傘€?0 鍏ㄦ敞鎰忓姏/30 GDN銆?56 涓撳 top-8銆佽矾鐢?鍏变韩瀹?512銆佽瘝琛?248320銆佽瑙夊鍚屽嚑浣曘€?*閫愬眰鐨?GDN 涓?MoE 鏁板鍙互鍘熸牱澶嶇敤**锛屽寘鎷細
 
-- GDN 的 `in_proj_qkv/z/a/b`、depthwise `conv1d`、`A_log`/`dt_bias`、chunked-prefill + recurrent-decode 的拆分与状态布局（`src/ops/linear_attention/gated_delta_net`，`docs/maintainer/qwen3_5-model.md:180-222`）；
-- MoE 的 softmax 路由、top-8 归一化、共享专家与 `sigmoid(shared_gate)`（`src/ops/sparse_moe/*`）；
-- embedding / lm_head / 视觉塔 / prefill-decode 框架 / 分页 KV / CUDA Graph / 事务与压力淘汰。
+- GDN 鐨?`in_proj_qkv/z/a/b`銆乨epthwise `conv1d`銆乣A_log`/`dt_bias`銆乧hunked-prefill + recurrent-decode 鐨勬媶鍒嗕笌鐘舵€佸竷灞€锛坄src/ops/linear_attention/gated_delta_net`锛宍docs/maintainer/qwen3_5-model.md:180-222`锛夛紱
+- MoE 鐨?softmax 璺敱銆乼op-8 褰掍竴鍖栥€佸叡浜笓瀹朵笌 `sigmoid(shared_gate)`锛坄src/ops/sparse_moe/*`锛夛紱
+- embedding / lm_head / 瑙嗚濉?/ prefill-decode 妗嗘灦 / 鍒嗛〉 KV / CUDA Graph / 浜嬪姟涓庡帇鍔涙窐姹般€?
 
-真正不同的是四件事，按对"能否跑起来"的影响排序：
+鐪熸涓嶅悓鐨勬槸鍥涗欢浜嬶紝鎸夊"鑳藉惁璺戣捣鏉?鐨勫奖鍝嶆帓搴忥細
 
-| # | 差异 | 影响 | 现状证据 |
+| # | 宸紓 | 褰卞搷 | 鐜扮姸璇佹嵁 |
 |---|---|---|---|
-| G1 | 新架构名与 config 键 | 加载阶段直接拒绝 | `src/models/qwen3_5/config.cpp:40-46,162-163`；`src/models/registry.cpp:8-27` |
-| G2 | 四流残差（Hyper-Connection） | 每层都要，缺了数值全错 | `src/models/qwen3_5/execution/text.cpp:1089-1132` 只做 2048 宽 `residual_add` |
-| G3 | PLE（20.5B 行表 + 门控卷积） | 第 2 层残差，缺了数值全错 | 仓库无 `ple_`/`ngram` 权重角色，无主机驻留权重路径 |
-| G4 | QSA + indexer 块稀疏注意力 | 10 层注意力语义不同 | `include/ninfer/ops/softmax_attention.h:118-124` 只接受 `[0, position]` 连续可见列 |
-| G5 | RMSNorm `(1+w)`、GDN 门 sigmoid | 逐元素语义偏差 | `include/ninfer/ops/gated_rmsnorm.h`（仅 SiLU、无单位偏移）；`src/ops/rmsnorm/*` 无偏移变体 |
-| G6 | MTP 结构（两个独立投影 + QSA + HC） | 投机解码整段不可用 | `src/models/qwen3_5/load/mtp.cpp:8-12`；`execution/text.cpp:283-559` |
-| G7 | 1M 上下文 | 产品能力边界 | `include/ninfer/types.h:196` 默认 2048；`startup.cpp:814-825` 受 artifact 位置容量约束 |
-| G8 | 转换器张量映射 | 无法产出 `.ninfer` | `tools/convert/qwen3_5.py:20-25,74-82,1131-1132`（前缀与架构白名单硬编码） |
-| G9 | tokenizer 资源形态 | 已基本解决，见 §3 | `src/models/qwen3_5/frontend/tokenizer.cpp:30-73` |
+| G1 | 鏂版灦鏋勫悕涓?config 閿?| 鍔犺浇闃舵鐩存帴鎷掔粷 | `src/models/qwen3_5/config.cpp:40-46,162-163`锛沗src/models/registry.cpp:8-27` |
+| G2 | 鍥涙祦娈嬪樊锛圚yper-Connection锛?| 姣忓眰閮借锛岀己浜嗘暟鍊煎叏閿?| `src/models/qwen3_5/execution/text.cpp:1089-1132` 鍙仛 2048 瀹?`residual_add` |
+| G3 | PLE锛?0.5B 琛岃〃 + 闂ㄦ帶鍗风Н锛?| 绗?2 灞傛畫宸紝缂轰簡鏁板€煎叏閿?| 浠撳簱鏃?`ple_`/`ngram` 鏉冮噸瑙掕壊锛屾棤涓绘満椹荤暀鏉冮噸璺緞 |
+| G4 | QSA + indexer 鍧楃█鐤忔敞鎰忓姏 | 10 灞傛敞鎰忓姏璇箟涓嶅悓 | `include/ninfer/ops/softmax_attention.h:118-124` 鍙帴鍙?`[0, position]` 杩炵画鍙鍒?|
+| G5 | RMSNorm `(1+w)`銆丟DN 闂?sigmoid | 閫愬厓绱犺涔夊亸宸?| `include/ninfer/ops/gated_rmsnorm.h`锛堜粎 SiLU銆佹棤鍗曚綅鍋忕Щ锛夛紱`src/ops/rmsnorm/*` 鏃犲亸绉诲彉浣?|
+| G6 | MTP 缁撴瀯锛堜袱涓嫭绔嬫姇褰?+ QSA + HC锛?| 鎶曟満瑙ｇ爜鏁存涓嶅彲鐢?| `src/models/qwen3_5/load/mtp.cpp:8-12`锛沗execution/text.cpp:283-559` |
+| G7 | 1M 涓婁笅鏂?| 浜у搧鑳藉姏杈圭晫 | `include/ninfer/types.h:196` 榛樿 2048锛沗startup.cpp:814-825` 鍙?artifact 浣嶇疆瀹归噺绾︽潫 |
+| G8 | 杞崲鍣ㄥ紶閲忔槧灏?| 鏃犳硶浜у嚭 `.ninfer` | `tools/convert/qwen3_5.py:20-25,74-82,1131-1132`锛堝墠缂€涓庢灦鏋勭櫧鍚嶅崟纭紪鐮侊級 |
+| G9 | tokenizer 璧勬簮褰㈡€?| 宸插熀鏈В鍐筹紝瑙?搂3 | `src/models/qwen3_5/frontend/tokenizer.cpp:30-73` |
 
 ---
 
-## 3. 前端：已经验证，只剩三个小动作
+## 3. 鍓嶇锛氬凡缁忛獙璇侊紝鍙墿涓変釜灏忓姩浣?
 
-这部分是本次分析里唯一做了实测比对的地方，结论可直接用于实现。
+杩欓儴鍒嗘槸鏈鍒嗘瀽閲屽敮涓€鍋氫簡瀹炴祴姣斿鐨勫湴鏂癸紝缁撹鍙洿鎺ョ敤浜庡疄鐜般€?
 
-**tokenizer 数据一致。** 仓库随模型提供 `tokenizer-compat/tokenizer.json`（BPE，vocab 248044，merges 247587，33 个 added tokens）。用 `tiktoken` 参考实现（`encoding_qwen4.py` 的 `tokenize_segment`，`tiktoken.model` + `pretokenize_regex`）对比，在 31 条覆盖英文、中文、代码、数字、空白、表情、全角的样本，以及模型 README 与仓库 README 各 20KB 文本上，**token id 完全一致**（`ignore_merges` 真/假都一样）。也就是说 `README-tokenizer.md` 那句"compat tokenizer 不能复现相同 token id"并不适用于纯文本编码，差异只出现在模板层。
+**tokenizer 鏁版嵁涓€鑷淬€?* 浠撳簱闅忔ā鍨嬫彁渚?`tokenizer-compat/tokenizer.json`锛圔PE锛寁ocab 248044锛宮erges 247587锛?3 涓?added tokens锛夈€傜敤 `tiktoken` 鍙傝€冨疄鐜帮紙`encoding_qwen4.py` 鐨?`tokenize_segment`锛宍tiktoken.model` + `pretokenize_regex`锛夊姣旓紝鍦?31 鏉¤鐩栬嫳鏂囥€佷腑鏂囥€佷唬鐮併€佹暟瀛椼€佺┖鐧姐€佽〃鎯呫€佸叏瑙掔殑鏍锋湰锛屼互鍙婃ā鍨?README 涓庝粨搴?README 鍚?20KB 鏂囨湰涓婏紝**token id 瀹屽叏涓€鑷?*锛坄ignore_merges` 鐪?鍋囬兘涓€鏍凤級銆備篃灏辨槸璇?`README-tokenizer.md` 閭ｅ彞"compat tokenizer 涓嶈兘澶嶇幇鐩稿悓 token id"骞朵笉閫傜敤浜庣函鏂囨湰缂栫爜锛屽樊寮傚彧鍑虹幇鍦ㄦā鏉垮眰銆?
 
-**chat template 文本一致（工具调用除外）。** 把 `tokenizer-compat/chat_template.jinja` 渲染结果与 `Qwen4ChatEncoder.render_tokens` 对比：简单对话、system、多轮、带 reasoning_content、工具调用结果五种场景，文本与 token id **完全相同**；唯一的差异是工具定义 JSON 的键序（模板用 `sort_keys=True` 输出，参考实现按 `type, function{name, description, parameters}` 的规范顺序输出），文本与 token 数相同但 id 序列不同（`out/qwen4-35b-a3b/chatcmp.py` 的输出：`tools` 场景首差在 token 51）。
+**chat template 鏂囨湰涓€鑷达紙宸ュ叿璋冪敤闄ゅ锛夈€?* 鎶?`tokenizer-compat/chat_template.jinja` 娓叉煋缁撴灉涓?`Qwen4ChatEncoder.render_tokens` 瀵规瘮锛氱畝鍗曞璇濄€乻ystem銆佸杞€佸甫 reasoning_content銆佸伐鍏疯皟鐢ㄧ粨鏋滀簲绉嶅満鏅紝鏂囨湰涓?token id **瀹屽叏鐩稿悓**锛涘敮涓€鐨勫樊寮傛槸宸ュ叿瀹氫箟 JSON 鐨勯敭搴忥紙妯℃澘鐢?`sort_keys=True` 杈撳嚭锛屽弬鑰冨疄鐜版寜 `type, function{name, description, parameters}` 鐨勮鑼冮『搴忚緭鍑猴級锛屾枃鏈笌 token 鏁扮浉鍚屼絾 id 搴忓垪涓嶅悓锛坄out/qwen4-35b-a3b/chatcmp.py` 鐨勮緭鍑猴細`tools` 鍦烘櫙棣栧樊鍦?token 51锛夈€?
 
-三个落地动作：
+涓変釜钀藉湴鍔ㄤ綔锛?
 
-1. **tokenizer.json 需要把 `model.ignore_merges` 改成 `false`**——引擎显式拒绝 `true`（`tokenizer.cpp:72`），而这个标志不影响编码结果（已实测）。在转换器写资源时改一位即可，同时保留 248044 的 vocab 与 33 个 added tokens，满足 `frontend.cpp:185-194` 对 `pad_token`/`added_tokens_decoder` 的要求。
-2. **模板要去掉 `{% generation %}` / `{% endgeneration %}`**（`compat_chat_template.jinja:207,213`，HF 专用标签，引擎的 Jinja 解析器会报 `unknown tag`）。这两个标签只标记可训练区间，删除不改变渲染文本。
-3. **工具定义由服务端规范化后再进模板**，按 `type, function{name, description, parameters}` 顺序输出，与参考编码器逐字节对齐；否则工具场景的 prompt 与训练分布存在键序偏差。
+1. **tokenizer.json 闇€瑕佹妸 `model.ignore_merges` 鏀规垚 `false`**鈥斺€斿紩鎿庢樉寮忔嫆缁?`true`锛坄tokenizer.cpp:72`锛夛紝鑰岃繖涓爣蹇椾笉褰卞搷缂栫爜缁撴灉锛堝凡瀹炴祴锛夈€傚湪杞崲鍣ㄥ啓璧勬簮鏃舵敼涓€浣嶅嵆鍙紝鍚屾椂淇濈暀 248044 鐨?vocab 涓?33 涓?added tokens锛屾弧瓒?`frontend.cpp:185-194` 瀵?`pad_token`/`added_tokens_decoder` 鐨勮姹傘€?
+2. **妯℃澘瑕佸幓鎺?`{% generation %}` / `{% endgeneration %}`**锛坄compat_chat_template.jinja:207,213`锛孒F 涓撶敤鏍囩锛屽紩鎿庣殑 Jinja 瑙ｆ瀽鍣ㄤ細鎶?`unknown tag`锛夈€傝繖涓や釜鏍囩鍙爣璁板彲璁粌鍖洪棿锛屽垹闄や笉鏀瑰彉娓叉煋鏂囨湰銆?
+3. **宸ュ叿瀹氫箟鐢辨湇鍔＄瑙勮寖鍖栧悗鍐嶈繘妯℃澘**锛屾寜 `type, function{name, description, parameters}` 椤哄簭杈撳嚭锛屼笌鍙傝€冪紪鐮佸櫒閫愬瓧鑺傚榻愶紱鍚﹀垯宸ュ叿鍦烘櫙鐨?prompt 涓庤缁冨垎甯冨瓨鍦ㄩ敭搴忓亸宸€?
 
-另外注意 `reasoning_effort` 的取值集变了：Qwen4 只接受 `off/low/high/xhigh`（模板 `:99-100`，编码器 `SUPPORTED_REASONING_EFFORTS`），而引擎目前校验 `none/minimal/low/medium/high/xhigh/max` 并在 `none` 时强制关思考（`src/models/qwen3_5/frontend/chat_template.cpp:65-96`）。这是对外参数契约的收缩，需要在产品层决定映射（例如 `none→off`、`minimal/medium→low|high`、`max→xhigh`）。
+鍙﹀娉ㄦ剰 `reasoning_effort` 鐨勫彇鍊奸泦鍙樹簡锛歈wen4 鍙帴鍙?`off/low/high/xhigh`锛堟ā鏉?`:99-100`锛岀紪鐮佸櫒 `SUPPORTED_REASONING_EFFORTS`锛夛紝鑰屽紩鎿庣洰鍓嶆牎楠?`none/minimal/low/medium/high/xhigh/max` 骞跺湪 `none` 鏃跺己鍒跺叧鎬濊€冿紙`src/models/qwen3_5/frontend/chat_template.cpp:65-96`锛夈€傝繖鏄澶栧弬鏁板绾︾殑鏀剁缉锛岄渶瑕佸湪浜у搧灞傚喅瀹氭槧灏勶紙渚嬪 `none鈫抩ff`銆乣minimal/medium鈫抣ow|high`銆乣max鈫抶high`锛夈€?
 
 ---
 
-## 4. 缺口逐项分析
+## 4. 缂哄彛閫愰」鍒嗘瀽
 
-### G1 架构注册与配置解析（小）
+### G1 鏋舵瀯娉ㄥ唽涓庨厤缃В鏋愶紙灏忥級
 
-- `config.cpp` 要求 `architectures` 单元素且只认 `Qwen3_5*`，按 `full_attention`/`linear_attention` 解释 `layer_types`，`VisionConfig` 只认 `qwen3_5_vision`/`qwen3_5_moe_vision`，MTP 架构名必须等于目标（`config.cpp:231-240,433-437`）。
-- Qwen4 的 `layer_types` 同样是这两个字符串，MoE/视觉字段同名，所以**主体解析逻辑可复用**；需要新增的是：`qwen4_moe` 分支、`hc_count`/`hc_lowrank`、`indexer_*`/`index_group_size`（= `indexer_compress_ratio`）、PLE 的 7 个键（含 `ple_layer_ids` 的 1-based→0-based 转换与"只允许出现在 linear 层"的校验）、`output_gate_type`、`rmsnorm_unit_offset` 这类派生标志。
-- 同时要加 `ModelArchitecture` 枚举值、`architecture_name`、CMake 源清单、`src/artifact/schema.cpp:250,278` 的组件校验（文本组件必需、只有文本可声明 `proposal`）。
+- `config.cpp` 瑕佹眰 `architectures` 鍗曞厓绱犱笖鍙 `Qwen3_5*`锛屾寜 `full_attention`/`linear_attention` 瑙ｉ噴 `layer_types`锛宍VisionConfig` 鍙 `qwen3_5_vision`/`qwen3_5_moe_vision`锛孧TP 鏋舵瀯鍚嶅繀椤荤瓑浜庣洰鏍囷紙`config.cpp:231-240,433-437`锛夈€?
+- Qwen4 鐨?`layer_types` 鍚屾牱鏄繖涓や釜瀛楃涓诧紝MoE/瑙嗚瀛楁鍚屽悕锛屾墍浠?*涓讳綋瑙ｆ瀽閫昏緫鍙鐢?*锛涢渶瑕佹柊澧炵殑鏄細`qwen4_moe` 鍒嗘敮銆乣hc_count`/`hc_lowrank`銆乣indexer_*`/`index_group_size`锛? `indexer_compress_ratio`锛夈€丳LE 鐨?7 涓敭锛堝惈 `ple_layer_ids` 鐨?1-based鈫?-based 杞崲涓?鍙厑璁稿嚭鐜板湪 linear 灞?鐨勬牎楠岋級銆乣output_gate_type`銆乣rmsnorm_unit_offset` 杩欑被娲剧敓鏍囧織銆?
+- 鍚屾椂瑕佸姞 `ModelArchitecture` 鏋氫妇鍊笺€乣architecture_name`銆丆Make 婧愭竻鍗曘€乣src/artifact/schema.cpp:250,278` 鐨勭粍浠舵牎楠岋紙鏂囨湰缁勪欢蹇呴渶銆佸彧鏈夋枃鏈彲澹版槑 `proposal`锛夈€?
 
-规模的判断依据：现有 `Qwen3_5MoeForCausalLM` 已覆盖 35B-A3B 的全部几何，这一项是"复制一份模型目录 + 改配置解释"，不是新模型框架。
+瑙勬ā鐨勫垽鏂緷鎹細鐜版湁 `Qwen3_5MoeForCausalLM` 宸茶鐩?35B-A3B 鐨勫叏閮ㄥ嚑浣曪紝杩欎竴椤规槸"澶嶅埗涓€浠芥ā鍨嬬洰褰?+ 鏀归厤缃В閲?锛屼笉鏄柊妯″瀷妗嗘灦銆?
 
-### G2 四流残差（Hyper-Connection）（中偏大，但数学很轻）
+### G2 鍥涙祦娈嬪樊锛圚yper-Connection锛夛紙涓亸澶э紝浣嗘暟瀛﹀緢杞伙級
 
-参考实现（`modeling_qwen4_moe.py:1491-1519,1537-1572`）：
+鍙傝€冨疄鐜帮紙`modeling_qwen4_moe.py:1491-1519,1537-1572`锛夛細
 
 ```
-hyper_normed = rmsnorm_grouped(x, hc_norm, group=2048)          # 8192 宽
-in_w  = sigmoid(up(silu(down(hyper_normed) / 4)))               # 8192→256→8192
-mixed = mean(in_w.view(4,2048) * hyper_normed.view(4,2048))      # 2048 宽
-inj_w = 2 * sigmoid(block_inject_weight(hyper_normed) / 4)       # 每 token 4 个标量
-... 子层输出 out (2048) ...
-x = x + (out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)    # 2048 → 8192
+hyper_normed = rmsnorm_grouped(x, hc_norm, group=2048)          # 8192 瀹?
+in_w  = sigmoid(up(silu(down(hyper_normed) / 4)))               # 8192鈫?56鈫?192
+mixed = mean(in_w.view(4,2048) * hyper_normed.view(4,2048))      # 2048 瀹?
+inj_w = 2 * sigmoid(block_inject_weight(hyper_normed) / 4)       # 姣?token 4 涓爣閲?
+... 瀛愬眰杈撳嚭 out (2048) ...
+x = x + (out.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)    # 2048 鈫?8192
 ```
 
-要点：数学上只是两次 2048→4096 的门控 + 一次外积注入，**没有新的矩阵乘法难点**；难点在于残差宽度从 2048 变成 8192，牵动规划器、workspace 尺寸与所有形状断言：
+瑕佺偣锛氭暟瀛︿笂鍙槸涓ゆ 2048鈫?096 鐨勯棬鎺?+ 涓€娆″绉敞鍏ワ紝**娌℃湁鏂扮殑鐭╅樀涔樻硶闅剧偣**锛涢毦鐐瑰湪浜庢畫宸搴︿粠 2048 鍙樻垚 8192锛岀壍鍔ㄨ鍒掑櫒銆亀orkspace 灏哄涓庢墍鏈夊舰鐘舵柇瑷€锛?
 
-- `execution/workspace.h:40,155-162`（`packed_input` = 2·hidden）、`startup.cpp:159,249,260,438-763` 用 `dimension(config.hidden_size)` 规划；`execution/text.cpp:440,563,603,733,810`、`decode.cpp:162`、`prefill.cpp:145` 都有 `require_tensor_shape(hidden, {dim, T})` 断言；
-- 两个硬编码 5120 宽：`include/ninfer/ops/dspine.h:23`、`include/ninfer/ops/context_kv_materialize.h:38`；
-- `StateImage` 的 `hidden` 槽只有 1 token 宽（`state_image.h:26-30`），不需要扩（HC 状态是每 token 的，不进 StateImage）。
+- `execution/workspace.h:40,155-162`锛坄packed_input` = 2路hidden锛夈€乣startup.cpp:159,249,260,438-763` 鐢?`dimension(config.hidden_size)` 瑙勫垝锛沗execution/text.cpp:440,563,603,733,810`銆乣decode.cpp:162`銆乣prefill.cpp:145` 閮芥湁 `require_tensor_shape(hidden, {dim, T})` 鏂█锛?
+- 涓や釜纭紪鐮?5120 瀹斤細`include/ninfer/ops/dspine.h:23`銆乣include/ninfer/ops/context_kv_materialize.h:38`锛?
+- `StateImage` 鐨?`hidden` 妲藉彧鏈?1 token 瀹斤紙`state_image.h:26-30`锛夛紝涓嶉渶瑕佹墿锛圚C 鐘舵€佹槸姣?token 鐨勶紝涓嶈繘 StateImage锛夈€?
 
-建议实现方式：把"流"当成 8192 宽的普通张量，在层内视图上做 4×(2048) 的 reshape；注意力/MoE 吃 `mixed`（2048），输出后立刻外积注入回 8192。这样新增的 kernel 只有：分组 RMSNorm（group=2048，带 `(1+w)`）、`8192→256` 的下投影、`silu`、`256→8192` 的上投影 + sigmoid、`(4,2048)` 加权平均、外积注入+加。全部是现有 `linear`/`rmsnorm`/`silu_mul` 的组合，可以复用大部分 op，新增约 4 个算子。
+寤鸿瀹炵幇鏂瑰紡锛氭妸"娴?褰撴垚 8192 瀹界殑鏅€氬紶閲忥紝鍦ㄥ眰鍐呰鍥句笂鍋?4脳(2048) 鐨?reshape锛涙敞鎰忓姏/MoE 鍚?`mixed`锛?048锛夛紝杈撳嚭鍚庣珛鍒诲绉敞鍏ュ洖 8192銆傝繖鏍锋柊澧炵殑 kernel 鍙湁锛氬垎缁?RMSNorm锛坓roup=2048锛屽甫 `(1+w)`锛夈€乣8192鈫?56` 鐨勪笅鎶曞奖銆乣silu`銆乣256鈫?192` 鐨勪笂鎶曞奖 + sigmoid銆乣(4,2048)` 鍔犳潈骞冲潎銆佸绉敞鍏?鍔犮€傚叏閮ㄦ槸鐜版湁 `linear`/`rmsnorm`/`silu_mul` 鐨勭粍鍚堬紝鍙互澶嶇敤澶ч儴鍒?op锛屾柊澧炵害 4 涓畻瀛愩€?
 
-### G3 PLE（中偏大）
+### G3 PLE锛堜腑鍋忓ぇ锛?
 
-参考实现（`modeling_qwen4_moe.py:796-990`）已核对：
+鍙傝€冨疄鐜帮紙`modeling_qwen4_moe.py:796-990`锛夊凡鏍稿锛?
 
-- `ngram_heads = (ngram_size-1)*heads_per_ngram = 16`，每头宽 `ple_embed_dim/16 = 128`；
-- 每个头的词表大小是 `ngram_vocab_size_base-1` 之后的连续素数，`ngram_heads_offsets` 为累积偏移，总量向上取整到 `make_ngram_vocab_size_divisible_by`；
-- 哈希：对阶数 `n∈{2,3}`，`mixed = XOR_p (shifted_token[p] * layer_multipliers[p])`，`ids = mixed % head_vocab + head_offset`，同一阶的 8 个头拼成 16 个 id，再从 `ngram_embedding` 取 16×128 拼成 2048；
-- `shifted_token` 遇 eos 归零、序列边界重置，需要 2 个 token 的历史状态（conv 状态槽 2）；
-- 层内：`key=norm_key(key_proj(emb))`、`query=norm_query(hidden)`，按 4 组求内积/sqrt(2048)，`gate=sqrt(|g|)*sign(g)`，`gated=sigmoid(gate)*value`，再叠一层 depthwise `conv1d(kernel 4, dilation 3)`（状态长 9）。
+- `ngram_heads = (ngram_size-1)*heads_per_ngram = 16`锛屾瘡澶村 `ple_embed_dim/16 = 128`锛?
+- 姣忎釜澶寸殑璇嶈〃澶у皬鏄?`ngram_vocab_size_base-1` 涔嬪悗鐨勮繛缁礌鏁帮紝`ngram_heads_offsets` 涓虹疮绉亸绉伙紝鎬婚噺鍚戜笂鍙栨暣鍒?`make_ngram_vocab_size_divisible_by`锛?
+- 鍝堝笇锛氬闃舵暟 `n鈭坽2,3}`锛宍mixed = XOR_p (shifted_token[p] * layer_multipliers[p])`锛宍ids = mixed % head_vocab + head_offset`锛屽悓涓€闃剁殑 8 涓ご鎷兼垚 16 涓?id锛屽啀浠?`ngram_embedding` 鍙?16脳128 鎷兼垚 2048锛?
+- `shifted_token` 閬?eos 褰掗浂銆佸簭鍒楄竟鐣岄噸缃紝闇€瑕?2 涓?token 鐨勫巻鍙茬姸鎬侊紙conv 鐘舵€佹Ы 2锛夛紱
+- 灞傚唴锛歚key=norm_key(key_proj(emb))`銆乣query=norm_query(hidden)`锛屾寜 4 缁勬眰鍐呯Н/sqrt(2048)锛宍gate=sqrt(|g|)*sign(g)`锛宍gated=sigmoid(gate)*value`锛屽啀鍙犱竴灞?depthwise `conv1d(kernel 4, dilation 3)`锛堢姸鎬侀暱 9锛夈€?
 
-落地难点不在数学，而在**数据规模**：20.48B 行、41GB BF16。32GB 卡放不进显存（q4 主干 19.3GB + PLE q4 10.9GB + KV/workspace 已超），所以 PLE 必须走"主机驻留 + 每 token gather"：
+钀藉湴闅剧偣涓嶅湪鏁板锛岃€屽湪**鏁版嵁瑙勬ā**锛?0.48B 琛屻€?1GB BF16銆?2GB 鍗℃斁涓嶈繘鏄惧瓨锛坬4 涓诲共 19.3GB + PLE q4 10.9GB + KV/workspace 宸茶秴锛夛紝鎵€浠?PLE 蹇呴』璧?涓绘満椹荤暀 + 姣?token gather"锛?
 
-- 引擎已有主机驻留的管线但**从未用于权重**：`artifact::Residency::Host`（`src/artifact/binder.h:13`，`binder.cpp:35-63`，`views.cpp:14-16`），目前只有 `proposal/indexed` 的 INT32 映射用过（`load/text.cpp:196-207`）；没有从主机表按 id 取行的 kernel。
-- 需要新增：主机驻留大参数 + 每 token 32 个 id 的 gather（16 行 × 128 × 2B = 4KB/token，PCIe 带宽可忽略）+ 哈希（可在主机算，prefill 每块 2048 token × 32 次整数运算也很便宜）+ conv 状态 + 配置。
+- 寮曟搸宸叉湁涓绘満椹荤暀鐨勭绾夸絾**浠庢湭鐢ㄤ簬鏉冮噸**锛歚artifact::Residency::Host`锛坄src/artifact/binder.h:13`锛宍binder.cpp:35-63`锛宍views.cpp:14-16`锛夛紝鐩墠鍙湁 `proposal/indexed` 鐨?INT32 鏄犲皠鐢ㄨ繃锛坄load/text.cpp:196-207`锛夛紱娌℃湁浠庝富鏈鸿〃鎸?id 鍙栬鐨?kernel銆?
+- 闇€瑕佹柊澧烇細涓绘満椹荤暀澶у弬鏁?+ 姣?token 32 涓?id 鐨?gather锛?6 琛?脳 128 脳 2B = 4KB/token锛孭CIe 甯﹀鍙拷鐣ワ級+ 鍝堝笇锛堝彲鍦ㄤ富鏈虹畻锛宲refill 姣忓潡 2048 token 脳 32 娆℃暣鏁拌繍绠椾篃寰堜究瀹滐級+ conv 鐘舵€?+ 閰嶇疆銆?
 
-这块的工程量主要在转换器（128 个分片、要支持按行流式写入与 q4/q8 打包）与资源生命周期，不在 kernel。
+杩欏潡鐨勫伐绋嬮噺涓昏鍦ㄨ浆鎹㈠櫒锛?28 涓垎鐗囥€佽鏀寔鎸夎娴佸紡鍐欏叆涓?q4/q8 鎵撳寘锛変笌璧勬簮鐢熷懡鍛ㄦ湡锛屼笉鍦?kernel銆?
 
-### G4 QSA + indexer（大，但有一条很好的捷径）
+### G4 QSA + indexer锛堝ぇ锛屼絾鏈変竴鏉″緢濂界殑鎹峰緞锛?
 
-参考实现的注意力（`modeling_qwen4_moe.py:1399-1488`）：`q_proj` 输出 `16×256×2`，chunk 成 query 与 gate，`q_norm/k_norm` 作用于 256 维，RoPE 之后写入普通 KV 缓存；indexer 另算压缩键（4 token 一组取均值，再 `k_layernorm` + 组首 RoPE）并累计打分，`select_compression_indices` 选出 512 组 → 展开为 2048 个 token 位置 + 当前组的尾巴，最后用这个掩码对**原始 K/V** 做注意力。也就是说：
+鍙傝€冨疄鐜扮殑娉ㄦ剰鍔涳紙`modeling_qwen4_moe.py:1399-1488`锛夛細`q_proj` 杈撳嚭 `16脳256脳2`锛宑hunk 鎴?query 涓?gate锛宍q_norm/k_norm` 浣滅敤浜?256 缁达紝RoPE 涔嬪悗鍐欏叆鏅€?KV 缂撳瓨锛沬ndexer 鍙︾畻鍘嬬缉閿紙4 token 涓€缁勫彇鍧囧€硷紝鍐?`k_layernorm` + 缁勯 RoPE锛夊苟绱鎵撳垎锛宍select_compression_indices` 閫夊嚭 512 缁?鈫?灞曞紑涓?2048 涓?token 浣嶇疆 + 褰撳墠缁勭殑灏惧反锛屾渶鍚庣敤杩欎釜鎺╃爜瀵?*鍘熷 K/V** 鍋氭敞鎰忓姏銆備篃灏辨槸璇达細
 
-- KV 缓存仍是"每 token 每层 K/V 各 256 维"，只是只有 10 层有；额外的 indexer 状态是每 4 token 一个 128 维压缩键（≈128-256B/token）。
-- 稀疏收益来自"只扫 2048 个 key"，不来自换存储格式，所以**不需要新的分页布局**，只要一个"按 token 掩码的注意力"变体 + 一个 indexer 平面。
+- KV 缂撳瓨浠嶆槸"姣?token 姣忓眰 K/V 鍚?256 缁?锛屽彧鏄彧鏈?10 灞傛湁锛涢澶栫殑 indexer 鐘舵€佹槸姣?4 token 涓€涓?128 缁村帇缂╅敭锛堚増128-256B/token锛夈€?
+- 绋€鐤忔敹鐩婃潵鑷?鍙壂 2048 涓?key"锛屼笉鏉ヨ嚜鎹㈠瓨鍌ㄦ牸寮忥紝鎵€浠?*涓嶉渶瑕佹柊鐨勫垎椤靛竷灞€**锛屽彧瑕佷竴涓?鎸?token 鎺╃爜鐨勬敞鎰忓姏"鍙樹綋 + 涓€涓?indexer 骞抽潰銆?
 
-关键捷径（已从参考实现核对）：当序列长度 ≤ 2048 时，所有完整组都会被选中、尾巴补齐当前组，**块稀疏注意力恰好等于普通因果注意力**（`select_compression_indices` 的 `complete_groups = query_counts // 4`、`group_budget = 2048/4 = 512`）。因此：
+鍏抽敭鎹峰緞锛堝凡浠庡弬鑰冨疄鐜版牳瀵癸級锛氬綋搴忓垪闀垮害 鈮?2048 鏃讹紝鎵€鏈夊畬鏁寸粍閮戒細琚€変腑銆佸熬宸磋ˉ榻愬綋鍓嶇粍锛?*鍧楃█鐤忔敞鎰忓姏鎭板ソ绛変簬鏅€氬洜鏋滄敞鎰忓姏**锛坄select_compression_indices` 鐨?`complete_groups = query_counts // 4`銆乣group_budget = 2048/4 = 512`锛夈€傚洜姝わ細
 
-1. 第一阶段可以只实现"QSA = 2 KV head、head_dim 256 的普通因果注意力"，上下文限制在 2048，数值与真模型完全一致；可以直接拿现有 dense 因果 kernel 对照验证。
-2. 第二阶段再做 indexer 打分 + top-k + 掩码注意力，把上下文放开到 128k/262k。
+1. 绗竴闃舵鍙互鍙疄鐜?QSA = 2 KV head銆乭ead_dim 256 鐨勬櫘閫氬洜鏋滄敞鎰忓姏"锛屼笂涓嬫枃闄愬埗鍦?2048锛屾暟鍊间笌鐪熸ā鍨嬪畬鍏ㄤ竴鑷达紱鍙互鐩存帴鎷跨幇鏈?dense 鍥犳灉 kernel 瀵圭収楠岃瘉銆?
+2. 绗簩闃舵鍐嶅仛 indexer 鎵撳垎 + top-k + 鎺╃爜娉ㄦ剰鍔涳紝鎶婁笂涓嬫枃鏀惧紑鍒?128k/262k銆?
 
-这大幅降低了"先跑起来"的风险，也让验证有了独立的数学 oracle（≤2048 时两套实现必须逐位一致）。
+杩欏ぇ骞呴檷浣庝簡"鍏堣窇璧锋潵"鐨勯闄╋紝涔熻楠岃瘉鏈変簡鐙珛鐨勬暟瀛?oracle锛堚墹2048 鏃朵袱濂楀疄鐜板繀椤婚€愪綅涓€鑷达級銆?
 
-需要新增的能力：indexer 的 `linear_topk`（引擎已有路由器用的 top-k，可改造或复用）、压缩键平面（按组存储、带组内均值与组首 RoPE）、掩码注意力变体、以及 planner 对"每层 2048 key 上限"的容量估计。现有 `include/ninfer/ops/softmax_attention.h:118-131` 只接受连续 `[0, position]` 可见列，这是明确要改的接口。
+闇€瑕佹柊澧炵殑鑳藉姏锛歩ndexer 鐨?`linear_topk`锛堝紩鎿庡凡鏈夎矾鐢卞櫒鐢ㄧ殑 top-k锛屽彲鏀归€犳垨澶嶇敤锛夈€佸帇缂╅敭骞抽潰锛堟寜缁勫瓨鍌ㄣ€佸甫缁勫唴鍧囧€间笌缁勯 RoPE锛夈€佹帺鐮佹敞鎰忓姏鍙樹綋銆佷互鍙?planner 瀵?姣忓眰 2048 key 涓婇檺"鐨勫閲忎及璁°€傜幇鏈?`include/ninfer/ops/softmax_attention.h:118-131` 鍙帴鍙楄繛缁?`[0, position]` 鍙鍒楋紝杩欐槸鏄庣‘瑕佹敼鐨勬帴鍙ｃ€?
 
-### G5 RMSNorm 语义与 GDN 门（小）
+### G5 RMSNorm 璇箟涓?GDN 闂紙灏忥級
 
-- 文本侧所有 `Qwen4MoeTextRMSNorm` 权重零初始化、前向 `x*(1+w)`（`modeling_qwen4_moe.py:76-96`）；引擎的 `rmsnorm`/`rmsnorm_rope` 只做 `w*x`。两种做法：kernel 加单位偏移（精确、不改存储），或转换时把 `1+w` 折进权重（省 kernel，但 bf16 有 1ulp 精度损失）。建议前者，成本是一个模板参数。
-- GDN 的输出归一化是 `Qwen4MoeTextRMSNormGated`：权重为 ones、无单位偏移，门控激活取自 `output_gate_type`，Qwen4 为 **sigmoid**（Qwen3.5 是 SiLU）。引擎 `include/ninfer/ops/gated_rmsnorm.h` 只有 SiLU 版本，需要加一个激活模式（或第二个 op），并让 artifact 记录该选择。
+- 鏂囨湰渚ф墍鏈?`Qwen4MoeTextRMSNorm` 鏉冮噸闆跺垵濮嬪寲銆佸墠鍚?`x*(1+w)`锛坄modeling_qwen4_moe.py:76-96`锛夛紱寮曟搸鐨?`rmsnorm`/`rmsnorm_rope` 鍙仛 `w*x`銆備袱绉嶅仛娉曪細kernel 鍔犲崟浣嶅亸绉伙紙绮剧‘銆佷笉鏀瑰瓨鍌級锛屾垨杞崲鏃舵妸 `1+w` 鎶樿繘鏉冮噸锛堢渷 kernel锛屼絾 bf16 鏈?1ulp 绮惧害鎹熷け锛夈€傚缓璁墠鑰咃紝鎴愭湰鏄竴涓ā鏉垮弬鏁般€?
+- GDN 鐨勮緭鍑哄綊涓€鍖栨槸 `Qwen4MoeTextRMSNormGated`锛氭潈閲嶄负 ones銆佹棤鍗曚綅鍋忕Щ锛岄棬鎺ф縺娲诲彇鑷?`output_gate_type`锛孮wen4 涓?**sigmoid**锛圦wen3.5 鏄?SiLU锛夈€傚紩鎿?`include/ninfer/ops/gated_rmsnorm.h` 鍙湁 SiLU 鐗堟湰锛岄渶瑕佸姞涓€涓縺娲绘ā寮忥紙鎴栫浜屼釜 op锛夛紝骞惰 artifact 璁板綍璇ラ€夋嫨銆?
 
-### G6 MTP（中）
+### G6 MTP锛堜腑锛?
 
-Qwen4 的 MTP 与引擎现有实现结构不同（`load/mtp.cpp:8-12` vs 参考实现）：两个独立投影 `fc_embedding [2048,2048]`、`fc_hidden [2048,2048]`，两个 pre-norm，一个带 indexer 的 QSA 层（`mtp.layers.0.self_attn.indexer.*` 在 checkpoint 里存在），自带 HC mixer，输出 3 个 draft。落地顺序应放在 QSA/HC 之后，因为 MTP 层本身就是 QSA+MoE+HC 的组合。
+Qwen4 鐨?MTP 涓庡紩鎿庣幇鏈夊疄鐜扮粨鏋勪笉鍚岋紙`load/mtp.cpp:8-12` vs 鍙傝€冨疄鐜帮級锛氫袱涓嫭绔嬫姇褰?`fc_embedding [2048,2048]`銆乣fc_hidden [2048,2048]`锛屼袱涓?pre-norm锛屼竴涓甫 indexer 鐨?QSA 灞傦紙`mtp.layers.0.self_attn.indexer.*` 鍦?checkpoint 閲屽瓨鍦級锛岃嚜甯?HC mixer锛岃緭鍑?3 涓?draft銆傝惤鍦伴『搴忓簲鏀惧湪 QSA/HC 涔嬪悗锛屽洜涓?MTP 灞傛湰韬氨鏄?QSA+MoE+HC 鐨勭粍鍚堛€?
 
-### G7 1M 上下文（中，产品决策）
+### G7 1M 涓婁笅鏂囷紙涓紝浜у搧鍐崇瓥锛?
 
-引擎当前容量由 artifact 的 `max_position_embeddings` 与 KV 页数共同决定（`startup.cpp:814-852`），已交付 262144。Qwen4 要 1M，需要：
+寮曟搸褰撳墠瀹归噺鐢?artifact 鐨?`max_position_embeddings` 涓?KV 椤垫暟鍏卞悓鍐冲畾锛坄startup.cpp:814-852`锛夛紝宸蹭氦浠?262144銆俀wen4 瑕?1M锛岄渶瑕侊細
 
-- KV 预算：10 层 × 2 KV head × 256 维 = 1024 值/token/layer；BF16 20.5KB/token（1M=20.5GB）、FP8-row256 10.3KB（10.3GB）、INT8-G64 10.6KB。32GB 卡在 1M 时只剩 ~2GB 余量（q4 主干 19.3GB + PLE 0（主机）+ workspace 3GB），**必须 FP8/INT8 且偏紧**；sm_89 不支持 NVFP4（`src/ops/nvfp4_sm86_stubs.cpp:18,22` 直接抛 `requires an sm_120a GPU`）。
-- QSA 稀疏 gather 的 KV 存储支持（`src/ops/kernel/sparse_attention_quant.cuh`、`sparse_attention_rot64.cuh`、`ops/wrapper/sparse_attention.cpp`）：**九档在 4080 SUPER 上全部接线**，其中 bf16、fp8、int8、rk8v4、rk4v4、rk4v4-e8、rk2v4-e8 已端到端核对（见下行）；nvfp4、k8v4 代码完整但受 sm_120a 门槛限制，`--kv-dtype` 会明确拒绝。旋转家族的根因已修：**V 必须在 H64 域内累加**——缓存行的 V 保持在旋转域（不再逐行反旋转），chunk 内的 V 先旋转再累加，结果在写回前统一旋转一次；早期版本把缓存行反旋转、chunk 行保持自然，导致两个域混加，>2048 token 时输出错误（2401 token：rk8v4/rk4v4 曾为 109780、E8 为 16）。
-- 4080 SUPER（sm_89）端到端核对（同一提示词、贪心、`--no-cuda-graph`）：2401 token → 七档首 token 全为 **561**；3001 token → 全部 **561 3841**；6002 token（跨 6 个 prefill chunk，decode 走稀疏 gather）→ 七档完整 8-token 序列一致 `561 3841 13477 37550 33075 888 279 15217`；4082 token 与 2581 token 的 4-token 序列也完全一致。2041 token（纯稠密路径）只有 rk8v4 的前两个 token 出现近似并列翻转（16 13 → 随后回到 561 3841 …），int8/fp8/rk4v4/rk4v4-e8/rk2v4-e8 与 bf16 完全一致；这与 P3 记录的 bf16/fp32 近似并列翻转同类，属量化噪声而非接线错误。KV payload 随档位下降（bf16 20 KB/token → int8/fp8 10.3 KB → rk8v4 8 KB → rk4v4 5.4 KB → rk2v4-e8 4.2 KB），GQA 12/2 头配置下 6k token 约 160 MiB → 82.5 MiB。`rk4v4-e8`/`rk2v4-e8` 的 E8 圆柱码本参考 `UDPSendToFailed/ninfer-4090` 的 `feat/rtx-4090-sm89-native`（`e8_root_codec.cuh`），解码已接入 `sparse_attention_rot64.cuh`。
-- 因此建议先交付 128k/262k，把 1M 作为后续项，并且需要"KV 溢出到主机"（已有 `HostKVExtentStore`，`program/storage/host_kv_store.h`，但 PCIe 带宽会主导长上下文解码）。
+- KV 棰勭畻锛?0 灞?脳 2 KV head 脳 256 缁?= 1024 鍊?token/layer锛汢F16 20.5KB/token锛?M=20.5GB锛夈€丗P8-row256 10.3KB锛?0.3GB锛夈€両NT8-G64 10.6KB銆?2GB 鍗″湪 1M 鏃跺彧鍓?~2GB 浣欓噺锛坬4 涓诲共 19.3GB + PLE 0锛堜富鏈猴級+ workspace 3GB锛夛紝**蹇呴』 FP8/INT8 涓斿亸绱?*锛泂m_89 涓嶆敮鎸?NVFP4锛坄src/ops/nvfp4_sm86_stubs.cpp:18,22` 鐩存帴鎶?`requires an sm_120a GPU`锛夈€?
+- QSA 绋€鐤?gather 鐨?KV 瀛樺偍鏀寔锛坄src/ops/kernel/sparse_attention_quant.cuh`銆乣sparse_attention_rot64.cuh`銆乣ops/wrapper/sparse_attention.cpp`锛夛細**涔濇。鍦?4080 SUPER 涓婂叏閮ㄦ帴绾?*锛屽叾涓?bf16銆乫p8銆乮nt8銆乺k8v4銆乺k4v4銆乺k4v4-e8銆乺k2v4-e8 宸茬鍒扮鏍稿锛堣涓嬭锛夛紱nvfp4銆乲8v4 浠ｇ爜瀹屾暣浣嗗彈 sm_120a 闂ㄦ闄愬埗锛宍--kv-dtype` 浼氭槑纭嫆缁濄€傛棆杞鏃忕殑鏍瑰洜宸蹭慨锛?*V 蹇呴』鍦?H64 鍩熷唴绱姞**鈥斺€旂紦瀛樿鐨?V 淇濇寔鍦ㄦ棆杞煙锛堜笉鍐嶉€愯鍙嶆棆杞級锛宑hunk 鍐呯殑 V 鍏堟棆杞啀绱姞锛岀粨鏋滃湪鍐欏洖鍓嶇粺涓€鏃嬭浆涓€娆★紱鏃╂湡鐗堟湰鎶婄紦瀛樿鍙嶆棆杞€乧hunk 琛屼繚鎸佽嚜鐒讹紝瀵艰嚧涓や釜鍩熸贩鍔狅紝>2048 token 鏃惰緭鍑洪敊璇紙2401 token锛歳k8v4/rk4v4 鏇句负 109780銆丒8 涓?16锛夈€?
+- 4080 SUPER锛坰m_89锛夌鍒扮鏍稿锛堝悓涓€鎻愮ず璇嶃€佽椽蹇冦€乣--no-cuda-graph`锛夛細2401 token 鈫?涓冩。棣?token 鍏ㄤ负 **561**锛?001 token 鈫?鍏ㄩ儴 **561 3841**锛?002 token锛堣法 6 涓?prefill chunk锛宒ecode 璧扮█鐤?gather锛夆啋 涓冩。瀹屾暣 8-token 搴忓垪涓€鑷?`561 3841 13477 37550 33075 888 279 15217`锛?082 token 涓?2581 token 鐨?4-token 搴忓垪涔熷畬鍏ㄤ竴鑷淬€?041 token锛堢函绋犲瘑璺緞锛夊彧鏈?rk8v4 鐨勫墠涓や釜 token 鍑虹幇杩戜技骞跺垪缈昏浆锛?6 13 鈫?闅忓悗鍥炲埌 561 3841 鈥︼級锛宨nt8/fp8/rk4v4/rk4v4-e8/rk2v4-e8 涓?bf16 瀹屽叏涓€鑷达紱杩欎笌 P3 璁板綍鐨?bf16/fp32 杩戜技骞跺垪缈昏浆鍚岀被锛屽睘閲忓寲鍣０鑰岄潪鎺ョ嚎閿欒銆侹V payload 闅忔。浣嶄笅闄嶏紙bf16 20 KB/token 鈫?int8/fp8 10.3 KB 鈫?rk8v4 8 KB 鈫?rk4v4 5.4 KB 鈫?rk2v4-e8 4.2 KB锛夛紝GQA 12/2 澶撮厤缃笅 6k token 绾?160 MiB 鈫?82.5 MiB銆俙rk4v4-e8`/`rk2v4-e8` 鐨?E8 鍦嗘煴鐮佹湰鍙傝€?`UDPSendToFailed/ninfer-4090` 鐨?`feat/rtx-4090-sm89-native`锛坄e8_root_codec.cuh`锛夛紝瑙ｇ爜宸叉帴鍏?`sparse_attention_rot64.cuh`銆?
+- 鍥犳寤鸿鍏堜氦浠?128k/262k锛屾妸 1M 浣滀负鍚庣画椤癸紝骞朵笖闇€瑕?KV 婧㈠嚭鍒颁富鏈?锛堝凡鏈?`HostKVExtentStore`锛宍program/storage/host_kv_store.h`锛屼絾 PCIe 甯﹀浼氫富瀵奸暱涓婁笅鏂囪В鐮侊級銆?
 
-### G8 转换器（中）
+### G8 杞崲鍣紙涓級
 
-- 源码名映射：`model.language_model.*`、`mtp.*`、`model.visual.*`（视觉同名可直接复用）；MoE 是 3D 融合张量 `[256,1024,2048]`/`[256,2048,512]`，转换器已有按元素偏移切分的先例（`qwen3_5.py:750-762`），但输出布局要拆成引擎的 per-expert 形式（`load/text.cpp:60-81`）。
-- 新增角色：`ple/*`（128 个分片 + `layer_multipliers`/`offsets`/`vocab_sizes` 这几个 I64 小张量）、`hyper/*`（每层两个 HC 的 4 个张量 + 全局 mixer + MTP mixer）、`indexer/*`（`index_qk_proj`、两个 layernorm、压缩键相关）。
-- 资源侧：写 `tokenizer.json`（改 `ignore_merges`）、`chat_template.jinja`（去 generation 标签）、`generation_config.json`、`preprocessor_config.json`。
-- 上游 113GB 的流式读取没有问题（`tools/convert/sources/safetensors.py:115-155` 精确 range 读取、4 fd LRU、页缓存丢弃；`rows_per_chunk` 默认 512；写出超过 32GB 自动分卷 `writer.py:28,50-75`）。
+- 婧愮爜鍚嶆槧灏勶細`model.language_model.*`銆乣mtp.*`銆乣model.visual.*`锛堣瑙夊悓鍚嶅彲鐩存帴澶嶇敤锛夛紱MoE 鏄?3D 铻嶅悎寮犻噺 `[256,1024,2048]`/`[256,2048,512]`锛岃浆鎹㈠櫒宸叉湁鎸夊厓绱犲亸绉诲垏鍒嗙殑鍏堜緥锛坄qwen3_5.py:750-762`锛夛紝浣嗚緭鍑哄竷灞€瑕佹媶鎴愬紩鎿庣殑 per-expert 褰㈠紡锛坄load/text.cpp:60-81`锛夈€?
+- 鏂板瑙掕壊锛歚ple/*`锛?28 涓垎鐗?+ `layer_multipliers`/`offsets`/`vocab_sizes` 杩欏嚑涓?I64 灏忓紶閲忥級銆乣hyper/*`锛堟瘡灞備袱涓?HC 鐨?4 涓紶閲?+ 鍏ㄥ眬 mixer + MTP mixer锛夈€乣indexer/*`锛坄index_qk_proj`銆佷袱涓?layernorm銆佸帇缂╅敭鐩稿叧锛夈€?
+- 璧勬簮渚э細鍐?`tokenizer.json`锛堟敼 `ignore_merges`锛夈€乣chat_template.jinja`锛堝幓 generation 鏍囩锛夈€乣generation_config.json`銆乣preprocessor_config.json`銆?
+- 涓婃父 113GB 鐨勬祦寮忚鍙栨病鏈夐棶棰橈紙`tools/convert/sources/safetensors.py:115-155` 绮剧‘ range 璇诲彇銆? fd LRU銆侀〉缂撳瓨涓㈠純锛沗rows_per_chunk` 榛樿 512锛涘啓鍑鸿秴杩?32GB 鑷姩鍒嗗嵎 `writer.py:28,50-75`锛夈€?
 
-### G9 tokenizer / 模板
+### G9 tokenizer / 妯℃澘
 
-见 §3。这一项工作量最小（半天到一天），但必须在第一版转换里就做对，否则所有 prompt 都偏。
+瑙?搂3銆傝繖涓€椤瑰伐浣滈噺鏈€灏忥紙鍗婂ぉ鍒颁竴澶╋級锛屼絾蹇呴』鍦ㄧ涓€鐗堣浆鎹㈤噷灏卞仛瀵癸紝鍚﹀垯鎵€鏈?prompt 閮藉亸銆?
 
 ---
 
-## 5. 显存与上下文预算（32GB / 16GB）
+## 5. 鏄惧瓨涓庝笂涓嬫枃棰勭畻锛?2GB / 16GB锛?
 
-| 组合 | 权重 | KV（1M / 262k / 128k） | workspace+激活 | 合计（1M / 262k） | 结论 |
+| 缁勫悎 | 鏉冮噸 | KV锛?M / 262k / 128k锛?| workspace+婵€娲?| 鍚堣锛?M / 262k锛?| 缁撹 |
 |---|---|---|---|---|---|
-| q4 主干 + PLE 主机 q4 + FP8 KV | 19.3GB | 10.3 / 2.7 / 1.3GB | ~3GB | 32.6 / 25.0GB | 1M 刚好越界，262k 舒适 |
-| q4 主干 + PLE 主机 q8 + FP8 KV | 19.3GB | 10.3 | 3GB | 32.6 | 同上，主机侧 21.8GB |
-| q5 主干 + PLE 主机 q5 + FP8 KV | 23.9GB | 10.3 | 3GB | 37.2 | 1M 不可行，128k 可行 |
-| q8 主干 + PLE 主机 q8 + FP8 KV | 38.6GB | 10.3 | 3GB | 52 | 超出 32GB，不可行 |
-| 16GB 卡 + q4 主干 | 19.3GB | — | — | 22.6 | 装不下，不支持 |
+| q4 涓诲共 + PLE 涓绘満 q4 + FP8 KV | 19.3GB | 10.3 / 2.7 / 1.3GB | ~3GB | 32.6 / 25.0GB | 1M 鍒氬ソ瓒婄晫锛?62k 鑸掗€?|
+| q4 涓诲共 + PLE 涓绘満 q8 + FP8 KV | 19.3GB | 10.3 | 3GB | 32.6 | 鍚屼笂锛屼富鏈轰晶 21.8GB |
+| q5 涓诲共 + PLE 涓绘満 q5 + FP8 KV | 23.9GB | 10.3 | 3GB | 37.2 | 1M 涓嶅彲琛岋紝128k 鍙 |
+| q8 涓诲共 + PLE 涓绘満 q8 + FP8 KV | 38.6GB | 10.3 | 3GB | 52 | 瓒呭嚭 32GB锛屼笉鍙 |
+| 16GB 鍗?+ q4 涓诲共 | 19.3GB | 鈥?| 鈥?| 22.6 | 瑁呬笉涓嬶紝涓嶆敮鎸?|
 
-主机侧：PLE 41GB BF16 在 63.8GB 内存上偏紧（还要页缓存/系统），q8 21.8GB 或 q4 10.9GB 更现实；转换时 113GB BF16 源文件靠流式读取，不需要全量驻留。
-
----
-
-## 6. 验证策略
-
-没有 113GB 的显存/内存做 BF16 端到端对照，这是本模型最现实的验证约束。可行的分层：
-
-1. **Op 级**：每个新算子（分组 RMSNorm、HC 混合/注入、PLE 哈希与 gather、indexer 打分、掩码注意力）用 naive FP32/FP64 oracle 对照，形状取真实值（2048/8192/256/128/4）。
-2. **合成 checkpoint**：用参考实现随机初始化一个极小配置（如 4 层、hidden 64、4 专家、hc_count 4、ngram_size 3、小 PLE 词表），导出为同布局的张量，逐层比对隐藏态。这能覆盖 HC 流、PLE 哈希、QSA 选择逻辑，是唯一能"逐位"验证选路/掩码语义的办法。
-3. **≤2048 dense 等价**：真实 checkpoint 在 ≤2048 上下文下，QSA 稀疏实现必须与 dense 因果实现逐位一致（见 G4 的捷径），直接用现成 kernel 做交叉验证。
-4. **端到端定性**：q4 主干 + PLE 的真实权重，跑固定 prompt 集（中英、代码、工具调用、多轮思考），检查贪心解码的重复/语言混杂/工具 JSON 合法性；与同尺寸公开模型的输出做人工对照，不做数值断言。
-5. **前端契约**：tokenizer/模板的 token id 对照测试应固化成本仓库的测试夹具（本次的 `tokcmp.py` / `chatcmp.py` 可作为起点，但要改成对固定期望 id 序列断言，避免依赖 Python 侧库）。
+涓绘満渚э細PLE 41GB BF16 鍦?63.8GB 鍐呭瓨涓婂亸绱э紙杩樿椤电紦瀛?绯荤粺锛夛紝q8 21.8GB 鎴?q4 10.9GB 鏇寸幇瀹烇紱杞崲鏃?113GB BF16 婧愭枃浠堕潬娴佸紡璇诲彇锛屼笉闇€瑕佸叏閲忛┗鐣欍€?
 
 ---
 
-## 7. 分阶段建议
+## 6. 楠岃瘉绛栫暐
 
-| 阶段 | 内容 | 产出 | 估算 |
+娌℃湁 113GB 鐨勬樉瀛?鍐呭瓨鍋?BF16 绔埌绔鐓э紝杩欐槸鏈ā鍨嬫渶鐜板疄鐨勯獙璇佺害鏉熴€傚彲琛岀殑鍒嗗眰锛?
+
+1. **Op 绾?*锛氭瘡涓柊绠楀瓙锛堝垎缁?RMSNorm銆丠C 娣峰悎/娉ㄥ叆銆丳LE 鍝堝笇涓?gather銆乮ndexer 鎵撳垎銆佹帺鐮佹敞鎰忓姏锛夌敤 naive FP32/FP64 oracle 瀵圭収锛屽舰鐘跺彇鐪熷疄鍊硷紙2048/8192/256/128/4锛夈€?
+2. **鍚堟垚 checkpoint**锛氱敤鍙傝€冨疄鐜伴殢鏈哄垵濮嬪寲涓€涓瀬灏忛厤缃紙濡?4 灞傘€乭idden 64銆? 涓撳銆乭c_count 4銆乶gram_size 3銆佸皬 PLE 璇嶈〃锛夛紝瀵煎嚭涓哄悓甯冨眬鐨勫紶閲忥紝閫愬眰姣斿闅愯棌鎬併€傝繖鑳借鐩?HC 娴併€丳LE 鍝堝笇銆丵SA 閫夋嫨閫昏緫锛屾槸鍞竴鑳?閫愪綅"楠岃瘉閫夎矾/鎺╃爜璇箟鐨勫姙娉曘€?
+3. **鈮?048 dense 绛変环**锛氱湡瀹?checkpoint 鍦?鈮?048 涓婁笅鏂囦笅锛孮SA 绋€鐤忓疄鐜板繀椤讳笌 dense 鍥犳灉瀹炵幇閫愪綅涓€鑷达紙瑙?G4 鐨勬嵎寰勶級锛岀洿鎺ョ敤鐜版垚 kernel 鍋氫氦鍙夐獙璇併€?
+4. **绔埌绔畾鎬?*锛歲4 涓诲共 + PLE 鐨勭湡瀹炴潈閲嶏紝璺戝浐瀹?prompt 闆嗭紙涓嫳銆佷唬鐮併€佸伐鍏疯皟鐢ㄣ€佸杞€濊€冿級锛屾鏌ヨ椽蹇冭В鐮佺殑閲嶅/璇█娣锋潅/宸ュ叿 JSON 鍚堟硶鎬э紱涓庡悓灏哄鍏紑妯″瀷鐨勮緭鍑哄仛浜哄伐瀵圭収锛屼笉鍋氭暟鍊兼柇瑷€銆?
+5. **鍓嶇濂戠害**锛歵okenizer/妯℃澘鐨?token id 瀵圭収娴嬭瘯搴斿浐鍖栨垚鏈粨搴撶殑娴嬭瘯澶瑰叿锛堟湰娆＄殑 `tokcmp.py` / `chatcmp.py` 鍙綔涓鸿捣鐐癸紝浣嗚鏀规垚瀵瑰浐瀹氭湡鏈?id 搴忓垪鏂█锛岄伩鍏嶄緷璧?Python 渚у簱锛夈€?
+
+---
+
+## 7. 鍒嗛樁娈靛缓璁?
+
+| 闃舵 | 鍐呭 | 浜у嚭 | 浼扮畻 |
 |---|---|---|---|
-| P0 骨架 | 架构注册、配置解析、转换器源码映射（先只导主干+视觉+MTP，不含 PLE）、tokenizer/模板资源 | 能加载、能做形状校验的 `.ninfer` | 3–5 人日 |
-| P1 主干数值 | HC 四流残差、归一化 `(1+w)`、GDN 门 sigmoid、workspace/planner 宽度 | 40 层能前向，logits 形状正确 | 5–8 人日 |
-| P2 PLE | 主机驻留表、哈希、gather、conv 状态、转换器分片 | 与参考实现逐层一致（合成 ckpt），真实权重能出连贯文本 | 6–10 人日 |
-| P3 QSA（dense） | 2 KV/256 维因果注意力、indexer 张量就位但不用 | ≤2048 上下文数值与 dense 等价，可对话 | 4–6 人日 |
-| P4 QSA（稀疏） | 压缩键平面、打分、top-k、掩码注意力、2048 key 预算 | 128k/262k 上下文 | 8–12 人日 |
-| P5 MTP | 新结构、3 draft、与投机解码集成 | 投机加速可用 | 3–5 人日 |
-| P6 1M | FP8/INT8 KV、主机溢出、容量规划 | 1M 能力（产品决策） | 3–5 人日 |
+| P0 楠ㄦ灦 | 鏋舵瀯娉ㄥ唽銆侀厤缃В鏋愩€佽浆鎹㈠櫒婧愮爜鏄犲皠锛堝厛鍙涓诲共+瑙嗚+MTP锛屼笉鍚?PLE锛夈€乼okenizer/妯℃澘璧勬簮 | 鑳藉姞杞姐€佽兘鍋氬舰鐘舵牎楠岀殑 `.ninfer` | 3鈥? 浜烘棩 |
+| P1 涓诲共鏁板€?| HC 鍥涙祦娈嬪樊銆佸綊涓€鍖?`(1+w)`銆丟DN 闂?sigmoid銆亀orkspace/planner 瀹藉害 | 40 灞傝兘鍓嶅悜锛宭ogits 褰㈢姸姝ｇ‘ | 5鈥? 浜烘棩 |
+| P2 PLE | 涓绘満椹荤暀琛ㄣ€佸搱甯屻€乬ather銆乧onv 鐘舵€併€佽浆鎹㈠櫒鍒嗙墖 | 涓庡弬鑰冨疄鐜伴€愬眰涓€鑷达紙鍚堟垚 ckpt锛夛紝鐪熷疄鏉冮噸鑳藉嚭杩炶疮鏂囨湰 | 6鈥?0 浜烘棩 |
+| P3 QSA锛坉ense锛?| 2 KV/256 缁村洜鏋滄敞鎰忓姏銆乮ndexer 寮犻噺灏变綅浣嗕笉鐢?| 鈮?048 涓婁笅鏂囨暟鍊间笌 dense 绛変环锛屽彲瀵硅瘽 | 4鈥? 浜烘棩 |
+| P4 QSA锛堢█鐤忥級 | 鍘嬬缉閿钩闈€佹墦鍒嗐€乼op-k銆佹帺鐮佹敞鎰忓姏銆?048 key 棰勭畻 | 128k/262k 涓婁笅鏂?| 8鈥?2 浜烘棩 |
+| P5 MTP | 鏂扮粨鏋勩€? draft銆佷笌鎶曟満瑙ｇ爜闆嗘垚 | 鎶曟満鍔犻€熷彲鐢?| 3鈥? 浜烘棩 |
+| P6 1M | FP8/INT8 KV銆佷富鏈烘孩鍑恒€佸閲忚鍒?| 1M 鑳藉姏锛堜骇鍝佸喅绛栵級 | 3鈥? 浜烘棩 |
 
-总计约 32–51 人日（单人；不含性能调优与回归维护）。P0–P2 是不可拆的最小可用链（缺任一项数值都错），P3 可并行。
-
----
-
-## 8. 风险与需要拍板的点
-
-1. **工程量集中在三个新部件，而不是"加一个模型"**。建议按 P0–P2 先做"能跑对 2k 上下文"，再决定是否投入 P4（长上下文）与 P5（投机）。
-2. **sm_89 的 KV 格式受限**：FP8-row256 / INT8-G64 可用，NVFP4 与 K8V4 在 4080S 上直接抛错。1M 上下文在 32GB 上不可承诺。
-3. **PLE 是否必须全量**：20.5B 表中有大量低频 trigram，理论上可以裁剪（按词频/按层），但这是模型语义变更，需要产品确认；不裁剪时主机带宽与内存是主要约束。
-4. **`reasoning_effort` 参数集收缩**（`off/low/high/xhigh`）是对外契约变化，需要在 serving 文档与 schema 测试里同步。
-5. **视觉塔**：张量名与几何都与 Qwen3.5 一致，预期零改动，但需用真实图像做一次 prefill 对照。
-6. **Qwen4 的 `mtp`、`indexer_*`、`hc_*` 在 config 里都有默认值**，但 checkpoint 的取值与上游默认不同（例如 `hc_lowrank 256` vs 320、`ngram_vocab_size_base 10M` vs 20M），实现必须以 checkpoint 为准，不要以默认值做形状假设。
+鎬昏绾?32鈥?1 浜烘棩锛堝崟浜猴紱涓嶅惈鎬ц兘璋冧紭涓庡洖褰掔淮鎶わ級銆侾0鈥揚2 鏄笉鍙媶鐨勬渶灏忓彲鐢ㄩ摼锛堢己浠讳竴椤规暟鍊奸兘閿欙級锛孭3 鍙苟琛屻€?
 
 ---
 
-## 附录 A：config 与 Qwen3.5 的差异键
+## 8. 椋庨櫓涓庨渶瑕佹媿鏉跨殑鐐?
 
-新增/不同：`architectures/model_type`（`qwen4_moe*`）、`hc_count/hc_lowrank`、`indexer_budget/indexer_compress_ratio/indexer_head_dim/indexer_kv_heads/indexer_n_heads`、`ple_*` 7 项、`output_gate_type`、`mtp.{hybrid,layer_types,num_hidden_layers,rope_theta,mtp_use_hidden_state_from_layer}`、`layer_types` 显式 40 项、`max_position_embeddings 1048576`、`tie_word_embeddings false`。
-相同：`hidden_size 2048`、`num_attention_heads 16`、`num_key_value_heads 2`、`head_dim 256`、`partial_rotary_factor 0.25`、`mrope_section [11,11,10]`、`num_experts 256`、`num_experts_per_tok 8`、`moe_intermediate_size 512`、`vocab_size 248320`、GDN 五元组、视觉塔几何。
+1. **宸ョ▼閲忛泦涓湪涓変釜鏂伴儴浠讹紝鑰屼笉鏄?鍔犱竴涓ā鍨?**銆傚缓璁寜 P0鈥揚2 鍏堝仛"鑳借窇瀵?2k 涓婁笅鏂?锛屽啀鍐冲畾鏄惁鎶曞叆 P4锛堥暱涓婁笅鏂囷級涓?P5锛堟姇鏈猴級銆?
+2. **sm_89 鐨?KV 鏍煎紡鍙楅檺**锛欶P8-row256 / INT8-G64 鍙敤锛孨VFP4 涓?K8V4 鍦?4080S 涓婄洿鎺ユ姏閿欍€?M 涓婁笅鏂囧湪 32GB 涓婁笉鍙壙璇恒€?
+3. **PLE 鏄惁蹇呴』鍏ㄩ噺**锛?0.5B 琛ㄤ腑鏈夊ぇ閲忎綆棰?trigram锛岀悊璁轰笂鍙互瑁佸壀锛堟寜璇嶉/鎸夊眰锛夛紝浣嗚繖鏄ā鍨嬭涔夊彉鏇达紝闇€瑕佷骇鍝佺‘璁わ紱涓嶈鍓椂涓绘満甯﹀涓庡唴瀛樻槸涓昏绾︽潫銆?
+4. **`reasoning_effort` 鍙傛暟闆嗘敹缂?*锛坄off/low/high/xhigh`锛夋槸瀵瑰濂戠害鍙樺寲锛岄渶瑕佸湪 serving 鏂囨。涓?schema 娴嬭瘯閲屽悓姝ャ€?
+5. **瑙嗚濉?*锛氬紶閲忓悕涓庡嚑浣曢兘涓?Qwen3.5 涓€鑷达紝棰勬湡闆舵敼鍔紝浣嗛渶鐢ㄧ湡瀹炲浘鍍忓仛涓€娆?prefill 瀵圭収銆?
+6. **Qwen4 鐨?`mtp`銆乣indexer_*`銆乣hc_*` 鍦?config 閲岄兘鏈夐粯璁ゅ€?*锛屼絾 checkpoint 鐨勫彇鍊间笌涓婃父榛樿涓嶅悓锛堜緥濡?`hc_lowrank 256` vs 320銆乣ngram_vocab_size_base 10M` vs 20M锛夛紝瀹炵幇蹇呴』浠?checkpoint 涓哄噯锛屼笉瑕佷互榛樿鍊煎仛褰㈢姸鍋囪銆?
 
-## 附录 B：本次分析产出的脚本与物料
+---
 
-- `out/qwen4-35b-a3b/`：`config.json`、`model.safetensors.index.json`、`generation_config.json`、tokenizer 资源、`tiktoken.model`、`compat_*`（tokenizer.json / chat_template.jinja / tokenizer_config.json）。
-- `out/qwen4-35b-a3b/inspect_names.py`：按层归类 index 中的张量名；`read_header.py`：range 读取分片头；`probe_shapes.py`：抽查关键张量形状；`tokcmp.py`：tiktoken 与 compat tokenizer 的 id 对照；`chatcmp.py`：参考编码器与 Jinja 模板的文本/id 对照；`download.ps1`：ModelScope 分片下载。
-- `D:\models\Qwen4-35B-A3B`：33 个 BF16 分片（下载中，约 113GB）。
-- 参考实现：`D:\TMP\qwen4_modeling.py`、`D:\TMP\qwen4_cfg.py`、`D:\TMP\ts_masking.py`（`transformers` 主线的 `modeling_qwen4_moe.py` / `configuration_qwen4_moe.py` / `masking_utils.py`）。
+## 闄勫綍 A锛歝onfig 涓?Qwen3.5 鐨勫樊寮傞敭
 
-## 9. P0 实施清单（骨架 + 位置容量语义）
+鏂板/涓嶅悓锛歚architectures/model_type`锛坄qwen4_moe*`锛夈€乣hc_count/hc_lowrank`銆乣indexer_budget/indexer_compress_ratio/indexer_head_dim/indexer_kv_heads/indexer_n_heads`銆乣ple_*` 7 椤广€乣output_gate_type`銆乣mtp.{hybrid,layer_types,num_hidden_layers,rope_theta,mtp_use_hidden_state_from_layer}`銆乣layer_types` 鏄惧紡 40 椤广€乣max_position_embeddings 1048576`銆乣tie_word_embeddings false`銆?
+鐩稿悓锛歚hidden_size 2048`銆乣num_attention_heads 16`銆乣num_key_value_heads 2`銆乣head_dim 256`銆乣partial_rotary_factor 0.25`銆乣mrope_section [11,11,10]`銆乣num_experts 256`銆乣num_experts_per_tok 8`銆乣moe_intermediate_size 512`銆乣vocab_size 248320`銆丟DN 浜斿厓缁勩€佽瑙夊鍑犱綍銆?
 
-### 9.1 位置容量与运行容量解耦
+## 闄勫綍 B锛氭湰娆″垎鏋愪骇鍑虹殑鑴氭湰涓庣墿鏂?
 
-artifact 的 `max_position_embeddings` 是**模型的位置编码容量**（Qwen4 为 1048576），不是运行时的上下文预算；后者由 `EngineOptions::max_context`（serve 默认 8192，`--max-context` 覆盖）和 KV 容量规划决定。
+- `out/qwen4-35b-a3b/`锛歚config.json`銆乣model.safetensors.index.json`銆乣generation_config.json`銆乼okenizer 璧勬簮銆乣tiktoken.model`銆乣compat_*`锛坱okenizer.json / chat_template.jinja / tokenizer_config.json锛夈€?
+- `out/qwen4-35b-a3b/inspect_names.py`锛氭寜灞傚綊绫?index 涓殑寮犻噺鍚嶏紱`read_header.py`锛歳ange 璇诲彇鍒嗙墖澶达紱`probe_shapes.py`锛氭娊鏌ュ叧閿紶閲忓舰鐘讹紱`tokcmp.py`锛歵iktoken 涓?compat tokenizer 鐨?id 瀵圭収锛沗chatcmp.py`锛氬弬鑰冪紪鐮佸櫒涓?Jinja 妯℃澘鐨勬枃鏈?id 瀵圭収锛沗download.ps1`锛歁odelScope 鍒嗙墖涓嬭浇銆?
+- `D:\models\Qwen4-35B-A3B`锛?3 涓?BF16 鍒嗙墖锛堜笅杞戒腑锛岀害 113GB锛夈€?
+- 鍙傝€冨疄鐜帮細`D:\TMP\qwen4_modeling.py`銆乣D:\TMP\qwen4_cfg.py`銆乣D:\TMP\ts_masking.py`锛坄transformers` 涓荤嚎鐨?`modeling_qwen4_moe.py` / `configuration_qwen4_moe.py` / `masking_utils.py`锛夈€?
 
-P0 需要保证的不变量：
+## 9. P0 瀹炴柦娓呭崟锛堥鏋?+ 浣嶇疆瀹归噺璇箟锛?
 
-1. 转换器保留源模型的 `max_position_embeddings = 1048576`，不得按运行目标夹到 262144。
-2. 启动检查只要求 `max_context ≤ max_position_embeddings`，并且 `kv_capacity ≥ max_context`；两者都不再引入别的耦合。
-3. 服务端把实际生效的 `max_context` 如实报告为 `n_ctx`。
+### 9.1 浣嶇疆瀹归噺涓庤繍琛屽閲忚В鑰?
 
-P0 动作：
+artifact 鐨?`max_position_embeddings` 鏄?*妯″瀷鐨勪綅缃紪鐮佸閲?*锛圦wen4 涓?1048576锛夛紝涓嶆槸杩愯鏃剁殑涓婁笅鏂囬绠楋紱鍚庤€呯敱 `EngineOptions::max_context`锛坰erve 榛樿 8192锛宍--max-context` 瑕嗙洊锛夊拰 KV 瀹归噺瑙勫垝鍐冲畾銆?
 
-- 转换器断言（`tools/convert/qwen4_moe.py` 已实现）。
-- 启动测试：`ceiling=1048576` 的配置 + `max_context=262144` 能正常规划并报告 `n_ctx=262144`。
-- 文档：`docs/cli.md`、`docs/serving.md`、`README.md` 说明"artifact 位置容量"与"运行时上下文"的区别。
+P0 闇€瑕佷繚璇佺殑涓嶅彉閲忥細
 
-禁止事项：
+1. 杞崲鍣ㄤ繚鐣欐簮妯″瀷鐨?`max_position_embeddings = 1048576`锛屼笉寰楁寜杩愯鐩爣澶瑰埌 262144銆?
+2. 鍚姩妫€鏌ュ彧瑕佹眰 `max_context 鈮?max_position_embeddings`锛屽苟涓?`kv_capacity 鈮?max_context`锛涗袱鑰呴兘涓嶅啀寮曞叆鍒殑鑰﹀悎銆?
+3. 鏈嶅姟绔妸瀹為檯鐢熸晥鐨?`max_context` 濡傚疄鎶ュ憡涓?`n_ctx`銆?
 
-- 不把 262144 写死进 Qwen4 的 config 或 artifact。
-- 不用位置容量分配 KV；KV 容量只看 `max_context`、并发与显存。
+P0 鍔ㄤ綔锛?
 
-### 9.2 引擎落地文件
+- 杞崲鍣ㄦ柇瑷€锛坄tools/convert/qwen4_moe.py` 宸插疄鐜帮級銆?
+- 鍚姩娴嬭瘯锛歚ceiling=1048576` 鐨勯厤缃?+ `max_context=262144` 鑳芥甯歌鍒掑苟鎶ュ憡 `n_ctx=262144`銆?
+- 鏂囨。锛歚docs/cli.md`銆乣docs/serving.md`銆乣README.md` 璇存槑"artifact 浣嶇疆瀹归噺"涓?杩愯鏃朵笂涓嬫枃"鐨勫尯鍒€?
 
-| 层 | 文件 | 改动 |
+绂佹浜嬮」锛?
+
+- 涓嶆妸 262144 鍐欐杩?Qwen4 鐨?config 鎴?artifact銆?
+- 涓嶇敤浣嶇疆瀹归噺鍒嗛厤 KV锛汯V 瀹归噺鍙湅 `max_context`銆佸苟鍙戜笌鏄惧瓨銆?
+
+### 9.2 寮曟搸钀藉湴鏂囦欢
+
+| 灞?| 鏂囦欢 | 鏀瑰姩 |
 |---|---|---|
-| 注册 | `src/models/registry.h:7`、`registry.cpp:8-27` | `Architecture::Qwen4Moe`；`Qwen4MoeForConditionalGeneration` / `qwen4_moe_text` → Qwen4 |
-| 构建 | `src/models/CMakeLists.txt` | 引入 `qwen4_moe/{loading,frontend,execution,program}_sources.cmake` |
-| 模型树 | `src/models/qwen4_moe/**` | 机械复制 `qwen3_5` 后改名，按 Qwen4 config 扩展 |
-| config | `src/models/qwen4_moe/config.{h,cpp}` | 新键：`hc_count/hc_lowrank`、`indexer_*`（`index_group_size = indexer_compress_ratio`）、`ple.*`（1-based `ple_layer_ids` → 0-based，仅 linear 层）、`output_gate_type`、`mtp`；派生 `rmsnorm_unit_offset = true`、GDN 门 sigmoid；显式 40 项 `layer_types`；`max_position_embeddings = 1048576` |
-| load | `load/{text,mtp}.cpp` | 绑定 `text/hyper/*`、每层 `attn_hyper/*`、`mlp_hyper/*`、`attention/indexer/*`、`ple/*`（128 个 host 分片 + 配置里的哈希表）、Qwen4 形态的 `mtp/*`；`input_norm/post_attention_norm/final_norm` 按存在性可选 |
-| state/program | `program/**` | StateImage 继续只存 GDN conv/recurrent + continuation hidden；KV 页只给 10 个 full-attention 层 |
-| 引擎实例 | `src/runtime/engine/model_instance.{h,cpp}`、`engine.cpp`、`engine_core.h` | `EngineCore<Instance>` 已泛型；新增 Qwen4 instance 与 generation/scoring 臂；`RetainedSessionSnapshot` 等会话类型经 `ModelContract` 暴露 |
+| 娉ㄥ唽 | `src/models/registry.h:7`銆乣registry.cpp:8-27` | `Architecture::Qwen4Moe`锛沗Qwen4MoeForConditionalGeneration` / `qwen4_moe_text` 鈫?Qwen4 |
+| 鏋勫缓 | `src/models/CMakeLists.txt` | 寮曞叆 `qwen4_moe/{loading,frontend,execution,program}_sources.cmake` |
+| 妯″瀷鏍?| `src/models/qwen4_moe/**` | 鏈烘澶嶅埗 `qwen3_5` 鍚庢敼鍚嶏紝鎸?Qwen4 config 鎵╁睍 |
+| config | `src/models/qwen4_moe/config.{h,cpp}` | 鏂伴敭锛歚hc_count/hc_lowrank`銆乣indexer_*`锛坄index_group_size = indexer_compress_ratio`锛夈€乣ple.*`锛?-based `ple_layer_ids` 鈫?0-based锛屼粎 linear 灞傦級銆乣output_gate_type`銆乣mtp`锛涙淳鐢?`rmsnorm_unit_offset = true`銆丟DN 闂?sigmoid锛涙樉寮?40 椤?`layer_types`锛沗max_position_embeddings = 1048576` |
+| load | `load/{text,mtp}.cpp` | 缁戝畾 `text/hyper/*`銆佹瘡灞?`attn_hyper/*`銆乣mlp_hyper/*`銆乣attention/indexer/*`銆乣ple/*`锛?28 涓?host 鍒嗙墖 + 閰嶇疆閲岀殑鍝堝笇琛級銆丵wen4 褰㈡€佺殑 `mtp/*`锛沗input_norm/post_attention_norm/final_norm` 鎸夊瓨鍦ㄦ€у彲閫?|
+| state/program | `program/**` | StateImage 缁х画鍙瓨 GDN conv/recurrent + continuation hidden锛汯V 椤靛彧缁?10 涓?full-attention 灞?|
+| 寮曟搸瀹炰緥 | `src/runtime/engine/model_instance.{h,cpp}`銆乣engine.cpp`銆乣engine_core.h` | `EngineCore<Instance>` 宸叉硾鍨嬶紱鏂板 Qwen4 instance 涓?generation/scoring 鑷傦紱`RetainedSessionSnapshot` 绛変細璇濈被鍨嬬粡 `ModelContract` 鏆撮湶 |
 
-新增张量命名（artifact 侧，已与转换器对齐）：
+鏂板寮犻噺鍛藉悕锛坅rtifact 渚э紝宸蹭笌杞崲鍣ㄥ榻愶級锛?
 
-| 角色 | 名称 |
+| 瑙掕壊 | 鍚嶇О |
 |---|---|
-| 超连接（每层两处） | `text/layers/N/attn_hyper/{norm [8192], in_down [256,8192], in_up [8192,256], inject [4,8192]}`、`mlp_hyper/...` |
-| 全局混合器 | `text/hyper/mixer/{norm [8192], in_down [256,8192], in_up [8192,256]}`（无 inject） |
-| 索引器（10 个 full 层） | `text/layers/N/attention/indexer/{query [512,2048], key [128,2048], query_norm [128], key_norm [128]}` |
-| PLE | `text/layers/N/ple/{key [8192,2048], value [2048,2048], norm_key [8192], norm_query [8192], norm_conv [8192], convolution [4,8192]}`、`text/layers/N/ple/embedding/shard_K`（128 个 `[1250028,128]`） |
-| PLE 哈希表 | artifact config 的 `ple.hashing = {multipliers, offsets, vocab_sizes}`（artifact 无 64 位张量格式） |
-| MTP | `mtp/fc_embedding [2048,2048]`、`mtp/fc_hidden [2048,2048]`、`mtp/embedding_norm [2048]`、`mtp/hidden_norm [8192]`、`mtp/hyper/mixer/*`、`mtp/layers/0/*`（QSA + MoE + 超连接，无 layer norm、无最终 norm） |
+| 瓒呰繛鎺ワ紙姣忓眰涓ゅ锛?| `text/layers/N/attn_hyper/{norm [8192], in_down [256,8192], in_up [8192,256], inject [4,8192]}`銆乣mlp_hyper/...` |
+| 鍏ㄥ眬娣峰悎鍣?| `text/hyper/mixer/{norm [8192], in_down [256,8192], in_up [8192,256]}`锛堟棤 inject锛?|
+| 绱㈠紩鍣紙10 涓?full 灞傦級 | `text/layers/N/attention/indexer/{query [512,2048], key [128,2048], query_norm [128], key_norm [128]}` |
+| PLE | `text/layers/N/ple/{key [8192,2048], value [2048,2048], norm_key [8192], norm_query [8192], norm_conv [8192], convolution [4,8192]}`銆乣text/layers/N/ple/embedding/shard_K`锛?28 涓?`[1250028,128]`锛?|
+| PLE 鍝堝笇琛?| artifact config 鐨?`ple.hashing = {multipliers, offsets, vocab_sizes}`锛坅rtifact 鏃?64 浣嶅紶閲忔牸寮忥級 |
+| MTP | `mtp/fc_embedding [2048,2048]`銆乣mtp/fc_hidden [2048,2048]`銆乣mtp/embedding_norm [2048]`銆乣mtp/hidden_norm [8192]`銆乣mtp/hyper/mixer/*`銆乣mtp/layers/0/*`锛圦SA + MoE + 瓒呰繛鎺ワ紝鏃?layer norm銆佹棤鏈€缁?norm锛?|
 
-P0 进度：
+P0 杩涘害锛?
 
-- 已完成：`src/models/qwen4_moe/` 机械复制（109 个文件改动）并随 `build-4080s` 编译；架构注册；引擎双实例接线（`RuntimeTypes` 经 `ModelContract` 暴露会话类型、`construct_model` 按 artifact 架构分派、`Engine::Impl` 的 Qwen4 generation/scoring 臂、`PreparedPrompt` 双类型 variant）；Qwen4 配置解析（HC/indexer/PLE/门控字段与几何校验）；转换器 `tools/convert/qwen4_moe.py` 与 `builders.py` 分派；前端资源落盘（`ignore_merges=false`、去 `{% generation %}`）；`tools/convert/test_qwen4_moe.py` 3 例通过；对真实 113GB 检查点做元数据级校验：33060 个角色全部按名/形状命中；`ninfer_qwen4_config_test` 通过（含 `max_position_embeddings=1048576` 不被夹断的断言）；超连接接线（宽残差 8192、入口 `repeat_streams`、每层 attn→inject→mlp→inject、末尾一次 `text/hyper/mixer` 收敛到 2048）与 5 个新 op 的 FP64 oracle 测试通过。
-- 进行中：真实产物加载冒烟（`out/qwen4_35b_a3b_q4e_q8.ninfer` 已生成（单文件）；前两轮暴露的 `text config` 未知成员 `mtp`、以及"直接绑定的 1 维张量被配方量化成 q8"两个问题已修复）；PLE 的 128 个 host 分片与 host gather（P2b）。
+- 宸插畬鎴愶細`src/models/qwen4_moe/` 鏈烘澶嶅埗锛?09 涓枃浠舵敼鍔級骞堕殢 `build-4080s` 缂栬瘧锛涙灦鏋勬敞鍐岋紱寮曟搸鍙屽疄渚嬫帴绾匡紙`RuntimeTypes` 缁?`ModelContract` 鏆撮湶浼氳瘽绫诲瀷銆乣construct_model` 鎸?artifact 鏋舵瀯鍒嗘淳銆乣Engine::Impl` 鐨?Qwen4 generation/scoring 鑷傘€乣PreparedPrompt` 鍙岀被鍨?variant锛夛紱Qwen4 閰嶇疆瑙ｆ瀽锛圚C/indexer/PLE/闂ㄦ帶瀛楁涓庡嚑浣曟牎楠岋級锛涜浆鎹㈠櫒 `tools/convert/qwen4_moe.py` 涓?`builders.py` 鍒嗘淳锛涘墠绔祫婧愯惤鐩橈紙`ignore_merges=false`銆佸幓 `{% generation %}`锛夛紱`tools/convert/test_qwen4_moe.py` 3 渚嬮€氳繃锛涘鐪熷疄 113GB 妫€鏌ョ偣鍋氬厓鏁版嵁绾ф牎楠岋細33060 涓鑹插叏閮ㄦ寜鍚?褰㈢姸鍛戒腑锛沗ninfer_qwen4_config_test` 閫氳繃锛堝惈 `max_position_embeddings=1048576` 涓嶈澶规柇鐨勬柇瑷€锛夛紱瓒呰繛鎺ユ帴绾匡紙瀹芥畫宸?8192銆佸叆鍙?`repeat_streams`銆佹瘡灞?attn鈫抜nject鈫抦lp鈫抜nject銆佹湯灏句竴娆?`text/hyper/mixer` 鏀舵暃鍒?2048锛変笌 5 涓柊 op 鐨?FP64 oracle 娴嬭瘯閫氳繃銆?
+- 杩涜涓細鐪熷疄浜х墿鍔犺浇鍐掔儫锛坄out/qwen4_35b_a3b_q4e_q8.ninfer` 宸茬敓鎴愶紙鍗曟枃浠讹級锛涘墠涓よ疆鏆撮湶鐨?`text config` 鏈煡鎴愬憳 `mtp`銆佷互鍙?鐩存帴缁戝畾鐨?1 缁村紶閲忚閰嶆柟閲忓寲鎴?q8"涓や釜闂宸蹭慨澶嶏級锛汸LE 鐨?128 涓?host 鍒嗙墖涓?host gather锛圥2b锛夈€?
 
-### 9.3 转换器
+### 9.3 杞崲鍣?
 
-- 新模块 `tools/convert/qwen4_moe.py`（`builders.py` 按 `architectures[0]` 分派），与 `qwen3_5.py` 共享 `_Builder` 的 `add`/`matrix_source`/前缀重映射。
-- `text_config()` 归一化：MRoPE 校验、HC/indexer/MoE 几何、`ple_layer_ids` 1-based→0-based、`output_gate_type`。
-- 融合专家按元素偏移切分（与 `qwen3_5.py:750-762` 同一手法）；PLE 128 分片用 `add(..., direct="bf16")` 直写，超出 32GB 由 writer 自动分 part。
-- 配方 `qwen4_35b_a3b`（`official_recipes.py`）：路由专家 q4（34/38/39 层 down 用 q6，其余 q5）、稠密/indexer/shared q8、PLE 表 q8、head q6、embedding q8、超连接与 PLE 投影 bf16。
-- 测试：`tests/convert/test_qwen4_moe.py` 用合成小检查点覆盖 config 归一化、非法 PLE 层、角色映射/形状、卷积转置、哈希表解码。
+- 鏂版ā鍧?`tools/convert/qwen4_moe.py`锛坄builders.py` 鎸?`architectures[0]` 鍒嗘淳锛夛紝涓?`qwen3_5.py` 鍏变韩 `_Builder` 鐨?`add`/`matrix_source`/鍓嶇紑閲嶆槧灏勩€?
+- `text_config()` 褰掍竴鍖栵細MRoPE 鏍￠獙銆丠C/indexer/MoE 鍑犱綍銆乣ple_layer_ids` 1-based鈫?-based銆乣output_gate_type`銆?
+- 铻嶅悎涓撳鎸夊厓绱犲亸绉诲垏鍒嗭紙涓?`qwen3_5.py:750-762` 鍚屼竴鎵嬫硶锛夛紱PLE 128 鍒嗙墖鐢?`add(..., direct="bf16")` 鐩村啓锛岃秴鍑?32GB 鐢?writer 鑷姩鍒?part銆?
+- 閰嶆柟 `qwen4_35b_a3b`锛坄official_recipes.py`锛夛細璺敱涓撳 q4锛?4/38/39 灞?down 鐢?q6锛屽叾浣?q5锛夈€佺瀵?indexer/shared q8銆丳LE 琛?q8銆乭ead q6銆乪mbedding q8銆佽秴杩炴帴涓?PLE 鎶曞奖 bf16銆?
+- 娴嬭瘯锛歚tests/convert/test_qwen4_moe.py` 鐢ㄥ悎鎴愬皬妫€鏌ョ偣瑕嗙洊 config 褰掍竴鍖栥€侀潪娉?PLE 灞傘€佽鑹叉槧灏?褰㈢姸銆佸嵎绉浆缃€佸搱甯岃〃瑙ｇ爜銆?
 
-### 9.4 前端
+### 9.4 鍓嶇
 
-- `tokenizer.json`：由 `tokenizer-compat/tokenizer.json` 改写 `ignore_merges=false`；正文分词与 `tiktoken.model` 逐 token 一致（31 条语料 + 两份 README 实测 0 差异）。
-- `chat_template.jinja`：删掉 `{% generation %}`/`{% endgeneration %}` 两行；工具 JSON 顺序差异只影响 `tools` 场景的 token id（P4 一起处理）。
-- `reasoning_effort`：模板取值 `{xhigh,high,low,off}`，C++ 侧把 `none→off`、`minimal/medium→low`、`xhigh/max→xhigh`。
-- 资源：`generation_config.json`、`preprocessor_config.json`、`video_preprocessor_config.json` 原样复制。
+- `tokenizer.json`锛氱敱 `tokenizer-compat/tokenizer.json` 鏀瑰啓 `ignore_merges=false`锛涙鏂囧垎璇嶄笌 `tiktoken.model` 閫?token 涓€鑷达紙31 鏉¤鏂?+ 涓や唤 README 瀹炴祴 0 宸紓锛夈€?
+- `chat_template.jinja`锛氬垹鎺?`{% generation %}`/`{% endgeneration %}` 涓よ锛涘伐鍏?JSON 椤哄簭宸紓鍙奖鍝?`tools` 鍦烘櫙鐨?token id锛圥4 涓€璧峰鐞嗭級銆?
+- `reasoning_effort`锛氭ā鏉垮彇鍊?`{xhigh,high,low,off}`锛孋++ 渚ф妸 `none鈫抩ff`銆乣minimal/medium鈫抣ow`銆乣xhigh/max鈫抶high`銆?
+- 璧勬簮锛歚generation_config.json`銆乣preprocessor_config.json`銆乣video_preprocessor_config.json` 鍘熸牱澶嶅埗銆?
 
-### 9.5 验收
+### 9.5 楠屾敹
 
-- `cmake --build build-4080s -j`：通过。
-- `pytest tests/convert/test_qwen4_moe.py`：3 passed。
-- `build-dev` 的 `ninfer_qwen4_config_test`：打印 `ok`、退出码 0（沙箱内运行需把 `TEMP`/`TMP` 指到工作区）。
-- 真实产物加载冒烟：`ninfer.exe out/qwen4_35b_a3b_q4e_q8.ninfer --prompt hello --max-context 256 --max-new 1 --greedy` 应越过权重加载与前端初始化，进入尚未实现的数值路径时给出明确错误，而不是形状/绑定错误。
-- 位置容量测试：`max_context=262144` 与 artifact 的 1048576 并存。
+- `cmake --build build-4080s -j`锛氶€氳繃銆?
+- `pytest tests/convert/test_qwen4_moe.py`锛? passed銆?
+- `build-dev` 鐨?`ninfer_qwen4_config_test`锛氭墦鍗?`ok`銆侀€€鍑虹爜 0锛堟矙绠卞唴杩愯闇€鎶?`TEMP`/`TMP` 鎸囧埌宸ヤ綔鍖猴級銆?
+- 鐪熷疄浜х墿鍔犺浇鍐掔儫锛歚ninfer.exe out/qwen4_35b_a3b_q4e_q8.ninfer --prompt hello --max-context 256 --max-new 1 --greedy` 搴旇秺杩囨潈閲嶅姞杞戒笌鍓嶇鍒濆鍖栵紝杩涘叆灏氭湭瀹炵幇鐨勬暟鍊艰矾寰勬椂缁欏嚭鏄庣‘閿欒锛岃€屼笉鏄舰鐘?缁戝畾閿欒銆?
+- 浣嶇疆瀹归噺娴嬭瘯锛歚max_context=262144` 涓?artifact 鐨?1048576 骞跺瓨銆?
 
-## 10. 参考 llama.cpp：只把注意力放显存的做法
+## 10. 鍙傝€?llama.cpp锛氬彧鎶婃敞鎰忓姏鏀炬樉瀛樼殑鍋氭硶
 
-### 10.1 它实际怎么做
+### 10.1 瀹冨疄闄呮€庝箞鍋?
 
-llama.cpp 没有名为"只放注意力"的开关；它由 `common/fit.cpp` 的自动放置阶梯实现（`--fit` 默认开，`common/arg.cpp:2876`）：
+llama.cpp 娌℃湁鍚嶄负"鍙斁娉ㄦ剰鍔?鐨勫紑鍏筹紱瀹冪敱 `common/fit.cpp` 鐨勮嚜鍔ㄦ斁缃樁姊疄鐜帮紙`--fit` 榛樿寮€锛宍common/arg.cpp:2876`锛夛細
 
-- `LAYER_FRACTION_ATTN`：只剩注意力（`ffn_*` 全部下沉），是最后手段；
-- `LAYER_FRACTION_UP`：注意力 + up；
-- `LAYER_FRACTION_GATE`：注意力 + up + gate；
-- `LAYER_FRACTION_MOE`：除稀疏专家外全放 GPU（`blk\.\d+\.ffn_(up|down|gate_up|gate)_(ch|)exps`）。
+- `LAYER_FRACTION_ATTN`锛氬彧鍓╂敞鎰忓姏锛坄ffn_*` 鍏ㄩ儴涓嬫矇锛夛紝鏄渶鍚庢墜娈碉紱
+- `LAYER_FRACTION_UP`锛氭敞鎰忓姏 + up锛?
+- `LAYER_FRACTION_GATE`锛氭敞鎰忓姏 + up + gate锛?
+- `LAYER_FRACTION_MOE`锛氶櫎绋€鐤忎笓瀹跺鍏ㄦ斁 GPU锛坄blk\.\d+\.ffn_(up|down|gate_up|gate)_(ch|)exps`锛夈€?
 
-自动放置先缩 `n_ctx`，再从后往前逐层放稠密部分；第一个放不下的层用它自己的 fraction 溢出，之后统一按 MOE 溢出（`fit.cpp:615-682`），最后阶段用 UP→GATE→ATTN 尝试把更多层拉回 GPU（`fit.cpp:922-949`）。显式开关是另一条路：`-ot/--override-tensor`、`-cmoe/--cpu-moe`（所有专家在 CPU）、`-ncmoe/--n-cpu-moe N`（前 N 层专家在 CPU）、`-ncffn`，以及 `--moe-cache-mib` 的专家热缓存。Qwen4 的张量名与这些正则匹配（专家 `ffn_*_exps`，共享专家 `ffn_*_shexp`），所以 `-cmoe` 会恰好只下沉 256 专家。
+鑷姩鏀剧疆鍏堢缉 `n_ctx`锛屽啀浠庡悗寰€鍓嶉€愬眰鏀剧瀵嗛儴鍒嗭紱绗竴涓斁涓嶄笅鐨勫眰鐢ㄥ畠鑷繁鐨?fraction 婧㈠嚭锛屼箣鍚庣粺涓€鎸?MOE 婧㈠嚭锛坄fit.cpp:615-682`锛夛紝鏈€鍚庨樁娈电敤 UP鈫扜ATE鈫扐TTN 灏濊瘯鎶婃洿澶氬眰鎷夊洖 GPU锛坄fit.cpp:922-949`锛夈€傛樉寮忓紑鍏虫槸鍙︿竴鏉¤矾锛歚-ot/--override-tensor`銆乣-cmoe/--cpu-moe`锛堟墍鏈変笓瀹跺湪 CPU锛夈€乣-ncmoe/--n-cpu-moe N`锛堝墠 N 灞備笓瀹跺湪 CPU锛夈€乣-ncffn`锛屼互鍙?`--moe-cache-mib` 鐨勪笓瀹剁儹缂撳瓨銆俀wen4 鐨勫紶閲忓悕涓庤繖浜涙鍒欏尮閰嶏紙涓撳 `ffn_*_exps`锛屽叡浜笓瀹?`ffn_*_shexp`锛夛紝鎵€浠?`-cmoe` 浼氭伆濂藉彧涓嬫矇 256 涓撳銆?
 
-### 10.2 为什么"只放注意力"能工作
+### 10.2 涓轰粈涔?鍙斁娉ㄦ剰鍔?鑳藉伐浣?
 
-关键不是"注意力层小"，而是**主机上的权重由 CPU 直接计算**：llama.cpp 的 CPU backend 就地读系统内存做 `mul_mat`，每 token 只按路由读 1.0B 参数（q4 ≈ 534MB），DDR5-6000 双通道约 10ms/token。GPU 侧只保留注意力、KV、共享专家和路由，所以 262k 上下文也放得下。
+鍏抽敭涓嶆槸"娉ㄦ剰鍔涘眰灏?锛岃€屾槸**涓绘満涓婄殑鏉冮噸鐢?CPU 鐩存帴璁＄畻**锛歭lama.cpp 鐨?CPU backend 灏卞湴璇荤郴缁熷唴瀛樺仛 `mul_mat`锛屾瘡 token 鍙寜璺敱璇?1.0B 鍙傛暟锛坬4 鈮?534MB锛夛紝DDR5-6000 鍙岄€氶亾绾?10ms/token銆侴PU 渚у彧淇濈暀娉ㄦ剰鍔涖€並V銆佸叡浜笓瀹跺拰璺敱锛屾墍浠?262k 涓婁笅鏂囦篃鏀惧緱涓嬨€?
 
-NInfer 是单 GPU 引擎，没有 CPU 计算后端。等价的省显存手段只能是**主机驻留 + 每 token 上传需要的切片**：同样 534MB/token，PCIe 4.0 x16 ≈ 21ms/token，约 45 tok/s 上限，比 llama.cpp 慢一倍，但仍可用。
+NInfer 鏄崟 GPU 寮曟搸锛屾病鏈?CPU 璁＄畻鍚庣銆傜瓑浠风殑鐪佹樉瀛樻墜娈靛彧鑳芥槸**涓绘満椹荤暀 + 姣?token 涓婁紶闇€瑕佺殑鍒囩墖**锛氬悓鏍?534MB/token锛孭CIe 4.0 x16 鈮?21ms/token锛岀害 45 tok/s 涓婇檺锛屾瘮 llama.cpp 鎱竴鍊嶏紝浣嗕粛鍙敤銆?
 
-注意 llama.cpp 的另一个事实：KV 可以留在 GPU 而权重在 CPU，因为注意力在 GPU 上执行；这正是 NInfer 可以照搬的边界——**KV 与注意力常驻，专家按需**。
+娉ㄦ剰 llama.cpp 鐨勫彟涓€涓簨瀹烇細KV 鍙互鐣欏湪 GPU 鑰屾潈閲嶅湪 CPU锛屽洜涓烘敞鎰忓姏鍦?GPU 涓婃墽琛岋紱杩欐鏄?NInfer 鍙互鐓ф惉鐨勮竟鐣屸€斺€?*KV 涓庢敞鎰忓姏甯搁┗锛屼笓瀹舵寜闇€**銆?
 
-### 10.3 热专家缓存（PR #27861 的实测）
+### 10.3 鐑笓瀹剁紦瀛橈紙PR #27861 鐨勫疄娴嬶級
 
-`--moe-cache-mib` 为 CPU 驻留的专家保留一块 GPU 缓存（按层分组、每 GPU 一份），用 CRF/ClassLRU 策略管理（`src/llama-moe-cache.cpp`）。命中直接走缓存张量；未命中由 CPU 算、GPU 侧用零权重哑槽参与 `mul_mat_id`，worker 线程异步上传。
+`--moe-cache-mib` 涓?CPU 椹荤暀鐨勪笓瀹朵繚鐣欎竴鍧?GPU 缂撳瓨锛堟寜灞傚垎缁勩€佹瘡 GPU 涓€浠斤級锛岀敤 CRF/ClassLRU 绛栫暐绠＄悊锛坄src/llama-moe-cache.cpp`锛夈€傚懡涓洿鎺ヨ蛋缂撳瓨寮犻噺锛涙湭鍛戒腑鐢?CPU 绠椼€丟PU 渚х敤闆舵潈閲嶅搼妲藉弬涓?`mul_mat_id`锛寃orker 绾跨▼寮傛涓婁紶銆?
 
-Qwen3.8-Flash-Next（512 专家、10 路由/层、28 层专家在主机、2×3090 + 双 Xeon）实测：
+Qwen3.8-Flash-Next锛?12 涓撳銆?0 璺敱/灞傘€?8 灞備笓瀹跺湪涓绘満銆?脳3090 + 鍙?Xeon锛夊疄娴嬶細
 
-- 静态倾斜很小：top-32 热表只覆盖留出集 10%（均匀是 6.2%）；
-- 时间局部性很强：每层 LRU-64 命中 67%、LRU-128 命中 81%；
-- 48 槽/层（≈4.1GiB）时 decode 从 18.4 提到 24.2 tok/s（+31%），每步约 2 次上传/层；异步上传是收益成立的前提。
+- 闈欐€佸€炬枩寰堝皬锛歵op-32 鐑〃鍙鐩栫暀鍑洪泦 10%锛堝潎鍖€鏄?6.2%锛夛紱
+- 鏃堕棿灞€閮ㄦ€у緢寮猴細姣忓眰 LRU-64 鍛戒腑 67%銆丩RU-128 鍛戒腑 81%锛?
+- 48 妲?灞傦紙鈮?.1GiB锛夋椂 decode 浠?18.4 鎻愬埌 24.2 tok/s锛?31%锛夛紝姣忔绾?2 娆′笂浼?灞傦紱寮傛涓婁紶鏄敹鐩婃垚绔嬬殑鍓嶆彁銆?
 
-对 NInfer 的换算：534MB/token 的扫描降到 ~160MB/token（70% 命中）时约 7ms，接近 llama.cpp 的 CPU 计算水平；128 槽时 <5ms。
+瀵?NInfer 鐨勬崲绠楋細534MB/token 鐨勬壂鎻忛檷鍒?~160MB/token锛?0% 鍛戒腑锛夋椂绾?7ms锛屾帴杩?llama.cpp 鐨?CPU 璁＄畻姘村钩锛?28 妲芥椂 <5ms銆?
 
-### 10.4 可借鉴与不可照搬
+### 10.4 鍙€熼壌涓庝笉鍙収鎼?
 
-可借鉴：
+鍙€熼壌锛?
 
-- 预算优先级：KV/状态 > 注意力+共享 > 专家。
-- 主机驻留的通用设施：`Residency::Host`（`src/artifact/binder.h:13`、`binder.cpp:35-63`）+ `src/core/host_kv_arena.h` 的页式主机内存，PLE 的 128 分片（§4 G3）与专家可以共用。
-- 每层固定槽位 + 每 token 切片的 H2D + 异步双缓冲 + 槽表，验收指标是命中率、上传字节、decode tok/s。
+- 棰勭畻浼樺厛绾э細KV/鐘舵€?> 娉ㄦ剰鍔?鍏变韩 > 涓撳銆?
+- 涓绘満椹荤暀鐨勯€氱敤璁炬柦锛歚Residency::Host`锛坄src/artifact/binder.h:13`銆乣binder.cpp:35-63`锛? `src/core/host_kv_arena.h` 鐨勯〉寮忎富鏈哄唴瀛橈紝PLE 鐨?128 鍒嗙墖锛埪? G3锛変笌涓撳鍙互鍏辩敤銆?
+- 姣忓眰鍥哄畾妲戒綅 + 姣?token 鍒囩墖鐨?H2D + 寮傛鍙岀紦鍐?+ 妲借〃锛岄獙鏀舵寚鏍囨槸鍛戒腑鐜囥€佷笂浼犲瓧鑺傘€乨ecode tok/s銆?
 
-不可照搬：
+涓嶅彲鐓ф惉锛?
 
-- CPU 计算、mmap、磁盘流式（那是另一个产品的取舍）。
-- 就地计算：NInfer 只能上传，45 tok/s 的 PCIe 上限要写进预期。
-- 把"注意力层"当独立可搬单元：注意力与 KV 必须同设备（llama.cpp 自己也如此，`llama-model.cpp:550`）。
+- CPU 璁＄畻銆乵map銆佺鐩樻祦寮忥紙閭ｆ槸鍙︿竴涓骇鍝佺殑鍙栬垗锛夈€?
+- 灏卞湴璁＄畻锛歂Infer 鍙兘涓婁紶锛?5 tok/s 鐨?PCIe 涓婇檺瑕佸啓杩涢鏈熴€?
+- 鎶?娉ㄦ剰鍔涘眰"褰撶嫭绔嬪彲鎼崟鍏冿細娉ㄦ剰鍔涗笌 KV 蹇呴』鍚岃澶囷紙llama.cpp 鑷繁涔熷姝わ紝`llama-model.cpp:550`锛夈€?
 
-### 10.5 最小设计
+### 10.5 鏈€灏忚璁?
 
-1. host 权重 arena（大块分配、页对齐、按需 `Upload` 切片），专家与 PLE 共用。
-2. 每层 `K_slots` 个专家槽的设备 slab；每 token 由路由器 top-8 生成 (expert, slot) 表，未命中把 1.67MB 的 q4 三矩阵切片异步拷入；`mul_mat_id` 读槽表。
-3. 槽表用 int32（artifact 支持 int32 直接参数）。
-4. 验收：命中率、上传字节、decode tok/s；只在 16GB 目标启用。
+1. host 鏉冮噸 arena锛堝ぇ鍧楀垎閰嶃€侀〉瀵归綈銆佹寜闇€ `Upload` 鍒囩墖锛夛紝涓撳涓?PLE 鍏辩敤銆?
+2. 姣忓眰 `K_slots` 涓笓瀹舵Ы鐨勮澶?slab锛涙瘡 token 鐢辫矾鐢卞櫒 top-8 鐢熸垚 (expert, slot) 琛紝鏈懡涓妸 1.67MB 鐨?q4 涓夌煩闃靛垏鐗囧紓姝ユ嫹鍏ワ紱`mul_mat_id` 璇绘Ы琛ㄣ€?
+3. 妲借〃鐢?int32锛坅rtifact 鏀寔 int32 鐩存帴鍙傛暟锛夈€?
+4. 楠屾敹锛氬懡涓巼銆佷笂浼犲瓧鑺傘€乨ecode tok/s锛涘彧鍦?16GB 鐩爣鍚敤銆?
 
-### 10.6 对本项目 32GB / 16GB 的意义
+### 10.6 瀵规湰椤圭洰 32GB / 16GB 鐨勬剰涔?
 
-| 放置 | 权重 | KV（1M / 262k / 128k） | 工作区 | 合计 | 适用 |
+| 鏀剧疆 | 鏉冮噸 | KV锛?M / 262k / 128k锛?| 宸ヤ綔鍖?| 鍚堣 | 閫傜敤 |
 |---|---|---|---|---|---|
-| 全 q4 主干 + PLE 主机 | 18.6GB | 10.3 / 2.7 / 1.3GB | ~3GB | 31.9 / 24.3 / 22.9GB | 32GB 1M 很紧，262k 舒适 |
-| q4 专家主机 + q8 稠密 + 48 槽 | 3.5GB | 10.3 / 2.7 / 1.3GB | ~3GB + 3.2GB | 20.0 / 12.4 / 11.0GB | 24GB 可 1M；16GB 可 262k |
+| 鍏?q4 涓诲共 + PLE 涓绘満 | 18.6GB | 10.3 / 2.7 / 1.3GB | ~3GB | 31.9 / 24.3 / 22.9GB | 32GB 1M 寰堢揣锛?62k 鑸掗€?|
+| q4 涓撳涓绘満 + q8 绋犲瘑 + 48 妲?| 3.5GB | 10.3 / 2.7 / 1.3GB | ~3GB + 3.2GB | 20.0 / 12.4 / 11.0GB | 24GB 鍙?1M锛?6GB 鍙?262k |
 
-主机内存：专家 q4 需 ~28.4GB，PLE q4 再 ~10.9GB，本机 63.8GB 够用。结论不变：P7 是 16GB 产品线的能力，不是 32GB 上跑 Qwen4 的前提；32GB 默认不启用。
+涓绘満鍐呭瓨锛氫笓瀹?q4 闇€ ~28.4GB锛孭LE q4 鍐?~10.9GB锛屾湰鏈?63.8GB 澶熺敤銆傜粨璁轰笉鍙橈細P7 鏄?16GB 浜у搧绾跨殑鑳藉姏锛屼笉鏄?32GB 涓婅窇 Qwen4 鐨勫墠鎻愶紱32GB 榛樿涓嶅惎鐢ㄣ€?
 
-### 10.7 建议
+### 10.7 寤鸿
 
-- 不在引擎里引入 CPU 计算、mmap 或磁盘流式。
-- P0 先建 host arena + gather 设施（PLE 先落地），接口按"专家热缓存可复用"设计。
-- 顺序照 llama.cpp：先定上下文与 KV（§9.1），再定专家放置。
-- 是否把"专家 host 驻留 + 热缓存"做成 P7 产品能力：已确认列入路线图，面向 16GB 产品线；当前**暂停**，实施计划与探索记录见 §10.8。
+- 涓嶅湪寮曟搸閲屽紩鍏?CPU 璁＄畻銆乵map 鎴栫鐩樻祦寮忋€?
+- P0 鍏堝缓 host arena + gather 璁炬柦锛圥LE 鍏堣惤鍦帮級锛屾帴鍙ｆ寜"涓撳鐑紦瀛樺彲澶嶇敤"璁捐銆?
+- 椤哄簭鐓?llama.cpp锛氬厛瀹氫笂涓嬫枃涓?KV锛埪?.1锛夛紝鍐嶅畾涓撳鏀剧疆銆?
+- 鏄惁鎶?涓撳 host 椹荤暀 + 鐑紦瀛?鍋氭垚 P7 浜у搧鑳藉姏锛氬凡纭鍒楀叆璺嚎鍥撅紝闈㈠悜 16GB 浜у搧绾匡紱褰撳墠**鏆傚仠**锛屽疄鏂借鍒掍笌鎺㈢储璁板綍瑙?搂10.8銆?
 
-### 10.8 P7 实施计划与探索记录（2026-12-06，暂停待做）
+### 10.8 P7 瀹炴柦璁″垝涓庢帰绱㈣褰曪紙2026-12-06锛屾殏鍋滃緟鍋氾級
 
-按用户要求暂停，但把可行性评估、已确认的事实、分阶段计划和验证口径全部记录在此，后续可直接接续（§10.5 的最小设计仍然有效）。
+鎸夌敤鎴疯姹傛殏鍋滐紝浣嗘妸鍙鎬ц瘎浼般€佸凡纭鐨勪簨瀹炪€佸垎闃舵璁″垝鍜岄獙璇佸彛寰勫叏閮ㄨ褰曞湪姝わ紝鍚庣画鍙洿鎺ユ帴缁紙搂10.5 鐨勬渶灏忚璁′粛鐒舵湁鏁堬級銆?
 
-**结论**：机制可行——"专家常驻主机 + 设备槽 + 按需上传"在现有 `Residency::Host` 通路上就能搭起来；真正难的是 MoE 内核按常驻权重特化，以及 PCIe 传输预算。粗估 MVP（16GB 卡、单请求解码）1–2 天，可用版（预取 + 热缓存 + 预填充流式）再 2–4 天，收尾 2–3 天。
+**缁撹**锛氭満鍒跺彲琛屸€斺€?涓撳甯搁┗涓绘満 + 璁惧妲?+ 鎸夐渶涓婁紶"鍦ㄧ幇鏈?`Residency::Host` 閫氳矾涓婂氨鑳芥惌璧锋潵锛涚湡姝ｉ毦鐨勬槸 MoE 鍐呮牳鎸夊父椹绘潈閲嶇壒鍖栵紝浠ュ強 PCIe 浼犺緭棰勭畻銆傜矖浼?MVP锛?6GB 鍗°€佸崟璇锋眰瑙ｇ爜锛?鈥? 澶╋紝鍙敤鐗堬紙棰勫彇 + 鐑紦瀛?+ 棰勫～鍏呮祦寮忥級鍐?2鈥? 澶╋紝鏀跺熬 2鈥? 澶┿€?
 
-**已确认的事实（本次适配过程中验证过）**
+**宸茬‘璁ょ殑浜嬪疄锛堟湰娆￠€傞厤杩囩▼涓獙璇佽繃锛?*
 
-- 主机驻留通路已跑通，不是纸面设计：`artifact::Residency::Host`（`src/artifact/binder.h:13`、`binder.cpp:35-63`）→ `MaterializedArtifact::host_parent` → `native_weight`（`src/core/weight_view.cpp:271`）；PLE 的 21.76 GB 表就是这样常驻主机的，每个 token 在主机上解码 q8 行再 H2D（`src/models/qwen4_moe/execution/ple_gather.cpp`），设备端只放 `[2048, T]` 的 embedding。
-- 专家在制品里的存储形态：转换器按层把 256 个专家打包成**每层两个对象**——`gate_up` 为 `[262144, 2048]`（256 × 2×512 行）q4_g64，`down` 为 `[131072, 2048]` q5_g64（layer 34/38/39 的 down 是 q6）；每层约 461 MB，40 层合计约 **18.4 GB**；单个专家约 **1.8 MB**（gate_up 1.12 MB + down 0.69 MB）。
-- 融合 bank 的特化点决定了不能直接复用：`src/ops/weight_input.cpp:269-285` 对专家 q8/q4 只接受固定 geometry（n=1024/2048/4096…、专家 `<256, 2×512, 2048>` 等），`:296-301` 固定 `router bf16 + shared q8 + down q8 + (gate q4 & down q5/q6)` 组合；`src/ops/linear/q8/q8_dispatch.cpp` 与 `bf16_dispatch.cpp` 的 schedule 表按 `(n, k)` 静态选择。槽位权重每层/每 token 变化，这些 bank 用不上。
-- 用户决策：不做 2-bit 低比特替代方案，坚持"专家 host 驻留 + 设备热缓存"（原方案）。
+- 涓绘満椹荤暀閫氳矾宸茶窇閫氾紝涓嶆槸绾搁潰璁捐锛歚artifact::Residency::Host`锛坄src/artifact/binder.h:13`銆乣binder.cpp:35-63`锛夆啋 `MaterializedArtifact::host_parent` 鈫?`native_weight`锛坄src/core/weight_view.cpp:271`锛夛紱PLE 鐨?21.76 GB 琛ㄥ氨鏄繖鏍峰父椹讳富鏈虹殑锛屾瘡涓?token 鍦ㄤ富鏈轰笂瑙ｇ爜 q8 琛屽啀 H2D锛坄src/models/qwen4_moe/execution/ple_gather.cpp`锛夛紝璁惧绔彧鏀?`[2048, T]` 鐨?embedding銆?
+- 涓撳鍦ㄥ埗鍝侀噷鐨勫瓨鍌ㄥ舰鎬侊細杞崲鍣ㄦ寜灞傛妸 256 涓笓瀹舵墦鍖呮垚**姣忓眰涓や釜瀵硅薄**鈥斺€擿gate_up` 涓?`[262144, 2048]`锛?56 脳 2脳512 琛岋級q4_g64锛宍down` 涓?`[131072, 2048]` q5_g64锛坙ayer 34/38/39 鐨?down 鏄?q6锛夛紱姣忓眰绾?461 MB锛?0 灞傚悎璁＄害 **18.4 GB**锛涘崟涓笓瀹剁害 **1.8 MB**锛坓ate_up 1.12 MB + down 0.69 MB锛夈€?
+- 铻嶅悎 bank 鐨勭壒鍖栫偣鍐冲畾浜嗕笉鑳界洿鎺ュ鐢細`src/ops/weight_input.cpp:269-285` 瀵逛笓瀹?q8/q4 鍙帴鍙楀浐瀹?geometry锛坣=1024/2048/4096鈥︺€佷笓瀹?`<256, 2脳512, 2048>` 绛夛級锛宍:296-301` 鍥哄畾 `router bf16 + shared q8 + down q8 + (gate q4 & down q5/q6)` 缁勫悎锛沗src/ops/linear/q8/q8_dispatch.cpp` 涓?`bf16_dispatch.cpp` 鐨?schedule 琛ㄦ寜 `(n, k)` 闈欐€侀€夋嫨銆傛Ы浣嶆潈閲嶆瘡灞?姣?token 鍙樺寲锛岃繖浜?bank 鐢ㄤ笉涓娿€?
+- 鐢ㄦ埛鍐崇瓥锛氫笉鍋?2-bit 浣庢瘮鐗规浛浠ｆ柟妗堬紝鍧氭寔"涓撳 host 椹荤暀 + 璁惧鐑紦瀛?锛堝師鏂规锛夈€?
 
-**难点分解**
+**闅剧偣鍒嗚В**
 
-1. **动态权重**：专家指针随时变化；单专家矩阵很瘦（`1×2048×512`），通用 `ops::linear` 的效率会明显低于融合 bank。MVP 先走 general 路径，后续再考虑"每槽固定形状的小 bank"。
-2. **传输预算**（本机 PCIe 4.0 x16，保守按 12 GB/s 估）：
-   - 解码 batch=1：每层最多 8 个不同专家 ≈ 14.5 MB → 40 层 ≈ **580 MB/token** → ≈48 ms/token（约 20 tok/s），此时几乎全被拷贝时间占据；若有 8–10 GB 热缓存、命中率 70 %，则 ≈174 MB/token ≈ 14.5 ms（40+ tok/s）。
-   - 预填充：1k-token chunk 基本命中全部 256 专家，每层 461 MB、整块 ≈ **18.4 GB** → ≈1.5 s/chunk，prefill 会从 2.8k 降到 **约 650–700 tok/s**。
-3. **调度与共存**：路由 → 选槽 → 异步 H2D（双缓冲）→ 计算；预填充与 8 路并发解码的专家集合不同（最坏 64 专家/层）；还要与 PLE staging、QSA 稀疏注意力、投机解码共存（PLE 已因此禁用 CUDA Graph）。
-4. **显存预算**：16 GB 卡上 KV 262k（bf16）也要约 2.7 GB（§10.6 表），要和专家槽共享；槽 48 个/层 ≈87 MB。
+1. **鍔ㄦ€佹潈閲?*锛氫笓瀹舵寚閽堥殢鏃跺彉鍖栵紱鍗曚笓瀹剁煩闃靛緢鐦︼紙`1脳2048脳512`锛夛紝閫氱敤 `ops::linear` 鐨勬晥鐜囦細鏄庢樉浣庝簬铻嶅悎 bank銆侻VP 鍏堣蛋 general 璺緞锛屽悗缁啀鑰冭檻"姣忔Ы鍥哄畾褰㈢姸鐨勫皬 bank"銆?
+2. **浼犺緭棰勭畻**锛堟湰鏈?PCIe 4.0 x16锛屼繚瀹堟寜 12 GB/s 浼帮級锛?
+   - 瑙ｇ爜 batch=1锛氭瘡灞傛渶澶?8 涓笉鍚屼笓瀹?鈮?14.5 MB 鈫?40 灞?鈮?**580 MB/token** 鈫?鈮?8 ms/token锛堢害 20 tok/s锛夛紝姝ゆ椂鍑犱箮鍏ㄨ鎷疯礉鏃堕棿鍗犳嵁锛涜嫢鏈?8鈥?0 GB 鐑紦瀛樸€佸懡涓巼 70 %锛屽垯 鈮?74 MB/token 鈮?14.5 ms锛?0+ tok/s锛夈€?
+   - 棰勫～鍏咃細1k-token chunk 鍩烘湰鍛戒腑鍏ㄩ儴 256 涓撳锛屾瘡灞?461 MB銆佹暣鍧?鈮?**18.4 GB** 鈫?鈮?.5 s/chunk锛宲refill 浼氫粠 2.8k 闄嶅埌 **绾?650鈥?00 tok/s**銆?
+3. **璋冨害涓庡叡瀛?*锛氳矾鐢?鈫?閫夋Ы 鈫?寮傛 H2D锛堝弻缂撳啿锛夆啋 璁＄畻锛涢濉厖涓?8 璺苟鍙戣В鐮佺殑涓撳闆嗗悎涓嶅悓锛堟渶鍧?64 涓撳/灞傦級锛涜繕瑕佷笌 PLE staging銆丵SA 绋€鐤忔敞鎰忓姏銆佹姇鏈鸿В鐮佸叡瀛橈紙PLE 宸插洜姝ょ鐢?CUDA Graph锛夈€?
+4. **鏄惧瓨棰勭畻**锛?6 GB 鍗′笂 KV 262k锛坆f16锛変篃瑕佺害 2.7 GB锛埪?0.6 琛級锛岃鍜屼笓瀹舵Ы鍏变韩锛涙Ы 48 涓?灞?鈮?7 MB銆?
 
-**分阶段计划**
+**鍒嗛樁娈佃鍒?*
 
-| 阶段 | 内容 | 估计 | 验收 |
+| 闃舵 | 鍐呭 | 浼拌 | 楠屾敹 |
 |---|---|---|---|
-| P7.0 探针 | 独立小程序：pinned host→device 实测带宽；单层"top-8 专家 → 上传 14.5 MB → generic GEMM"耗时拆解 | 0.5 天 | 数字可复现（±10 %），产出表格 |
-| P7.1 MVP | decode batch=1 逐层流式；`--expert-host`（等价 llama.cpp 的 `-cmoe`）；dense/共享专家常驻，只流式 routed experts；48 槽/层 slab | 1–2 天 | 16 GB 卡能跑 35B；贪心输出与常驻路径逐 token 一致；tok/s 入文档 |
-| P7.2 可用 | 双缓冲预取（层间重叠）、专家热缓存（LRU/LFU，`--expert-cache-mb`）、预填充整层流式 + chunk 分块、launcher 16 GB 预设 | 2–4 天 | 命中率/上传字节/吞吐三张表；1k prompt 端到端可用 |
-| P7.3 收尾 | QSA/PLE/投机解码交互、8 路并发（专家并集）、27B 四产物 + Qwen4 常驻回归、文档与性能页 | 2–3 天 | 回归全绿；§10.6 预算表换成实测 |
+| P7.0 鎺㈤拡 | 鐙珛灏忕▼搴忥細pinned host鈫抎evice 瀹炴祴甯﹀锛涘崟灞?top-8 涓撳 鈫?涓婁紶 14.5 MB 鈫?generic GEMM"鑰楁椂鎷嗚В | 0.5 澶?| 鏁板瓧鍙鐜帮紙卤10 %锛夛紝浜у嚭琛ㄦ牸 |
+| P7.1 MVP | decode batch=1 閫愬眰娴佸紡锛沗--expert-host`锛堢瓑浠?llama.cpp 鐨?`-cmoe`锛夛紱dense/鍏变韩涓撳甯搁┗锛屽彧娴佸紡 routed experts锛?8 妲?灞?slab | 1鈥? 澶?| 16 GB 鍗¤兘璺?35B锛涜椽蹇冭緭鍑轰笌甯搁┗璺緞閫?token 涓€鑷达紱tok/s 鍏ユ枃妗?|
+| P7.2 鍙敤 | 鍙岀紦鍐查鍙栵紙灞傞棿閲嶅彔锛夈€佷笓瀹剁儹缂撳瓨锛圠RU/LFU锛宍--expert-cache-mb`锛夈€侀濉厖鏁村眰娴佸紡 + chunk 鍒嗗潡銆乴auncher 16 GB 棰勮 | 2鈥? 澶?| 鍛戒腑鐜?涓婁紶瀛楄妭/鍚炲悙涓夊紶琛紱1k prompt 绔埌绔彲鐢?|
+| P7.3 鏀跺熬 | QSA/PLE/鎶曟満瑙ｇ爜浜や簰銆? 璺苟鍙戯紙涓撳骞堕泦锛夈€?7B 鍥涗骇鐗?+ Qwen4 甯搁┗鍥炲綊銆佹枃妗ｄ笌鎬ц兘椤?| 2鈥? 澶?| 鍥炲綊鍏ㄧ豢锛浡?0.6 棰勭畻琛ㄦ崲鎴愬疄娴?|
 
-**设计草案（MVP）**
+**璁捐鑽夋锛圡VP锛?*
 
-- 主机 arena：复用 PLE 的 host 绑定机制，但专家需要"可上传切片"而非只读整表——在 `WeightView` 的 host 指针上直接 `cudaMemcpyAsync` 到设备槽（页对齐）。
-- 设备槽：每层 `K_slots` 个 q4/q5 slab（按格式分池），槽表 int32（expert → slot），未命中先上传；淘汰用 clock/LRU。槽描述符按槽固定 `(n, k)`，避免每次重建 kernel 参数。
-- MoE 计算：`moe_ffn_dynamic(hidden, slot_table, …)`：gate_up 用 generic q4 GEMM（按槽指针 + int32 槽表），SiLU×gate，down 用 generic q5；router 与 shared expert 常驻不变。
-- 预取：在计算第 L 层 FFN 之前对 L+1 层发 `cudaMemcpyAsync` 到第二组槽；事件/流同步；解码每轮一次。
-- 预填充走"整层上传 + 现有 bank"更划算（每层 461 MB），decode 走槽表；两者共用 slab。
-- 开关：`--expert-host` / `--expert-cache-mb`；默认关闭，只在 16 GB 档 launcher 预设开启。
+- 涓绘満 arena锛氬鐢?PLE 鐨?host 缁戝畾鏈哄埗锛屼絾涓撳闇€瑕?鍙笂浼犲垏鐗?鑰岄潪鍙鏁磋〃鈥斺€斿湪 `WeightView` 鐨?host 鎸囬拡涓婄洿鎺?`cudaMemcpyAsync` 鍒拌澶囨Ы锛堥〉瀵归綈锛夈€?
+- 璁惧妲斤細姣忓眰 `K_slots` 涓?q4/q5 slab锛堟寜鏍煎紡鍒嗘睜锛夛紝妲借〃 int32锛坋xpert 鈫?slot锛夛紝鏈懡涓厛涓婁紶锛涙窐姹扮敤 clock/LRU銆傛Ы鎻忚堪绗︽寜妲藉浐瀹?`(n, k)`锛岄伩鍏嶆瘡娆￠噸寤?kernel 鍙傛暟銆?
+- MoE 璁＄畻锛歚moe_ffn_dynamic(hidden, slot_table, 鈥?`锛歡ate_up 鐢?generic q4 GEMM锛堟寜妲芥寚閽?+ int32 妲借〃锛夛紝SiLU脳gate锛宒own 鐢?generic q5锛況outer 涓?shared expert 甯搁┗涓嶅彉銆?
+- 棰勫彇锛氬湪璁＄畻绗?L 灞?FFN 涔嬪墠瀵?L+1 灞傚彂 `cudaMemcpyAsync` 鍒扮浜岀粍妲斤紱浜嬩欢/娴佸悓姝ワ紱瑙ｇ爜姣忚疆涓€娆°€?
+- 棰勫～鍏呰蛋"鏁村眰涓婁紶 + 鐜版湁 bank"鏇村垝绠楋紙姣忓眰 461 MB锛夛紝decode 璧版Ы琛紱涓よ€呭叡鐢?slab銆?
+- 寮€鍏筹細`--expert-host` / `--expert-cache-mb`锛涢粯璁ゅ叧闂紝鍙湪 16 GB 妗?launcher 棰勮寮€鍚€?
 
-**验证口径**
+**楠岃瘉鍙ｅ緞**
 
-- 正确性：同一贪心 prompt，P7 与常驻路径 token 序列一致（≤2048 稠密与 >2048 稀疏各抽样 32/128 token）。
-- 性能：host→device 实测带宽、每层上传字节、热缓存命中率、decode/prefill tok/s；与 §10.6 预算表对照。
-- 回归：27B 四个产物（`qwen3_8_27b_a8`、`dflash2`、`dspine`、`GSQ-RCO`）+ Qwen4 常驻路径；P7 关闭时不得改变现有行为；`ninfer_*_test` 全绿。
-- 边界：host 内存不足、槽不足（强制淘汰）、batch>1、投机解码同时开启。
+- 姝ｇ‘鎬э細鍚屼竴璐績 prompt锛孭7 涓庡父椹昏矾寰?token 搴忓垪涓€鑷达紙鈮?048 绋犲瘑涓?>2048 绋€鐤忓悇鎶芥牱 32/128 token锛夈€?
+- 鎬ц兘锛歨ost鈫抎evice 瀹炴祴甯﹀銆佹瘡灞備笂浼犲瓧鑺傘€佺儹缂撳瓨鍛戒腑鐜囥€乨ecode/prefill tok/s锛涗笌 搂10.6 棰勭畻琛ㄥ鐓с€?
+- 鍥炲綊锛?7B 鍥涗釜浜х墿锛坄qwen3_8_27b_a8`銆乣dflash2`銆乣dspine`銆乣GSQ-RCO`锛? Qwen4 甯搁┗璺緞锛汸7 鍏抽棴鏃朵笉寰楁敼鍙樼幇鏈夎涓猴紱`ninfer_*_test` 鍏ㄧ豢銆?
+- 杈圭晫锛歨ost 鍐呭瓨涓嶈冻銆佹Ы涓嶈冻锛堝己鍒舵窐姹帮級銆乥atch>1銆佹姇鏈鸿В鐮佸悓鏃跺紑鍚€?
 
-**风险与开放问题**
+**椋庨櫓涓庡紑鏀鹃棶棰?*
 
-- 本机 PCIe 实测带宽若低于 8 GB/s，解码会掉到 10 tok/s 量级，需要重新评估产品价值。
-- Windows pinned memory / WDDM 的拷贝开销；大块 `cudaHostRegister` 还是逐层 pinned。
-- 通用 q4/q5 单专家 GEMM 可能只有 bank 的 1/3–1/2；"每槽固定形状 bank"是后续优化点。
-- 8 路并发时专家并集膨胀（最多 64 专家/层），预算要按最坏情况算。
-- 16 GB 上 KV 262k 需 2.7 GB；是否要 KV 量化腾出槽空间，属独立议题。
-- 与 PLE（已 eager）、QSA 稀疏（>2048）同时启用时的显存/时序需要一起测。
+- 鏈満 PCIe 瀹炴祴甯﹀鑻ヤ綆浜?8 GB/s锛岃В鐮佷細鎺夊埌 10 tok/s 閲忕骇锛岄渶瑕侀噸鏂拌瘎浼颁骇鍝佷环鍊笺€?
+- Windows pinned memory / WDDM 鐨勬嫹璐濆紑閿€锛涘ぇ鍧?`cudaHostRegister` 杩樻槸閫愬眰 pinned銆?
+- 閫氱敤 q4/q5 鍗曚笓瀹?GEMM 鍙兘鍙湁 bank 鐨?1/3鈥?/2锛?姣忔Ы鍥哄畾褰㈢姸 bank"鏄悗缁紭鍖栫偣銆?
+- 8 璺苟鍙戞椂涓撳骞堕泦鑶ㄨ儉锛堟渶澶?64 涓撳/灞傦級锛岄绠楄鎸夋渶鍧忔儏鍐电畻銆?
+- 16 GB 涓?KV 262k 闇€ 2.7 GB锛涙槸鍚﹁ KV 閲忓寲鑵惧嚭妲界┖闂达紝灞炵嫭绔嬭棰樸€?
+- 涓?PLE锛堝凡 eager锛夈€丵SA 绋€鐤忥紙>2048锛夊悓鏃跺惎鐢ㄦ椂鐨勬樉瀛?鏃跺簭闇€瑕佷竴璧锋祴銆?
 
-## 11. 实施进展（P0 / P2 / P2b / P3）
+## 11. 瀹炴柦杩涘睍锛圥0 / P2 / P2b / P3锛?
 
-本节记录当前分支已落地的事实，作为 §9 清单的实际状态补充。
+鏈妭璁板綍褰撳墠鍒嗘敮宸茶惤鍦扮殑浜嬪疄锛屼綔涓?搂9 娓呭崟鐨勫疄闄呯姸鎬佽ˉ鍏呫€?
 
-### 11.1 P0：加载与容量语义（已完成）
+### 11.1 P0锛氬姞杞戒笌瀹归噺璇箟锛堝凡瀹屾垚锛?
 
-- `out/qwen4_35b_a3b_q4e_q8.ninfer`（单文件 44.58 GB，1318 个对象）可加载：20.0 GiB 权重 4.5s（~4.5 GiB/s），前 27 token 在 ~100ms 内完成。
-- `tests/models/qwen4_moe/test_config.cpp`（`ninfer_qwen4_config_test`）覆盖 `max_position_embeddings=1048576` 不被运行容量裁剪、HC/QSA/PLE 拓扑、sigmoid gate、PLE 哈希表与负例。
-- 修复的 P0 缺陷：null normalizer；`text_config.mtp` 宽松成员；`Use` 缺失（`text/hyper/mixer/in_down` 等）；Qwen4 无 `text/final_norm` 时 collapse 走拷贝；Qwen4 特殊 token `` 导致 thinking control 自检失败（改为只要求开头标记精确）；q8/bf16 dispatch 无匹配形状时的通用回退；GDN sigmoid 输出 gate（`gated_rmsnorm` + `GatedSigmoid` 尾处理）。
-- P0 加载失败信息的定位方法：给 `src/models/qwen4_moe/model.cpp` 的 Use 报错加上参数名与 uses 计数。
+- `out/qwen4_35b_a3b_q4e_q8.ninfer`锛堝崟鏂囦欢 44.58 GB锛?318 涓璞★級鍙姞杞斤細20.0 GiB 鏉冮噸 4.5s锛垀4.5 GiB/s锛夛紝鍓?27 token 鍦?~100ms 鍐呭畬鎴愩€?
+- `tests/models/qwen4_moe/test_config.cpp`锛坄ninfer_qwen4_config_test`锛夎鐩?`max_position_embeddings=1048576` 涓嶈杩愯瀹归噺瑁佸壀銆丠C/QSA/PLE 鎷撴墤銆乻igmoid gate銆丳LE 鍝堝笇琛ㄤ笌璐熶緥銆?
+- 淇鐨?P0 缂洪櫡锛歯ull normalizer锛沗text_config.mtp` 瀹芥澗鎴愬憳锛沗Use` 缂哄け锛坄text/hyper/mixer/in_down` 绛夛級锛決wen4 鏃?`text/final_norm` 鏃?collapse 璧版嫹璐濓紱Qwen4 鐗规畩 token `` 瀵艰嚧 thinking control 鑷澶辫触锛堟敼涓哄彧瑕佹眰寮€澶存爣璁扮簿纭級锛泀8/bf16 dispatch 鏃犲尮閰嶅舰鐘舵椂鐨勯€氱敤鍥為€€锛汫DN sigmoid 杈撳嚭 gate锛坄gated_rmsnorm` + `GatedSigmoid` 灏惧鐞嗭級銆?
+- P0 鍔犺浇澶辫触淇℃伅鐨勫畾浣嶆柟娉曪細缁?`src/models/qwen4_moe/model.cpp` 鐨?Use 鎶ラ敊鍔犱笂鍙傛暟鍚嶄笌 uses 璁℃暟銆?
 
-### 11.2 P2/P2b：HyperConnection 与 PLE（已完成）
+### 11.2 P2/P2b锛欻yperConnection 涓?PLE锛堝凡瀹屾垚锛?
 
-- 新算子：`mul_scalar`、`scaled_sigmoid`、`hyper_mix`、`hyper_inject`、`repeat_streams`、`ple_gate`、`ple_scale`、`ple_conv`、`ple_conv_state_update`；全部有 FP64/FP32 oracle 测试（`ninfer_hyper_test` 输出 `OK hyper`，`ninfer_ple_math_test` 输出 `OK ple`）。
-- PLE 语义（对齐 HF）：`gate = (Σ key·query)/sqrt(hidden)`，`|gate|.clamp_min(1e-6).sqrt() * sign(gate)`；`gated = sigmoid(gate)*value`；`out = gated + silu(conv(norm_conv(gated), dilation=3, kernel=4))`；conv state 长度 9。
-- PLE 表常驻主机：`plex` 的 128 个 q8 分片（`[1250028,128]`，q8_g32_fp16/row_split_k128_v1）通过 `Residency::Host` 绑定，`row = head_offsets[band] + hash`、`shard = row / shard_rows`、`row_in_shard = row % shard_rows`，主机解码 q8 组后 H2D 到 `[2048,T]`。
-- 接线：`run_layers` 的 hyper 分支在层首调用 `ple_inject`（PLE 作用在 8192 宽 residual 上）；`norm_key/norm_query/norm_conv` 按 2048 一组做分组 RMSNorm。
-- PLE 需要逐轮 host 计算，无法放进 CUDA Graph：`planning/startup.cpp` 对 PLE 模型禁用图（`allowance 0 B`），decode 走 eager；`batch > 1` 的 decode 显式报错（待批量 staging）。
-- 已知待办：decode 的 round-input staging 仍由 Program 在每轮前完成（当前单请求可用），批量路径未实现；PLE 的 conv state 由执行层私有 `PleRuntime` 持有。
+- 鏂扮畻瀛愶細`mul_scalar`銆乣scaled_sigmoid`銆乣hyper_mix`銆乣hyper_inject`銆乣repeat_streams`銆乣ple_gate`銆乣ple_scale`銆乣ple_conv`銆乣ple_conv_state_update`锛涘叏閮ㄦ湁 FP64/FP32 oracle 娴嬭瘯锛坄ninfer_hyper_test` 杈撳嚭 `OK hyper`锛宍ninfer_ple_math_test` 杈撳嚭 `OK ple`锛夈€?
+- PLE 璇箟锛堝榻?HF锛夛細`gate = (危 key路query)/sqrt(hidden)`锛宍|gate|.clamp_min(1e-6).sqrt() * sign(gate)`锛沗gated = sigmoid(gate)*value`锛沗out = gated + silu(conv(norm_conv(gated), dilation=3, kernel=4))`锛沜onv state 闀垮害 9銆?
+- PLE 琛ㄥ父椹讳富鏈猴細`plex` 鐨?128 涓?q8 鍒嗙墖锛坄[1250028,128]`锛宷8_g32_fp16/row_split_k128_v1锛夐€氳繃 `Residency::Host` 缁戝畾锛宍row = head_offsets[band] + hash`銆乣shard = row / shard_rows`銆乣row_in_shard = row % shard_rows`锛屼富鏈鸿В鐮?q8 缁勫悗 H2D 鍒?`[2048,T]`銆?
+- 鎺ョ嚎锛歚run_layers` 鐨?hyper 鍒嗘敮鍦ㄥ眰棣栬皟鐢?`ple_inject`锛圥LE 浣滅敤鍦?8192 瀹?residual 涓婏級锛沗norm_key/norm_query/norm_conv` 鎸?2048 涓€缁勫仛鍒嗙粍 RMSNorm銆?
+- PLE 闇€瑕侀€愯疆 host 璁＄畻锛屾棤娉曟斁杩?CUDA Graph锛歚planning/startup.cpp` 瀵?PLE 妯″瀷绂佺敤鍥撅紙`allowance 0 B`锛夛紝decode 璧?eager锛沗batch > 1` 鐨?decode 鏄惧紡鎶ラ敊锛堝緟鎵归噺 staging锛夈€?
+- 宸茬煡寰呭姙锛歞ecode 鐨?round-input staging 浠嶇敱 Program 鍦ㄦ瘡杞墠瀹屾垚锛堝綋鍓嶅崟璇锋眰鍙敤锛夛紝鎵归噺璺緞鏈疄鐜帮紱PLE 鐨?conv state 鐢辨墽琛屽眰绉佹湁 `PleRuntime` 鎸佹湁銆?
 
-### 11.3 P3：数值等价性（tiny 夹具已闭环）
+### 11.3 P3锛氭暟鍊肩瓑浠锋€э紙tiny 澶瑰叿宸查棴鐜級
 
-- 建立 tiny2 差分夹具：`out/qwen4-35b-a3b/tiny2` 用真实 config 但随机权重、hidden 2048、2 层（GDN + full）、256 专家 top-8、PLE 落 layer 0，字典保持 248320 以复用真实 tokenizer；参考实现为 transformers 5.26 的 `Qwen4MoeForConditionalGeneration`（fp32 CPU，`use_kernels=False`）。
-- 对比口径：同一 prompt（raw 模板，5 个 token）最后一个位置的 logits，去均值余弦；逐层残差对比用 `model.language_model.layers[i]` 输出。
-- 定位并修复的三处接线错误（均属 PLE/布局层）：
-  1. `ple_gather_host` 把 staged 缓冲区写成 band 主序，而 `PlePlan::embedding` 是 token 主序（`t*width + d`）；
-  2. `ple_scale` 的 `value` 下标仍按 channel 主序（`d*tokens + t`），改为 token 主序；
-  3. `ple_conv` 的抽头方向：参考 `causal_conv1d_fn(padding=(K-1)*dilation)` 在因果裁剪后等价于 `x[t-(K-1-k)*dilation]`，且 conv 权重按 `[kernel, channels]` 存储（artifact `[4,8192]`）。
-- 当前一致性（q8 产物 vs fp32 参考）：`ple/key|keyn|queryn|value|gated|normed|out` 余弦 1.0000，layer0/layer1 残差余弦 0.9999–1.0000，最终 logits 余弦 **0.9998**、标准差 0.4469 vs 0.4449；greedy 首 token 与参考一致（190906）。
-- 第二个 token 起出现分歧的原因已确认是 bf16 logits 量化并列：参考 fp32 的 top1/top2 间距仅 0.0083，小于 bf16 在 1.9 处的 ulp（0.0078），引擎 logits 两者同值，argmax 取较小 id——属数值精度而非接线错误。
-- 长上下文（跨 prefill chunk、≤2048 仍走 dense 因果注意力）：1110 token 的 prompt（1024 + 86 两个 chunk）对参考 fp32 的最终 logits 余弦 **0.99982**、标准差 0.44641 vs 0.44645、top-5 完全相同、argmax 一致（198202）。跨 chunk 的 rope 位置、KV 追加、PLE conv 状态与历史哈希均正确。
-- 该长 prompt 首次运行暴露真实缺陷：`qwen4_moe` 的 workspace 规划从未为 HyperConnection/PLE 预留 scratch（`execution/text.cpp` 的 `hyper_scratch`、`wide_a/wide_b/sublayer`、`ple_inject` 的 8 块中间量），运行时从 arena 现分配，T≥640 即 `bad allocation`。已在 `program/planning/startup.cpp` 的 `target_body` 中按运行时顺序规划（`workspace::hyper_roots` 常驻、`workspace::ple_scratch` 逐层 scope）。
-- 仍待做：>2048 触发 QSA/indexer 的稀疏等价性、真实 35B 产物与参考输出的对话抽样对比。
+- 寤虹珛 tiny2 宸垎澶瑰叿锛歚out/qwen4-35b-a3b/tiny2` 鐢ㄧ湡瀹?config 浣嗛殢鏈烘潈閲嶃€乭idden 2048銆? 灞傦紙GDN + full锛夈€?56 涓撳 top-8銆丳LE 钀?layer 0锛屽瓧鍏镐繚鎸?248320 浠ュ鐢ㄧ湡瀹?tokenizer锛涘弬鑰冨疄鐜颁负 transformers 5.26 鐨?`Qwen4MoeForConditionalGeneration`锛坒p32 CPU锛宍use_kernels=False`锛夈€?
+- 瀵规瘮鍙ｅ緞锛氬悓涓€ prompt锛坮aw 妯℃澘锛? 涓?token锛夋渶鍚庝竴涓綅缃殑 logits锛屽幓鍧囧€间綑寮︼紱閫愬眰娈嬪樊瀵规瘮鐢?`model.language_model.layers[i]` 杈撳嚭銆?
+- 瀹氫綅骞朵慨澶嶇殑涓夊鎺ョ嚎閿欒锛堝潎灞?PLE/甯冨眬灞傦級锛?
+  1. `ple_gather_host` 鎶?staged 缂撳啿鍖哄啓鎴?band 涓诲簭锛岃€?`PlePlan::embedding` 鏄?token 涓诲簭锛坄t*width + d`锛夛紱
+  2. `ple_scale` 鐨?`value` 涓嬫爣浠嶆寜 channel 涓诲簭锛坄d*tokens + t`锛夛紝鏀逛负 token 涓诲簭锛?
+  3. `ple_conv` 鐨勬娊澶存柟鍚戯細鍙傝€?`causal_conv1d_fn(padding=(K-1)*dilation)` 鍦ㄥ洜鏋滆鍓悗绛変环浜?`x[t-(K-1-k)*dilation]`锛屼笖 conv 鏉冮噸鎸?`[kernel, channels]` 瀛樺偍锛坅rtifact `[4,8192]`锛夈€?
+- 褰撳墠涓€鑷存€э紙q8 浜х墿 vs fp32 鍙傝€冿級锛歚ple/key|keyn|queryn|value|gated|normed|out` 浣欏鸡 1.0000锛宭ayer0/layer1 娈嬪樊浣欏鸡 0.9999鈥?.0000锛屾渶缁?logits 浣欏鸡 **0.9998**銆佹爣鍑嗗樊 0.4469 vs 0.4449锛沢reedy 棣?token 涓庡弬鑰冧竴鑷达紙190906锛夈€?
+- 绗簩涓?token 璧峰嚭鐜板垎姝х殑鍘熷洜宸茬‘璁ゆ槸 bf16 logits 閲忓寲骞跺垪锛氬弬鑰?fp32 鐨?top1/top2 闂磋窛浠?0.0083锛屽皬浜?bf16 鍦?1.9 澶勭殑 ulp锛?.0078锛夛紝寮曟搸 logits 涓よ€呭悓鍊硷紝argmax 鍙栬緝灏?id鈥斺€斿睘鏁板€肩簿搴﹁€岄潪鎺ョ嚎閿欒銆?
+- 闀夸笂涓嬫枃锛堣法 prefill chunk銆佲墹2048 浠嶈蛋 dense 鍥犳灉娉ㄦ剰鍔涳級锛?110 token 鐨?prompt锛?024 + 86 涓や釜 chunk锛夊鍙傝€?fp32 鐨勬渶缁?logits 浣欏鸡 **0.99982**銆佹爣鍑嗗樊 0.44641 vs 0.44645銆乼op-5 瀹屽叏鐩稿悓銆乤rgmax 涓€鑷达紙198202锛夈€傝法 chunk 鐨?rope 浣嶇疆銆並V 杩藉姞銆丳LE conv 鐘舵€佷笌鍘嗗彶鍝堝笇鍧囨纭€?
+- 璇ラ暱 prompt 棣栨杩愯鏆撮湶鐪熷疄缂洪櫡锛歚qwen4_moe` 鐨?workspace 瑙勫垝浠庢湭涓?HyperConnection/PLE 棰勭暀 scratch锛坄execution/text.cpp` 鐨?`hyper_scratch`銆乣wide_a/wide_b/sublayer`銆乣ple_inject` 鐨?8 鍧椾腑闂撮噺锛夛紝杩愯鏃朵粠 arena 鐜板垎閰嶏紝T鈮?40 鍗?`bad allocation`銆傚凡鍦?`program/planning/startup.cpp` 鐨?`target_body` 涓寜杩愯鏃堕『搴忚鍒掞紙`workspace::hyper_roots` 甯搁┗銆乣workspace::ple_scratch` 閫愬眰 scope锛夈€?
+- 浠嶅緟鍋氾細>2048 瑙﹀彂 QSA/indexer 鐨勭█鐤忕瓑浠锋€с€佺湡瀹?35B 浜х墿涓庡弬鑰冭緭鍑虹殑瀵硅瘽鎶芥牱瀵规瘮銆?
 
-### 11.4 当前验证状态
+### 11.4 褰撳墠楠岃瘉鐘舵€?
 
-- `build-4080s`、`build-dev` 全绿；`ninfer_ple_math_test`（`OK ple`）、`ninfer_hyper_test`（`OK hyper`）、`ninfer_qwen4_config_test`（`ok`）、`ninfer_indexer_ops_test`（`OK indexer`）、`ninfer_qwen3_5_frontend_test`、`ninfer_decode_graph_test` 全部 exit 0。
-- 差分用的临时 dump/开关（`NINFER_DUMP_LAYERS`/`NINFER_DUMP_LOGITS`/`NINFER_DUMP_DECODE`/`NINFER_TRACE_*`/`NINFER_SKIP_PLE`/`NINFER_PLE_DEBUG`）已从源码移除；P4 调试期间又重新加回了 `NINFER_DUMP_LOGITS`，P4 收尾时必须再次删除。
+- `build-4080s`銆乣build-dev` 鍏ㄧ豢锛沗ninfer_ple_math_test`锛坄OK ple`锛夈€乣ninfer_hyper_test`锛坄OK hyper`锛夈€乣ninfer_qwen4_config_test`锛坄ok`锛夈€乣ninfer_indexer_ops_test`锛坄OK indexer`锛夈€乣ninfer_qwen3_5_frontend_test`銆乣ninfer_decode_graph_test` 鍏ㄩ儴 exit 0銆?
+- 宸垎鐢ㄧ殑涓存椂 dump/寮€鍏筹紙`NINFER_DUMP_LAYERS`/`NINFER_DUMP_LOGITS`/`NINFER_DUMP_DECODE`/`NINFER_TRACE_*`/`NINFER_SKIP_PLE`/`NINFER_PLE_DEBUG`锛夊凡浠庢簮鐮佺Щ闄わ紱P4 璋冭瘯鏈熼棿鍙堥噸鏂板姞鍥炰簡 `NINFER_DUMP_LOGITS`锛孭4 鏀跺熬鏃跺繀椤诲啀娆″垹闄ゃ€?
 
-### 11.5 P4：QSA/indexer（已完成）
+### 11.5 P4锛歈SA/indexer锛堝凡瀹屾垚锛?
 
-参考 `D:\TMP\qwen4_modeling.py` 与 `transformers.masking_utils`：
+鍙傝€?`D:\TMP\qwen4_modeling.py` 涓?`transformers.masking_utils`锛?
 
-- indexer 输入是**归一化前**的 hidden；`index_qk_proj`（`[640,2048]`）拆成 q（`indexer_n_heads=4` × 128）与 k（`indexer_kv_heads=1` × 128）。
-- q：`q_layernorm`（unit-offset RMSNorm，head_dim）后做 rope；cos/sin 取 group 起始位置的（`apply_rotary_pos_emb(..., unsqueeze_dim=2)`）。
-- k 压缩：pool 为 `indexer_compress_ratio=4` 个 token；每 pool 取 `k`、`cos`、`sin` 的**均值** → `k_layernorm` → 用 pool 起始 token 的 cos/sin 做 rope。不足 4 的尾部由 cache 的 tail 跨步保留（编码增量与 decode 一致）。
-- 打分：`scores = relu(q·kᵀ).sum(heads) / sqrt(128)`，即每 pool 一个分数。
-- 选择：`group_budget = budget/group_size = 2048/4 = 512`，只从**完整** pool 里取 top-512，展平成 2048 个逻辑 token index，再补上未完成的 tail（`group_size-1` 个，超出预算），其余用 `-1` 填充；mask 只保留这些物理 KV 位置（casuality 已由索引保证，不再叠加 dense causal mask）。
-- ≤2048 时 `complete_groups ≤ 512 == group_budget`，选择退化为全选，因此 P3 用 dense causal 已验证的结论与参考一致；>2048 必须实现上面的稀疏路径。
-- 引擎侧缺口：没有稀疏选择注意力算子（`include/ninfer/ops/softmax_attention.h` 只有 dense causal / cached / context）；需要新增（a）pool padding+mean 与 group-skip 的压缩态（bf16 kv + fp32 状态）、(b) 每 query 的 top-k（k ≤ 512，全 1M 上下文下候选 262144 个 pool）、(c) 以 index 列表为输入的 gather-attention。indexer 的 `query/key` 权重已绑定。
+- indexer 杈撳叆鏄?*褰掍竴鍖栧墠**鐨?hidden锛沗index_qk_proj`锛坄[640,2048]`锛夋媶鎴?q锛坄indexer_n_heads=4` 脳 128锛変笌 k锛坄indexer_kv_heads=1` 脳 128锛夈€?
+- q锛歚q_layernorm`锛坲nit-offset RMSNorm锛宧ead_dim锛夊悗鍋?rope锛沜os/sin 鍙?group 璧峰浣嶇疆鐨勶紙`apply_rotary_pos_emb(..., unsqueeze_dim=2)`锛夈€?
+- k 鍘嬬缉锛歱ool 涓?`indexer_compress_ratio=4` 涓?token锛涙瘡 pool 鍙?`k`銆乣cos`銆乣sin` 鐨?*鍧囧€?* 鈫?`k_layernorm` 鈫?鐢?pool 璧峰 token 鐨?cos/sin 鍋?rope銆備笉瓒?4 鐨勫熬閮ㄧ敱 cache 鐨?tail 璺ㄦ淇濈暀锛堢紪鐮佸閲忎笌 decode 涓€鑷达級銆?
+- 鎵撳垎锛歚scores = relu(q路k岬€).sum(heads) / sqrt(128)`锛屽嵆姣?pool 涓€涓垎鏁般€?
+- 閫夋嫨锛歚group_budget = budget/group_size = 2048/4 = 512`锛屽彧浠?*瀹屾暣** pool 閲屽彇 top-512锛屽睍骞虫垚 2048 涓€昏緫 token index锛屽啀琛ヤ笂鏈畬鎴愮殑 tail锛坄group_size-1` 涓紝瓒呭嚭棰勭畻锛夛紝鍏朵綑鐢?`-1` 濉厖锛沵ask 鍙繚鐣欒繖浜涚墿鐞?KV 浣嶇疆锛坈asuality 宸茬敱绱㈠紩淇濊瘉锛屼笉鍐嶅彔鍔?dense causal mask锛夈€?
+- 鈮?048 鏃?`complete_groups 鈮?512 == group_budget`锛岄€夋嫨閫€鍖栦负鍏ㄩ€夛紝鍥犳 P3 鐢?dense causal 宸查獙璇佺殑缁撹涓庡弬鑰冧竴鑷达紱>2048 蹇呴』瀹炵幇涓婇潰鐨勭█鐤忚矾寰勩€?
+- 寮曟搸渚х己鍙ｏ細娌℃湁绋€鐤忛€夋嫨娉ㄦ剰鍔涚畻瀛愶紙`include/ninfer/ops/softmax_attention.h` 鍙湁 dense causal / cached / context锛夛紱闇€瑕佹柊澧烇紙a锛塸ool padding+mean 涓?group-skip 鐨勫帇缂╂€侊紙bf16 kv + fp32 鐘舵€侊級銆?b) 姣?query 鐨?top-k锛坘 鈮?512锛屽叏 1M 涓婁笅鏂囦笅鍊欓€?262144 涓?pool锛夈€?c) 浠?index 鍒楄〃涓鸿緭鍏ョ殑 gather-attention銆俰ndexer 鐨?`query/key` 鏉冮噸宸茬粦瀹氥€?
 
-算子层已落地（`include/ninfer/ops/indexer.h`，`src/ops/{kernel,launcher,wrapper}/indexer*`，`tests/ops/test_indexer.cpp`）：
+绠楀瓙灞傚凡钀藉湴锛坄include/ninfer/ops/indexer.h`锛宍src/ops/{kernel,launcher,wrapper}/indexer*`锛宍tests/ops/test_indexer.cpp`锛夛細
 
-- `indexer_cos_sin(positions, theta, rotary, cos, sin)`：`cos/sin` 为 `[rotary, T]` FP32、两半重复。
-- `indexer_copy_columns`、`indexer_group_mean`（pool 均值）、`indexer_rope_apply`（partial rotary，非旋转位拷贝）。
-- `indexer_scores(q, k, scores, heads, head_dim, scale)`：`relu(Σ_heads q·k)·scale`，`[groups, T]` FP32。
-- `indexer_topk(scores, k, selection)`：每 query 取 top-k pool（`k ≤ 1024`，插入排序，稳定 tie-break），`[k, T]` I32。
-- `indexer_group_mean_f32`：cos/sin 表的 FP32 pool 均值。
-- `indexer_norm_rope(x, weight, cos, sin, heads, rotary, eps, out)`：逐 head 的 unit-offset RMSNorm + partial rope（indexer 的 q/k 都用它）。
-- `indexer_topk_masked(scores, positions, ratio, k, selection)`：只在实际位置已完成（`p*ratio+ratio-1 ≤ position`）的 pool 里选 top-k，`-1` 填充，对应参考的 `complete_groups` 语义。
-- 全部按 **token-major**（`token*channels+channel`）布局；`ninfer_indexer_ops_test` 以 FP64 oracle 覆盖 9 个算子并通过（`OK indexer`）。
+- `indexer_cos_sin(positions, theta, rotary, cos, sin)`锛歚cos/sin` 涓?`[rotary, T]` FP32銆佷袱鍗婇噸澶嶃€?
+- `indexer_copy_columns`銆乣indexer_group_mean`锛坧ool 鍧囧€硷級銆乣indexer_rope_apply`锛坧artial rotary锛岄潪鏃嬭浆浣嶆嫹璐濓級銆?
+- `indexer_scores(q, k, scores, heads, head_dim, scale)`锛歚relu(危_heads q路k)路scale`锛宍[groups, T]` FP32銆?
+- `indexer_topk(scores, k, selection)`锛氭瘡 query 鍙?top-k pool锛坄k 鈮?1024`锛屾彃鍏ユ帓搴忥紝绋冲畾 tie-break锛夛紝`[k, T]` I32銆?
+- `indexer_group_mean_f32`锛歝os/sin 琛ㄧ殑 FP32 pool 鍧囧€笺€?
+- `indexer_norm_rope(x, weight, cos, sin, heads, rotary, eps, out)`锛氶€?head 鐨?unit-offset RMSNorm + partial rope锛坕ndexer 鐨?q/k 閮界敤瀹冿級銆?
+- `indexer_topk_masked(scores, positions, ratio, k, selection)`锛氬彧鍦ㄥ疄闄呬綅缃凡瀹屾垚锛坄p*ratio+ratio-1 鈮?position`锛夌殑 pool 閲岄€?top-k锛宍-1` 濉厖锛屽搴斿弬鑰冪殑 `complete_groups` 璇箟銆?
+- 鍏ㄩ儴鎸?**token-major**锛坄token*channels+channel`锛夊竷灞€锛沗ninfer_indexer_ops_test` 浠?FP64 oracle 瑕嗙洊 9 涓畻瀛愬苟閫氳繃锛坄OK indexer`锛夈€?
 
-模型接线待做，按以下顺序：
+妯″瀷鎺ョ嚎寰呭仛锛屾寜浠ヤ笅椤哄簭锛?
 
-1. `SequenceState::indexer` 持有压缩 key 缓存（`[head_dim, T/ratio]` bf16）与跨 chunk 的 tail（≤3 token 的 `(k, cos, sin)`），prefill 每 chunk 增量压缩；`indexer_copy_columns` 负责把 chunk 内 key 拷进缓存并保留 tail。
-2. 每个 full-attention 层：`linear` 得到 `qk`（`[640,T]`），拆 q/k → `q_layernorm`/`k_layernorm`（unit offset）→ `indexer_rope_apply` → `indexer_scores` → `indexer_topk` → 展平成物理 token 索引（tail 追加 + `-1` 填充）。
-3. 稀疏注意力：新增 gather 版本（按 `selection[rank,t]` 取 K/V 行做 score/softmax/reduce；`-1` 行权重为 0），先在 4096-token tiny2 上对 HF 参考验证，再切 35B。
-4. ~~移除 P4 期间临时加回的 `NINFER_DUMP_LOGITS`。~~（已于 P4 收尾完成：`NINFER_DUMP_*`/`NINFER_FORCE_*`/`NINFER_PROBE_SPARSE` 与 `sparse_probe.h` 全部删除，清理后 4096-token 稀疏仍是 cosine 0.9998、argmax 172564。）
-- **selection 接线（2026-12-06）**：`execution/indexer.{h,cpp}`（`linear` + `indexer_cos_sin`/`indexer_norm_rope`/`indexer_group_mean`/`indexer_group_first`/`indexer_scores`/`indexer_topk_masked`/`indexer_selection`）在 prefill 的每个 full-attention 层调用；`SequenceState::indexer`、`PrefillContext::indexer`、`TextContext::set_indexer_sequence` 串起跨 chunk 的压缩键 cache 与 tail。dense attention 仍用于 ≤2048；gather 稀疏注意力待数值对齐后接入。
-- **数值差异定位（48-token，tiny2）**：engine `cos` 表与参考逐元素一致（cos=1.0000001）；k 范数一致（11.316 vs 11.314）但 cos≈0.83；**Q 投影（`linear(mixed, attention/indexer/query)`）完全对不上**（std 0.030 vs 参考 0.370，cos≈0）；同一 q8 权重从 artifact 反量化后与 HF fp32 cos=1.000。`attention/key`（n=128,k=2048,t=48）基本正确而 `attention/query`（n=512,k=2048,t=48）失败，**怀疑 q8 GEMM 在 n=512/k=2048/t=48 有形状覆盖缺口**；下一步给 `tests/ops` 增加该形状的独立 oracle 用例。
-- 临时调试（P4 收尾前删除）：`execution/indexer.cpp` 的 `NINFER_DUMP_SCORES` 下 `q_raw.bin`/`mixed_in.bin`/`wdbg.bin`；`text.cpp` 的 `NINFER_DUMP_SELECTION`。
-- **2026-12-06 复核**：`tests/ops/linear/test_q8_a16.cpp` 增加 `n=512,k=2048` 几何并全绿（`OK Q8_A16 Linear`），排除 q8 GEMM 形状缺口；此前 indexer 的 Q 投影异常实为调试代码漏掉了 `ops::linear` 调用（已修复）。engine 的 indexer rope 公式经逐元素复核为 `rotate_half` 前 32 对（`out[:32]=x[:32]·cos−x[32:64]·sin`），与 engine 输出 cos=1.0000。当前剩余差异：engine 的 pre-norm Q 方向与参考 pre-rope Q 仅 0.68、范数 4.2 vs 11.3，说明 **engine 传给 indexer 的 hidden 与参考的 mixer 输出不一致**（或参考记录的是归一化后的 q）；下一步给参考脚本加 indexer 输入的捕获并与 engine 的 `mixed_in` 逐元素比较。
+1. `SequenceState::indexer` 鎸佹湁鍘嬬缉 key 缂撳瓨锛坄[head_dim, T/ratio]` bf16锛変笌璺?chunk 鐨?tail锛堚墹3 token 鐨?`(k, cos, sin)`锛夛紝prefill 姣?chunk 澧為噺鍘嬬缉锛沗indexer_copy_columns` 璐熻矗鎶?chunk 鍐?key 鎷疯繘缂撳瓨骞朵繚鐣?tail銆?
+2. 姣忎釜 full-attention 灞傦細`linear` 寰楀埌 `qk`锛坄[640,T]`锛夛紝鎷?q/k 鈫?`q_layernorm`/`k_layernorm`锛坲nit offset锛夆啋 `indexer_rope_apply` 鈫?`indexer_scores` 鈫?`indexer_topk` 鈫?灞曞钩鎴愮墿鐞?token 绱㈠紩锛坱ail 杩藉姞 + `-1` 濉厖锛夈€?
+3. 绋€鐤忔敞鎰忓姏锛氭柊澧?gather 鐗堟湰锛堟寜 `selection[rank,t]` 鍙?K/V 琛屽仛 score/softmax/reduce锛沗-1` 琛屾潈閲嶄负 0锛夛紝鍏堝湪 4096-token tiny2 涓婂 HF 鍙傝€冮獙璇侊紝鍐嶅垏 35B銆?
+4. ~~绉婚櫎 P4 鏈熼棿涓存椂鍔犲洖鐨?`NINFER_DUMP_LOGITS`銆倊~锛堝凡浜?P4 鏀跺熬瀹屾垚锛歚NINFER_DUMP_*`/`NINFER_FORCE_*`/`NINFER_PROBE_SPARSE` 涓?`sparse_probe.h` 鍏ㄩ儴鍒犻櫎锛屾竻鐞嗗悗 4096-token 绋€鐤忎粛鏄?cosine 0.9998銆乤rgmax 172564銆傦級
+- **selection 鎺ョ嚎锛?026-12-06锛?*锛歚execution/indexer.{h,cpp}`锛坄linear` + `indexer_cos_sin`/`indexer_norm_rope`/`indexer_group_mean`/`indexer_group_first`/`indexer_scores`/`indexer_topk_masked`/`indexer_selection`锛夊湪 prefill 鐨勬瘡涓?full-attention 灞傝皟鐢紱`SequenceState::indexer`銆乣PrefillContext::indexer`銆乣TextContext::set_indexer_sequence` 涓茶捣璺?chunk 鐨勫帇缂╅敭 cache 涓?tail銆俤ense attention 浠嶇敤浜?鈮?048锛沢ather 绋€鐤忔敞鎰忓姏寰呮暟鍊煎榻愬悗鎺ュ叆銆?
+- **鏁板€煎樊寮傚畾浣嶏紙48-token锛宼iny2锛?*锛歟ngine `cos` 琛ㄤ笌鍙傝€冮€愬厓绱犱竴鑷达紙cos=1.0000001锛夛紱k 鑼冩暟涓€鑷达紙11.316 vs 11.314锛変絾 cos鈮?.83锛?*Q 鎶曞奖锛坄linear(mixed, attention/indexer/query)`锛夊畬鍏ㄥ涓嶄笂**锛坰td 0.030 vs 鍙傝€?0.370锛宑os鈮?锛夛紱鍚屼竴 q8 鏉冮噸浠?artifact 鍙嶉噺鍖栧悗涓?HF fp32 cos=1.000銆俙attention/key`锛坣=128,k=2048,t=48锛夊熀鏈纭€?`attention/query`锛坣=512,k=2048,t=48锛夊け璐ワ紝**鎬€鐤?q8 GEMM 鍦?n=512/k=2048/t=48 鏈夊舰鐘惰鐩栫己鍙?*锛涗笅涓€姝ョ粰 `tests/ops` 澧炲姞璇ュ舰鐘剁殑鐙珛 oracle 鐢ㄤ緥銆?
+- 涓存椂璋冭瘯锛圥4 鏀跺熬鍓嶅垹闄わ級锛歚execution/indexer.cpp` 鐨?`NINFER_DUMP_SCORES` 涓?`q_raw.bin`/`mixed_in.bin`/`wdbg.bin`锛沗text.cpp` 鐨?`NINFER_DUMP_SELECTION`銆?
+- **2026-12-06 澶嶆牳**锛歚tests/ops/linear/test_q8_a16.cpp` 澧炲姞 `n=512,k=2048` 鍑犱綍骞跺叏缁匡紙`OK Q8_A16 Linear`锛夛紝鎺掗櫎 q8 GEMM 褰㈢姸缂哄彛锛涙鍓?indexer 鐨?Q 鎶曞奖寮傚父瀹炰负璋冭瘯浠ｇ爜婕忔帀浜?`ops::linear` 璋冪敤锛堝凡淇锛夈€俥ngine 鐨?indexer rope 鍏紡缁忛€愬厓绱犲鏍镐负 `rotate_half` 鍓?32 瀵癸紙`out[:32]=x[:32]路cos鈭抶[32:64]路sin`锛夛紝涓?engine 杈撳嚭 cos=1.0000銆傚綋鍓嶅墿浣欏樊寮傦細engine 鐨?pre-norm Q 鏂瑰悜涓庡弬鑰?pre-rope Q 浠?0.68銆佽寖鏁?4.2 vs 11.3锛岃鏄?**engine 浼犵粰 indexer 鐨?hidden 涓庡弬鑰冪殑 mixer 杈撳嚭涓嶄竴鑷?*锛堟垨鍙傝€冭褰曠殑鏄綊涓€鍖栧悗鐨?q锛夛紱涓嬩竴姝ョ粰鍙傝€冭剼鏈姞 indexer 杈撳叆鐨勬崟鑾峰苟涓?engine 鐨?`mixed_in` 閫愬厓绱犳瘮杈冦€?
 
-- **selection 端到端验证（2026-12-06）**：1024-token 单 chunk 与 1110-token 跨 chunk（1024+86）的 indexer `scores`/`selection` 与 HF 参考逐元素一致（scores cosine 0.99988 / 0.99989；selection 1024/1024、86/86 行全等，含 tail 规则与 `-1` 填充）。此前 0.867 的偏差来自 dump 缺少 `cudaDeviceSynchronize()` 的竞态读数（读到了 scores 写入前的旧缓冲区），不是算法问题；`mixed_in`、`query`、压缩 `key` 均已单独对齐（cos 0.9999–1.0）。剩余 P4 工作：把 `selection` 接入 gather 式稀疏注意力（>2048 token 时替换 dense causal），并在 4096-token tiny2 上做最终等价验证。
+- **selection 绔埌绔獙璇侊紙2026-12-06锛?*锛?024-token 鍗?chunk 涓?1110-token 璺?chunk锛?024+86锛夌殑 indexer `scores`/`selection` 涓?HF 鍙傝€冮€愬厓绱犱竴鑷达紙scores cosine 0.99988 / 0.99989锛泂election 1024/1024銆?6/86 琛屽叏绛夛紝鍚?tail 瑙勫垯涓?`-1` 濉厖锛夈€傛鍓?0.867 鐨勫亸宸潵鑷?dump 缂哄皯 `cudaDeviceSynchronize()` 鐨勭珵鎬佽鏁帮紙璇诲埌浜?scores 鍐欏叆鍓嶇殑鏃х紦鍐插尯锛夛紝涓嶆槸绠楁硶闂锛沗mixed_in`銆乣query`銆佸帇缂?`key` 鍧囧凡鍗曠嫭瀵归綈锛坈os 0.9999鈥?.0锛夈€傚墿浣?P4 宸ヤ綔锛氭妸 `selection` 鎺ュ叆 gather 寮忕█鐤忔敞鎰忓姏锛?2048 token 鏃舵浛鎹?dense causal锛夛紝骞跺湪 4096-token tiny2 涓婂仛鏈€缁堢瓑浠烽獙璇併€?
 
-- **P4 完成（2026-12-06）**：gather 稀疏注意力算子 `ops::sparse_attention` + `ops::kv_cache_append`（`include/ninfer/ops/sparse_attention.h`、`src/ops/{kernel,launcher,wrapper}/sparse_attention*`、`tests/ops/test_sparse_attention.cpp`）接入 `attn_mix`：`groups > budget/ratio` 时按 indexer 选出的绝对 KV 位置做 softmax 聚合并跳过 `-1`，≤2048 仍走 dense。tiny2 与 HF 参考的最终等价：
-  - 2052 token（第三 chunk 4 token，首次触发稀疏）：logits cosine **0.99984**，argmax 234888 一致；
-  - 3072 token（第三 chunk 1024 token）：**0.9998**，argmax 234888 一致；
-  - 4096 token：**0.9998**，argmax **172564** 与参考一致。
-- **关键根因（V 平面精度）**：`KvCacheStorage::BFloat16` 下 KV cache 的 K 平面是 **bf16**、V 平面是 **fp16**（`src/core/paged_kv_storage.h:66-70` 的 `{BF16, …, {FP16, …}}`）。稀疏路径最初把 V 也按 bf16 读写，导致 dense chunk 写入的 V 行被以 bf16 解释（值域/尾数为 fp16 的位型），稀疏注意力输出退化为近似均匀平均（|a|≈1 vs dense ≈10），dense/稀疏混合时 cosine 掉到 0.27–0.71；把 append 改为 `__float2half_rn`、读取改为 `__half2float` 并让 wrapper 校验 `k_pages=BF16 / v_pages=FP16` 后全部通过。全稀疏（`NINFER_FORCE_SPARSE`）路径此前正常，正是因为读写两侧同为 bf16 误用而互相自洽。
-
-
-## 11.6 P5（MTP）现状
-
-MTP 已在 35B 制品上打通：`--spec mtp` 能加载 `mtp/*` 绑定、规划 stem 工作区、在验证批次上跑 Qwen4 stem（`hidden_norm(8192) → hyper mixer → fc_hidden` + `embedding_norm → fc_embedding`）、在草稿批次上跑 MTP 层（自己的 attn/mlp hyper 连接 + QSA + MoE，末尾 `mtp/hyper/mixer` collapse、无 final norm），并为验证批次做 PLE staging（batch=1）。
-
-现状：**草稿接受率为 0**（k=1 与 k=4 都是 0/14、0/18），而生成文本与非投机一致——说明验证路径本身不改变目标采样，但 MTP 头给出的草稿 token 与目标下一个 token 不一致。已排除：stem 的宽残差路径（用 collapse 后的 hidden 直接过 `fc_hidden` 的变体同样 0%）、MTP 投影（四行路径）、输入嵌入、验证/PLE staging。剩余可疑点集中在 MTP 层的注意力掩码/位置、MoE 路由或 proposal 头。参考实现（`D:\TMP\qwen4_modeling.py`）不含 MTP，本地没有 MTP 数值 oracle，因此该项留待后续用真实 MTP 权重做行为验证。
-
-调试期临时打印（`[dbg] stem/…`、`mtp-core enter`）仍在树中，下一次改动前删除。
+- **P4 瀹屾垚锛?026-12-06锛?*锛歡ather 绋€鐤忔敞鎰忓姏绠楀瓙 `ops::sparse_attention` + `ops::kv_cache_append`锛坄include/ninfer/ops/sparse_attention.h`銆乣src/ops/{kernel,launcher,wrapper}/sparse_attention*`銆乣tests/ops/test_sparse_attention.cpp`锛夋帴鍏?`attn_mix`锛歚groups > budget/ratio` 鏃舵寜 indexer 閫夊嚭鐨勭粷瀵?KV 浣嶇疆鍋?softmax 鑱氬悎骞惰烦杩?`-1`锛屸墹2048 浠嶈蛋 dense銆倀iny2 涓?HF 鍙傝€冪殑鏈€缁堢瓑浠凤細
+  - 2052 token锛堢涓?chunk 4 token锛岄娆¤Е鍙戠█鐤忥級锛歭ogits cosine **0.99984**锛宎rgmax 234888 涓€鑷达紱
+  - 3072 token锛堢涓?chunk 1024 token锛夛細**0.9998**锛宎rgmax 234888 涓€鑷达紱
+  - 4096 token锛?*0.9998**锛宎rgmax **172564** 涓庡弬鑰冧竴鑷淬€?
+- **鍏抽敭鏍瑰洜锛圴 骞抽潰绮惧害锛?*锛歚KvCacheStorage::BFloat16` 涓?KV cache 鐨?K 骞抽潰鏄?**bf16**銆乂 骞抽潰鏄?**fp16**锛坄src/core/paged_kv_storage.h:66-70` 鐨?`{BF16, 鈥? {FP16, 鈥}`锛夈€傜█鐤忚矾寰勬渶鍒濇妸 V 涔熸寜 bf16 璇诲啓锛屽鑷?dense chunk 鍐欏叆鐨?V 琛岃浠?bf16 瑙ｉ噴锛堝€煎煙/灏炬暟涓?fp16 鐨勪綅鍨嬶級锛岀█鐤忔敞鎰忓姏杈撳嚭閫€鍖栦负杩戜技鍧囧寑骞冲潎锛坾a|鈮? vs dense 鈮?0锛夛紝dense/绋€鐤忔贩鍚堟椂 cosine 鎺夊埌 0.27鈥?.71锛涙妸 append 鏀逛负 `__float2half_rn`銆佽鍙栨敼涓?`__half2float` 骞惰 wrapper 鏍￠獙 `k_pages=BF16 / v_pages=FP16` 鍚庡叏閮ㄩ€氳繃銆傚叏绋€鐤忥紙`NINFER_FORCE_SPARSE`锛夎矾寰勬鍓嶆甯革紝姝ｆ槸鍥犱负璇诲啓涓や晶鍚屼负 bf16 璇敤鑰屼簰鐩歌嚜娲姐€?
 
 
-## 11.7 P6（1M 容量）现状
+## 11.6 P5锛圡TP锛夌幇鐘?
 
-P6 的运行时证据（tiny2 制品，单请求、eager decode）：
+MTP 宸插湪 35B 鍒跺搧涓婃墦閫氾細`--spec mtp` 鑳藉姞杞?`mtp/*` 缁戝畾銆佽鍒?stem 宸ヤ綔鍖恒€佸湪楠岃瘉鎵规涓婅窇 Qwen4 stem锛坄hidden_norm(8192) 鈫?hyper mixer 鈫?fc_hidden` + `embedding_norm 鈫?fc_embedding`锛夈€佸湪鑽夌鎵规涓婅窇 MTP 灞傦紙鑷繁鐨?attn/mlp hyper 杩炴帴 + QSA + MoE锛屾湯灏?`mtp/hyper/mixer` collapse銆佹棤 final norm锛夛紝骞朵负楠岃瘉鎵规鍋?PLE staging锛坆atch=1锛夈€?
 
-- **1M 规划**：把 tiny2 的 `max_position_embeddings` 设为 1048576 并重新转换（`tiny2m.ninfer`）后，`--max-context 1048576` 正常规划并分配 KV：`KV capacity 1048576`、`KV capacity headroom 0 B`，5-token prompt 生成 4 token、退出码 0，没有越界或溢出。
-- **30k 提示**：30000 prompt tokens / 4 generated，prefill 3.23k tok/s，decode 407 tok/s，`KV capacity 32768`。
-- **100k 提示**：100000 prompt tokens / 4 generated，prefill 2.56k tok/s（约 39 s，98 个 1024-token 分块，第 3 块起走 QSA 稀疏选择），decode 330 tok/s，退出码 0，`KV capacity 131072`。
+鐜扮姸锛?*鑽夌鎺ュ彈鐜囦负 0**锛坘=1 涓?k=4 閮芥槸 0/14銆?/18锛夛紝鑰岀敓鎴愭枃鏈笌闈炴姇鏈轰竴鑷粹€斺€旇鏄庨獙璇佽矾寰勬湰韬笉鏀瑰彉鐩爣閲囨牱锛屼絾 MTP 澶寸粰鍑虹殑鑽夌 token 涓庣洰鏍囦笅涓€涓?token 涓嶄竴鑷淬€傚凡鎺掗櫎锛歴tem 鐨勫娈嬪樊璺緞锛堢敤 collapse 鍚庣殑 hidden 鐩存帴杩?`fc_hidden` 鐨勫彉浣撳悓鏍?0%锛夈€丮TP 鎶曞奖锛堝洓琛岃矾寰勶級銆佽緭鍏ュ祵鍏ャ€侀獙璇?PLE staging銆傚墿浣欏彲鐤戠偣闆嗕腑鍦?MTP 灞傜殑娉ㄦ剰鍔涙帺鐮?浣嶇疆銆丮oE 璺敱鎴?proposal 澶淬€傚弬鑰冨疄鐜帮紙`D:\TMP\qwen4_modeling.py`锛変笉鍚?MTP锛屾湰鍦版病鏈?MTP 鏁板€?oracle锛屽洜姝よ椤圭暀寰呭悗缁敤鐪熷疄 MTP 鏉冮噸鍋氳涓洪獙璇併€?
 
-这说明分块 prefill、跨块 KV/PLE/索引器状态、1M 位置容量在运行时是自洽的。2026-12-06 已把 `indexer_topk_masked` 的逐行插入式 top-k（`O(rows · capacity · k)`）换成 radix-select + bitonic 收尾：4-bit 位宽分 8 趟选阈值（每趟每行只扫一遍候选池），再按“分数降序、索引升序”排序输出，保持引擎既有的 rank 顺序契约（`tests/ops/test_indexer.cpp` 覆盖 mask/ratio/排序）。100k prompt 的 prefill 从 2.56k tok/s 提升到 2.83k tok/s（+10%），4096 token 稀疏输出仍与参考一致（` presta`，参考 argmax 172564），30k/100k 的正确性与容量不受影响；若 1M 全量仍是热点，下一步是把评分分块合并后再做一次选择。
-
-> 注：`tiny2`/`tiny2_fused` 的 `max_position_embeddings` 已改为 1048576 仅用于容量验证；真实 35B 制品的原生窗口本来就是 1048576。
+璋冭瘯鏈熶复鏃舵墦鍗帮紙`[dbg] stem/鈥銆乣mtp-core enter`锛変粛鍦ㄦ爲涓紝涓嬩竴娆℃敼鍔ㄥ墠鍒犻櫎銆?
 
 
-### 11.8 P5 草稿接受率（2026-12-06）
+## 11.7 P6锛?M 瀹归噺锛夌幇鐘?
 
-- 参考实现：vLLM `vllm/models/qwen4_exp/nvidia/mtp.py` 与 `hyperconnection.py`。MTP 的 `hidden_states` 是主干**宽残差**（`T, hc*H`）；`pre_fc_norm_hidden` 是 8192 的整段 RMSNorm，之后按 HC 分支分别过共享的 `fc_hidden`；embedding 分支为 `pre_fc_norm_embedding -> fc_embedding -> prev_block_output`；两者以 `hidden + block_output` 组合进入 attn/mlp 的 hyper 连接；最后由 `hyper_connection_mixer` 单独 mix 出 LM head 的采样列，下一轮草稿使用 mixer 之前的宽残差。
-- 落地：`mtp_forward_stem`、`mtp_forward_hyper`、`mtp_prefill_chunk` 已按上述语义重写，`workspace::mtp_hyper_roots` 提供宽残差/采样列缓冲；主干在 `run_layers` 末尾保留最终 mixer 之前的宽残差。
-- 证据：35B 上 `--spec mtp --draft-tokens 4` 的接受率为 45%（`6,1,1,1`），`--draft-tokens 1` 连续多轮 100%；`--draft-tokens 1` 的 16-token 复跑与不投机**逐字节一致**（含 75% 接受率的 prompt）。
-- 已知边界：`The capital of France is` 的第 7 个 token 在参考下 top-2 仅差 0.125（bf16 ulp 约 0.0078），投机路径可能选中次优 token——这是精度平局，不是状态错误。
-- 调试钩子已全部删除（`NINFER_DUMP_*`、`[plecv]` / `[plerec]`），构建与 `ninfer_*_test` 全绿。
-- **proposal 头（`--lm-head-draft`）**：制品原本没有 `text.proposal`，引擎规划时报 `selected proposal head is absent from artifact`。转换器 `tools/convert/proposal.py` 的 `add_proposal` 能按 `(token,count)` 频率表生成 indexed 短名单头；本次用 `--proposal --proposal-rows 131072`（`q4_g64_fp16` 头 + `proposal/token_ids` int32）重新转换，制品由 44 434 484 736 B 变为 44 577 615 360 B（新增 2 个 tensor）。`--spec mtp --lm-head-draft --draft-tokens 4` 实测 20 drafted / 9 accepted（45%，与完整 LM head 持平）；launcher 的 `ArtifactInfo.proposal` 自动识别并启用该选项。
-- **`--ngram chain`**：引擎侧 Qwen4 与 Qwen3.8 共用实现（`ngram_pool` / `ngram_policy`，decode 每轮 observe + chain）。默认 `--ngram-n 8` 在短 prompt 上没有命中，所以早期显示 0；用重复句（`The capital of France is Paris. The capital of France is`）配 `--ngram-n 2 --ngram-min 1` 实测 `ngram drafted 10 / accepted 6`（同轮 MTP 46.9%）。chain 的语义是「MTP 草稿 + 历史 n-gram 续写」，只有草稿/历史里出现重复片段后才会产生扩展，这是设计行为而非 Qwen4 缺陷。
-- 制品与发布：proposal 版已合并为单文件并替换 `out/qwen4_35b_a3b_q4e_q8.ninfer`，SHA-256 `5dc5b396b0d2f9e7f9a5217454b556f80c00375ab05bbf1505e758ed4241cf2e`；README（组件/格式/用法/实测）、`SHA256SUMS`、launcher 档案与 `docs/launcher.md` 同步更新，提交 `0d7c9e16`。
-- **视觉组件模型标签修正**：Qwen4 转换器复用了 Qwen3.5 的 vision 构建器，制品 `vision.config.model_type` 被写成 `qwen3_5_moe_vision`，导致 `--vision` 启动报 `Qwen4 config: unknown Vision model_type`。已在 `tools/convert/qwen4_moe.py` 里把该字段改写为 `qwen4_moe_vision`（视觉塔的数学与 Qwen3.5 共用，仅标签不同），并对已发布制品就地修正目录 JSON（4 KB 之外只差 2 字节，权重不变），新 SHA-256 即上行的 `5dc5b396…`。同时 `src/models/qwen4_moe/program/planning/startup.cpp` 增加校验：Qwen4 的 KV 只接受 `--kv-dtype bf16`（稀疏 attention 的缓存是 bf16 K + fp16 V），其他档位在启动期报 `Qwen4 sparse attention stores K as bf16 and V as fp16; use --kv-dtype bf16`。
+P6 鐨勮繍琛屾椂璇佹嵁锛坱iny2 鍒跺搧锛屽崟璇锋眰銆乪ager decode锛夛細
 
-### 11.9 阶段状态汇总（2026-12-06）
+- **1M 瑙勫垝**锛氭妸 tiny2 鐨?`max_position_embeddings` 璁句负 1048576 骞堕噸鏂拌浆鎹紙`tiny2m.ninfer`锛夊悗锛宍--max-context 1048576` 姝ｅ父瑙勫垝骞跺垎閰?KV锛歚KV capacity 1048576`銆乣KV capacity headroom 0 B`锛?-token prompt 鐢熸垚 4 token銆侀€€鍑虹爜 0锛屾病鏈夎秺鐣屾垨婧㈠嚭銆?
+- **30k 鎻愮ず**锛?0000 prompt tokens / 4 generated锛宲refill 3.23k tok/s锛宒ecode 407 tok/s锛宍KV capacity 32768`銆?
+- **100k 鎻愮ず**锛?00000 prompt tokens / 4 generated锛宲refill 2.56k tok/s锛堢害 39 s锛?8 涓?1024-token 鍒嗗潡锛岀 3 鍧楄捣璧?QSA 绋€鐤忛€夋嫨锛夛紝decode 330 tok/s锛岄€€鍑虹爜 0锛宍KV capacity 131072`銆?
 
-| 阶段 | 状态 | 证据 |
+杩欒鏄庡垎鍧?prefill銆佽法鍧?KV/PLE/绱㈠紩鍣ㄧ姸鎬併€?M 浣嶇疆瀹归噺鍦ㄨ繍琛屾椂鏄嚜娲界殑銆?026-12-06 宸叉妸 `indexer_topk_masked` 鐨勯€愯鎻掑叆寮?top-k锛坄O(rows 路 capacity 路 k)`锛夋崲鎴?radix-select + bitonic 鏀跺熬锛?-bit 浣嶅鍒?8 瓒熼€夐槇鍊硷紙姣忚稛姣忚鍙壂涓€閬嶅€欓€夋睜锛夛紝鍐嶆寜鈥滃垎鏁伴檷搴忋€佺储寮曞崌搴忊€濇帓搴忚緭鍑猴紝淇濇寔寮曟搸鏃㈡湁鐨?rank 椤哄簭濂戠害锛坄tests/ops/test_indexer.cpp` 瑕嗙洊 mask/ratio/鎺掑簭锛夈€?00k prompt 鐨?prefill 浠?2.56k tok/s 鎻愬崌鍒?2.83k tok/s锛?10%锛夛紝4096 token 绋€鐤忚緭鍑轰粛涓庡弬鑰冧竴鑷达紙` presta`锛屽弬鑰?argmax 172564锛夛紝30k/100k 鐨勬纭€т笌瀹归噺涓嶅彈褰卞搷锛涜嫢 1M 鍏ㄩ噺浠嶆槸鐑偣锛屼笅涓€姝ユ槸鎶婅瘎鍒嗗垎鍧楀悎骞跺悗鍐嶅仛涓€娆￠€夋嫨銆?
+
+> 娉細`tiny2`/`tiny2_fused` 鐨?`max_position_embeddings` 宸叉敼涓?1048576 浠呯敤浜庡閲忛獙璇侊紱鐪熷疄 35B 鍒跺搧鐨勫師鐢熺獥鍙ｆ湰鏉ュ氨鏄?1048576銆?
+
+
+### 11.8 P5 鑽夌鎺ュ彈鐜囷紙2026-12-06锛?
+
+- 鍙傝€冨疄鐜帮細vLLM `vllm/models/qwen4_exp/nvidia/mtp.py` 涓?`hyperconnection.py`銆侻TP 鐨?`hidden_states` 鏄富骞?*瀹芥畫宸?*锛坄T, hc*H`锛夛紱`pre_fc_norm_hidden` 鏄?8192 鐨勬暣娈?RMSNorm锛屼箣鍚庢寜 HC 鍒嗘敮鍒嗗埆杩囧叡浜殑 `fc_hidden`锛沞mbedding 鍒嗘敮涓?`pre_fc_norm_embedding -> fc_embedding -> prev_block_output`锛涗袱鑰呬互 `hidden + block_output` 缁勫悎杩涘叆 attn/mlp 鐨?hyper 杩炴帴锛涙渶鍚庣敱 `hyper_connection_mixer` 鍗曠嫭 mix 鍑?LM head 鐨勯噰鏍峰垪锛屼笅涓€杞崏绋夸娇鐢?mixer 涔嬪墠鐨勫娈嬪樊銆?
+- 钀藉湴锛歚mtp_forward_stem`銆乣mtp_forward_hyper`銆乣mtp_prefill_chunk` 宸叉寜涓婅堪璇箟閲嶅啓锛宍workspace::mtp_hyper_roots` 鎻愪緵瀹芥畫宸?閲囨牱鍒楃紦鍐诧紱涓诲共鍦?`run_layers` 鏈熬淇濈暀鏈€缁?mixer 涔嬪墠鐨勫娈嬪樊銆?
+- 璇佹嵁锛?5B 涓?`--spec mtp --draft-tokens 4` 鐨勬帴鍙楃巼涓?45%锛坄6,1,1,1`锛夛紝`--draft-tokens 1` 杩炵画澶氳疆 100%锛沗--draft-tokens 1` 鐨?16-token 澶嶈窇涓庝笉鎶曟満**閫愬瓧鑺備竴鑷?*锛堝惈 75% 鎺ュ彈鐜囩殑 prompt锛夈€?
+- 宸茬煡杈圭晫锛歚The capital of France is` 鐨勭 7 涓?token 鍦ㄥ弬鑰冧笅 top-2 浠呭樊 0.125锛坆f16 ulp 绾?0.0078锛夛紝鎶曟満璺緞鍙兘閫変腑娆′紭 token鈥斺€旇繖鏄簿搴﹀钩灞€锛屼笉鏄姸鎬侀敊璇€?
+- 璋冭瘯閽╁瓙宸插叏閮ㄥ垹闄わ紙`NINFER_DUMP_*`銆乣[plecv]` / `[plerec]`锛夛紝鏋勫缓涓?`ninfer_*_test` 鍏ㄧ豢銆?
+- **proposal 澶达紙`--lm-head-draft`锛?*锛氬埗鍝佸師鏈病鏈?`text.proposal`锛屽紩鎿庤鍒掓椂鎶?`selected proposal head is absent from artifact`銆傝浆鎹㈠櫒 `tools/convert/proposal.py` 鐨?`add_proposal` 鑳芥寜 `(token,count)` 棰戠巼琛ㄧ敓鎴?indexed 鐭悕鍗曞ご锛涙湰娆＄敤 `--proposal --proposal-rows 131072`锛坄q4_g64_fp16` 澶?+ `proposal/token_ids` int32锛夐噸鏂拌浆鎹紝鍒跺搧鐢?44 434 484 736 B 鍙樹负 44 577 615 360 B锛堟柊澧?2 涓?tensor锛夈€俙--spec mtp --lm-head-draft --draft-tokens 4` 瀹炴祴 20 drafted / 9 accepted锛?5%锛屼笌瀹屾暣 LM head 鎸佸钩锛夛紱launcher 鐨?`ArtifactInfo.proposal` 鑷姩璇嗗埆骞跺惎鐢ㄨ閫夐」銆?
+- **`--ngram chain`**锛氬紩鎿庝晶 Qwen4 涓?Qwen3.8 鍏辩敤瀹炵幇锛坄ngram_pool` / `ngram_policy`锛宒ecode 姣忚疆 observe + chain锛夈€傞粯璁?`--ngram-n 8` 鍦ㄧ煭 prompt 涓婃病鏈夊懡涓紝鎵€浠ユ棭鏈熸樉绀?0锛涚敤閲嶅鍙ワ紙`The capital of France is Paris. The capital of France is`锛夐厤 `--ngram-n 2 --ngram-min 1` 瀹炴祴 `ngram drafted 10 / accepted 6`锛堝悓杞?MTP 46.9%锛夈€俢hain 鐨勮涔夋槸銆孧TP 鑽夌 + 鍘嗗彶 n-gram 缁啓銆嶏紝鍙湁鑽夌/鍘嗗彶閲屽嚭鐜伴噸澶嶇墖娈靛悗鎵嶄細浜х敓鎵╁睍锛岃繖鏄璁¤涓鸿€岄潪 Qwen4 缂洪櫡銆?
+- 鍒跺搧涓庡彂甯冿細proposal 鐗堝凡鍚堝苟涓哄崟鏂囦欢骞舵浛鎹?`out/qwen4_35b_a3b_q4e_q8.ninfer`锛孲HA-256 `5dc5b396b0d2f9e7f9a5217454b556f80c00375ab05bbf1505e758ed4241cf2e`锛汻EADME锛堢粍浠?鏍煎紡/鐢ㄦ硶/瀹炴祴锛夈€乣SHA256SUMS`銆乴auncher 妗ｆ涓?`docs/launcher.md` 鍚屾鏇存柊锛屾彁浜?`0d7c9e16`銆?
+- **瑙嗚缁勪欢妯″瀷鏍囩淇**锛歈wen4 杞崲鍣ㄥ鐢ㄤ簡 Qwen3.5 鐨?vision 鏋勫缓鍣紝鍒跺搧 `vision.config.model_type` 琚啓鎴?`qwen3_5_moe_vision`锛屽鑷?`--vision` 鍚姩鎶?`Qwen4 config: unknown Vision model_type`銆傚凡鍦?`tools/convert/qwen4_moe.py` 閲屾妸璇ュ瓧娈垫敼鍐欎负 `qwen4_moe_vision`锛堣瑙夊鐨勬暟瀛︿笌 Qwen3.5 鍏辩敤锛屼粎鏍囩涓嶅悓锛夛紝骞跺宸插彂甯冨埗鍝佸氨鍦颁慨姝ｇ洰褰?JSON锛? KB 涔嬪鍙樊 2 瀛楄妭锛屾潈閲嶄笉鍙橈級锛屾柊 SHA-256 鍗充笂琛岀殑 `5dc5b396鈥銆傚悓鏃?`src/models/qwen4_moe/program/planning/startup.cpp` 澧炲姞鏍￠獙锛歈wen4 鐨?KV 鍙帴鍙?`--kv-dtype bf16`锛堢█鐤?attention 鐨勭紦瀛樻槸 bf16 K + fp16 V锛夛紝鍏朵粬妗ｄ綅鍦ㄥ惎鍔ㄦ湡鎶?`Qwen4 sparse attention stores K as bf16 and V as fp16; use --kv-dtype bf16`銆?
+
+### 11.9 闃舵鐘舵€佹眹鎬伙紙2026-12-06锛?
+
+| 闃舵 | 鐘舵€?| 璇佹嵁 |
 |---|---|---|
-| P0 架构/config/骨架/转换器/前端/1M 解耦 | 完成 | `ninfer_qwen4_config_test` `ok`；`max_position_embeddings` 1048576 保留且与运行时上下文解耦 |
-| P1 制品与加载 | 完成 | 单文件 44.58 GB（1318 对象）；设备权重 20.0 GiB，加载 4.5 s（~4.4 GiB/s）；text/vision/mtp 组件齐全 |
-| P2 / P2b 超连接与 PLE | 完成 | tiny2 逐层对照 cosine≈1.0；PV 层 token-major 三算子 `OK ple`/`OK hyper`；PLE host 表 staging 跨块一致 |
-| P3 稠密 QSA 等价 | 完成 | tiny2 1110-token 跨块 logits cosine 0.99982；2048 稠密 0.99979 |
-| P4 稀疏 QSA/索引器 | 完成 | 2052/3072/4096-token cosine 0.9998（argmax 与 HF 一致）；选择表 1024/1024、86/86 行逐元素一致 |
-| P5 MTP | 完成 | `--spec mtp` 端到端无损；接受率 75%-100%（draft=1）/45%（draft=4）；仅剩 bf16 平局导致的尾部 token 差异（§11.8） |
-| P6 1M 容量 | 容量验证完成 | `--max-context 1048576` 规划成功；100k prompt prefill 2.83k tok/s、decode 330 tok/s；top-k 已换 radix-select（1M 全量吞吐仍待实测） |
-| P7 专家 host 驻留 | 暂停 | 按用户要求暂停；可行性、难点、传输/显存预算、分阶段计划与验证口径见 §10.8 |
+| P0 鏋舵瀯/config/楠ㄦ灦/杞崲鍣?鍓嶇/1M 瑙ｈ€?| 瀹屾垚 | `ninfer_qwen4_config_test` `ok`锛沗max_position_embeddings` 1048576 淇濈暀涓斾笌杩愯鏃朵笂涓嬫枃瑙ｈ€?|
+| P1 鍒跺搧涓庡姞杞?| 瀹屾垚 | 鍗曟枃浠?44.58 GB锛?318 瀵硅薄锛夛紱璁惧鏉冮噸 20.0 GiB锛屽姞杞?4.5 s锛垀4.4 GiB/s锛夛紱text/vision/mtp 缁勪欢榻愬叏 |
+| P2 / P2b 瓒呰繛鎺ヤ笌 PLE | 瀹屾垚 | tiny2 閫愬眰瀵圭収 cosine鈮?.0锛汸V 灞?token-major 涓夌畻瀛?`OK ple`/`OK hyper`锛汸LE host 琛?staging 璺ㄥ潡涓€鑷?|
+| P3 绋犲瘑 QSA 绛変环 | 瀹屾垚 | tiny2 1110-token 璺ㄥ潡 logits cosine 0.99982锛?048 绋犲瘑 0.99979 |
+| P4 绋€鐤?QSA/绱㈠紩鍣?| 瀹屾垚 | 2052/3072/4096-token cosine 0.9998锛坅rgmax 涓?HF 涓€鑷达級锛涢€夋嫨琛?1024/1024銆?6/86 琛岄€愬厓绱犱竴鑷?|
+| P5 MTP | 瀹屾垚 | `--spec mtp` 绔埌绔棤鎹燂紱鎺ュ彈鐜?75%-100%锛坉raft=1锛?45%锛坉raft=4锛夛紱浠呭墿 bf16 骞冲眬瀵艰嚧鐨勫熬閮?token 宸紓锛埪?1.8锛?|
+| P6 1M 瀹归噺 | 瀹归噺楠岃瘉瀹屾垚 | `--max-context 1048576` 瑙勫垝鎴愬姛锛?00k prompt prefill 2.83k tok/s銆乨ecode 330 tok/s锛泃op-k 宸叉崲 radix-select锛?M 鍏ㄩ噺鍚炲悙浠嶅緟瀹炴祴锛?|
+| P7 涓撳 host 椹荤暀 | 鏆傚仠 | 鎸夌敤鎴疯姹傛殏鍋滐紱鍙鎬с€侀毦鐐广€佷紶杈?鏄惧瓨棰勭畻銆佸垎闃舵璁″垝涓庨獙璇佸彛寰勮 搂10.8 |
 
-复现命令（PowerShell，`ninfer.exe` 不是 `infer.exe`）：
+澶嶇幇鍛戒护锛圥owerShell锛宍ninfer.exe` 涓嶆槸 `infer.exe`锛夛細
 
 ```powershell
 $env:TEMP='E:\workspaces\ai\ninfer-sm89-windows\out\qwen4-35b-a3b\tmp'; $env:TMP=$env:TEMP
@@ -581,317 +581,329 @@ $env:TEMP='E:\workspaces\ai\ninfer-sm89-windows\out\qwen4-35b-a3b\tmp'; $env:TMP
     --max-context 256 --kv-dtype bf16 --max-new 16 --greedy --spec mtp --lm-head-draft --ngram chain --ngram-n 2 --ngram-min 1
 ```
 
-构建与测试：`cmd /c out\qwen4-35b-a3b\build_stage.cmd`（引擎）、`build_dev.cmd`（测试树），
-测试二进制为 `build-dev\tests\ninfer_ple_math_test.exe` 等。
+鏋勫缓涓庢祴璇曪細`cmd /c out\qwen4-35b-a3b\build_stage.cmd`锛堝紩鎿庯級銆乣build_dev.cmd`锛堟祴璇曟爲锛夛紝
+娴嬭瘯浜岃繘鍒朵负 `build-dev\tests\ninfer_ple_math_test.exe` 绛夈€?
 
 ---
 
-## 12. 当前实现状态（2026-12-07 收尾，取代 §11.x 的过程记录）
+## 12. 褰撳墠瀹炵幇鐘舵€侊紙2026-12-07 鏀跺熬锛屽彇浠?搂11.x 鐨勮繃绋嬭褰曪級
 
-### 12.1 阶段状态
+### 12.1 闃舵鐘舵€?
 
-| 阶段 | 状态 | 主要证据 |
+| 闃舵 | 鐘舵€?| 涓昏璇佹嵁 |
 |---|---|---|
-| P0 架构/配置/转换器/前端/位置容量解耦 | 完成 | `ninfer_qwen4_config_test`；`max_position_embeddings=1048576` 不被夹断 |
-| P1 制品与加载 | 完成 | 44 577 615 360 B 单文件，SHA-256 `5dc5b396…c1cf2e`；20.0 GiB 设备权重 |
-| P2 超连接 + PLE | 完成 | `ninfer_hyper_test`、`ninfer_ple_math_test`；主机表 21.76 GB 常驻 |
-| P3 稠密 QSA 等价 | 完成 | ≤2048 与参考同一数学（选择退化为全选） |
-| P4 稀疏 QSA/索引器 | 完成 | prefill 2052/3072/4096 token 与 HF cosine 0.9998；1080/86 行选择表逐元素一致 |
-| P5 MTP | 完成 | `--spec mtp` 端到端无损；接受率 47 %（draft=3） |
-| P6 1M 容量 | 容量可用，性能未实测 | `--max-context 1048576` 可规划；1M 仍需 FP8/INT8 KV |
-| P7 专家 host 驻留 | 暂停 | §10.8 |
+| P0 鏋舵瀯/閰嶇疆/杞崲鍣?鍓嶇/浣嶇疆瀹归噺瑙ｈ€?| 瀹屾垚 | `ninfer_qwen4_config_test`锛沗max_position_embeddings=1048576` 涓嶈澶规柇 |
+| P1 鍒跺搧涓庡姞杞?| 瀹屾垚 | 44 577 615 360 B 鍗曟枃浠讹紝SHA-256 `5dc5b396鈥1cf2e`锛?0.0 GiB 璁惧鏉冮噸 |
+| P2 瓒呰繛鎺?+ PLE | 瀹屾垚 | `ninfer_hyper_test`銆乣ninfer_ple_math_test`锛涗富鏈鸿〃 21.76 GB 甯搁┗ |
+| P3 绋犲瘑 QSA 绛変环 | 瀹屾垚 | 鈮?048 涓庡弬鑰冨悓涓€鏁板锛堥€夋嫨閫€鍖栦负鍏ㄩ€夛級 |
+| P4 绋€鐤?QSA/绱㈠紩鍣?| 瀹屾垚 | prefill 2052/3072/4096 token 涓?HF cosine 0.9998锛?080/86 琛岄€夋嫨琛ㄩ€愬厓绱犱竴鑷?|
+| P5 MTP | 瀹屾垚 | `--spec mtp` 绔埌绔棤鎹燂紱鎺ュ彈鐜?47 %锛坉raft=3锛?|
+| P6 1M 瀹归噺 | 瀹归噺鍙敤锛屾€ц兘鏈疄娴?| `--max-context 1048576` 鍙鍒掞紱1M 浠嶉渶 FP8/INT8 KV |
+| P7 涓撳 host 椹荤暀 | 鏆傚仠 | 搂10.8 |
 
-### 12.2 本轮修复（都有实测复现）
+### 12.2 鏈疆淇锛堥兘鏈夊疄娴嬪鐜帮級
 
-| 问题 | 根因 | 修法 |
+| 闂 | 鏍瑰洜 | 淇硶 |
 |---|---|---|
-| **前缀复用结果与冷启动不一致** | ① `IndexerSequence`（压缩键/尾部）与 `PleRuntime`（conv 历史）不随 checkpoint 走：回收的 lane 继承上一个请求、fork 时丢失；② PLE conv state 是 **channel-major**（`state[channel*9+slot]`），按 token-major 回写等于转置 | 两份状态各加一个 32 列 rewind ring（`indexer.cpp`/`ple_stage.cpp`）；`start_sequence` 按 Root/私有 fork/consume 三种情况复位、拷贝、回卷；回卷失败一律降级稠密而不是用错的池子 |
-| **decode 不跑索引器** | 索引器只在 prefill 分支调用，decode/verify 落到稠密注意力 | `run_layers` 每轮（含 verify）都压缩本轮列并产出 selection；`attn_mix` 在 batch=1 时走 `sparse_attention`；每轮开头把索引器回卷到本轮起点，丢弃上一轮被拒的草稿 |
-| **`reasoning_effort` 契约不匹配** | 前端是 qwen3.5 的逐字副本，仍接受 `none/minimal/medium/max` 并原样传给只认四档的模板 | `none→off`、`minimal→low`、`medium→high`、`max→xhigh`，`off` 直通（`template_contract.h`） |
-| **工具定义键序** | 模板 `tojson` 输出客户端键序 | 按 `type, function{name, description, parameters}` 规范化后再渲染，其余成员保序 |
-| **MTP + 复用 500** | Qwen4 的 MTP stem 要主干 **宽残差**（8192），而 continuation checkpoint 只存了采样用的 2048 隐状态 | 复用时不再调用 MTP bridge（保留继承的 MTP frontier）：草稿只影响接受率，抽样 token 不变 |
-| **shared prefix 静默改结果** | 共享项只保留 StateImage + KV，Qwen4 的 PLE 历史/索引器池子是每序列的 | Qwen4 不再产生 shared 候选，复用只走私有 continuation |
-| launcher 预设 | 4080S 档 `max_concurrency=2`（PLE 只支持单请求）且 KV 按 bf16 放不下 | 两档并发固定 1；4080S 262k、4090 65k |
-| 缺失的测试 | `test_ple_hash.cpp` 未注册；量化 KV 的稀疏 gather 无 oracle | 注册 PLE 哈希；新增 `ninfer_qwen4_template_contract_test`、`ninfer_qwen4_persistent_state_test` |
+| **鍓嶇紑澶嶇敤缁撴灉涓庡喎鍚姩涓嶄竴鑷?* | 鈶?`IndexerSequence`锛堝帇缂╅敭/灏鹃儴锛変笌 `PleRuntime`锛坈onv 鍘嗗彶锛変笉闅?checkpoint 璧帮細鍥炴敹鐨?lane 缁ф壙涓婁竴涓姹傘€乫ork 鏃朵涪澶憋紱鈶?PLE conv state 鏄?**channel-major**锛坄state[channel*9+slot]`锛夛紝鎸?token-major 鍥炲啓绛変簬杞疆 | 涓や唤鐘舵€佸悇鍔犱竴涓?32 鍒?rewind ring锛坄indexer.cpp`/`ple_stage.cpp`锛夛紱`start_sequence` 鎸?Root/绉佹湁 fork/consume 涓夌鎯呭喌澶嶄綅銆佹嫹璐濄€佸洖鍗凤紱鍥炲嵎澶辫触涓€寰嬮檷绾х瀵嗚€屼笉鏄敤閿欑殑姹犲瓙 |
+| **decode 涓嶈窇绱㈠紩鍣?* | 绱㈠紩鍣ㄥ彧鍦?prefill 鍒嗘敮璋冪敤锛宒ecode/verify 钀藉埌绋犲瘑娉ㄦ剰鍔?| `run_layers` 姣忚疆锛堝惈 verify锛夐兘鍘嬬缉鏈疆鍒楀苟浜у嚭 selection锛沗attn_mix` 鍦?batch=1 鏃惰蛋 `sparse_attention`锛涙瘡杞紑澶存妸绱㈠紩鍣ㄥ洖鍗峰埌鏈疆璧风偣锛屼涪寮冧笂涓€杞鎷掔殑鑽夌 |
+| **`reasoning_effort` 濂戠害涓嶅尮閰?* | 鍓嶇鏄?qwen3.5 鐨勯€愬瓧鍓湰锛屼粛鎺ュ彈 `none/minimal/medium/max` 骞跺師鏍蜂紶缁欏彧璁ゅ洓妗ｇ殑妯℃澘 | `none鈫抩ff`銆乣minimal鈫抣ow`銆乣medium鈫抙igh`銆乣max鈫抶high`锛宍off` 鐩撮€氾紙`template_contract.h`锛?|
+| **宸ュ叿瀹氫箟閿簭** | 妯℃澘 `tojson` 杈撳嚭瀹㈡埛绔敭搴?| 鎸?`type, function{name, description, parameters}` 瑙勮寖鍖栧悗鍐嶆覆鏌擄紝鍏朵綑鎴愬憳淇濆簭 |
+| **MTP + 澶嶇敤 500** | Qwen4 鐨?MTP stem 瑕佷富骞?**瀹芥畫宸?*锛?192锛夛紝鑰?continuation checkpoint 鍙瓨浜嗛噰鏍风敤鐨?2048 闅愮姸鎬?| 澶嶇敤鏃朵笉鍐嶈皟鐢?MTP bridge锛堜繚鐣欑户鎵跨殑 MTP frontier锛夛細鑽夌鍙奖鍝嶆帴鍙楃巼锛屾娊鏍?token 涓嶅彉 |
+| **shared prefix 闈欓粯鏀圭粨鏋?* | 鍏变韩椤瑰彧淇濈暀 StateImage + KV锛孮wen4 鐨?PLE 鍘嗗彶/绱㈠紩鍣ㄦ睜瀛愭槸姣忓簭鍒楃殑 | Qwen4 涓嶅啀浜х敓 shared 鍊欓€夛紝澶嶇敤鍙蛋绉佹湁 continuation |
+| launcher 棰勮 | 4080S 妗?`max_concurrency=2`锛圥LE 鍙敮鎸佸崟璇锋眰锛変笖 KV 鎸?bf16 鏀句笉涓?| 涓ゆ。骞跺彂鍥哄畾 1锛?080S 262k銆?090 65k |
+| 缂哄け鐨勬祴璇?| `test_ple_hash.cpp` 鏈敞鍐岋紱閲忓寲 KV 鐨勭█鐤?gather 鏃?oracle | 娉ㄥ唽 PLE 鍝堝笇锛涙柊澧?`ninfer_qwen4_template_contract_test`銆乣ninfer_qwen4_persistent_state_test` |
 
-### 12.3 新开关：`--qsa-dense`
+### 12.3 鏂板紑鍏筹細`--qsa-dense`
 
-Qwen4 的稀疏选择是模型语义的一部分，但要为它每层每步跑索引器。两者都自洽，**混用**才不一致（原实现是 prefill 稀疏 + decode 稠密）：
+Qwen4 鐨勭█鐤忛€夋嫨鏄ā鍨嬭涔夌殑涓€閮ㄥ垎锛屼絾瑕佷负瀹冩瘡灞傛瘡姝ヨ窇绱㈠紩鍣ㄣ€備袱鑰呴兘鑷唇锛?*娣风敤**鎵嶄笉涓€鑷达紙鍘熷疄鐜版槸 prefill 绋€鐤?+ decode 绋犲瘑锛夛細
 
-| 模式 | 语义 | 6k 上下文解码（H20 MIG 7g 切片，仅参考） |
+| 妯″紡 | 璇箟 | 6k 涓婁笅鏂囪В鐮侊紙H20 MIG 7g 鍒囩墖锛屼粎鍙傝€冿級 |
 |---|---|---|
-| 默认（稀疏选择） | 与 checkpoint 一致 | 22.2 tok/s |
-| `--qsa-dense` | 读全部因果掩码，快，但不是模型的选路 | 79.6 tok/s |
+| 榛樿锛堢█鐤忛€夋嫨锛?| 涓?checkpoint 涓€鑷?| 22.2 tok/s |
+| `--qsa-dense` | 璇诲叏閮ㄥ洜鏋滄帺鐮侊紝蹇紝浣嗕笉鏄ā鍨嬬殑閫夎矾 | 79.6 tok/s |
 
-≤2048 token 时两者完全相同（选择退化为全选）。长上下文只有稀疏可行（1M 时稠密每 token 要读 ~20 GB KV），且 1M 还需要 FP8/INT8 KV 才装得下。
+鈮?048 token 鏃朵袱鑰呭畬鍏ㄧ浉鍚岋紙閫夋嫨閫€鍖栦负鍏ㄩ€夛級銆傞暱涓婁笅鏂囧彧鏈夌█鐤忓彲琛岋紙1M 鏃剁瀵嗘瘡 token 瑕佽 ~20 GB KV锛夛紝涓?1M 杩橀渶瑕?FP8/INT8 KV 鎵嶈寰椾笅銆?
 
-### 12.4 已知边界
+### 12.4 宸茬煡杈圭晫
 
-- **并发固定 1**：PLE 的主机侧 n-gram staging 只实现单请求（`batched decode input staging is not implemented`）。
-- **无 CUDA Graph**：PLE 每轮要主机侧哈希/取行，Qwen4 全程 eager。
-- **shared prefix 复用关闭**（见 12.2）：同一前缀的多次请求仍能命中私有 continuation（turn closure / long anchor）。
-- **MTP + 复用**不重建 draft 窗口的 MTP KV，接受率会低于冷启动（实测冷启动 47 %）。
-- 稀疏 gather 的九档 KV 存储只在真实制品上做过端到端对照，仓库内只有 bf16 的 op 级 oracle。
-- 段落 §11.5/§11.6 的部分结论已被本轮推翻（例如"decode 走稀疏 gather"当时并不成立）。
+- **骞跺彂鍥哄畾 1**锛歅LE 鐨勪富鏈轰晶 n-gram staging 鍙疄鐜板崟璇锋眰锛坄batched decode input staging is not implemented`锛夈€?
+- **鏃?CUDA Graph**锛歅LE 姣忚疆瑕佷富鏈轰晶鍝堝笇/鍙栬锛孮wen4 鍏ㄧ▼ eager銆?
+- **shared prefix 澶嶇敤鍏抽棴**锛堣 12.2锛夛細鍚屼竴鍓嶇紑鐨勫娆¤姹備粛鑳藉懡涓鏈?continuation锛坱urn closure / long anchor锛夈€?
+- **MTP + 澶嶇敤**涓嶉噸寤?draft 绐楀彛鐨?MTP KV锛屾帴鍙楃巼浼氫綆浜庡喎鍚姩锛堝疄娴嬪喎鍚姩 47 %锛夈€?
+- 绋€鐤?gather 鐨勪節妗?KV 瀛樺偍鍙湪鐪熷疄鍒跺搧涓婂仛杩囩鍒扮瀵圭収锛屼粨搴撳唴鍙湁 bf16 鐨?op 绾?oracle銆?
+- 娈佃惤 搂11.5/搂11.6 鐨勯儴鍒嗙粨璁哄凡琚湰杞帹缈伙紙渚嬪"decode 璧扮█鐤?gather"褰撴椂骞朵笉鎴愮珛锛夈€?
 
-### 12.5 验收命令
+### 12.5 楠屾敹鍛戒护
 
 ```bash
-# 模型层与前端契约
+# 妯″瀷灞備笌鍓嶇濂戠害
 ctest --test-dir build-verify -R 'qwen4' --output-on-failure
 
-# 端到端：同一 prompt 连发两次，第二次应命中 turn closure 且输出逐字节相同
+# 绔埌绔細鍚屼竴 prompt 杩炲彂涓ゆ锛岀浜屾搴斿懡涓?turn closure 涓旇緭鍑洪€愬瓧鑺傜浉鍚?
 ninfer-serve out/qwen4_35b_a3b_q4e_q8.ninfer --max-context 16384 --port 8099 --kv-dtype bf16
 curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
      -d @request.json | jq -r '.content[0].thinking'
 ```
 
-### 12.6 CUDA Graph 为什么对 Qwen4 关闭，以及打开它需要什么
+### 12.6 CUDA Graph 涓轰粈涔堝 Qwen4 鍏抽棴锛屼互鍙婃墦寮€瀹冮渶瑕佷粈涔?
 
-`startup.cpp` 里 `use_cuda_graph = inputs.use_cuda_graph && !text.ple`：Qwen4 的每一轮 body 里有两处
-**主机侧位置**，捕获后会被固化，重放时用的就是错的偏移：
+`startup.cpp` 閲?`use_cuda_graph = inputs.use_cuda_graph && !text.ple`锛歈wen4 鐨勬瘡涓€杞?body 閲屾湁涓ゅ
+**涓绘満渚т綅缃?*锛屾崟鑾峰悗浼氳鍥哄寲锛岄噸鏀炬椂鐢ㄧ殑灏辨槸閿欑殑鍋忕Щ锛?
 
-1. **PLE rewind ring 的写偏移**：`record_ple_history` 用 `start_position % 32` 算 slot，再 `cudaMemcpyAsync`
-   到 `history + slot * channels`。位置随轮次变化，捕获后就固定了。
-2. **索引器的追加偏移**：`indexer_prefill` 用 `cache.groups`（主机计数）决定 `keys` 的写入列、打分范围与
-   top-k 的 `top_groups`；`selection` 的行数也随它变化。
+1. **PLE rewind ring 鐨勫啓鍋忕Щ**锛歚record_ple_history` 鐢?`start_position % 32` 绠?slot锛屽啀 `cudaMemcpyAsync`
+   鍒?`history + slot * channels`銆備綅缃殢杞鍙樺寲锛屾崟鑾峰悗灏卞浐瀹氫簡銆?
+2. **绱㈠紩鍣ㄧ殑杩藉姞鍋忕Щ**锛歚indexer_prefill` 鐢?`cache.groups`锛堜富鏈鸿鏁帮級鍐冲畾 `keys` 鐨勫啓鍏ュ垪銆佹墦鍒嗚寖鍥翠笌
+   top-k 鐨?`top_groups`锛沗selection` 鐨勮鏁颁篃闅忓畠鍙樺寲銆?
 
-第 1 条只要一个"由 device 上的 position 算 slot"的小算子即可（`ops::scatter` 已能按 device 索引写列，
-缺的只是 `pos % 32` 这一步）。
+绗?1 鏉″彧瑕佷竴涓?鐢?device 涓婄殑 position 绠?slot"鐨勫皬绠楀瓙鍗冲彲锛坄ops::scatter` 宸茶兘鎸?device 绱㈠紩鍐欏垪锛?
+缂虹殑鍙槸 `pos % 32` 杩欎竴姝ワ級銆?
 
-第 2 条是结构性的：要和 llama.cpp 一样，把池化键放进**带固定容量的设备缓冲**，用 device 计数追加
-（`new_pool_rep`/`scatter_pooled`），打分与 top-k 都对整个容量做、再用 mask 屏蔽未使用的池子，
-这样图与 frontier 无关。llama.cpp 的 `llama-memory-hybrid-idx` 就是这套（池化键存在 KV 的额外行里，
-`kpool_row = 2: raw key | pooled key`），并且把 **PLE conv 历史放进 recurrent cache 的一行**，
-于是 checkpoint/移位/换出全都自动正确。
+绗?2 鏉℃槸缁撴瀯鎬х殑锛氳鍜?llama.cpp 涓€鏍凤紝鎶婃睜鍖栭敭鏀捐繘**甯﹀浐瀹氬閲忕殑璁惧缂撳啿**锛岀敤 device 璁℃暟杩藉姞
+锛坄new_pool_rep`/`scatter_pooled`锛夛紝鎵撳垎涓?top-k 閮藉鏁翠釜瀹归噺鍋氥€佸啀鐢?mask 灞忚斀鏈娇鐢ㄧ殑姹犲瓙锛?
+杩欐牱鍥句笌 frontier 鏃犲叧銆俵lama.cpp 鐨?`llama-memory-hybrid-idx` 灏辨槸杩欏锛堟睜鍖栭敭瀛樺湪 KV 鐨勯澶栬閲岋紝
+`kpool_row = 2: raw key | pooled key`锛夛紝骞朵笖鎶?**PLE conv 鍘嗗彶鏀捐繘 recurrent cache 鐨勪竴琛?*锛?
+浜庢槸 checkpoint/绉讳綅/鎹㈠嚭鍏ㄩ兘鑷姩姝ｇ‘銆?
 
-改造进度（2026-12-07）：
+鏀归€犺繘搴︼紙2026-12-07锛夛細
 
-- 已完成：`ops::ple_history_record` 用 device 上的 position 算 ring slot（`test_ple.cpp` 有回绕用例）；
-  `rewind_indexer_sequence` 与 `advance_ple_history` 从 round body 挪到 Program；
-  `--qsa-dense` 的开关终于从 `SequencePlanningInputs` 传进了 `SequencePlanImpl`（之前是空转）。
-- **已开图（部分）**：`use_cuda_graph` 不再一律排斥 PLE，改成"索引器不参与时才开"——即 `--qsa-dense`
-  或 `max_context <= 预算(2048)`。实测（27 token prompt，128 新 token，同一窗口）：
-  **开图 90.2 tok/s / eager 50.9 tok/s（1.77×）**，`CUDA graphs ready | 9.7s`；同一 prompt 开图与
-  eager 的 32 个 token 完全一致，1k 上下文复用 3/3 输出相同。
-- 试开图暴露了第一个真实阻塞：capture 的探针 round 没有 PlePlan，`text/layers/1 verify columns=1`
-  直接报 `the round has no staged n-gram embedding`。图的 body 会固化 PLE staging 的**地址**，所以
-  这些缓冲必须在启动期一次性分配、后续所有轮次复用同一地址（现在它们是 `PleRuntime` 里的
-  `DeviceBuffer`，按轮次懒分配）。
-- 仍待做：PLE staging 预分配 + 以"借用"方式交给序列；索引器改设备计数/固定容量/mask；然后才能开图。
+- 宸插畬鎴愶細`ops::ple_history_record` 鐢?device 涓婄殑 position 绠?ring slot锛坄test_ple.cpp` 鏈夊洖缁曠敤渚嬶級锛?
+  `rewind_indexer_sequence` 涓?`advance_ple_history` 浠?round body 鎸埌 Program锛?
+  `--qsa-dense` 鐨勫紑鍏崇粓浜庝粠 `SequencePlanningInputs` 浼犺繘浜?`SequencePlanImpl`锛堜箣鍓嶆槸绌鸿浆锛夈€?
+- **宸插紑鍥撅紙閮ㄥ垎锛?*锛歚use_cuda_graph` 涓嶅啀涓€寰嬫帓鏂?PLE锛屾敼鎴?绱㈠紩鍣ㄤ笉鍙備笌鏃舵墠寮€"鈥斺€斿嵆 `--qsa-dense`
+  鎴?`max_context <= 棰勭畻(2048)`銆傚疄娴嬶紙27 token prompt锛?28 鏂?token锛屽悓涓€绐楀彛锛夛細
+  **寮€鍥?90.2 tok/s / eager 50.9 tok/s锛?.77脳锛?*锛宍CUDA graphs ready | 9.7s`锛涘悓涓€ prompt 寮€鍥句笌
+  eager 鐨?32 涓?token 瀹屽叏涓€鑷达紝1k 涓婁笅鏂囧鐢?3/3 杈撳嚭鐩稿悓銆?
+- 璇曞紑鍥炬毚闇蹭簡绗竴涓湡瀹為樆濉烇細capture 鐨勬帰閽?round 娌℃湁 PlePlan锛宍text/layers/1 verify columns=1`
+  鐩存帴鎶?`the round has no staged n-gram embedding`銆傚浘鐨?body 浼氬浐鍖?PLE staging 鐨?*鍦板潃**锛屾墍浠?
+  杩欎簺缂撳啿蹇呴』鍦ㄥ惎鍔ㄦ湡涓€娆℃€у垎閰嶃€佸悗缁墍鏈夎疆娆″鐢ㄥ悓涓€鍦板潃锛堢幇鍦ㄥ畠浠槸 `PleRuntime` 閲岀殑
+  `DeviceBuffer`锛屾寜杞鎳掑垎閰嶏級銆?
+- 浠嶅緟鍋氾細PLE staging 棰勫垎閰?+ 浠?鍊熺敤"鏂瑰紡浜ょ粰搴忓垪锛涚储寮曞櫒鏀硅澶囪鏁?鍥哄畾瀹归噺/mask锛涚劧鍚庢墠鑳藉紑鍥俱€?
 
-具体设计（下一步直接照做）：
+鍏蜂綋璁捐锛堜笅涓€姝ョ洿鎺ョ収鍋氾級锛?
 
-1. `ProgramImpl` 持有一份 `PleScratch`（`embedding[embed_dim, max_round]`、`state[R, conv]`、
-   `snapshot[R, conv]`、`record[R, max_round]`、`history[R, 32]`），在持久布局里一次性分配，
-   地址在整个 Program 生命周期内不变。
-2. `PleRuntime` 把这五个缓冲改成**非拥有视图**（`void* + bytes`），`stage_ple` 里的
-   `fill`/`copy_from_host` 换成 `cudaMemsetAsync`/`cudaMemcpyAsync`；序列创建时 `bind` 到
-   `PleScratch`。这样图里固化的地址与每轮实际写入的地址一致。
-3. `prepare_graphs()` 里给 capture 用的 `state` 装一份**合成 PlePlan**：tensor 指向 PleScratch、
-   `valid=true`、`runtime` 指向一个合成的 `PleRuntime`（`state_ready=true`，`history` 已绑定），
-   这样探针 round 能过，并且捕获下来的 body 里会包含 ring 写入（否则复用在图下会丢环）。
-4. 之后再处理索引器（见下），最后才把 `use_cuda_graph` 的 `!ple` 条件去掉。
+1. `ProgramImpl` 鎸佹湁涓€浠?`PleScratch`锛坄embedding[embed_dim, max_round]`銆乣state[R, conv]`銆?
+   `snapshot[R, conv]`銆乣record[R, max_round]`銆乣history[R, 32]`锛夛紝鍦ㄦ寔涔呭竷灞€閲屼竴娆℃€у垎閰嶏紝
+   鍦板潃鍦ㄦ暣涓?Program 鐢熷懡鍛ㄦ湡鍐呬笉鍙樸€?
+2. `PleRuntime` 鎶婅繖浜斾釜缂撳啿鏀规垚**闈炴嫢鏈夎鍥?*锛坄void* + bytes`锛夛紝`stage_ple` 閲岀殑
+   `fill`/`copy_from_host` 鎹㈡垚 `cudaMemsetAsync`/`cudaMemcpyAsync`锛涘簭鍒楀垱寤烘椂 `bind` 鍒?
+   `PleScratch`銆傝繖鏍峰浘閲屽浐鍖栫殑鍦板潃涓庢瘡杞疄闄呭啓鍏ョ殑鍦板潃涓€鑷淬€?
+3. `prepare_graphs()` 閲岀粰 capture 鐢ㄧ殑 `state` 瑁呬竴浠?*鍚堟垚 PlePlan**锛歵ensor 鎸囧悜 PleScratch銆?
+   `valid=true`銆乣runtime` 鎸囧悜涓€涓悎鎴愮殑 `PleRuntime`锛坄state_ready=true`锛宍history` 宸茬粦瀹氾級锛?
+   杩欐牱鎺㈤拡 round 鑳借繃锛屽苟涓旀崟鑾蜂笅鏉ョ殑 body 閲屼細鍖呭惈 ring 鍐欏叆锛堝惁鍒欏鐢ㄥ湪鍥句笅浼氫涪鐜級銆?
+4. 涔嬪悗鍐嶅鐞嗙储寮曞櫒锛堣涓嬶級锛屾渶鍚庢墠鎶?`use_cuda_graph` 鐨?`!ple` 鏉′欢鍘绘帀銆?
 
-### 12.7 开图实测（H20 MIG 7g 切片，同一窗口配对；绝对值受共享机器干扰，比率可参考）
+### 12.7 寮€鍥惧疄娴嬶紙H20 MIG 7g 鍒囩墖锛屽悓涓€绐楀彛閰嶅锛涚粷瀵瑰€煎彈鍏变韩鏈哄櫒骞叉壈锛屾瘮鐜囧彲鍙傝€冿級
 
-| 上下文 | 模式 | 图 | decode |
+| 涓婁笅鏂?| 妯″紡 | 鍥?| decode |
 |---|---|---|---|
-| 27 token | 稠密 | 开 | **90.2 tok/s** |
-| 27 token | 稠密 | 关 | 50.9 tok/s（1.77×） |
-| ~1k | 稠密 | 开 | **89.9 tok/s** |
-| ~1k | 稠密 | 关 | 66.3 tok/s（1.36×） |
-| 6k | 稠密 | 开 | **78.7 tok/s** |
-| 6k | 稠密 | 关 | 67.9 tok/s（1.16×） |
-| 6k | 稀疏（默认） | 关（eager） | 32.5 tok/s |
+| 27 token | 绋犲瘑 | 寮€ | **90.2 tok/s** |
+| 27 token | 绋犲瘑 | 鍏?| 50.9 tok/s锛?.77脳锛?|
+| ~1k | 绋犲瘑 | 寮€ | **89.9 tok/s** |
+| ~1k | 绋犲瘑 | 鍏?| 66.3 tok/s锛?.36脳锛?|
+| 6k | 绋犲瘑 | 寮€ | **78.7 tok/s** |
+| 6k | 绋犲瘑 | 鍏?| 67.9 tok/s锛?.16脳锛?|
+| 6k | 绋€鐤忥紙榛樿锛?| 鍏筹紙eager锛?| 32.5 tok/s |
 
-补充：`capacity <= budget`（即 `max_context <= 2048`）时整段上下文永远在预算内，稀疏选择必然保留全部
-因果前缀，因此**稠密与稀疏是同一套数学**。这类部署现在直接走稠密（并因此可以进图），279 token 的
-同一 prompt 实测 **85.4 tok/s（cap 2048，稠密+图）vs 55.7 tok/s（cap 8192，稀疏 eager）**，生成的
-6 个 token 完全一致。
+琛ュ厖锛歚capacity <= budget`锛堝嵆 `max_context <= 2048`锛夋椂鏁存涓婁笅鏂囨案杩滃湪棰勭畻鍐咃紝绋€鐤忛€夋嫨蹇呯劧淇濈暀鍏ㄩ儴
+鍥犳灉鍓嶇紑锛屽洜姝?*绋犲瘑涓庣█鐤忔槸鍚屼竴濂楁暟瀛?*銆傝繖绫婚儴缃茬幇鍦ㄧ洿鎺ヨ蛋绋犲瘑锛堝苟鍥犳鍙互杩涘浘锛夛紝279 token 鐨?
+鍚屼竴 prompt 瀹炴祴 **85.4 tok/s锛坈ap 2048锛岀瀵?鍥撅級vs 55.7 tok/s锛坈ap 8192锛岀█鐤?eager锛?*锛岀敓鎴愮殑
+6 涓?token 瀹屽叏涓€鑷淬€?
 
-结论：短上下文收益最大（每 token 的 kernel 数多、单 kernel 短），6k 时收益被算力摊薄到 16%。
-稀疏路线仍 eager，是当前最大的缺口。
+缁撹锛氱煭涓婁笅鏂囨敹鐩婃渶澶э紙姣?token 鐨?kernel 鏁板銆佸崟 kernel 鐭級锛?k 鏃舵敹鐩婅绠楀姏鎽婅杽鍒?16%銆?
+绋€鐤忚矾绾夸粛 eager锛屾槸褰撳墠鏈€澶х殑缂哄彛銆?
 
-### 12.8 为什么稀疏路径进图被推迟（结论，附数据）
+### 12.8 涓轰粈涔堢█鐤忚矾寰勮繘鍥捐鎺ㄨ繜锛堢粨璁猴紝闄勬暟鎹級
 
-按 12.8 的五步 + 槽位化/每序列 capture 任一方案都能让 >2048 的稀疏路线进图，但它能拿到的上限
-**低于已经交付的稠密+图路径**：
+鎸?12.8 鐨勪簲姝?+ 妲戒綅鍖?姣忓簭鍒?capture 浠讳竴鏂规閮借兘璁?>2048 鐨勭█鐤忚矾绾胯繘鍥撅紝浣嗗畠鑳芥嬁鍒扮殑涓婇檺
+**浣庝簬宸茬粡浜や粯鐨勭瀵?鍥捐矾寰?*锛?
 
-| 6k 上下文 | decode |
+| 6k 涓婁笅鏂?| decode |
 |---|---|
-| 稠密 + 图（已交付，`--qsa-dense` 或 `max_context <= budget`） | **78.7 tok/s** |
-| 稀疏 eager（当前默认） | 32.5 tok/s |
-| 稀疏 + 图（估计上限，索引器每步仍在图内执行） | ~40–45 tok/s |
+| 绋犲瘑 + 鍥撅紙宸蹭氦浠橈紝`--qsa-dense` 鎴?`max_context <= budget`锛?| **78.7 tok/s** |
+| 绋€鐤?eager锛堝綋鍓嶉粯璁わ級 | 32.5 tok/s |
+| 绋€鐤?+ 鍥撅紙浼拌涓婇檺锛岀储寮曞櫒姣忔浠嶅湪鍥惧唴鎵ц锛?| ~40鈥?5 tok/s |
 
-也就是说：追求速度的用户用稠密已经更快；坚持模型原生稀疏选路的用户，进图只从 32.5 提升到
-估计的 40–45，却要付出"索引器池槽位化 + continuation 所有权重排"的架构代价（见下）。
-所以这条分支把稀疏进图列为后续工作，而不是本轮交付。
+涔熷氨鏄锛氳拷姹傞€熷害鐨勭敤鎴风敤绋犲瘑宸茬粡鏇村揩锛涘潥鎸佹ā鍨嬪師鐢熺█鐤忛€夎矾鐨勭敤鎴凤紝杩涘浘鍙粠 32.5 鎻愬崌鍒?
+浼拌鐨?40鈥?5锛屽嵈瑕佷粯鍑?绱㈠紩鍣ㄦ睜妲戒綅鍖?+ continuation 鎵€鏈夋潈閲嶆帓"鐨勬灦鏋勪唬浠凤紙瑙佷笅锛夈€?
+鎵€浠ヨ繖鏉″垎鏀妸绋€鐤忚繘鍥惧垪涓哄悗缁伐浣滐紝鑰屼笉鏄湰杞氦浠樸€?
 
-### 12.9 稀疏路径进图的实现方案（后续工作）
+### 12.9 绋€鐤忚矾寰勮繘鍥剧殑瀹炵幇鏂规锛堝悗缁伐浣滐級
 
-稀疏路线的 body 里还剩三类主机侧取值：`cache.tail`（0..ratio-1）、`cache.groups`（随轮增长）、
-以及由它们算出的 `pools` / `tail` / `top_groups`。三类都可以按 llama.cpp/vLLM 的办法设备化，
-且**不需要动态并行**——kernel 的 grid 固定、循环上界从 device 上的计数读、越界 block 立即退出，
-于是计算量仍与实际池数成正比：
+绋€鐤忚矾绾跨殑 body 閲岃繕鍓╀笁绫讳富鏈轰晶鍙栧€硷細`cache.tail`锛?..ratio-1锛夈€乣cache.groups`锛堥殢杞闀匡級銆?
+浠ュ強鐢卞畠浠畻鍑虹殑 `pools` / `tail` / `top_groups`銆備笁绫婚兘鍙互鎸?llama.cpp/vLLM 鐨勫姙娉曡澶囧寲锛?
+涓?*涓嶉渶瑕佸姩鎬佸苟琛?*鈥斺€攌ernel 鐨?grid 鍥哄畾銆佸惊鐜笂鐣屼粠 device 涓婄殑璁℃暟璇汇€佽秺鐣?block 绔嬪嵆閫€鍑猴紝
+浜庢槸璁＄畻閲忎粛涓庡疄闄呮睜鏁版垚姝ｆ瘮锛?
 
-> 架构约束（比下面的五步更根本）：图的 kernel 节点固化的是**指针**，而索引器池是**每序列**的
-> （continuation 复用要求保留序列的池子在被复用前不能被覆盖）。所以要么像 llama.cpp 那样把池子
-> 放进**按槽位寻址**的共享缓冲（图里读 device 上的行号，而不是指针），要么**每个序列激活时单独
-> capture** 一份图。前者是正确做法，后者是权宜（每次换序列要重捕 ~50 ms）。PLE 没有这个问题，
-> 因为它的平面是程序级的单例（并发固定为 1）。
+> 鏋舵瀯绾︽潫锛堟瘮涓嬮潰鐨勪簲姝ユ洿鏍规湰锛夛細鍥剧殑 kernel 鑺傜偣鍥哄寲鐨勬槸**鎸囬拡**锛岃€岀储寮曞櫒姹犳槸**姣忓簭鍒?*鐨?
+> 锛坈ontinuation 澶嶇敤瑕佹眰淇濈暀搴忓垪鐨勬睜瀛愬湪琚鐢ㄥ墠涓嶈兘琚鐩栵級銆傛墍浠ヨ涔堝儚 llama.cpp 閭ｆ牱鎶婃睜瀛?
+> 鏀捐繘**鎸夋Ы浣嶅鍧€**鐨勫叡浜紦鍐诧紙鍥鹃噷璇?device 涓婄殑琛屽彿锛岃€屼笉鏄寚閽堬級锛岃涔?*姣忎釜搴忓垪婵€娲绘椂鍗曠嫭
+> capture** 涓€浠藉浘銆傚墠鑰呮槸姝ｇ‘鍋氭硶锛屽悗鑰呮槸鏉冨疁锛堟瘡娆℃崲搴忓垪瑕侀噸鎹?~50 ms锛夈€侾LE 娌℃湁杩欎釜闂锛?
+> 鍥犱负瀹冪殑骞抽潰鏄▼搴忕骇鐨勫崟渚嬶紙骞跺彂鍥哄畾涓?1锛夈€?
 >
-> 一个必须先解决的前提：`prepare_graphs()` 构造的 capture 上下文里 `indexer` 是 `nullptr`
-> （`OrdinaryBatchContext{MtpBatchContext}` 的最后两个字段默认值是 `nullptr / 0`），
-> 所以**捕获下来的图里根本没有索引器这一段**。这正是 `qsa_uses_indexer` 那个例外必须存在的原因
-> ——不是因为"保守"，而是因为放开的瞬间图会在重放时用上一轮的陈旧选择。要让稀疏进图，除了下面五步，
-> 还要先把一份**程序级、地址固定**的 `IndexerSequence`（每层 keys 按 `capacity/ratio` 预分配）
-> 交给 capture 上下文，并让真实序列复用同一组地址（与 PLE 的 `PleScratch` 同样的做法）。
+> 涓€涓繀椤诲厛瑙ｅ喅鐨勫墠鎻愶細`prepare_graphs()` 鏋勯€犵殑 capture 涓婁笅鏂囬噷 `indexer` 鏄?`nullptr`
+> 锛坄OrdinaryBatchContext{MtpBatchContext}` 鐨勬渶鍚庝袱涓瓧娈甸粯璁ゅ€兼槸 `nullptr / 0`锛夛紝
+> 鎵€浠?*鎹曡幏涓嬫潵鐨勫浘閲屾牴鏈病鏈夌储寮曞櫒杩欎竴娈?*銆傝繖姝ｆ槸 `qsa_uses_indexer` 閭ｄ釜渚嬪蹇呴』瀛樺湪鐨勫師鍥?
+> 鈥斺€斾笉鏄洜涓?淇濆畧"锛岃€屾槸鍥犱负鏀惧紑鐨勭灛闂村浘浼氬湪閲嶆斁鏃剁敤涓婁竴杞殑闄堟棫閫夋嫨銆傝璁╃█鐤忚繘鍥撅紝闄や簡涓嬮潰浜旀锛?
+> 杩樿鍏堟妸涓€浠?*绋嬪簭绾с€佸湴鍧€鍥哄畾**鐨?`IndexerSequence`锛堟瘡灞?keys 鎸?`capacity/ratio` 棰勫垎閰嶏級
+> 浜ょ粰 capture 涓婁笅鏂囷紝骞惰鐪熷疄搴忓垪澶嶇敤鍚屼竴缁勫湴鍧€锛堜笌 PLE 鐨?`PleScratch` 鍚屾牱鐨勫仛娉曪級銆?
 
-1. `keys` 改成**固定容量**：`ceil(capacity/ratio)+1`，启动期分配（与 PLE 同样的做法），
-   `indexer_prefill` 里不再 grow。
-2. 每层加一个 device 计数 `I32[2] = {groups, tail}`；`indexer_copy_columns` 增加"设备偏移"版本
-   （池写入、tail 搬运用），`groups`/`tail` 的更新也在同一个 kernel 里做。
-3. `indexer_scores` 改成 grid 覆盖整个容量、每块先读 device 上的 `groups`，`g >= groups` 的块直接
-   返回；`scores` 形状用 `[capacity, tokens]`（T 由图档固定）。
-4. `indexer_topk_masked` 增加 `groups` 设备入参：候选里 `g >= groups` 的池子排除；
-   `top_groups` 固定为 `budget/ratio`（不足时由 mask 处理），`selection` 行数本来就是常量。
-5. `rewind_indexer_sequence` 已经是主机侧、在 Program 里调用，保持不动（它在 body 之外）。
+1. `keys` 鏀规垚**鍥哄畾瀹归噺**锛歚ceil(capacity/ratio)+1`锛屽惎鍔ㄦ湡鍒嗛厤锛堜笌 PLE 鍚屾牱鐨勫仛娉曪級锛?
+   `indexer_prefill` 閲屼笉鍐?grow銆?
+2. 姣忓眰鍔犱竴涓?device 璁℃暟 `I32[2] = {groups, tail}`锛沗indexer_copy_columns` 澧炲姞"璁惧鍋忕Щ"鐗堟湰
+   锛堟睜鍐欏叆銆乼ail 鎼繍鐢級锛宍groups`/`tail` 鐨勬洿鏂颁篃鍦ㄥ悓涓€涓?kernel 閲屽仛銆?
+3. `indexer_scores` 鏀规垚 grid 瑕嗙洊鏁翠釜瀹归噺銆佹瘡鍧楀厛璇?device 涓婄殑 `groups`锛宍g >= groups` 鐨勫潡鐩存帴
+   杩斿洖锛沗scores` 褰㈢姸鐢?`[capacity, tokens]`锛圱 鐢卞浘妗ｅ浐瀹氾級銆?
+4. `indexer_topk_masked` 澧炲姞 `groups` 璁惧鍏ュ弬锛氬€欓€夐噷 `g >= groups` 鐨勬睜瀛愭帓闄わ紱
+   `top_groups` 鍥哄畾涓?`budget/ratio`锛堜笉瓒虫椂鐢?mask 澶勭悊锛夛紝`selection` 琛屾暟鏈潵灏辨槸甯搁噺銆?
+5. `rewind_indexer_sequence` 宸茬粡鏄富鏈轰晶銆佸湪 Program 閲岃皟鐢紝淇濇寔涓嶅姩锛堝畠鍦?body 涔嬪锛夈€?
 
-做完这五步才可以把 `qsa_uses_indexer` 的例外去掉、让稀疏路线也进图，并按 12.6 的方式量
-≤2k / 6k 的 tok/s。
+鍋氬畬杩欎簲姝ユ墠鍙互鎶?`qsa_uses_indexer` 鐨勪緥澶栧幓鎺夈€佽绋€鐤忚矾绾夸篃杩涘浘锛屽苟鎸?12.6 鐨勬柟寮忛噺
+鈮?k / 6k 鐨?tok/s銆?
 
-原改造顺序：
+鍘熸敼閫犻『搴忥細
 
-1. `ops::ple_history_record`：device 位置 → slot，替代主机 memcpy（body 先做到与 frontier 无关）。
-2. 索引器改用设备侧计数与固定容量打分/mask；`selection` 形状固定为 `budget + ratio - 1` 行。
-3. 把 `rewind_indexer_sequence` / `history_frontier` 记账从 body 移到 Program（每轮之前/之后）。
-4. 重新打开 `use_cuda_graph`，并且把 `select_graph_profile` 的"未覆盖即抛"改成"未覆盖退回 eager"。
+1. `ops::ple_history_record`锛歞evice 浣嶇疆 鈫?slot锛屾浛浠ｄ富鏈?memcpy锛坆ody 鍏堝仛鍒颁笌 frontier 鏃犲叧锛夈€?
+2. 绱㈠紩鍣ㄦ敼鐢ㄨ澶囦晶璁℃暟涓庡浐瀹氬閲忔墦鍒?mask锛沗selection` 褰㈢姸鍥哄畾涓?`budget + ratio - 1` 琛屻€?
+3. 鎶?`rewind_indexer_sequence` / `history_frontier` 璁拌处浠?body 绉诲埌 Program锛堟瘡杞箣鍓?涔嬪悗锛夈€?
+4. 閲嶆柊鎵撳紑 `use_cuda_graph`锛屽苟涓旀妸 `select_graph_profile` 鐨?鏈鐩栧嵆鎶?鏀规垚"鏈鐩栭€€鍥?eager"銆?
 
-在此之前 Qwen4 全程 eager：≤2048 的对话只差图带来的启动开销，长上下文还要叠加稀疏索引器的每步成本。
+鍦ㄦ涔嬪墠 Qwen4 鍏ㄧ▼ eager锛氣墹2048 鐨勫璇濆彧宸浘甯︽潵鐨勫惎鍔ㄥ紑閿€锛岄暱涓婁笅鏂囪繕瑕佸彔鍔犵█鐤忕储寮曞櫒鐨勬瘡姝ユ垚鏈€?
 
-### 12.10 稀疏 decode attention 的结构（借鉴 Strata 的 `qsa_decode_attn`）
+### 12.10 绋€鐤?decode attention 鐨勭粨鏋勶紙鍊熼壌 Strata 鐨?`qsa_decode_attn`锛?
 
-我们自己写过三版才收敛，最终结构与 Strata 的 decode attention 一致。记下来免得再走弯路：
+鎴戜滑鑷繁鍐欒繃涓夌増鎵嶆敹鏁涳紝鏈€缁堢粨鏋勪笌 Strata 鐨?decode attention 涓€鑷淬€傝涓嬫潵鍏嶅緱鍐嶈蛋寮矾锛?
 
-| 要点 | 错误做法（我们走过的） | 正确做法 |
+| 瑕佺偣 | 閿欒鍋氭硶锛堟垜浠蛋杩囩殑锛?| 姝ｇ‘鍋氭硶 |
 |---|---|---|
-| block 的映射 | 一个 block 一个 (query, head) → batch=1 时只有 12 个 block，GPU 空转 | 一个 block 一个 **(cell chunk, KV head)**，块数 = `ceil(cells/64) × kv_heads` |
-| warp 的映射 | 一个 warp 一个 head → 每个 warp 把整行 K 读一遍，组内 4–16 倍重复读 | 一个 warp 一个 **cell**：每 lane 一次 16 字节 K load，**同时**算出组内所有 head 的部分积 |
-| query 放置 | 每次从全局读 | 整组的 query 常驻 **shared**（`G×256` float = 最多 16 KB） |
-| 归约 | 每个 head 一次 warp 归约（head 多时归约次数×G） | 每 cell 对 G 个 head 各做一次 warp 归约（cell 多时仍线性，但 K 只读一次） |
-| 归约后的同步 | 每次 key 一个 `__syncthreads()`（2048 次） | 只用两个 barrier：分数算完一个、归一化完一个 |
-| 归一化 | block 级归约，bl　ock 内所有 warp 抢同一块 shared（竞态） | **一个 warp 一个 head**，cells 按 `lane` 与 `lane+32` 对半分 |
-| 值累加 | 每个 head 单独读 V | 线程 t 负责维度 t，**一次 V 读服务整组**（`acc[G]` 在寄存器） |
-| 尾部 chunk | 把未初始化的 shared 当作分数（我们真的踩了，token 全乱） | `lane < chunk_size` 之外一律 `-INF` |
-| 合并 | 用全局 head 索引读 partials（第二个 KV head 组读到 0） | partials 按**组内局部索引**存，合并时 `local = h - kv*G` |
+| block 鐨勬槧灏?| 涓€涓?block 涓€涓?(query, head) 鈫?batch=1 鏃跺彧鏈?12 涓?block锛孏PU 绌鸿浆 | 涓€涓?block 涓€涓?**(cell chunk, KV head)**锛屽潡鏁?= `ceil(cells/64) 脳 kv_heads` |
+| warp 鐨勬槧灏?| 涓€涓?warp 涓€涓?head 鈫?姣忎釜 warp 鎶婃暣琛?K 璇讳竴閬嶏紝缁勫唴 4鈥?6 鍊嶉噸澶嶈 | 涓€涓?warp 涓€涓?**cell**锛氭瘡 lane 涓€娆?16 瀛楄妭 K load锛?*鍚屾椂**绠楀嚭缁勫唴鎵€鏈?head 鐨勯儴鍒嗙Н |
+| query 鏀剧疆 | 姣忔浠庡叏灞€璇?| 鏁寸粍鐨?query 甯搁┗ **shared**锛坄G脳256` float = 鏈€澶?16 KB锛?|
+| 褰掔害 | 姣忎釜 head 涓€娆?warp 褰掔害锛坔ead 澶氭椂褰掔害娆℃暟脳G锛?| 姣?cell 瀵?G 涓?head 鍚勫仛涓€娆?warp 褰掔害锛坈ell 澶氭椂浠嶇嚎鎬э紝浣?K 鍙涓€娆★級 |
+| 褰掔害鍚庣殑鍚屾 | 姣忔 key 涓€涓?`__syncthreads()`锛?048 娆★級 | 鍙敤涓や釜 barrier锛氬垎鏁扮畻瀹屼竴涓€佸綊涓€鍖栧畬涓€涓?|
+| 褰掍竴鍖?| block 绾у綊绾︼紝bl銆€ock 鍐呮墍鏈?warp 鎶㈠悓涓€鍧?shared锛堢珵鎬侊級 | **涓€涓?warp 涓€涓?head**锛宑ells 鎸?`lane` 涓?`lane+32` 瀵瑰崐鍒?|
+| 鍊肩疮鍔?| 姣忎釜 head 鍗曠嫭璇?V | 绾跨▼ t 璐熻矗缁村害 t锛?*涓€娆?V 璇绘湇鍔℃暣缁?*锛坄acc[G]` 鍦ㄥ瘎瀛樺櫒锛?|
+| 灏鹃儴 chunk | 鎶婃湭鍒濆鍖栫殑 shared 褰撲綔鍒嗘暟锛堟垜浠湡鐨勮俯浜嗭紝token 鍏ㄤ贡锛?| `lane < chunk_size` 涔嬪涓€寰?`-INF` |
+| 鍚堝苟 | 鐢ㄥ叏灞€ head 绱㈠紩璇?partials锛堢浜屼釜 KV head 缁勮鍒?0锛?| partials 鎸?*缁勫唴灞€閮ㄧ储寮?*瀛橈紝鍚堝苟鏃?`local = h - kv*G` |
 
-还没抄的三点（按价值排序）：
+杩樻病鎶勭殑涓夌偣锛堟寜浠峰€兼帓搴忥級锛?
 
-1. **量化 KV 直读**：Strata 的 kernel 直接按 fp16 / int8+scale / q4_0 的布局在注意力里解量化，不做"先解到 bf16 再算"。我们有 9 档 KV 存储，但只有 bf16 走这条路；其余档走 `sparse_attention_quant.cuh`，是独立实现。
-2. **编译期几何**：Strata 用 `kCompiledGeometry` 把 `head_dim=256`、`G = n_head/n_head_kv` 编成模板常量，我们的 `G` 还是运行期循环变量（`for h < group` 无法展开）。
-3. **设备侧计数**：Strata 的 grid 按容量定、真实数量从 `step[kStepWidth]` 读，所以 kernel 可以进图。我们的 chunk 数来自主机侧 `rows`，这也是稀疏路线仍不能进图的最后一个原因。
+1. **閲忓寲 KV 鐩磋**锛歋trata 鐨?kernel 鐩存帴鎸?fp16 / int8+scale / q4_0 鐨勫竷灞€鍦ㄦ敞鎰忓姏閲岃В閲忓寲锛屼笉鍋?鍏堣В鍒?bf16 鍐嶇畻"銆傛垜浠湁 9 妗?KV 瀛樺偍锛屼絾鍙湁 bf16 璧拌繖鏉¤矾锛涘叾浣欐。璧?`sparse_attention_quant.cuh`锛屾槸鐙珛瀹炵幇銆?
+2. **缂栬瘧鏈熷嚑浣?*锛歋trata 鐢?`kCompiledGeometry` 鎶?`head_dim=256`銆乣G = n_head/n_head_kv` 缂栨垚妯℃澘甯搁噺锛屾垜浠殑 `G` 杩樻槸杩愯鏈熷惊鐜彉閲忥紙`for h < group` 鏃犳硶灞曞紑锛夈€?
+3. **璁惧渚ц鏁?*锛歋trata 鐨?grid 鎸夊閲忓畾銆佺湡瀹炴暟閲忎粠 `step[kStepWidth]` 璇伙紝鎵€浠?kernel 鍙互杩涘浘銆傛垜浠殑 chunk 鏁版潵鑷富鏈轰晶 `rows`锛岃繖涔熸槸绋€鐤忚矾绾夸粛涓嶈兘杩涘浘鐨勬渶鍚庝竴涓師鍥犮€?
 
-性能现状（6k 上下文，同一窗口配对，这台共享机器噪声 ±50%）：
+鎬ц兘鐜扮姸锛?k 涓婁笅鏂囷紝鍚屼竴绐楀彛閰嶅锛岃繖鍙板叡浜満鍣ㄥ櫔澹?卤50%锛夛細
 
 | | decode |
 |---|---|
-| 稀疏（当前实现） | 39–53 tok/s |
-| 稠密 + `--qsa-dense` | 73–86 tok/s |
+| 绋€鐤忥紙褰撳墠瀹炵幇锛?| 39鈥?3 tok/s |
+| 绋犲瘑 + `--qsa-dense` | 73鈥?6 tok/s |
 
-实测比率（`tools/bench/qwen4_sparse_dense_sweep.py`，交替取最优；H20 MIG 切片，负载 30–40）：
+瀹炴祴姣旂巼锛坄tools/bench/qwen4_sparse_dense_sweep.py`锛屼氦鏇垮彇鏈€浼橈紱H20 MIG 鍒囩墖锛岃礋杞?30鈥?0锛夛細
 
-| prompt token | 稀疏 | 稠密 | 比率 |
+| prompt token | 绋€鐤?| 绋犲瘑 | 姣旂巼 |
 |---|---|---|---|
 | 6,096 | 55.2 | 70.5 | 0.78 |
-| 9,604 | 37.0 | 82.1 | 0.45（该档明显被负载污染：稀疏在 6k 是 55、24k 是 62） |
+| 9,604 | 37.0 | 82.1 | 0.45锛堣妗ｆ槑鏄捐璐熻浇姹℃煋锛氱█鐤忓湪 6k 鏄?55銆?4k 鏄?62锛?|
 | 24,011 | 62.3 | 77.6 | 0.80 |
 
-**结论修正（重要）**：到 24k 为止**没有观察到交叉点**。稀疏稳定在稠密的 0.78–0.80×；它在
-6k→24k 之间基本平坦（55→62，噪声内），而稠密从 70 掉到 78（同一噪声），因为稠密那条路是
-GQA 合并的 flash 风格 kernel、KV 行基本命中 L2，读 24k 也没有线性塌掉。
+**缁撹淇锛堥噸瑕侊級**锛氬埌 24k 涓烘**娌℃湁瑙傚療鍒颁氦鍙夌偣**銆傜█鐤忕ǔ瀹氬湪绋犲瘑鐨?0.78鈥?.80脳锛涘畠鍦?
+6k鈫?4k 涔嬮棿鍩烘湰骞冲潶锛?5鈫?2锛屽櫔澹板唴锛夛紝鑰岀瀵嗕粠 70 鎺夊埌 78锛堝悓涓€鍣０锛夛紝鍥犱负绋犲瘑閭ｆ潯璺槸
+GQA 鍚堝苟鐨?flash 椋庢牸 kernel銆並V 琛屽熀鏈懡涓?L2锛岃 24k 涔熸病鏈夌嚎鎬у鎺夈€?
 
-所以在这台机器/这个实现上，**`--qsa-dense` 在所有测过的上下文里都更快**；稀疏路线的理由是
-**模型原生选路的保真度**，不是吞吐。要在长上下文翻盘，得先让稠密真的塌（约 50–80k 以上，
-或者更小的 GPU/更窄的带宽），这需要另一次实测，不能靠推算。
+鎵€浠ュ湪杩欏彴鏈哄櫒/杩欎釜瀹炵幇涓婏紝**`--qsa-dense` 鍦ㄦ墍鏈夋祴杩囩殑涓婁笅鏂囬噷閮芥洿蹇?*锛涚█鐤忚矾绾跨殑鐞嗙敱鏄?
+**妯″瀷鍘熺敓閫夎矾鐨勪繚鐪熷害**锛屼笉鏄悶鍚愩€傝鍦ㄩ暱涓婁笅鏂囩炕鐩橈紝寰楀厛璁╃瀵嗙湡鐨勫锛堢害 50鈥?0k 浠ヤ笂锛?
+鎴栬€呮洿灏忕殑 GPU/鏇寸獎鐨勫甫瀹斤級锛岃繖闇€瑕佸彟涓€娆″疄娴嬶紝涓嶈兘闈犳帹绠椼€?
 
-**怎么测**：`tools/bench/qwen4_sparse_dense_sweep.py` 在同一 prompt 上交替跑两条路线、重复取最优，
-输出比率而不是绝对值——共享机器上同一份代码 20 分钟内能漂 2 倍，绝对值不可搬运，比率可以。
+**鎬庝箞娴?*锛歚tools/bench/qwen4_sparse_dense_sweep.py` 鍦ㄥ悓涓€ prompt 涓婁氦鏇胯窇涓ゆ潯璺嚎銆侀噸澶嶅彇鏈€浼橈紝
+杈撳嚭姣旂巼鑰屼笉鏄粷瀵瑰€尖€斺€斿叡浜満鍣ㄤ笂鍚屼竴浠戒唬鐮?20 鍒嗛挓鍐呰兘婕?2 鍊嶏紝缁濆鍊间笉鍙惉杩愶紝姣旂巼鍙互銆?
 
-## 13. P0 基线：4080 SUPER 上的 decode/prefill 与瓶颈归因（2026-12-08）
+## 13. P0 鍩虹嚎锛?080 SUPER 涓婄殑 decode/prefill 涓庣摱棰堝綊鍥狅紙2026-12-08锛?
+### 13.1 鐜
 
-### 13.1 环境
+- 鍗曞崱 RTX 4080 SUPER 32 GB锛坰m_89锛夛紝椹卞姩 621.47锛孋UDA 13.1锛涘叡浜闈㈡満锛屽櫔澹?卤5 %銆?- 鍒嗘敮 `analysis/qwen4-35b-a3b` @ 8ccfd8c7锛屾湰鏈洪噸缂栵細`cmake --build build-4080s --target ninfer -j 10`锛?32 targets 鍏ㄧ豢锛夈€?- 鍒跺搧 `out/qwen4_35b_a3b_q4e_q8.ninfer`锛?4 577 615 360 B锛孠V bf16锛岄粯璁ょ█鐤?QSA锛夈€?- 鍛戒护锛歚ninfer.exe <art> --messages out/p0/msgs_<n>.json --max-context 8192|32768 --kv-capacity auto --max-new 256 --greedy --print-token-ids`銆?
+### 13.2 鍩虹嚎
 
-- 单卡 RTX 4080 SUPER 32 GB（sm_89），驱动 621.47，CUDA 13.1；共享桌面机，噪声 ±5 %。
-- 分支 `analysis/qwen4-35b-a3b` @ 8ccfd8c7，本机重编：`cmake --build build-4080s --target ninfer -j 10`（232 targets 全绿）。
-- 制品 `out/qwen4_35b_a3b_q4e_q8.ninfer`（44 577 615 360 B，KV bf16，默认稀疏 QSA）。
-- 命令：`ninfer.exe <art> --messages out/p0/msgs_<n>.json --max-context 8192|32768 --kv-capacity auto --max-new 256 --greedy --print-token-ids`。
-
-### 13.2 基线
-
-| prompt token | prefill | decode | decode 每 token | 序列内存 | KV (bf16) |
+| prompt token | prefill | decode | decode 姣?token | 搴忓垪鍐呭瓨 | KV (bf16) |
 |---|---|---|---|---|---|
 | 2 063 | 1.08 k tok/s | 75.0 tok/s | 13.3 ms | 147 MiB | 80 MiB |
 | 4 093 | 1.09 k tok/s | 75.0 tok/s | 13.3 ms | 227 MiB | 160 MiB |
 | 30 023 | 788 tok/s | 70.7 tok/s | 14.1 ms | 707 MiB | 640 MiB |
 
-### 13.3 消融（4 096 token）
-
-| 变更 | decode | 说明 |
+### 13.3 娑堣瀺锛? 096 token锛?
+| 鍙樻洿 | decode | 璇存槑 |
 |---|---|---|
-| 基线 | 75.0 tok/s | — |
-| `--spec mtp --draft-tokens 2 --lm-head-draft` | **102.5 tok/s** | 接受 119/258 = 46 %；draft=2 每步 2 token，19.5 ms/step = 1.47× 单 token 时间 |
-| `--no-cuda-graph` | 74.3 tok/s | CUDA Graph 已在生效，launch 不是瓶颈 |
-| 短上下文（prompt 2 token，同二进制） | 73.9 tok/s | 与 4k/30k 一致 |
+| 鍩虹嚎 | 75.0 tok/s | 鈥?|
+| `--spec mtp --draft-tokens 2 --lm-head-draft` | **102.5 tok/s** | 鎺ュ彈 119/258 = 46 %锛沝raft=2 姣忔 2 token锛?9.5 ms/step = 1.47脳 鍗?token 鏃堕棿 |
+| `--no-cuda-graph` | 74.3 tok/s | CUDA Graph 宸插湪鐢熸晥锛宭aunch 涓嶆槸鐡堕 |
+| 鐭笂涓嬫枃锛坧rompt 2 token锛屽悓浜岃繘鍒讹級 | 73.9 tok/s | 涓?4k/30k 涓€鑷?|
 
-### 13.4 归因（证据链）
+### 13.4 褰掑洜锛堣瘉鎹摼锛?
+1. **decode 涓庝笂涓嬫枃闀垮害鏃犲叧**锛?3.9 / 75.0 / 70.7锛夆啋 绱㈠紩鍣?+ 绋€鐤忔敞鎰忓姏 + KV 璇诲湪 4k 涓婁笅鏂囦笅鍚堣 <0.3 ms/token锛?*涓嶆槸鐡堕**銆?2. **MTP draft=2 鎽婅杽鍚?+37 %**锛屼笖姣忔 2 token 鍙姳 1.47脳 鏃堕棿 鈫?姣?token 鐨勫浐瀹氭垚鏈紙40 灞備覆琛岄摼锛変富瀵硷紝鎵瑰鐞嗘憡钖勬湁闄愪絾鏈夋晥銆?3. **GPU 鍒╃敤鐜?*锛歞ecode 绐楀彛锛堟墸闄?26 s 鍔犺浇/prefill 鍚庨噰鏍凤級骞冲潎 84 %銆佸嘲鍊?94 % 鈫?涓嶆槸 host 绌鸿浆绛夊緟锛岃€屾槸鐭?kernel 閾惧崰婊?SM銆佸埄鐢ㄧ巼浣庢晥銆?4. **甯﹀鏈墦婊?*锛氭瘡 token 璇绘潈閲嶇害 0.7 GB锛?/256 涓撳 脳 40 灞?+ shared/attention/GDN锛夛紝13.3 ms 鈬?鏈夋晥甯﹀绾?53 GB/s锛?080S 宄板€?736 GB/s锛夛紱姣?token 绾?400 涓?kernel锛?0 灞?脳 ~10锛汳oE decode 涓?router/topk/gate_up/down 鍥涗釜 kernel锛宍src/ops/wrapper/sparse_moe.cpp:266-271` 姣?token 涓€娆★級锛屽嵆姣?kernel 绾?33 碌s銆?5. 缁撹锛?*鐡堕鏄?40 灞備覆琛岀殑鈥滃皬 kernel + 渚濊禆閾锯€?*锛岃€岄潪甯﹀鎴栫畻鍔涘嘲鍊笺€備笌 Strata 鐨勮瀵熶竴鑷达細瀹冪殑浼樺寲闆嗕腑鍦ㄨ瀺鍚堬紙灞傚唴 shortcut銆佹敞鎰忓姏+MLP 鍚堝苟锛夈€佹壒澶勭悊锛圡TP 鎽婅杽锛夊拰涓撳骞惰锛圕PU 灏卞湴绠楋級銆?
+### 13.5 profiler 闄愬埗
 
-1. **decode 与上下文长度无关**（73.9 / 75.0 / 70.7）→ 索引器 + 稀疏注意力 + KV 读在 4k 上下文下合计 <0.3 ms/token，**不是瓶颈**。
-2. **MTP draft=2 摊薄后 +37 %**，且每步 2 token 只花 1.47× 时间 → 每 token 的固定成本（40 层串行链）主导，批处理摊薄有限但有效。
-3. **GPU 利用率**：decode 窗口（扣除 26 s 加载/prefill 后采样）平均 84 %、峰值 94 % → 不是 host 空转等待，而是短 kernel 链占满 SM、利用率低效。
-4. **带宽未打满**：每 token 读权重约 0.7 GB（8/256 专家 × 40 层 + shared/attention/GDN），13.3 ms ⇒ 有效带宽约 53 GB/s（4080S 峰值 736 GB/s）；每 token 约 400 个 kernel（40 层 × ~10；MoE decode 为 router/topk/gate_up/down 四个 kernel，`src/ops/wrapper/sparse_moe.cpp:266-271` 每 token 一次），即每 kernel 约 33 µs。
-5. 结论：**瓶颈是 40 层串行的“小 kernel + 依赖链”**，而非带宽或算力峰值。与 Strata 的观察一致：它的优化集中在融合（层内 shortcut、注意力+MLP 合并）、批处理（MTP 摊薄）和专家并行（CPU 就地算）。
+- `ncu` 闇€瑕佺鐞嗗憳鏉冮檺锛堟湰鏈洪潪鎻愭潈锛宍ERR_NVGPUCTRPERM`锛夛紱`nsys` 2026.3.2 娉ㄥ叆鍚?app 宕╂簝锛?xE06D7363锛夛紝2023.4.4 鍙傛暟瑙ｆ瀽澶辫触銆?- 浠ヤ笂缁撹鐢?GPU 鍒╃敤鐜囬噰鏍?+ 娑堣瀺 + 浠ｇ爜璺緞璁℃暟浜ゅ弶楠岃瘉锛涙湁 ncu 鏉冮檺鐨勬満鍣ㄤ笂搴旀寜 kernel 澶嶆牳 搂13.4 绗?4 鏉★紙棰勬湡锛歁oE decode 4 kernel 鍗?decode 鐨?~70 %锛夈€?
+### 13.6 涓?Strata 鍙傝€冨€肩殑閲忕骇瀵规瘮锛堜笉鍚岀‖浠讹級
 
-### 13.5 profiler 限制
-
-- `ncu` 需要管理员权限（本机非提权，`ERR_NVGPUCTRPERM`）；`nsys` 2026.3.2 注入后 app 崩溃（0xE06D7363），2023.4.4 参数解析失败。
-- 以上结论用 GPU 利用率采样 + 消融 + 代码路径计数交叉验证；有 ncu 权限的机器上应按 kernel 复核 §13.4 第 4 条（预期：MoE decode 4 kernel 占 decode 的 ~70 %）。
-
-### 13.6 与 Strata 参考值的量级对比（不同硬件）
-
-| | Strata（1×V100 32 GB） | 本机（4080 SUPER） |
+| | Strata锛?脳V100 32 GB锛?| 鏈満锛?080 SUPER锛?|
 |---|---|---|
 | decode | 77.8 tok/s | 75.0 tok/s |
 | prefill 4k | 2 498 tok/s | 1 090 tok/s |
-| MTP 增益 | +15–27 % | +37 % |
+| MTP 澧炵泭 | +15鈥?7 % | +37 % |
 
-decode 已与 V100 持平；**prefill 只有 V100 实测值的 0.44×**（4080S 的 fp16 算力约为 V100 的 1.7×），prefill 效率差距最大 → P1（GEMM/调度）收益明确。
+decode 宸蹭笌 V100 鎸佸钩锛?*prefill 鍙湁 V100 瀹炴祴鍊肩殑 0.44脳**锛?080S 鐨?fp16 绠楀姏绾︿负 V100 鐨?1.7脳锛夛紝prefill 鏁堢巼宸窛鏈€澶?鈫?P1锛圙EMM/璋冨害锛夋敹鐩婃槑纭€?
+### 13.7 浼樺厛绾э紙P0 缁撹锛屾浛鎹?搂12.8 鐨勫垵鐗堟帓搴忥級
 
-### 13.7 优先级（P0 结论，替换 §12.8 的初版排序）
-
-1. **P2 MTP 精修**（已有 +37 %，且不改变模型语义；接受率 46 % 还有空间——strata 的 rerank/合并可参考）。
-2. **P4 层内融合**（`shortcut` 合并、注意力+MLP 单 kernel、减少每层 kernel 数；直接打 §13.4 的瓶颈）。
-3. **P1 prefill**（差距 2.3×，且 prefill 是长 prompt 首字延迟；GEMM tile/批调度 + 量化直算）。
-4. **P7 CPU 专家并行**（decode 的另一种摊薄，4080S 的 12 线程 + 3–4 个并发解码器可叠加，需 GPU/CPU 两路实测）。
-5. P3/P5/P8 按原计划（显存与长上下文保真）。
-
-## 14. P2 MTP 精修（2026-12-08）
-
-### 14.1 draft 窗口扫描（4 096 token，`--greedy --lm-head-draft`）
-
-| draft | decode | 生成 | drafted | accepted | 接受率 | 接受位置 |
+1. **P2 MTP 绮句慨**锛堝凡鏈?+37 %锛屼笖涓嶆敼鍙樻ā鍨嬭涔夛紱鎺ュ彈鐜?46 % 杩樻湁绌洪棿鈥斺€攕trata 鐨?rerank/鍚堝苟鍙弬鑰冿級銆?2. **P4 灞傚唴铻嶅悎**锛坄shortcut` 鍚堝苟銆佹敞鎰忓姏+MLP 鍗?kernel銆佸噺灏戞瘡灞?kernel 鏁帮紱鐩存帴鎵?搂13.4 鐨勭摱棰堬級銆?3. **P1 prefill**锛堝樊璺?2.3脳锛屼笖 prefill 鏄暱 prompt 棣栧瓧寤惰繜锛汫EMM tile/鎵硅皟搴?+ 閲忓寲鐩寸畻锛夈€?4. **P7 CPU 涓撳骞惰**锛坉ecode 鐨勫彟涓€绉嶆憡钖勶紝4080S 鐨?12 绾跨▼ + 3鈥? 涓苟鍙戣В鐮佸櫒鍙彔鍔狅紝闇€ GPU/CPU 涓よ矾瀹炴祴锛夈€?5. P3/P5/P8 鎸夊師璁″垝锛堟樉瀛樹笌闀夸笂涓嬫枃淇濈湡锛夈€?
+## 14. P2 MTP 绮句慨锛?026-12-08锛?
+### 14.1 draft 绐楀彛鎵弿锛? 096 token锛宍--greedy --lm-head-draft`锛?
+| draft | decode | 鐢熸垚 | drafted | accepted | 鎺ュ彈鐜?| 鎺ュ彈浣嶇疆 |
 |---|---|---|---|---|---|---|
 | 1 | 98.1 / 101.5* | 320/301 | 183 | 118 | 64 % | [118] |
 | 2 | 96.7 | 249 | 258 | 119 | 46 % | [91,28] |
 | 3 | 96.4 | 331 | 483 | 171 | 35 % | [116,45,10] |
 | 4 | 56.3 | 269 | 528 | 138 | 26 % | [95,29,11,3] |
-| 6 | 被 CLI 拒绝（draft_tokens 上限 5，`src/product/speculative_options.h:125`） | | | | | |
+| 6 | 琚?CLI 鎷掔粷锛坉raft_tokens 涓婇檺 5锛宍src/product/speculative_options.h:125`锛?| | | | | |
 
-\* 两次 draft=1 运行（101.5 为同参数复测）。
+\* 涓ゆ draft=1 杩愯锛?01.5 涓哄悓鍙傛暟澶嶆祴锛夈€?
+### 14.2 缁撹
 
-### 14.2 结论
+- **draft=1 鏈€浼?*锛堢浉瀵瑰熀绾?75.0 tok/s +35 %锛夛紱draft鈮? 鏃?verify batch 鍙樺ぇ锛圡oE 姣?token 8 涓撳锛宐atch k+1 鈬?8脳(k+1) 娆′笓瀹?gather锛変笖鎺ュ彈鐜囦笅闄嶏紝鍑€鏀剁泭杞礋锛沝raft=4 宕╁埌 56.3銆?- 姣忔绾?16.2 ms 鈮?verify 13.3 ms + draft 鈮? ms + 鎺ュ彈妫€鏌?鈮? ms锛?*draft 鏈韩寰堜究瀹滐紝涓绘ā鍨?verify 涓诲**銆侾2 鐨勫墿浣欎綑閲忓彧鏈夋帴鍙楃巼锛?4 % 鈫?80 % 绾?+10 %锛夋垨璁╀富妯″瀷鍙樺揩锛圥4/P1锛夈€?- CUDA Graph 宸茬敓鏁堬細graph 101.5 vs `--no-cuda-graph` 98.0銆?- 鍐崇瓥锛氶粯璁?draft=1 淇濇寔涓嶅彉锛涜嚜閫傚簲 draft锛堟寜杩戞湡鎺ュ彈鐜囧垏鎹?0/1锛夊拰 tree verify锛坱op-2 鍊欓€夊叡浜?anchor锛夊垪鍏?P8 澶囬€夛紝涓嶅湪鏈疆杩姐€?*杞悜 P4**鈥斺€旀瘡 token ~400 涓?kernel 鐨勫眰閾炬墠鏄ぇ澶淬€?
 
-- **draft=1 最优**（相对基线 75.0 tok/s +35 %）；draft≥2 时 verify batch 变大（MoE 每 token 8 专家，batch k+1 ⇒ 8×(k+1) 次专家 gather）且接受率下降，净收益转负；draft=4 崩到 56.3。
-- 每步约 16.2 ms ≈ verify 13.3 ms + draft ≈2 ms + 接受检查 ≈1 ms：**draft 本身很便宜，主模型 verify 主导**。P2 的剩余余量只有接受率（64 % → 80 % 约 +10 %）或让主模型变快（P4/P1）。
-- CUDA Graph 已生效：graph 101.5 vs `--no-cuda-graph` 98.0。
-- 决策：默认 draft=1 保持不变；自适应 draft（按近期接受率切换 0/1）和 tree verify（top-2 候选共享 anchor）列入 P8 备选，不在本轮追。**转向 P4**——每 token ~400 个 kernel 的层链才是大头。
+## 15. P4 性能：融合内核第一刀与 KV 量化代价（2026-12-09）
+
+### 15.1 方法：端到端 A/B，不做段级计时
+段级 `cudaEvent` 计时在 CUDA Graph capture 期间非法（`cudaErrorInvalidResourceHandle`，且会拖垮进程），已放弃。
+此后每次优化保留一份优化前二进制（如 `build-4080s/apps/ninfer_prefusion.exe`），用同一 prompt、同一环境串行跑 A/B，
+并以 `--print-token-ids` 对比贪心 token 序列，确保"更快但等价"。
+
+注意：所有基准必须**串行**执行；两个引擎并发同一 GPU 会让读到的数字直接失真（本期曾把 int8 45 tok/s 误测成 fp8 5.7 tok/s）。
+
+### 15.2 第一刀：hyper-connection 的 silu 与 gated mix 融合
+`silu_scaled`（原地 `mul_scalar(1/4); silu`）与 `hyper_mix_gated`（`(1/mix) Σ logit_i · silu_scaled(stream_i)`）各替代
+两次内核启动，per-tap 内核数 5 → 2，per-layer 10 → 4（4080 SUPER，4096 token 上下文，32 token decode）：
+
+| 二进制 | decode tok/s（clean A/B） | 历史同环境 3 次 |
+|---|---|---|
+| prefusion | 74.2 | 65.3 / 68.7 / 69.3 |
+| fused | 76.2 | 72.2 / 75.3 / 75.4 |
+
+- 贪心 token 序列完全一致（4093 prompt token，64 decode token）。
+- 收益约 +3% ~ +9%，取中约 +5%；单层绝对收益约 0.3ms，符合 10 次启动/层的估算。
+
+### 15.3 KV 量化的 decode 代价（P1 重新定位）
+同一 4093 token prompt、32 token decode、串行基准：
+
+| KV dtype | decode tok/s | KV payload |
+|---|---|---|
+| bf16 | 76.3 | 160.0 MiB |
+| int8 | 45.3 | 82.5 MiB |
+| fp8 | 45.3 | 80.6 MiB |
+
+量化 KV 目前把 decode 拖慢 41%：gather/反量化路径（int8/fp8 每个 KV 行都要解包）没有为 decode 的
+"每步 1 token × 2048 选择行"形状做优化。结论：**P1 的价值是容量（8192→32768 上下文）而非速度**；
+要让量化 KV 成为默认，必须先有和 bf16 同量级的量化 attention 内核（P4 候选：融合 dequant+dot 的 decode 专用内核）。
+
+### 15.4 下一刀
+fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o_proj + residual` 合为一次输出变换；
+再评估 GDN 的 projection/conv/delta 合并。每刀保持 A/B 等价性与端到端收益记录。

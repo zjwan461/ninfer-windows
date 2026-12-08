@@ -196,4 +196,32 @@ void sparse_attention_quant_split_launch(const Tensor& q, const Tensor& new_k,
         static_cast<const float*>(part_acc.data), heads, splits, tokens, width,
         static_cast<__nv_bfloat16*>(out.data));
 }
+
+void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayerView& cache,
+                                        const Tensor& selection, const Tensor& positions,
+                                        const Tensor& table_rows, std::int32_t tokens,
+                                        std::int32_t heads, std::int32_t kv_heads,
+                                        std::int32_t chunks, float scale, Tensor& part_m,
+                                        Tensor& part_l, Tensor& part_acc, Tensor& out,
+                                        cudaStream_t stream) {
+    const std::int32_t rows = selection.ne[0];
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
+                    static_cast<unsigned>(chunks));
+    sparse_attention_chunk_int8_kernel<<<grid, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q.data), static_cast<const std::uint8_t*>(cache.k_pages.data),
+        static_cast<const std::uint8_t*>(cache.v_pages.data),
+        static_cast<const std::uint8_t*>(cache.k_scale_pages.data),
+        static_cast<const std::uint8_t*>(cache.v_scale_pages.data),
+        static_cast<const std::int32_t*>(selection.data),
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+        static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, chunks,
+        scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
+        static_cast<float*>(part_acc.data));
+    const dim3 merge_grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
+    sparse_attention_merge_kernel<<<merge_grid, kThreads, 0, stream>>>(
+        static_cast<const float*>(part_m.data), static_cast<const float*>(part_l.data),
+        static_cast<const float*>(part_acc.data), heads, chunks, kv_heads, tokens,
+        static_cast<__nv_bfloat16*>(out.data));
+}
 } // namespace ninfer::ops::detail

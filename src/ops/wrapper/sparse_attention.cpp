@@ -199,7 +199,21 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                                               scale, part_m, part_l, part_acc, out, stream);
         return;
     }
-    if (std::getenv("NINFER_SPLIT_KV") != nullptr && (cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
+    if (std::getenv("NINFER_INT8_CHUNK") != nullptr && cache.storage == KvCacheStorage::Int8Group64 && width == 256 && tokens <= 4 &&
+        rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
+        const std::int32_t chunks = (rows + kCells - 1) / kCells;
+        const std::size_t slots   = static_cast<std::size_t>(tokens) *
+                                  static_cast<std::size_t>(geometry.kv_heads) *
+                                  static_cast<std::size_t>(chunks) *
+                                  static_cast<std::size_t>(kMaxGroup);
+        Tensor part_m      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_l      = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+        Tensor part_acc    = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+        detail::sparse_attention_chunk_int8_launch(q, cache, selection, positions, table_rows, tokens,
+                                                   heads, geometry.kv_heads, chunks, scale, part_m,
+                                                   part_l, part_acc, out, stream);
+        return;
+    }    if (std::getenv("NINFER_SPLIT_KV") != nullptr && (cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
          cache.storage == KvCacheStorage::Int8Group64) &&
         width == 256 && tokens <= 4 && rows >= 2 * kCells) {
         const std::int32_t splits = (rows + kCells - 1) / kCells;

@@ -931,6 +931,18 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - **已知缺陷（未解决）**：同一输入重复运行时第 3 个生成 token 会漂移（`3162` / `682` / `3106` 三种结果都出现过；bf16 路径稳定）。`compute-sanitizer --tool racecheck` 报 0 个 hazard，`cudaStreamSynchronize` 插入到 split kernel 之前只能推迟漂移点（第 15 token），未能消除。当前怀疑点是 split 路径与 append/页表/workspace 复用的交互，而不是 kernel 内归约顺序。
 - 因此该路径默认关闭，只能通过 `NINFER_SPLIT_KV=1` 启用（实验开关，非产品行为）；默认 int8/fp8 仍走确定性简单 kernel。下一步应把 bf16 的 `sparse_attention_chunk_kernel` 结构（tokens×kv_heads×chunks + merge，已被验证确定性）移植到量化存储，而不是继续修正当前 split 方案。
 
-### 16.4 尚未落地的融合
+### 16.4 int8 的 chunk 结构（实验，默认关闭）
+
+- 按 bf16 `sparse_attention_chunk_kernel` 的结构新增 `sparse_attention_chunk_int8_kernel`（`src/ops/kernel/sparse_attention_quant.cuh`）：grid `(tokens, kv_heads, chunks)`，每块服务一个 KV head 组，cell 从 append 后的 paged cache 解码，partials 与 merge 复用 bf16 的布局。
+- 实测 **int8 46 → 79 tok/s**（与 bf16 的 78–80 同档），量化损失基本消失。
+- 但该 kernel 在第 3 个 decode 步会非法访存崩溃（`--max-new 2` 正常，`--max-new 4` 必崩），暂以 `NINFER_INT8_CHUNK=1` 作为实验开关，默认关闭。
+
+### 16.5 确定性：量化 decode 路径本身不可重复（重要更正）
+
+- 用旧的 simple kernel（不启用任何新路径）重复跑 int8：6 次里 5 次输出 `760 1156 3162 290`，1 次输出 `760 1156 682 3106`；bf16 则 5/5 稳定为 `760 1156 682`。
+- 也就是说 §16.3 把非确定性归给 split kernel 的结论**不成立**：量化 KV 的 decode 路径（append/量化或页缓存复用）本身存在非确定性，与 gather kernel 无关。fp8 同样受影响，且 fp8 的一次测量给出 74 tok/s（与 int8 chunk 同档），说明 dtype 到存储的映射或路径选择需要单独核对。
+- 在任何量化 dtype 进入产品 decode 之前，必须先消除这条路径的非确定性；这也是 P1（int8 提容量）的前置条件。
+
+### 16.6 尚未落地的融合
 
 - residual+norm 融合（hyper 输出直接跨层进下一层 RMSNorm）与 GDN/attention 子层融合都未实现；下一步优先做 GDN 段与 attention 段的输入/输出融合，继续用 A/B 二进制做端到端验收。

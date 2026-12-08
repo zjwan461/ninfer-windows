@@ -30,6 +30,15 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
                                    Tensor& part_m, Tensor& part_l, Tensor& part_acc, Tensor& out,
                                    cudaStream_t stream);
 
+// Chunked path for the int8-group64 cache: the same partial layout, every cell decoded from the
+// appended paged cache.
+void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayerView& cache,
+                                        const Tensor& selection, const Tensor& positions,
+                                        const Tensor& table_rows, std::int32_t tokens,
+                                        std::int32_t heads, std::int32_t kv_heads,
+                                        std::int32_t chunks, float scale, Tensor& part_m,
+                                        Tensor& part_l, Tensor& part_acc, Tensor& out,
+                                        cudaStream_t stream);
 
 // Split path for the quantized cache (fp8/int8, 256-wide head): one block per (token, head,
 // row split); partials in `part_m`/`part_l` ([tokens, heads, splits]) and `part_acc`
@@ -43,4 +52,5 @@ void sparse_attention_quant_split_launch(const Tensor& q, const Tensor& new_k,
                                          std::int32_t tokens, std::int32_t splits, float scale,
                                          Tensor& part_m, Tensor& part_l, Tensor& part_acc,
                                          Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

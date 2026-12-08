@@ -397,4 +397,135 @@ __global__ void __launch_bounds__(256) sparse_attention_quant_merge_kernel(
     }
 }
 
+
+
+// Int8 decode over the selected cells, chunked like the bf16 kernel in sparse_attention.cuh: one block
+// per (chunk of cells, KV head) serves every query head of the group from one read of the chunk, and
+// the shared merge kernel rescales the partials. Every cell is read from the appended paged cache, so
+// the chunk sees exactly what a dense pass would have stored (the simple kernel read in-chunk rows
+// from the raw operands; that difference is why this path is not bit-identical to it).
+constexpr int kQuantChunkCells   = 64;
+constexpr int kQuantChunkThreads = 256;
+constexpr int kQuantChunkWarps   = kQuantChunkThreads / 32;
+
+__global__ void __launch_bounds__(kQuantChunkThreads) sparse_attention_chunk_int8_kernel(
+    const __nv_bfloat16* q, const std::uint8_t* cache_k, const std::uint8_t* cache_v,
+    const std::uint8_t* cache_k_scale, const std::uint8_t* cache_v_scale,
+    const std::int32_t* selection, const std::int32_t* positions, const std::int32_t* tables,
+    std::int32_t table_stride, const std::int32_t* table_rows, std::int32_t rows,
+    std::int32_t tokens, std::int32_t heads, std::int32_t kv_heads, std::int32_t chunks,
+    float scale, float* part_m, float* part_l, float* part_acc) {
+    __shared__ float sq[16][256];      // the group's queries, read once
+    __shared__ float scores[16][64];   // scores, then probabilities
+    __shared__ std::int64_t srow[64];
+    __shared__ std::int32_t sidx[64];
+    const std::int32_t t     = blockIdx.x;
+    const std::int32_t kv    = blockIdx.y;
+    const std::int32_t chunk = blockIdx.z;
+    const std::int32_t tid   = threadIdx.x;
+    const std::int32_t lane  = tid & 31;
+    const std::int32_t warp  = tid >> 5;
+    const std::int32_t group = heads / kv_heads;
+    const std::int32_t chunk_base = chunk * kQuantChunkCells;
+    const std::int32_t chunk_size = min(kQuantChunkCells, rows - chunk_base);
+    const std::int64_t slot =
+        ((static_cast<std::int64_t>(t) * kv_heads + kv) * chunks + chunk) * 16;
+    const std::int32_t first_head = kv * group;
+    const std::int32_t pos        = positions[t];
+    const std::int32_t* block_table =
+        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    if (chunk_size <= 0) {
+        if (tid < group) {
+            part_m[slot + tid] = -CUDART_INF_F;
+            part_l[slot + tid] = 0.0F;
+        }
+        return;
+    }
+    for (std::int32_t i = tid; i < group * 256; i += kQuantChunkThreads) {
+        const std::int32_t h = i / 256;
+        const std::int32_t d = i % 256;
+        sq[h][d] = __bfloat162float(
+            q[static_cast<std::int64_t>(256) *
+                  (first_head + h + static_cast<std::int64_t>(heads) * t) +
+              d]);
+    }
+    if (tid < chunk_size) {
+        const std::int32_t index =
+            selection[(chunk_base + tid) + static_cast<std::int64_t>(rows) * t];
+        const bool usable = index >= 0 && index <= pos;
+        sidx[tid] = index;
+        srow[tid] = usable ? sparse_plane_offset(block_table[index >> 6], kv, index & 63, 0,
+                                                 256, kv_heads)
+                           : -1;
+    }
+    __syncthreads();
+
+    // One warp per cell: each lane decodes eight codes with the row's 64-dim group scale.
+    for (std::int32_t c = warp; c < chunk_size; c += kQuantChunkWarps) {
+        if (srow[c] < 0) {
+            if (lane < group) { scores[lane][c] = -CUDART_INF_F; }
+            continue;
+        }
+        const std::int32_t page = block_table[sidx[c] >> 6];
+        const std::int32_t off  = sidx[c] & 63;
+        const __half k_scale = *reinterpret_cast<const __half*>(
+            cache_k_scale +
+            sparse_plane_offset(page, kv, off, (lane * 8) / 64, 4, kv_heads));
+        float k_local[8];
+        for (std::int32_t j = 0; j < 8; ++j) {
+            k_local[j] = sparse_int8_code_value(
+                static_cast<std::int8_t>(cache_k[srow[c] + lane * 8 + j]), k_scale);
+        }
+        for (std::int32_t h = 0; h < group; ++h) {
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+            float partial = k_local[0] * qa.x + k_local[1] * qa.y + k_local[2] * qa.z +
+                            k_local[3] * qa.w + k_local[4] * qb.x + k_local[5] * qb.y +
+                            k_local[6] * qb.z + k_local[7] * qb.w;
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                partial += __shfl_down_sync(0xffffffffu, partial, delta);
+            }
+            if (lane == 0) { scores[h][c] = partial * scale; }
+        }
+    }
+    __syncthreads();
+    for (std::int32_t h = warp; h < group; h += kQuantChunkWarps) {
+        const float a = lane < chunk_size ? scores[h][lane] : -CUDART_INF_F;
+        const float b = lane + 32 < chunk_size ? scores[h][lane + 32] : -CUDART_INF_F;
+        float maximum = fmaxf(a, b);
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, delta));
+        }
+        maximum = __shfl_sync(0xffffffffu, maximum, 0);
+        const float ea = a == -CUDART_INF_F ? 0.0F : __expf(a - maximum);
+        const float eb = b == -CUDART_INF_F ? 0.0F : __expf(b - maximum);
+        float sum      = ea + eb;
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, delta);
+        }
+        if (lane == 0) {
+            part_m[slot + h] = maximum;
+            part_l[slot + h] = sum;
+        }
+        if (lane < chunk_size) { scores[h][lane] = ea; }
+        if (lane + 32 < chunk_size) { scores[h][lane + 32] = eb; }
+    }
+    __syncthreads();
+    float acc[16];
+    for (std::int32_t h = 0; h < group; ++h) { acc[h] = 0.0F; }
+    for (std::int32_t c = 0; c < chunk_size; ++c) {
+        if (srow[c] < 0) { continue; }
+        const __half v_scale = *reinterpret_cast<const __half*>(
+            cache_v_scale +
+            sparse_plane_offset(block_table[sidx[c] >> 6], kv, sidx[c] & 63, tid / 64, 4,
+                                kv_heads));
+        const float v = sparse_int8_code_value(
+            static_cast<std::int8_t>(cache_v[srow[c] + tid]), v_scale);
+        for (std::int32_t h = 0; h < group; ++h) { acc[h] = fmaf(scores[h][c], v, acc[h]); }
+    }
+    for (std::int32_t h = 0; h < group; ++h) {
+        part_acc[(slot + h) * 256 + tid] = acc[h];
+    }
+}
+
 } // namespace ninfer::ops::detail

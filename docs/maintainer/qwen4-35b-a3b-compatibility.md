@@ -817,3 +817,60 @@ GQA 合并的 flash 风格 kernel、KV 行基本命中 L2，读 24k 也没有线
 
 **怎么测**：`tools/bench/qwen4_sparse_dense_sweep.py` 在同一 prompt 上交替跑两条路线、重复取最优，
 输出比率而不是绝对值——共享机器上同一份代码 20 分钟内能漂 2 倍，绝对值不可搬运，比率可以。
+
+## 13. P0 基线：4080 SUPER 上的 decode/prefill 与瓶颈归因（2026-12-08）
+
+### 13.1 环境
+
+- 单卡 RTX 4080 SUPER 32 GB（sm_89），驱动 621.47，CUDA 13.1；共享桌面机，噪声 ±5 %。
+- 分支 `analysis/qwen4-35b-a3b` @ 8ccfd8c7，本机重编：`cmake --build build-4080s --target ninfer -j 10`（232 targets 全绿）。
+- 制品 `out/qwen4_35b_a3b_q4e_q8.ninfer`（44 577 615 360 B，KV bf16，默认稀疏 QSA）。
+- 命令：`ninfer.exe <art> --messages out/p0/msgs_<n>.json --max-context 8192|32768 --kv-capacity auto --max-new 256 --greedy --print-token-ids`。
+
+### 13.2 基线
+
+| prompt token | prefill | decode | decode 每 token | 序列内存 | KV (bf16) |
+|---|---|---|---|---|---|
+| 2 063 | 1.08 k tok/s | 75.0 tok/s | 13.3 ms | 147 MiB | 80 MiB |
+| 4 093 | 1.09 k tok/s | 75.0 tok/s | 13.3 ms | 227 MiB | 160 MiB |
+| 30 023 | 788 tok/s | 70.7 tok/s | 14.1 ms | 707 MiB | 640 MiB |
+
+### 13.3 消融（4 096 token）
+
+| 变更 | decode | 说明 |
+|---|---|---|
+| 基线 | 75.0 tok/s | — |
+| `--spec mtp --draft-tokens 2 --lm-head-draft` | **102.5 tok/s** | 接受 119/258 = 46 %；draft=2 每步 2 token，19.5 ms/step = 1.47× 单 token 时间 |
+| `--no-cuda-graph` | 74.3 tok/s | CUDA Graph 已在生效，launch 不是瓶颈 |
+| 短上下文（prompt 2 token，同二进制） | 73.9 tok/s | 与 4k/30k 一致 |
+
+### 13.4 归因（证据链）
+
+1. **decode 与上下文长度无关**（73.9 / 75.0 / 70.7）→ 索引器 + 稀疏注意力 + KV 读在 4k 上下文下合计 <0.3 ms/token，**不是瓶颈**。
+2. **MTP draft=2 摊薄后 +37 %**，且每步 2 token 只花 1.47× 时间 → 每 token 的固定成本（40 层串行链）主导，批处理摊薄有限但有效。
+3. **GPU 利用率**：decode 窗口（扣除 26 s 加载/prefill 后采样）平均 84 %、峰值 94 % → 不是 host 空转等待，而是短 kernel 链占满 SM、利用率低效。
+4. **带宽未打满**：每 token 读权重约 0.7 GB（8/256 专家 × 40 层 + shared/attention/GDN），13.3 ms ⇒ 有效带宽约 53 GB/s（4080S 峰值 736 GB/s）；每 token 约 400 个 kernel（40 层 × ~10；MoE decode 为 router/topk/gate_up/down 四个 kernel，`src/ops/wrapper/sparse_moe.cpp:266-271` 每 token 一次），即每 kernel 约 33 µs。
+5. 结论：**瓶颈是 40 层串行的“小 kernel + 依赖链”**，而非带宽或算力峰值。与 Strata 的观察一致：它的优化集中在融合（层内 shortcut、注意力+MLP 合并）、批处理（MTP 摊薄）和专家并行（CPU 就地算）。
+
+### 13.5 profiler 限制
+
+- `ncu` 需要管理员权限（本机非提权，`ERR_NVGPUCTRPERM`）；`nsys` 2026.3.2 注入后 app 崩溃（0xE06D7363），2023.4.4 参数解析失败。
+- 以上结论用 GPU 利用率采样 + 消融 + 代码路径计数交叉验证；有 ncu 权限的机器上应按 kernel 复核 §13.4 第 4 条（预期：MoE decode 4 kernel 占 decode 的 ~70 %）。
+
+### 13.6 与 Strata 参考值的量级对比（不同硬件）
+
+| | Strata（1×V100 32 GB） | 本机（4080 SUPER） |
+|---|---|---|
+| decode | 77.8 tok/s | 75.0 tok/s |
+| prefill 4k | 2 498 tok/s | 1 090 tok/s |
+| MTP 增益 | +15–27 % | +37 % |
+
+decode 已与 V100 持平；**prefill 只有 V100 实测值的 0.44×**（4080S 的 fp16 算力约为 V100 的 1.7×），prefill 效率差距最大 → P1（GEMM/调度）收益明确。
+
+### 13.7 优先级（P0 结论，替换 §12.8 的初版排序）
+
+1. **P2 MTP 精修**（已有 +37 %，且不改变模型语义；接受率 46 % 还有空间——strata 的 rerank/合并可参考）。
+2. **P4 层内融合**（`shortcut` 合并、注意力+MLP 单 kernel、减少每层 kernel 数；直接打 §13.4 的瓶颈）。
+3. **P1 prefill**（差距 2.3×，且 prefill 是长 prompt 首字延迟；GEMM tile/批调度 + 量化直算）。
+4. **P7 CPU 专家并行**（decode 的另一种摊薄，4080S 的 12 线程 + 3–4 个并发解码器可叠加，需 GPU/CPU 两路实测）。
+5. P3/P5/P8 按原计划（显存与长上下文保真）。

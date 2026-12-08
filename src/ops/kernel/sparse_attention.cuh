@@ -153,6 +153,9 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     __shared__ float scores[kChunkMaxGroup][kChunkCells];
     __shared__ std::int64_t offsets[kChunkCells];
     __shared__ bool live[kChunkCells];
+    __shared__ bool from_chunk_cell[kChunkCells];
+    // One staged key row: every warp of the group scores from shared instead of re-reading the row.
+    __shared__ __nv_bfloat16 staged_k[kChunkHeadDim];
     const std::int32_t t     = blockIdx.x;
     const std::int32_t kv    = blockIdx.y;
     const std::int32_t chunk = blockIdx.z;
@@ -179,6 +182,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
         live[tid]                = usable;
         const bool in_chunk      = usable && index >= first_position &&
                               index < first_position + tokens;
+        from_chunk_cell[tid]     = in_chunk;
         offsets[tid] = in_chunk
                            ? static_cast<std::int64_t>(kChunkHeadDim) *
                                  (kv + static_cast<std::int64_t>(kv_heads) *
@@ -191,36 +195,47 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
 
     // Scores. Warp w owns heads w, w + kChunkWarps, ...: each lane covers eight dimensions, so a
     // row is one warp reduction and needs no block barrier.
+    float q_local[kChunkMaxGroup][8];
     for (std::int32_t h = warp; h < group; h += kChunkWarps) {
         const std::int64_t q_base = static_cast<std::int64_t>(kChunkHeadDim) *
                                     (first_head + h + static_cast<std::int64_t>(heads) * t);
-        float q_local[8];
         for (std::int32_t j = 0; j < 8; ++j) {
-            q_local[j] = __bfloat162float(q[q_base + lane * 8 + j]);
+            q_local[h][j] = __bfloat162float(q[q_base + lane * 8 + j]);
         }
-        for (std::int32_t c = 0; c < cells; ++c) {
-            if (!live[c]) {
+    }
+    for (std::int32_t c = 0; c < cells; ++c) {
+        // Warp 0 stages the row once; the group's warps then score from shared, so a chunk's keys
+        // are read from global memory once instead of once per query head.
+        if (warp == 0 && live[c]) {
+            const __nv_bfloat16* k_row = from_chunk_cell[c] ? new_k : cache_k;
+            const uint4 packed =
+                *reinterpret_cast<const uint4*>(k_row + offsets[c] + lane * 8);
+            *reinterpret_cast<uint4*>(staged_k + lane * 8) = packed;
+        }
+        __syncthreads();
+        if (!live[c]) {
+            for (std::int32_t h = warp; h < group; h += kChunkWarps) {
                 scores[h][c] = -CUDART_INF_F;
-                continue;
             }
-            const std::int32_t index =
-                selection[(begin + c) + static_cast<std::int64_t>(rows) * t];
-            const bool in_chunk = index >= first_position && index < first_position + tokens;
-            const __nv_bfloat16* k_row = in_chunk ? new_k : cache_k;
-            const std::int64_t row     = in_chunk
-                                             ? static_cast<std::int64_t>(kChunkHeadDim) *
-                                                   (kv + static_cast<std::int64_t>(kv_heads) *
-                                                             (index - first_position))
-                                             : offsets[c];
+            __syncthreads();
+            continue;
+        }
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(staged_k + lane * 8);
+        float k_local[8];
+        for (std::int32_t j = 0; j < 4; ++j) {
+            const float2 both = __bfloat1622float2(pairs[j]);
+            k_local[2 * j]    = both.x;
+            k_local[2 * j + 1] = both.y;
+        }
+        for (std::int32_t h = warp; h < group; h += kChunkWarps) {
             float partial = 0.0F;
-            for (std::int32_t j = 0; j < 8; ++j) {
-                partial += __bfloat162float(k_row[row + lane * 8 + j]) * q_local[j];
-            }
+            for (std::int32_t j = 0; j < 8; ++j) { partial += k_local[j] * q_local[h][j]; }
             for (int delta = 16; delta > 0; delta >>= 1) {
                 partial += __shfl_down_sync(0xffffffffu, partial, delta);
             }
             if (lane == 0) { scores[h][c] = partial * scale; }
         }
+        __syncthreads();
     }
     __syncthreads();
 
@@ -255,15 +270,9 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     for (std::int32_t h = 0; h < group; ++h) { acc[h] = 0.0F; }
     for (std::int32_t c = 0; c < cells; ++c) {
         if (!live[c]) { continue; }
-        const std::int32_t index = selection[(begin + c) + static_cast<std::int64_t>(rows) * t];
-        const bool in_chunk      = index >= first_position && index < first_position + tokens;
-        const std::int64_t row   = in_chunk
-                                       ? static_cast<std::int64_t>(kChunkHeadDim) *
-                                             (kv + static_cast<std::int64_t>(kv_heads) *
-                                                       (index - first_position))
-                                       : offsets[c];
-        const float v = in_chunk ? __bfloat162float(new_v[row + tid])
-                                 : __half2float(cache_v[row + tid]);
+        const std::int64_t row = offsets[c];
+        const float v          = from_chunk_cell[c] ? __bfloat162float(new_v[row + tid])
+                                                    : __half2float(cache_v[row + tid]);
         for (std::int32_t h = 0; h < group; ++h) { acc[h] = fmaf(scores[h][c], v, acc[h]); }
     }
     for (std::int32_t h = 0; h < group; ++h) {

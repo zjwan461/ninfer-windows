@@ -468,9 +468,10 @@ __global__ void __launch_bounds__(kQuantChunkThreads) sparse_attention_chunk_int
         }
         const std::int32_t page = block_table[sidx[c] >> 6];
         const std::int32_t off  = sidx[c] & 63;
-        const __half k_scale = *reinterpret_cast<const __half*>(
-            cache_k_scale +
-            sparse_plane_offset(page, kv, off, (lane * 8) / 64, 4, kv_heads));
+        const __half k_scale =
+            reinterpret_cast<const __half*>(
+                cache_k_scale)[sparse_plane_offset(page, kv, off, (lane * 8) / 64, 4,
+                                                    kv_heads)];
         float k_local[8];
         for (std::int32_t j = 0; j < 8; ++j) {
             k_local[j] = sparse_int8_code_value(
@@ -515,10 +516,10 @@ __global__ void __launch_bounds__(kQuantChunkThreads) sparse_attention_chunk_int
     for (std::int32_t h = 0; h < group; ++h) { acc[h] = 0.0F; }
     for (std::int32_t c = 0; c < chunk_size; ++c) {
         if (srow[c] < 0) { continue; }
-        const __half v_scale = *reinterpret_cast<const __half*>(
-            cache_v_scale +
-            sparse_plane_offset(block_table[sidx[c] >> 6], kv, sidx[c] & 63, tid / 64, 4,
-                                kv_heads));
+        const __half v_scale =
+            reinterpret_cast<const __half*>(
+                cache_v_scale)[sparse_plane_offset(block_table[sidx[c] >> 6], kv,
+                                                    sidx[c] & 63, tid / 64, 4, kv_heads)];
         const float v = sparse_int8_code_value(
             static_cast<std::int8_t>(cache_v[srow[c] + tid]), v_scale);
         for (std::int32_t h = 0; h < group; ++h) { acc[h] = fmaf(scores[h][c], v, acc[h]); }

@@ -222,8 +222,13 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
             k_local[2 * j + 1] = both.y;
         }
         for (std::int32_t h = 0; h < group; ++h) {
-            float partial = 0.0F;
-            for (std::int32_t j = 0; j < 8; ++j) { partial += k_local[j] * sq[h][lane * 8 + j]; }
+            // Two 16-byte shared loads per head; scalar reads of a lane-strided row would bank
+            // conflict eight ways.
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+            float partial = k_local[0] * qa.x + k_local[1] * qa.y + k_local[2] * qa.z +
+                            k_local[3] * qa.w + k_local[4] * qb.x + k_local[5] * qb.y +
+                            k_local[6] * qb.z + k_local[7] * qb.w;
             for (int delta = 16; delta > 0; delta >>= 1) {
                 partial += __shfl_down_sync(0xffffffffu, partial, delta);
             }

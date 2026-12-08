@@ -193,6 +193,8 @@ private:
     // Program hashes and gathers the round embedding before the round body, because the body may
     // run inside a CUDA Graph where the host cannot read ids or reach the host-resident table.
     void ple_inject(const PleParameters& ple, Tensor& wide, Phase phase);
+    // One lane of the round: its columns of the staged embedding and its own conv state.
+    void ple_inject_lane(const PleParameters& ple, Tensor& wide, std::int32_t lane, Phase phase);
     void run_layers(Tensor& x, Phase phase);
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap);

@@ -130,16 +130,24 @@ void ProgramImpl::prepare_ple_scratch() {
     const std::size_t round_bytes     = static_cast<std::size_t>(channels) * max_round * 2;
     const std::size_t history_bytes   = static_cast<std::size_t>(channels) *
                                       execution::kPleHistoryColumns * 2;
-    ple_state_storage     = DeviceBuffer(state_bytes);
-    ple_embedding_storage = DeviceBuffer(round_bytes);
-    ple_snapshot_storage  = DeviceBuffer(state_bytes);
-    ple_record_storage    = DeviceBuffer(round_bytes);
-    ple_history_storage   = DeviceBuffer(history_bytes);
-    ple_scratch.state     = {ple_state_storage.p, state_bytes};
-    ple_scratch.embedding = {ple_embedding_storage.p, round_bytes};
-    ple_scratch.snapshot  = {ple_snapshot_storage.p, state_bytes};
-    ple_scratch.record    = {ple_record_storage.p, round_bytes};
-    ple_scratch.history   = {ple_history_storage.p, history_bytes};
+    // One slice per lane: a round that serves several requests stages them side by side.
+    const std::int32_t lanes = static_cast<std::int32_t>(std::max(1U, max_concurrency));
+    ple_state_storage     = DeviceBuffer(state_bytes * static_cast<std::size_t>(lanes));
+    ple_embedding_storage = DeviceBuffer(round_bytes * static_cast<std::size_t>(lanes));
+    ple_snapshot_storage  = DeviceBuffer(state_bytes * static_cast<std::size_t>(lanes));
+    ple_record_storage    = DeviceBuffer(round_bytes * static_cast<std::size_t>(lanes));
+    ple_history_storage   = DeviceBuffer(history_bytes * static_cast<std::size_t>(lanes));
+    ple_scratch.state     = {ple_state_storage.p, ple_state_storage.bytes};
+    ple_scratch.embedding = {ple_embedding_storage.p, ple_embedding_storage.bytes};
+    ple_scratch.snapshot  = {ple_snapshot_storage.p, ple_snapshot_storage.bytes};
+    ple_scratch.record    = {ple_record_storage.p, ple_record_storage.bytes};
+    ple_scratch.history   = {ple_history_storage.p, ple_history_storage.bytes};
+    ple_scratch.lanes     = lanes;
+    ple_scratch.state_stride     = state_bytes;
+    ple_scratch.embedding_stride = round_bytes;
+    ple_scratch.snapshot_stride  = state_bytes;
+    ple_scratch.record_stride    = round_bytes;
+    ple_scratch.history_stride   = history_bytes;
 
     execution::bind_ple_scratch(ple_capture_runtime, ple_scratch);
     ple_capture_runtime.state_width       = channels;
@@ -166,13 +174,14 @@ execution::PlePlan ProgramImpl::capture_ple_plan(std::int32_t tokens) const {
     }
     const std::int32_t embed_width = static_cast<std::int32_t>(parameters.model.config().text.hidden_size);
     execution::PlePlan plan;
-    plan.embedding = Tensor(ple_scratch.embedding.p, DType::BF16, {embed_width, tokens});
-    plan.state     = Tensor(ple_scratch.state.p, DType::BF16, {channels, conv});
-    plan.snapshot  = Tensor(ple_scratch.snapshot.p, DType::BF16, {channels, conv});
-    plan.record    = Tensor(ple_scratch.record.p, DType::BF16, {channels, tokens});
-    plan.runtime   = const_cast<execution::PleRuntime*>(&ple_capture_runtime);
-    plan.start_position = 0;
-    plan.valid          = true;
+    plan.embedding[0] = Tensor(ple_scratch.embedding.p, DType::BF16, {embed_width, tokens});
+    plan.state[0]    = Tensor(ple_scratch.state.p, DType::BF16, {channels, conv});
+    plan.snapshot[0] = Tensor(ple_scratch.snapshot.p, DType::BF16, {channels, conv});
+    plan.record[0]   = Tensor(ple_scratch.record.p, DType::BF16, {channels, tokens});
+    plan.runtime[0]  = const_cast<execution::PleRuntime*>(&ple_capture_runtime);
+    plan.lanes       = 1;
+    plan.start_positions[0] = 0;
+    plan.valid              = true;
     return plan;
 }
 

@@ -962,10 +962,6 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
                                         ops::CausalAttentionExecutionEnvelope envelope,
                                         Tensor& hidden, Tensor& logits) {
     const std::int32_t batch = ids.ne[0];
-    if (config_.ple.has_value() && batch > 1) {
-        throw std::runtime_error(
-            "Qwen4 PLE: batched decode input staging is not implemented (one request)");
-    }
     if (batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("ordinary decode batch size must be in [1,8]");
     }
@@ -1478,22 +1474,41 @@ void TextContext::hyper_apply(Tensor& residual, Tensor& next, const Tensor& outp
 
 
 void TextContext::ple_commit_verify(const Tensor& counts) {
-    if (!config_.ple.has_value() || ple_plan_ == nullptr || !ple_plan_->valid ||
-        ple_plan_->record.data == nullptr || ple_plan_->snapshot.data == nullptr) {
-        return;
-    }
+    if (!config_.ple.has_value() || ple_plan_ == nullptr || !ple_plan_->valid) { return; }
     const auto& config = *config_.ple;
     const std::int32_t H = dimension(config_.hidden_size);
     const std::int32_t S = config_.hyper_connection->count;
-    Tensor state = ple_plan_->state;
-    ops::ple_conv_state_commit(ple_plan_->snapshot, ple_plan_->record, counts, state, S, H,
-                               ctx_.stream);
+    // Verification keeps one row per sequence, so the block commits lane by lane.
+    for (std::int32_t lane = 0; lane < ple_plan_->lanes; ++lane) {
+        const std::size_t slot = static_cast<std::size_t>(lane);
+        if (ple_plan_->record[slot].data == nullptr || ple_plan_->snapshot[slot].data == nullptr) {
+            continue;
+        }
+        Tensor state = ple_plan_->state[slot];
+        ops::ple_conv_state_commit(ple_plan_->snapshot[slot], ple_plan_->record[slot], counts,
+                                   state, S, H, ctx_.stream);
+    }
 }
 
 void TextContext::ple_inject(const PleParameters& ple, Tensor& wide, Phase phase) {
+    const std::int32_t lanes = std::max<std::int32_t>(1, ple_plan_ != nullptr ? ple_plan_->lanes : 1);
+    const std::int32_t width = wide.ne[1] / lanes;
+    if (width * lanes != wide.ne[1]) {
+        throw std::logic_error("text/layers/ple: the round is not a whole number of lanes");
+    }
+    for (std::int32_t lane = 0; lane < lanes; ++lane) {
+        Tensor lane_wide = wide.slice(1, lane * width, width);
+        ple_inject_lane(ple, lane_wide, lane, phase);
+    }
+}
+
+void TextContext::ple_inject_lane(const PleParameters& ple, Tensor& wide,
+                                  std::int32_t lane, Phase phase) {
     const auto& config = config_.ple.value();
     const std::int32_t T = wide.ne[1];
-    if (ple_plan_ == nullptr || !ple_plan_->valid || ple_plan_->embedding.ne[1] < T) {
+    const std::size_t slot = static_cast<std::size_t>(lane);
+    if (ple_plan_ == nullptr || !ple_plan_->valid || ple_plan_->embedding[slot].data == nullptr ||
+        ple_plan_->embedding[slot].ne[1] < T) {
         throw std::runtime_error("text/layers/ple: the round has no staged n-gram embedding");
     }
     const std::int32_t H = dimension(config_.hidden_size);
@@ -1504,7 +1519,7 @@ void TextContext::ple_inject(const PleParameters& ple, Tensor& wide, Phase phase
     }
 
     auto workspace_scope = work_.scope();
-    Tensor embedding     = ple_plan_->embedding.slice(1, 0, T);
+    Tensor embedding     = ple_plan_->embedding[slot].slice(1, 0, T);
 
     // Qwen4 normalizes every hyper-connection stream independently (group size = hidden size),
     // so the 8192-wide PLE norms are four 2048-wide normalizations, not one over all streams.
@@ -1530,32 +1545,37 @@ void TextContext::ple_inject(const PleParameters& ple, Tensor& wide, Phase phase
 
     const std::int32_t state_length =
         (config.conv_kernel_size - 1) * config.ngram_size;
-    if (ple_plan_->state.ne[0] != R || ple_plan_->state.ne[1] != state_length) {
+    if (ple_plan_->state[slot].ne[0] != R || ple_plan_->state[slot].ne[1] != state_length) {
         throw std::logic_error("text/layers/ple: staged conv state has the wrong shape");
     }
-    Tensor state = ple_plan_->state;
+    Tensor state = ple_plan_->state[slot];
     Tensor output = workspace::matrix(work_, DType::BF16, R, T);
     ops::ple_conv(gated, normed, ple.convolution, state, output, config.ngram_size, S, H,
                   ctx_.stream);
-    if (ple_plan_->runtime != nullptr) {
+    if (ple_plan_->runtime[slot] != nullptr) {
         // Keep the rewind ring current so a continuation checkpoint that sits a few tokens behind
         // this round's end can still rebuild the convolution history at its own frontier. The
         // slot comes from the device positions, so a captured round body stays valid.
-        const Tensor& history_positions =
+        const Tensor& round_positions =
             active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
-        record_ple_history(*ple_plan_->runtime, normed, history_positions, ctx_.stream);
+        // This lane's own columns: a decode round carries one position per lane, a chunk one per
+        // token, so the lane's slice starts at lane * T.
+        const Tensor lane_positions = round_positions.ne[0] == T
+                                          ? round_positions
+                                          : round_positions.slice(0, lane * T, T);
+        record_ple_history(*ple_plan_->runtime[slot], normed, lane_positions, ctx_.stream);
     }
-    if (phase != Phase::Prefill && ple_plan_->record.data != nullptr &&
-        ple_plan_->snapshot.data != nullptr && ple_plan_->record.ne[1] >= T) {
+    if (phase != Phase::Prefill && ple_plan_->record[slot].data != nullptr &&
+        ple_plan_->snapshot[slot].data != nullptr && ple_plan_->record[slot].ne[1] >= T) {
         // Speculative verification folds every column into the state; keep the pre-round copy and
         // the per-column normalized values so the accepted prefix can be rebuilt afterwards.
         const std::size_t state_bytes = static_cast<std::size_t>(R) *
                                         static_cast<std::size_t>(state_length) * 2;
         const std::size_t record_bytes =
             static_cast<std::size_t>(R) * static_cast<std::size_t>(T) * 2;
-        cudaMemcpyAsync(ple_plan_->snapshot.data, state.data, state_bytes,
+        cudaMemcpyAsync(ple_plan_->snapshot[slot].data, state.data, state_bytes,
                         cudaMemcpyDeviceToDevice, ctx_.stream);
-        cudaMemcpyAsync(ple_plan_->record.data, normed.data, record_bytes,
+        cudaMemcpyAsync(ple_plan_->record[slot].data, normed.data, record_bytes,
                         cudaMemcpyDeviceToDevice, ctx_.stream);
     }
     ops::ple_conv_state_update(normed, state, S, H, ctx_.stream);

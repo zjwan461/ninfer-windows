@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -19,13 +20,15 @@ struct PleRuntime;
 // One round of the hashed n-gram embedding, staged before the round body runs (inside a CUDA
 // Graph the host cannot hash or gather).
 struct PlePlan {
-    Tensor embedding; // [embed_dim, tokens] BF16 device, written by stage()
-    Tensor state;     // [hc_count*hidden, conv_state_length] BF16 device, carried across rounds
-    Tensor snapshot;  // [hc_count*hidden, conv_state_length] BF16 device, pre-round state copy
-    Tensor record;    // [hc_count*hidden, tokens] BF16 device, per-column normalized values
-    // The sequence's runtime, so the body can extend the rewind history it owns.
-    PleRuntime* runtime = nullptr;
-    std::int32_t start_position = 0;
+    // Each lane stages into its own slice of the program's planes.
+    std::array<Tensor, kMaximumConcurrency> embedding{}; // per lane [embed_dim, tokens]
+    std::array<Tensor, kMaximumConcurrency> state{};    // per lane [residual, conv_state_length]
+    std::array<Tensor, kMaximumConcurrency> snapshot{}; // per lane, pre-round copy of state
+    std::array<Tensor, kMaximumConcurrency> record{};   // per lane [residual, tokens]
+    // Each lane's sequence runtime, so the body can extend the ring that lane owns.
+    std::array<PleRuntime*, kMaximumConcurrency> runtime{};
+    std::int32_t lanes = 1;
+    std::array<std::int32_t, kMaximumConcurrency> start_positions{};
     bool valid = false;
 };
 
@@ -52,11 +55,19 @@ struct PleBuffer {
 // The five PLE planes, bound once per program. Capture bakes these addresses, so the Program
 // allocates them before `prepare_graphs` and nothing here may be reallocated afterwards.
 struct PleScratch {
-    PleBuffer state;     // [channels, conv_length]
-    PleBuffer embedding; // [channels, max_round_tokens]
-    PleBuffer snapshot;  // [channels, conv_length]
-    PleBuffer record;    // [channels, max_round_tokens]
-    PleBuffer history;   // [channels, kPleHistoryColumns]
+    // Each plane holds one slice per lane, `lane * stride` bytes apart, so a round that serves
+    // several requests stages them side by side and every lane keeps its own convolution state.
+    PleBuffer state;     // per lane [channels, conv_length]
+    PleBuffer embedding; // per lane [channels, max_round_tokens]
+    PleBuffer snapshot;  // per lane [channels, conv_length]
+    PleBuffer record;    // per lane [channels, max_round_tokens]
+    PleBuffer history;   // per lane [channels, kPleHistoryColumns]
+    std::int32_t lanes  = 1;
+    std::size_t state_stride     = 0;
+    std::size_t embedding_stride = 0;
+    std::size_t snapshot_stride  = 0;
+    std::size_t record_stride    = 0;
+    std::size_t history_stride   = 0;
 };
 
 // Per-sequence PLE state: the causal-conv state plus the staging planes for one round. The Program
@@ -85,7 +96,8 @@ struct PleRuntime {
 
 // Points a sequence at the program's fixed planes. Must run before the first round so the
 // addresses a captured graph refers to are the ones the rounds write.
-void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept;
+void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch,
+                      std::int32_t lane = 0) noexcept;
 
 // Copies the sequence's own state and ring into the program's staging planes (before a round) and
 // back (after it). The body only ever touches the staging planes.
@@ -100,6 +112,13 @@ void unstage_ple_state(PleRuntime& runtime, cudaStream_t stream);
                                 const PleConfig& config, std::span<const TokenId> ids,
                                 std::span<const TokenId> context, std::int32_t start_position,
                                 cudaStream_t stream);
+
+// Fills one lane of an existing plan: a decode round with several requests stages each lane's
+// tokens into its own columns and keeps each lane's convolution state separate.
+void stage_ple_lane(PlePlan& plan, PleRuntime& runtime, const PleParameters& ple,
+                    const PleConfig& config, std::span<const TokenId> ids,
+                    std::span<const TokenId> context, std::int32_t start_position,
+                    std::int32_t lane, std::int32_t lanes, cudaStream_t stream);
 
 // Forgets the carried convolution state: the next round starts as if no token had ever been
 // folded. A recycled lane must call this so a previous request cannot leak into the new one.

@@ -29,12 +29,19 @@ void copy_column_run(const void* source, void* destination, std::size_t column_b
 
 } // namespace
 
-void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch) noexcept {
-    runtime.state_stage   = scratch.state;
-    runtime.history_stage = scratch.history;
-    runtime.embedding     = scratch.embedding;
-    runtime.snapshot      = scratch.snapshot;
-    runtime.record        = scratch.record;
+void bind_ple_scratch(PleRuntime& runtime, const PleScratch& scratch,
+                      std::int32_t lane) noexcept {
+    const std::int32_t lanes = scratch.lanes > 0 ? scratch.lanes : 1;
+    const std::int32_t index = lane >= 0 && lane < lanes ? lane : 0;
+    const auto slice         = [&](const PleBuffer& plane, std::size_t stride) {
+        return PleBuffer{static_cast<char*>(plane.p) + static_cast<std::size_t>(index) * stride,
+                         stride};
+    };
+    runtime.state_stage   = slice(scratch.state, scratch.state_stride);
+    runtime.history_stage = slice(scratch.history, scratch.history_stride);
+    runtime.embedding     = slice(scratch.embedding, scratch.embedding_stride);
+    runtime.snapshot      = slice(scratch.snapshot, scratch.snapshot_stride);
+    runtime.record        = slice(scratch.record, scratch.record_stride);
 }
 
 void stage_ple_state(PleRuntime& runtime, cudaStream_t stream) {
@@ -148,7 +155,18 @@ bool rewind_ple_state(PleRuntime& runtime, std::int32_t positions, cudaStream_t 
 PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig& config,
                   std::span<const TokenId> ids, std::span<const TokenId> context,
                   std::int32_t start_position, cudaStream_t stream) {
-    (void)stream;
+    PlePlan plan;
+    stage_ple_lane(plan, runtime, ple, config, ids, context, start_position, 0, 1, stream);
+    return plan;
+}
+
+void stage_ple_lane(PlePlan& plan, PleRuntime& runtime, const PleParameters& ple,
+                    const PleConfig& config, std::span<const TokenId> ids,
+                    std::span<const TokenId> context, std::int32_t start_position,
+                    std::int32_t lane, std::int32_t lanes, cudaStream_t stream) {
+    if (lane < 0 || lane >= lanes || lanes > static_cast<std::int32_t>(kMaximumConcurrency)) {
+        throw std::invalid_argument("stage_ple_lane: lane out of range");
+    }
     const std::int32_t tokens = static_cast<std::int32_t>(ids.size());
     if (tokens <= 0) {
         throw std::invalid_argument("stage_ple: the round has no tokens");
@@ -177,16 +195,21 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
 
     const std::size_t embedding_bytes =
         static_cast<std::size_t>(width) * static_cast<std::size_t>(tokens) * 2;
-    if (!runtime.embedding || runtime.embedding.bytes < embedding_bytes) {
+    const std::size_t embedding_offset =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(tokens) *
+        static_cast<std::size_t>(lane) * 2;
+    if (!runtime.embedding ||
+        runtime.embedding.bytes < embedding_offset + embedding_bytes) {
         throw std::logic_error("stage_ple: the program's PLE embedding plane is too small");
     }
     runtime.embedding_width = tokens;
     PinnedHostBuffer pinned(embedding_bytes);
     ple_gather_host(ple, rows.data(), tables.heads(), tokens,
                     static_cast<std::uint16_t*>(pinned.data()));
-    CUDA_CHECK(cudaMemcpyAsync(runtime.embedding.p, pinned.data(), embedding_bytes,
-                               cudaMemcpyHostToDevice, stream));
-    Tensor embedding(runtime.embedding.p, DType::BF16, {width, tokens});
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(runtime.embedding.p) + embedding_offset,
+                               pinned.data(), embedding_bytes, cudaMemcpyHostToDevice, stream));
+    Tensor embedding(static_cast<char*>(runtime.embedding.p) + embedding_offset, DType::BF16,
+                     {width, tokens});
 
     const std::int32_t state_length  = (config.conv_kernel_size - 1) * config.ngram_size;
     const std::int32_t residual_width = ple.key.weight.n;
@@ -239,16 +262,16 @@ PlePlan stage_ple(PleRuntime& runtime, const PleParameters& ple, const PleConfig
     // The body writes the staging planes; bring them up to date with the sequence first.
     stage_ple_state(runtime, stream);
 
-    PlePlan plan;
-    plan.embedding      = embedding;
-    plan.state          = state;
-    plan.runtime        = &runtime;
-    plan.snapshot       = Tensor(runtime.snapshot.p, DType::BF16, {residual_width, state_length});
-    plan.record         = Tensor(runtime.record.p, DType::BF16, {residual_width, tokens});
-    plan.runtime        = &runtime;
-    plan.start_position = start_position;
-    plan.valid          = true;
-    return plan;
+    plan.lanes                                    = lanes;
+    plan.embedding[static_cast<std::size_t>(lane)] = embedding;
+    plan.state[static_cast<std::size_t>(lane)]    = state;
+    plan.snapshot[static_cast<std::size_t>(lane)] =
+        Tensor(runtime.snapshot.p, DType::BF16, {residual_width, state_length});
+    plan.record[static_cast<std::size_t>(lane)] =
+        Tensor(runtime.record.p, DType::BF16, {residual_width, tokens});
+    plan.runtime[static_cast<std::size_t>(lane)]         = &runtime;
+    plan.start_positions[static_cast<std::size_t>(lane)] = start_position;
+    plan.valid                                           = true;
 }
 
 } // namespace ninfer::models::qwen4_moe::execution

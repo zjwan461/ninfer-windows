@@ -357,25 +357,28 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::PlePlan ple_plan;
         if (const auto& text_config = parameters.model.config().text;
             text_config.ple.has_value()) {
-            if (lanes.size() != 1) {
-                throw std::runtime_error(
-                    "Qwen4 PLE: batched decode input staging is not implemented (one request)");
-            }
-            SequenceState& only = active_sequence(lanes.front());
-            const auto& ple      = text_config.ple.value();
+            const auto& ple = text_config.ple.value();
             const auto& ple_parameters =
                 *parameters.text.layers.at(static_cast<std::size_t>(ple.layers.front())).ple;
-            const std::int32_t position =
-                checked_i32(only.execution_frontier, "PLE decode position");
-            std::vector<TokenId> history;
-            for (std::int32_t p = std::max<std::int32_t>(0, position - (ple.ngram_size - 1));
-                 p < position; ++p) {
-                history.push_back(only.ledger[static_cast<std::size_t>(p)]);
+            // Every lane stages its own token and convolution state into its own slice, so the
+            // batch keeps the requests independent.
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                SequenceState& sequence = active_sequence(lanes[row]);
+                execution::bind_ple_scratch(sequence.ple, ple_scratch,
+                                            static_cast<std::int32_t>(row));
+                const std::int32_t position =
+                    checked_i32(sequence.execution_frontier, "PLE decode position");
+                std::vector<TokenId> history;
+                for (std::int32_t p = std::max<std::int32_t>(0, position - (ple.ngram_size - 1));
+                     p < position; ++p) {
+                    history.push_back(sequence.ledger[static_cast<std::size_t>(p)]);
+                }
+                const TokenId token = sequence.ledger.back();
+                execution::stage_ple_lane(ple_plan, sequence.ple, ple_parameters, ple,
+                                          std::span<const TokenId>(&token, 1), history, position,
+                                          static_cast<std::int32_t>(row),
+                                          static_cast<std::int32_t>(lanes.size()), nullptr);
             }
-            const TokenId token = only.ledger.back();
-            ple_plan            = execution::stage_ple(
-                only.ple, ple_parameters, ple, std::span<const TokenId>(&token, 1), history,
-                position, nullptr);
         }
 
         if (lanes.size() == 1) {
@@ -406,10 +409,12 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
         if (lanes.size() == 1) {
-            SequenceState& only = active_sequence(lanes.front());
-            execution::advance_ple_history(only.ple,
-                                           static_cast<std::int32_t>(maximum_frontier) + 1);
-            execution::unstage_ple_state(only.ple, device.stream);
+            for (const std::uint32_t lane : lanes) {
+                SequenceState& member = active_sequence(lane);
+                execution::advance_ple_history(
+                    member.ple, static_cast<std::int32_t>(member.execution_frontier) + 1);
+                execution::unstage_ple_state(member.ple, device.stream);
+            }
         }
         submit_range.reset();
         timing.begin_wait();

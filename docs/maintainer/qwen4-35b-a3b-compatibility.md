@@ -1018,4 +1018,4 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 
 墙钟随 token 数的斜率约 **0.17 ms/token（≈5.8k tok/s 的纯 chunk 计算）**，截距是 **≈1.0 s 的一次性会话准备**。nsys 的 NVTX 分解（301-token 请求）证实：`ninfer:prefill` 1.25 s 中 `prefill.chunk`（真正的层计算）只有 **105 ms**，其余约 1.15 s 在一次 `ninfer:program.submit` 里，且伴随一个 **458 ms 的 `cudaEventSynchronize`**（`context_completion_`，materialization 路径）与 97 ms 的 `cudaStreamSynchronize`。
 
-结论：P1 的 pure-chunk 吞吐已经达到 ~5.8k tok/s，短 prompt 的 2.27k 是被一次性会话开销拖下来的。下一步优化从「GEMM tile」转向「首请求会话准备」：定位 `program.submit` 的 458 ms 等待（materialization 的 `context_completion_`）与 prefix 规划/`stage_ple` 的 host 成本。
+结论：P1 的 pure-chunk 吞吐已经达到 ~5.8k tok/s，短 prompt 的 2.27k 是被一次性会话开销拖下来的。进一步用 serve 验证：同一进程内第二个 8-token 请求只要 126 ms（第一个 207 ms），说明这 ~1.1 s 是**进程内首个请求的一次性预热**（workspace 分配、kernel 库加载后的首轮计划缓存等），不是每请求成本；CLI 单次运行因此把预热算进了 prefill。稳态每请求成本很小，后续优化重心仍是层内 kernel 数（P4）、MTP（P2）与 CPU 专家并行（P7），预热本身不再作为优化目标。

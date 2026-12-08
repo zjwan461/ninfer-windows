@@ -984,3 +984,9 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 - `indexer_scores_kernel`：把 `relu(Σ_heads q·k)·scale` 改成 tensor-core GEMM + relu/sum 后处理（现在每个 (query, group) 逐 head 累加点积，40 次 × 6.2 ms 偏高）。
 - `bf16_linear_generic_kernel` 的 67 ms 实例：定位后换成 q8 或 split 输出 GEMM；若它只在单 token 上调用，考虑与 lm_head 的 draft/正式投影合并。
 - 再做 chunked prefill 与 decode 的交织（Strata 的已知短板即未做 chunked prefill 交织，我们同样没有）；收益需要先有稳定的 prefill 归因。
+### 17.5 稀疏 scores 的分块（2026-12-09）
+
+- 新增 `indexer_scores_tiled_kernel`（`src/ops/kernel/indexer.cuh`）：按 32 token × 32 group 分块，`q` 块（32×heads×128）与 `k` 块（32×128）先入 shared memory，再由 256 线程算 32×32 个 `relu(Σ_heads q·k)`，每线程 4 个输出、bf16x2 成对点积；`head_dim==128`、`heads≤5`（shared ≤48 KiB）且 `tokens/groups≥8` 时启用，其余走原标量 kernel。`src/ops/launcher/indexer.cu` 的分派与 `tests/ops/test_indexer.cpp`（`OK indexer`）保持通过。
+- 实测（4071-token，`--max-new 8`，3 次）：prefill **1.46–1.50k → 1.57–1.63k tok/s**；ids 与 bf16 参考逐 token 一致（3/3）；decode 75.3–78.1 tok/s。profile 中 `indexer_scores_kernel` 从 249 ms 降到 ~20–35 ms（已不在前 7）。
+- 当前 prefill 时间分布（约 0.98 s GPU）：`bf16_linear_generic_kernel` 19%（其中一次 **63.5 ms** 的大实例，疑似 lm_head / 首 token 大 GEMM）、`sparse_attention_chunk_kernel` 15%（149 ms）、MoE gate_up 11%（107 ms）、q8 rowsplit GEMM 合计 ~27%。
+- 下一步：先确认那个 63.5 ms 的 `bf16_linear_generic` 实例（grid/形状），若是 lm_head 则换 q8 或 split 输出 GEMM；随后 MoE 的 gate_up/down（107+53 ms）与 q8 GEMM 的 tile 利用率。

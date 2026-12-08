@@ -106,6 +106,66 @@ __global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
     scores[static_cast<std::int64_t>(token) * groups + g] = total * scale;
 }
 
+// Tiled bf16 scores: stage the (32-token x heads*128) q block and the (32-group x 128) k block in
+// shared memory.  The scalar kernel re-read 2 KiB of q/k per output; this reads each block once.
+constexpr std::int32_t kScoresTile    = 32;
+constexpr std::int32_t kScoresHeadDim = 128;
+constexpr std::int32_t kScoresMaxHeads = 8;
+
+__global__ void indexer_scores_tiled_kernel(const __nv_bfloat16* __restrict__ q,
+                                            const __nv_bfloat16* __restrict__ k, float* scores,
+                                            std::int32_t heads, std::int32_t tokens,
+                                            std::int32_t groups, float scale) {
+    const std::int32_t token0 = static_cast<std::int32_t>(blockIdx.x) * kScoresTile;
+    const std::int32_t group0 = static_cast<std::int32_t>(blockIdx.y) * kScoresTile;
+    extern __shared__ __nv_bfloat16 smem[];
+    __nv_bfloat16* sq = smem;
+    __nv_bfloat16* sk = smem + static_cast<std::size_t>(heads) * kScoresTile * kScoresHeadDim;
+    for (std::int32_t idx = static_cast<std::int32_t>(threadIdx.x); idx < kScoresTile * kScoresHeadDim;
+         idx += static_cast<std::int32_t>(blockDim.x)) {
+        const std::int32_t g = idx / kScoresHeadDim;
+        const std::int32_t c = idx % kScoresHeadDim;
+        const std::int32_t gg = group0 + g;
+        sk[idx] = gg < groups ? k[static_cast<std::int64_t>(gg) * kScoresHeadDim + c]
+                              : __float2bfloat16(0.0f);
+    }
+    for (std::int32_t idx = static_cast<std::int32_t>(threadIdx.x);
+         idx < heads * kScoresTile * kScoresHeadDim; idx += static_cast<std::int32_t>(blockDim.x)) {
+        const std::int32_t h   = idx / (kScoresTile * kScoresHeadDim);
+        const std::int32_t rem = idx % (kScoresTile * kScoresHeadDim);
+        const std::int32_t t   = rem / kScoresHeadDim;
+        const std::int32_t c   = rem % kScoresHeadDim;
+        const std::int32_t tt  = token0 + t;
+        sq[idx] = tt < tokens
+                      ? q[static_cast<std::int64_t>(tt) * (heads * kScoresHeadDim) +
+                          h * kScoresHeadDim + c]
+                      : __float2bfloat16(0.0f);
+    }
+    __syncthreads();
+    const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t g   = tid % kScoresTile;
+    const std::int32_t gg  = group0 + g;
+    if (gg >= groups) { return; }
+    for (std::int32_t lane = tid / kScoresTile; lane < kScoresTile; lane += 8) {
+        const std::int32_t tt = token0 + lane;
+        if (tt >= tokens) { break; }
+        float total = 0.0f;
+        for (std::int32_t h = 0; h < heads; ++h) {
+            const __nv_bfloat16* qp = sq + (h * kScoresTile + lane) * kScoresHeadDim;
+            const __nv_bfloat16* kp = sk + g * kScoresHeadDim;
+            float2 acc              = {0.0f, 0.0f};
+            for (std::int32_t c = 0; c < kScoresHeadDim; c += 2) {
+                const float2 qf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp + c));
+                const float2 kf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kp + c));
+                acc.x += qf.x * kf.x;
+                acc.y += qf.y * kf.y;
+            }
+            const float sum = acc.x + acc.y;
+            if (sum > 0.0f) { total += sum; }
+        }
+        scores[static_cast<std::int64_t>(tt) * groups + gg] = total * scale;
+    }
+}
 __global__ void indexer_topk_kernel(const float* __restrict__ scores, std::int32_t groups,
                                     std::int32_t tokens, std::int32_t k, std::int32_t* selection) {
     constexpr std::int32_t kCapacity = 1024;

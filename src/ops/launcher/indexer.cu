@@ -61,12 +61,25 @@ void indexer_rope_apply_launch(const Tensor& x, std::int32_t rotate, std::int32_
 void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
                            std::int32_t head_dim, std::int32_t tokens, std::int32_t groups,
                            float scale, cudaStream_t stream) {
-    (void)q;
-    (void)k;
+    const auto* q_data = static_cast<const __nv_bfloat16*>(q.data);
+    const auto* k_data = static_cast<const __nv_bfloat16*>(k.data);
+    if (head_dim == kScoresHeadDim && heads > 0 && heads <= kScoresMaxHeads && tokens >= 8 &&
+        groups >= 8 &&
+        (static_cast<std::size_t>(heads) + 1) * kScoresTile * kScoresHeadDim *
+                sizeof(__nv_bfloat16) <=
+            48 * 1024) {
+        const std::size_t smem_bytes =
+            (static_cast<std::size_t>(heads) + 1) * kScoresTile * kScoresHeadDim *
+            sizeof(__nv_bfloat16);
+        const dim3 grid(static_cast<unsigned>((tokens + kScoresTile - 1) / kScoresTile),
+                        static_cast<unsigned>((groups + kScoresTile - 1) / kScoresTile));
+        indexer_scores_tiled_kernel<<<grid, 256, smem_bytes, stream>>>(
+            q_data, k_data, static_cast<float*>(scores.data), heads, tokens, groups, scale);
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(tokens));
     indexer_scores_kernel<<<grid, 1, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
-        static_cast<float*>(scores.data), heads, head_dim, tokens, groups, scale);
+        q_data, k_data, static_cast<float*>(scores.data), heads, head_dim, tokens, groups, scale);
 }
 
 void indexer_topk_launch(const Tensor& scores, std::int32_t k, Tensor& selection,

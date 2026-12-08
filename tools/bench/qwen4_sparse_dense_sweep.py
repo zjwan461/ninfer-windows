@@ -56,7 +56,8 @@ def run_once(binary: Path, model: Path, template: Path, prompt: str, context: in
         str(model),
         "--chat-template", str(template),
         "--prompt", prompt,
-        "--max-context", str(context + 2048),
+        # `context` counts seed words; a word is roughly 1.35 tokens for this text.
+        "--max-context", str(int(context * 1.4) + 2048),
         "--kv-dtype", "bf16",
         "--max-new", str(max_new),
         "--greedy",

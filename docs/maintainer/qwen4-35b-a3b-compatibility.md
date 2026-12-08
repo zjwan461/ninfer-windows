@@ -769,3 +769,34 @@ curl -s localhost:8099/v1/messages -H 'Content-Type: application/json' \
 4. 重新打开 `use_cuda_graph`，并且把 `select_graph_profile` 的"未覆盖即抛"改成"未覆盖退回 eager"。
 
 在此之前 Qwen4 全程 eager：≤2048 的对话只差图带来的启动开销，长上下文还要叠加稀疏索引器的每步成本。
+
+### 12.10 稀疏 decode attention 的结构（借鉴 Strata 的 `qsa_decode_attn`）
+
+我们自己写过三版才收敛，最终结构与 Strata 的 decode attention 一致。记下来免得再走弯路：
+
+| 要点 | 错误做法（我们走过的） | 正确做法 |
+|---|---|---|
+| block 的映射 | 一个 block 一个 (query, head) → batch=1 时只有 12 个 block，GPU 空转 | 一个 block 一个 **(cell chunk, KV head)**，块数 = `ceil(cells/64) × kv_heads` |
+| warp 的映射 | 一个 warp 一个 head → 每个 warp 把整行 K 读一遍，组内 4–16 倍重复读 | 一个 warp 一个 **cell**：每 lane 一次 16 字节 K load，**同时**算出组内所有 head 的部分积 |
+| query 放置 | 每次从全局读 | 整组的 query 常驻 **shared**（`G×256` float = 最多 16 KB） |
+| 归约 | 每个 head 一次 warp 归约（head 多时归约次数×G） | 每 cell 对 G 个 head 各做一次 warp 归约（cell 多时仍线性，但 K 只读一次） |
+| 归约后的同步 | 每次 key 一个 `__syncthreads()`（2048 次） | 只用两个 barrier：分数算完一个、归一化完一个 |
+| 归一化 | block 级归约，bl　ock 内所有 warp 抢同一块 shared（竞态） | **一个 warp 一个 head**，cells 按 `lane` 与 `lane+32` 对半分 |
+| 值累加 | 每个 head 单独读 V | 线程 t 负责维度 t，**一次 V 读服务整组**（`acc[G]` 在寄存器） |
+| 尾部 chunk | 把未初始化的 shared 当作分数（我们真的踩了，token 全乱） | `lane < chunk_size` 之外一律 `-INF` |
+| 合并 | 用全局 head 索引读 partials（第二个 KV head 组读到 0） | partials 按**组内局部索引**存，合并时 `local = h - kv*G` |
+
+还没抄的三点（按价值排序）：
+
+1. **量化 KV 直读**：Strata 的 kernel 直接按 fp16 / int8+scale / q4_0 的布局在注意力里解量化，不做"先解到 bf16 再算"。我们有 9 档 KV 存储，但只有 bf16 走这条路；其余档走 `sparse_attention_quant.cuh`，是独立实现。
+2. **编译期几何**：Strata 用 `kCompiledGeometry` 把 `head_dim=256`、`G = n_head/n_head_kv` 编成模板常量，我们的 `G` 还是运行期循环变量（`for h < group` 无法展开）。
+3. **设备侧计数**：Strata 的 grid 按容量定、真实数量从 `step[kStepWidth]` 读，所以 kernel 可以进图。我们的 chunk 数来自主机侧 `rows`，这也是稀疏路线仍不能进图的最后一个原因。
+
+性能现状（6k 上下文，同一窗口配对，这台共享机器噪声 ±50%）：
+
+| | decode |
+|---|---|
+| 稀疏（当前实现） | 39–53 tok/s |
+| 稠密 + `--qsa-dense` | 73–86 tok/s |
+
+结论仍然是：**6k 用稠密，长上下文用稀疏**。稀疏的字节优势要到 32k+ 才压过 gather 的模式损失。

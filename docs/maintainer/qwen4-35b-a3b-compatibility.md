@@ -874,3 +874,24 @@ decode 已与 V100 持平；**prefill 只有 V100 实测值的 0.44×**（4080S 
 3. **P1 prefill**（差距 2.3×，且 prefill 是长 prompt 首字延迟；GEMM tile/批调度 + 量化直算）。
 4. **P7 CPU 专家并行**（decode 的另一种摊薄，4080S 的 12 线程 + 3–4 个并发解码器可叠加，需 GPU/CPU 两路实测）。
 5. P3/P5/P8 按原计划（显存与长上下文保真）。
+
+## 14. P2 MTP 精修（2026-12-08）
+
+### 14.1 draft 窗口扫描（4 096 token，`--greedy --lm-head-draft`）
+
+| draft | decode | 生成 | drafted | accepted | 接受率 | 接受位置 |
+|---|---|---|---|---|---|---|
+| 1 | 98.1 / 101.5* | 320/301 | 183 | 118 | 64 % | [118] |
+| 2 | 96.7 | 249 | 258 | 119 | 46 % | [91,28] |
+| 3 | 96.4 | 331 | 483 | 171 | 35 % | [116,45,10] |
+| 4 | 56.3 | 269 | 528 | 138 | 26 % | [95,29,11,3] |
+| 6 | 被 CLI 拒绝（draft_tokens 上限 5，`src/product/speculative_options.h:125`） | | | | | |
+
+\* 两次 draft=1 运行（101.5 为同参数复测）。
+
+### 14.2 结论
+
+- **draft=1 最优**（相对基线 75.0 tok/s +35 %）；draft≥2 时 verify batch 变大（MoE 每 token 8 专家，batch k+1 ⇒ 8×(k+1) 次专家 gather）且接受率下降，净收益转负；draft=4 崩到 56.3。
+- 每步约 16.2 ms ≈ verify 13.3 ms + draft ≈2 ms + 接受检查 ≈1 ms：**draft 本身很便宜，主模型 verify 主导**。P2 的剩余余量只有接受率（64 % → 80 % 约 +10 %）或让主模型变快（P4/P1）。
+- CUDA Graph 已生效：graph 101.5 vs `--no-cuda-graph` 98.0。
+- 决策：默认 draft=1 保持不变；自适应 draft（按近期接受率切换 0/1）和 tree verify（top-2 候选共享 anchor）列入 P8 备选，不在本轮追。**转向 P4**——每 token ~400 个 kernel 的层链才是大头。

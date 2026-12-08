@@ -1037,3 +1037,14 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 | 其余 | ~1.8 | — | — |
 
 `rmsnorm_grouped` 84 次 = 40 层 × 2 + PLE/最终；MoE 的 d2/d3/d4 都是 40 次/步（每层一次）。最大单项是 **260 次小 GEMM（≈每层 6.5 次）**：这是下一刀（把每层多个小投影合并成一次 GEMM）的主要目标；其次是 84 次 rmsnorm（可把 residual add + norm 融进相邻 kernel）。
+### 17.10 rmsnorm 访存展开（2026-12-09）
+
+`rmsnorm_grouped_kernel` 是每 warp 一个 group、按 `h += 32` 的**单元素依赖链**访存：解码时 84 次/步、平均 20.4 µs，1 token × 8 192 维却接近 36 µs（grid=1 的 warp 只有 2 个活跃），瓶颈是 HBM 延迟而不是带宽。改为一次展开 8 个跨步 bf16 读取（求和用 `fmaf`，第二遍写回展开 4 个）后：
+
+| 指标 | 之前 | 之后 |
+|---|---|---|
+| decode（4071-token prompt，8 token） | 80.7 tok/s | **85.0 tok/s** |
+| prefill | 2.27k tok/s | 2.23k tok/s（±噪声） |
+| 生成 token ids | `561 3841 13477 37550 33075 888 279 15217` | 完全一致 |
+
+`ninfer_rmsnorm_test` 输出 `OK rmsnorm`。展开只改变 FP32 求和的结合顺序，bf16 归一化输出在 1 ULP 内，采样结果不变。

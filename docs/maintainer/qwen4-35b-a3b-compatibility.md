@@ -1019,3 +1019,21 @@ fused attention：把 `rmsnorm + q/k/v projection` 合为一次输入变换，`o
 墙钟随 token 数的斜率约 **0.17 ms/token（≈5.8k tok/s 的纯 chunk 计算）**，截距是 **≈1.0 s 的一次性会话准备**。nsys 的 NVTX 分解（301-token 请求）证实：`ninfer:prefill` 1.25 s 中 `prefill.chunk`（真正的层计算）只有 **105 ms**，其余约 1.15 s 在一次 `ninfer:program.submit` 里，且伴随一个 **458 ms 的 `cudaEventSynchronize`**（`context_completion_`，materialization 路径）与 97 ms 的 `cudaStreamSynchronize`。
 
 结论：P1 的 pure-chunk 吞吐已经达到 ~5.8k tok/s，短 prompt 的 2.27k 是被一次性会话开销拖下来的。进一步用 serve 验证：同一进程内第二个 8-token 请求只要 126 ms（第一个 207 ms），说明这 ~1.1 s 是**进程内首个请求的一次性预热**（workspace 分配、kernel 库加载后的首轮计划缓存等），不是每请求成本；CLI 单次运行因此把预热算进了 prefill。稳态每请求成本很小，后续优化重心仍是层内 kernel 数（P4）、MTP（P2）与 CPU 专家并行（P7），预热本身不再作为优化目标。
+### 17.9 decode 的单步 kernel 预算（2026-12-09）
+
+301-token prompt、`--max-new 25` 与 `--max-new 1` 两次 nsys 相减，得到纯 decode（24 步、1 前缀 token）的 kernel 时间：**12.36 ms/step**（与 80–81 tok/s 一致）。
+
+| 类别 | ms/step | 次/step | 单次 |
+|---|---|---|---|
+| `q8_rowsplit_gemm_simt`（小 GEMM） | 3.04 | 260 | 11.7 µs |
+| `rmsnorm_grouped` | 1.71 | 84 | 20.4 µs |
+| GDN 的 `q8_k2048_decode`（conv epilogue） | 1.52 | 30 | 50 µs |
+| MoE `sparse_moe_d3`（gate/up） | 1.09 | 40 | 27 µs |
+| MoE `sparse_moe_d4`（down） | 0.73 | 37 | 20 µs |
+| MoE `sparse_moe_d2`（router） | 0.37 | 40 | 9.4 µs |
+| `q8_ksplit_mma`（共享专家/注意力） | 0.93 | 40 | 23 µs |
+| `q6_rowsplit_gemm_simt`（lm_head，1 次） | 0.70 | 1 | 695 µs |
+| `bf16_linear_generic`（PLE/hyper） | 0.43 | 4 | 107 µs |
+| 其余 | ~1.8 | — | — |
+
+`rmsnorm_grouped` 84 次 = 40 层 × 2 + PLE/最终；MoE 的 d2/d3/d4 都是 40 次/步（每层一次）。最大单项是 **260 次小 GEMM（≈每层 6.5 次）**：这是下一刀（把每层多个小投影合并成一次 GEMM）的主要目标；其次是 84 次 rmsnorm（可把 residual add + norm 融进相邻 kernel）。

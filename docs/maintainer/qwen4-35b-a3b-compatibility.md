@@ -1068,3 +1068,12 @@ P7 的目标是 16 GB 产品线（专家常驻主机、设备只放热缓存）�
 2. **设备热缓存**：16 GB 只能放约 55% 的 q4 专家（24 GB 总量），LRU 命中率决定 H2D 量；命中率 70% 时每 token 拷 ~340 MB ≈ 14 ms，仍需与 CPU 路径叠加。
 
 P7 的骨架因此定为：artifact 里专家以 host 驻留（binder 已支持 `Residency::Host`）+ 设备 LRU 槽位 + CPU q4/q8 GEMM 内核 + 逐层路由后的双路派发；验收标准是端到端 tok/s 与 16 GB 显存占用。
+### 18.1 CPU 专家内核的存储布局（从 GPU 实现核对）
+
+P7 的 CPU q4/q6 GEMV 必须逐字节复刻 artifact 的 RowSplit 存储：
+
+- **Q4_G64_FP16**：每行 `k/2` 个代码字节（低 4 位 = 偶数 k、高 4 位 = 奇数 k，按 4 位二补码解码 `((nibble ^ 8) - 8)`），每 64 个权重一个 FP16 缩放，缩放平面与代码平面分开（`weight.qdata` / `weight.scales`）。
+- **Q6_G64_FP16**：每 64 权重组 = 32 个代码字节 + 16 个高位平面字节 + 2 字节 FP16 缩放；每 8 个权重是一个 chunk（4 个代码字节 + 2 个高位字节），第 `lane` 个代码字节对应权重对 `(2·lane, 2·lane+1)`，高 2 位来自 `high[lane>>1]` 的 `(lane&1)*4` 起始两位，解码为 `((q | (high2<<4)) ^ 0x20) - 0x20` 再乘组缩放。
+- 代码平面与高位平面在行内是各自连续的（kernel 分别从 `codes + group*kCodeBytesPerGroup` 与 `high + group*kHighBytesPerGroup` 取数），缩放平面独立。
+
+P7 的 CPU 基线先实现 Q4_G64 与 Q8_G32 两档 GEMV（布局已核对），再补 Q6；验收方式是"已知权重打包 → CPU 解码点积 vs 直接浮点点积"的精确 oracle，之后与 GPU 结果对表。

@@ -1164,8 +1164,28 @@ rather than selection: in the first verify round two columns predict exactly the
 (`p2467:561` when 561 is that column's input, `p2468:172113` likewise), which is the shape of a
 hidden/logits column mismatch, not of a column that cannot see itself.
 
-Next suspect: `target_hidden` / `target_logits` column order against `target_tokens` in
-`target_verify_batch_impl`, and `mtp_forward_decode_batch`'s use of the verified hidden.
+Second real defect, and this one was in the verify inputs: `speculative_prepare_verify_inputs`
+clamped the position of the columns past `extent` onto the last valid one
+(`base + (j <= extent ? j : extent)`), so two columns shared a cache cell and the later append
+overwrote the earlier column's K/V:
+
+    [verify] valid=3  inputs: 279 18259 13 279
+    [verify] columns: (p2466:8906) (p2467:599) (p2468:733) (p2468:19367)   <- two p2468
+
+Every column now gets its own position (`base + j`); the unused ones are dropped through
+`valid_columns` anyway, and giving them their own cell stops them from corrupting the kept ones.
+After the fix the same round reports `valid=4` with distinct positions.
+
+What is left is not a defect in the gather, the selection or the positions. It is the pool cadence:
+a four-column round pools four tokens at once, a one-column decode pools them one at a time, and the
+two produce different pool boundaries - so the indexer route picks different cells and predicts a
+different token. That is why the draft sequence proposed by the (dense-trained) MTP head gets
+accepted on the indexer route: the route's own prediction differs from its one-column behaviour, not
+from the reference.
+
+Closing this means making a multi-column round pool exactly like the one-column path, i.e. advancing
+the pools per column inside `indexer_prefill` instead of one pool per round chunk. Narrow windows
+already diverge (`--draft-tokens 1`, width 2), so any width above one is affected.
 
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,

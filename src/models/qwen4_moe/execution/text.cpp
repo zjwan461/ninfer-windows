@@ -1080,15 +1080,20 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
             std::vector<std::int32_t> tokens(static_cast<std::size_t>(columns));
             std::vector<std::int32_t> pos(static_cast<std::size_t>(columns));
             std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+            std::vector<std::int32_t> inputs(static_cast<std::size_t>(columns));
             cudaMemcpyAsync(tokens.data(), flat_tokens.data, tokens.size() * 4,
                             cudaMemcpyDeviceToHost, stream);
             cudaMemcpyAsync(pos.data(), cache_positions.data, pos.size() * 4,
                             cudaMemcpyDeviceToHost, stream);
             cudaMemcpyAsync(valid.data(), valid_columns.data, valid.size() * 4,
                             cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(inputs.data(), ids.data, inputs.size() * 4, cudaMemcpyDeviceToHost,
+                            stream);
             cudaStreamSynchronize(stream);
             std::fprintf(stderr, "[verify] width=%d batch=%d valid=", width, batch);
             for (std::int32_t b = 0; b < batch; ++b) { std::fprintf(stderr, "%d ", valid[b]); }
+            std::fprintf(stderr, "\n[verify] inputs:");
+            for (std::int32_t c = 0; c < columns; ++c) { std::fprintf(stderr, " %d", inputs[c]); }
             std::fprintf(stderr, "\n[verify] columns:");
             for (std::int32_t c = 0; c < columns; ++c) {
                 std::fprintf(stderr, " (p%d:%d)", pos[c], tokens[c]);

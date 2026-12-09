@@ -1107,12 +1107,32 @@ MTP draft for that column - i.e. the target model behaves as if it had already s
 token. That is the shape of a causality violation, not a numerical one: a column is attending to a
 cell that lies after it.
 
-Two things are already excluded: the verify inputs and positions are built correctly
-(`speculative_prepare_verify_inputs` writes `positions[j] = base + j`, ids `[anchor, draft0, ...]`,
-and the dump confirms p2466..p2469), and batch is one, so the `[width, batch]` versus `[batch][width]`
-layout mismatch cannot be involved. The remaining suspect is the KV the columns read: the appends and
-the per-column mask have to be checked against what the cache actually holds after a multi-column
-append.
+Further measurements narrow it to the verify round's per-column attention:
+
+    no MTP, indexer route   279 8906 172113  369 2708 314 32871 11   (reference for that route)
+    no MTP, dense route     279 8906 172113 13081 28417 639 24834 11
+    MTP  + dense route      279 8906 172113 13081 28417 639 24834 11   == its own reference
+    MTP  + indexer route    279 8906 172113 13081 28417 639 24834 11   == the *dense* reference
+
+So MTP is lossless on the dense route and wrong on the indexer route: with MTP on, the indexer
+route emits the dense continuation. `NINFER_DUMP_VERIFY` also shows the verify round really does
+take the sparse branch (`[attn] verify layer=0 sparse=1 batch=1 width=4`) and that the rewind never
+fails, so `sparse_allowed` is not the cause - the previous hand-off note guessed at that gate and
+`NINFER_TRACE_INDEXER` never fires.
+
+What the divergence actually is: in the first verify round the indexer route predicts the draft it
+should have rejected. Position 2467 must predict 172113 and instead predicts 561, which is the
+draft sitting at position 2468 - a column behaving as if it had read a cell *after* itself. The
+dense route does the same thing with MTP on and is correct with it off, so the defect is in how a
+multi-column verify round feeds and masks the target model, not in the indexer's pool arithmetic.
+
+Already excluded as causes: the verify inputs and positions (`speculative_prepare_verify_inputs`
+writes `positions[j] = base + j`, ids `[anchor, draft0, ...]`, and the dump confirms p2466..p2469),
+the batch layout (`batch == 1`, so `[width, batch]` and `[batch][width]` coincide), the pool count
+and tail (`groups=617 / pooled=2468`, and each column's selection was checked column by column), and
+the sparse/dense branch selection. The remaining suspect is what the cache holds for the columns
+appended in the same round - whether a multi-column append makes a later cell visible to an earlier
+column.
 
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,

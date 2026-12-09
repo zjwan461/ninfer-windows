@@ -1242,6 +1242,15 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         static const bool kAttendDenseProbe = ::getenv("NINFER_QWEN4_ATTEND_DENSE") != nullptr;
+        if (::getenv("NINFER_DUMP_VERIFY") != nullptr && ph == Phase::Verify) {
+            static int attn_dump = 0;
+            if (attn_dump < 12) {
+                ++attn_dump;
+                std::fprintf(stderr, "[attn] verify layer=%d sparse=%d batch=%d width=%d\n", fidx,
+                             active_sparse_selection_ != nullptr ? 1 : 0,
+                             active_sequence_batch_, active_sequence_width_);
+            }
+        }
         if (active_sparse_selection_ != nullptr && active_sequence_batch_ == 1 &&
             !kAttendDenseProbe) {
             // Qwen4 runs one sequence per round (PLE), so the gather reads that sequence's KV row

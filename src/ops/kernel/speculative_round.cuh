@@ -33,7 +33,12 @@ __global__ void speculative_prepare_verify_inputs_kernel(const std::int32_t* anc
         verify_ids[off] =
             j == 0 ? anchors[row] : (j <= extent ? drafts[row * k + j - 1] : anchors[row]);
         if (positions != nullptr) {
-            positions[off] = base_positions[row] + (j <= extent ? j : extent);
+            // Always a distinct position per column. Clamping the unused columns onto the last
+            // valid one made two columns share a cache cell, so the later append overwrote the
+            // earlier column's K/V and that column then predicted from the wrong keys. Columns past
+            // `extent` are dropped by `valid_columns` anyway; giving them their own cell keeps them
+            // from corrupting the columns that are kept.
+            positions[off] = base_positions[row] + j;
         }
     }
 }

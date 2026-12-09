@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cuda_bf16.h>
+
+#include <cstdio>
 #include <math_constants.h>
 #include <cuda_runtime.h>
 

@@ -175,6 +175,15 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     if (cache.head_dim != width || cache.num_kv_heads != geometry.kv_heads) {
         throw std::invalid_argument("sparse_attention: cache geometry does not match the op");
     }
+    if (::getenv("NINFER_DUMP_VERIFY") != nullptr) {
+        static int calls = 0;
+        if (calls < 8) {
+            ++calls;
+            std::fprintf(stderr, "[sp-attn] tokens=%d rows=%d heads=%d kv=%d bf16=%d\n", tokens,
+                         selection.ne[0], heads, geometry.kv_heads,
+                         cache.storage == KvCacheStorage::BFloat16 ? 1 : 0);
+        }
+    }
     detail::kv_cache_append_launch(new_k, new_v, positions, cache, table_rows, width,
                                    geometry.kv_heads, tokens, stream);
     // One block per (query, head) leaves the GPU idle on a decode round; the cells are cut into

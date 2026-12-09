@@ -27,7 +27,7 @@ constexpr std::int32_t kGroup  = kHeads / kKv;
 constexpr std::int32_t kPages  = 3; // 130 rows span three pages
 constexpr std::int32_t kCells  = 64; // cells per cache page
 constexpr std::int32_t kRows   = 130; // not a whole number of chunks
-constexpr std::int32_t kTokens = 1;
+constexpr std::int32_t kTokens = 4; // a verify round appends several columns at once
 constexpr std::int32_t kPos    = kRows - 1; // the live row is the last selected cell
 
 constexpr PointwiseCriterion wide_criterion() {
@@ -54,20 +54,23 @@ std::vector<double> oracle(const std::vector<float>& q, const std::vector<float>
         for (std::int32_t d = 0; d < kWidth; ++d) { dst[d] = static_cast<double>(source[base + d]); }
     };
 
+    for (std::int32_t t = 0; t < kTokens; ++t) {
+    const std::int32_t position = kPos + t;
     for (std::int32_t h = 0; h < kHeads; ++h) {
         const std::int32_t kv = h / kGroup;
         std::vector<double> scores(kRows, -INFINITY);
         double maximum = -INFINITY;
         std::vector<double> krow(kWidth, 0.0);
         for (std::int32_t r = 0; r < kRows; ++r) {
-            const std::int32_t index = selection[static_cast<std::size_t>(r)];
-            if (index < 0 || index > kPos) { continue; }
+            const std::int32_t index =
+                selection[static_cast<std::size_t>(r) + static_cast<std::size_t>(kRows) * t];
+            if (index < 0 || index > position) { continue; }
             row_of(index, kv, krow, false);
             double dot = 0.0;
             for (std::int32_t d = 0; d < kWidth; ++d) {
                 dot += static_cast<double>(
                            q[static_cast<std::size_t>(d) +
-                             kWidth * (h + static_cast<std::int64_t>(kHeads) * 0)]) *
+                             kWidth * (h + static_cast<std::int64_t>(kHeads) * t)]) *
                        krow[d];
             }
             scores[static_cast<std::size_t>(r)] = dot / std::sqrt(static_cast<double>(kWidth));
@@ -82,13 +85,15 @@ std::vector<double> oracle(const std::vector<float>& q, const std::vector<float>
             if (score == -INFINITY) { continue; }
             const double weight = std::exp(score - maximum);
             total += weight;
-            row_of(selection[static_cast<std::size_t>(r)], kv, vrow, true);
+            row_of(selection[static_cast<std::size_t>(r) + static_cast<std::size_t>(kRows) * t],
+                   kv, vrow, true);
             for (std::int32_t d = 0; d < kWidth; ++d) { acc[d] += weight * vrow[d]; }
         }
         for (std::int32_t d = 0; d < kWidth; ++d) {
-            out[static_cast<std::size_t>(d) + kWidth * (h + static_cast<std::int64_t>(kHeads) * 0)] =
+            out[static_cast<std::size_t>(d) + kWidth * (h + static_cast<std::int64_t>(kHeads) * t)] =
                 acc[d] / total;
         }
+    }
     }
     return out;
 }
@@ -108,9 +113,18 @@ int run_wide() {
     round_to_bf16(k_chunk);
     round_to_bf16(v_chunk);
 
-    std::vector<std::int32_t> selection(kRows);
-    for (std::int32_t r = 0; r < kRows; ++r) { selection[static_cast<std::size_t>(r)] = r; }
-    const std::vector<std::int32_t> positions{kPos};
+    std::vector<std::int32_t> selection(static_cast<std::size_t>(kRows) * kTokens, -1);
+    // Column j sits at kPos + j and may only see cells up to its own position, which is what the
+    // indexer emits for a verify round.
+    for (std::int32_t t = 0; t < kTokens; ++t) {
+        const std::int32_t limit = kPos + t;
+        for (std::int32_t r = 0; r < kRows; ++r) {
+            selection[static_cast<std::size_t>(r) + static_cast<std::size_t>(kRows) * t] =
+                r <= limit ? r : -1;
+        }
+    }
+    std::vector<std::int32_t> positions(kTokens);
+    for (std::int32_t t = 0; t < kTokens; ++t) { positions[static_cast<std::size_t>(t)] = kPos + t; }
     const std::vector<std::int32_t> table{0, 1, 2};
 
     DeviceBuffer q_d      = to_device_bf16(q);

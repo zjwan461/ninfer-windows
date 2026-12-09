@@ -1130,9 +1130,28 @@ Already excluded as causes: the verify inputs and positions (`speculative_prepar
 writes `positions[j] = base + j`, ids `[anchor, draft0, ...]`, and the dump confirms p2466..p2469),
 the batch layout (`batch == 1`, so `[width, batch]` and `[batch][width]` coincide), the pool count
 and tail (`groups=617 / pooled=2468`, and each column's selection was checked column by column), and
-the sparse/dense branch selection. The remaining suspect is what the cache holds for the columns
-appended in the same round - whether a multi-column append makes a later cell visible to an earlier
-column.
+the sparse/dense branch selection. Root cause (found): the selection does not contain the cells near the column's own position.
+
+The width-4 oracle case in `test_sparse_attention_wide.cpp` passes, so the chunked gather handles
+several columns correctly; the fault is in what those columns are given. Dumping a verify column's
+selection shows
+
+    p2467 used=2048 head: 0 1 2 3 ...   tail: ... 604 605 606 607
+
+- the top-512 pools cover cells 0..2047 and 604..607, and nothing in 2448..2467. The column's own
+position is 2467, and `indexer_selection`'s tail only starts at `((pos+1)/ratio)*ratio = 2468`,
+which is past the position, so the tail is empty. The pool that holds 2464..2467 is simply not among
+the 512 picked, and nothing forces it to be.
+
+One column at a time hides this: with width 1 the pool-forming cadence differs, the pool holding the
+current position usually *is* picked, and the reply matches. A four-column verify round changes that
+cadence, the pool falls out of the top 512, and the column can no longer see itself - which is why it
+then predicts the next draft instead of the token it should produce.
+
+The fix is to force the pools that cover the recent positions (at least the one holding the final
+cell, and a small window before it) into the selection, deduplicated against the top-k picks, before
+the tail is filled. That is locality, not a tuning knob - a column that cannot see its own cell is
+not doing causal attention.
 
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,

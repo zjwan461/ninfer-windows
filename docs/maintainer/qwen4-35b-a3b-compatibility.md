@@ -1148,10 +1148,24 @@ current position usually *is* picked, and the reply matches. A four-column verif
 cadence, the pool falls out of the top 512, and the column can no longer see itself - which is why it
 then predicts the next draft instead of the token it should produce.
 
-The fix is to force the pools that cover the recent positions (at least the one holding the final
-cell, and a small window before it) into the selection, deduplicated against the top-k picks, before
-the tail is filled. That is locality, not a tuning knob - a column that cannot see its own cell is
-not doing causal attention.
+Fixed (403b969 and the commit after it): `indexer_selection` now starts its tail at the column's own
+pool (`position / ratio * ratio`) instead of the next pool boundary, and skips that pool when
+expanding the top-k picks so its cells are not weighted twice. The selection grew by one cell
+(`budget + ratio`). Dumping again shows every column covering itself:
+
+    p2466 tail: ... 2464 2465 2466
+    p2467 tail: ... 2464 2465 2466 2467
+    p2468 tail: ... 2468
+    p2469 tail: ... 2468 2469
+
+That was a real defect and it is gone, but it is **not** the MTP divergence: after the fix the
+indexer route still emits the dense continuation. The remaining evidence points at column mapping
+rather than selection: in the first verify round two columns predict exactly their own input token
+(`p2467:561` when 561 is that column's input, `p2468:172113` likewise), which is the shape of a
+hidden/logits column mismatch, not of a column that cannot see itself.
+
+Next suspect: `target_hidden` / `target_logits` column order against `target_tokens` in
+`target_verify_batch_impl`, and `mtp_forward_decode_batch`'s use of the verified hidden.
 
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,

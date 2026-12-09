@@ -505,17 +505,24 @@ __global__ void indexer_selection_kernel(const std::int32_t* __restrict__ pools,
                                          std::int32_t capacity, std::int32_t* __restrict__ out) {
     const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
     if (threadIdx.x != 0) { return; }
-    const std::int32_t position      = positions[token];
-    const std::int32_t last_complete = (position + 1) / ratio;
+    const std::int32_t position = positions[token];
+    // The pool that contains this column. Its cells must always be visible: without them a column
+    // cannot see its own token (or the few before it), which is not causal attention at all. The
+    // top-k picks are ranked by score, so that pool is frequently not among them - the tail used to
+    // start one pool later and then covered nothing.
+    const std::int32_t own_pool  = position / ratio;
+    const std::int32_t own_begin = own_pool * ratio;
     std::int32_t row = 0;
     for (std::int32_t rank = 0; rank < budget; ++rank) {
         const std::int32_t pool = pools[static_cast<std::int64_t>(token) * budget + rank];
         if (pool < 0) { break; }
+        // The tail below writes this pool's cells; expanding it twice would double their weight.
+        if (pool == own_pool) { continue; }
         for (std::int32_t j = 0; j < ratio && row < capacity; ++j) {
             out[static_cast<std::int64_t>(token) * capacity + row++] = pool * ratio + j;
         }
     }
-    for (std::int32_t t = last_complete * ratio; t <= position && row < capacity; ++t) {
+    for (std::int32_t t = own_begin; t <= position && row < capacity; ++t) {
         out[static_cast<std::int64_t>(token) * capacity + row++] = t;
     }
     while (row < capacity) {

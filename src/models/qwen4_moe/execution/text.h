@@ -67,6 +67,23 @@ struct DFlashFeatureSink {
 
 class VisionPrefillSession;
 
+// Non-owning view of one MTP plane (see MtpScratch).
+struct MtpPlane {
+    void* p           = nullptr;
+    std::size_t bytes = 0;
+};
+
+// Fixed MTP planes: wide residual, recurrent state and the embedded draft token. The Program
+// allocates them once so a captured round body refers to stable addresses.
+struct MtpScratch {
+    void* wide        = nullptr;
+    std::size_t wide_bytes  = 0;
+    void* state       = nullptr;
+    std::size_t state_bytes = 0;
+    void* embed       = nullptr;
+    std::size_t embed_bytes = 0;
+};
+
 class TextContext {
 public:
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
@@ -75,7 +92,8 @@ public:
                 std::uint32_t text_kv_base,
                 qwen4_moe::PagedKVCacheView mtp_kv           = qwen4_moe::PagedKVCacheView(),
                 const qwen4_moe::PagedKVCache* batch_text_kv = nullptr,
-                const qwen4_moe::PagedKVCache* batch_mtp_kv  = nullptr);
+                const qwen4_moe::PagedKVCache* batch_mtp_kv  = nullptr,
+                const MtpScratch& mtp_scratch                = {});
     ~TextContext();
 
     TextContext(const TextContext&)            = delete;
@@ -116,6 +134,10 @@ public:
     void set_mtp_proposal_extent(std::uint32_t extent) noexcept { mtp_proposal_extent_ = extent; }
 
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
+    void ensure_mtp_plane(MtpPlane& plane, DeviceBuffer& owned, void* scratch,
+                          std::size_t scratch_bytes, std::size_t need);
+    // Program-owned MTP planes (see MtpScratch): a captured body must not allocate.
+    void set_mtp_scratch(const MtpScratch& scratch) noexcept { mtp_scratch_ = scratch; }
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
 
     [[nodiscard]] const LinearParameters* proposal_head() const noexcept { return proposal_head_; }
@@ -306,13 +328,20 @@ private:
     IndexerSequence* indexer_sequence_ = nullptr;
     std::int32_t round_start_         = 0;
 
-    // Qwen4 MTP: the draft stem normalizes the 8192-wide residual of the main model, so the
-    // last run_layers call hands it over here (the Program never exposes the wide stream).
-    DeviceBuffer mtp_wide_;
-    // Qwen4 MTP recurrent state: the wide stream after the previous draft step, plus the
-    // embedded draft token. Both persist across the AR steps of one round.
-    DeviceBuffer mtp_state_;
-    DeviceBuffer mtp_embed_;
+    // Qwen4 MTP scratch planes. A capture probe runs the round body, so these must already exist
+    // when the graph is recorded: the Program owns fixed planes and hands them over, and only a
+    // card without them allocates its own (the eager path).
+    // The draft stem normalizes the 8192-wide residual of the main model, so the last run_layers
+    // call hands it over here (the Program never exposes the wide stream).
+    MtpPlane mtp_wide_;
+    // Recurrent state: the wide stream after the previous draft step, plus the embedded draft
+    // token. Both persist across the AR steps of one round.
+    MtpPlane mtp_state_;
+    MtpPlane mtp_embed_;
+    MtpScratch mtp_scratch_{};
+    DeviceBuffer mtp_wide_owned_;
+    DeviceBuffer mtp_state_owned_;
+    DeviceBuffer mtp_embed_owned_;
     bool mtp_from_trunk_ = false;
 };
 

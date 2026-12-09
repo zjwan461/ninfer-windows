@@ -324,6 +324,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     device.synchronize();
     // The PLE planes must exist before capture: the graph bakes their addresses.
     prepare_ple_scratch();
+    prepare_mtp_scratch();
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);
         prepare_graphs();

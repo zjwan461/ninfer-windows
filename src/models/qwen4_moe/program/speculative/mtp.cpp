@@ -24,7 +24,9 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
     TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                      state.text_kv, state.execution.linear_attention, state.execution.io,
                      state.execution.prefill_hidden, state.execution.prefill_chunk,
-                     state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache);
+                     state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache,
+                     state.execution.mtp_scratch ? *state.execution.mtp_scratch
+                                                 : execution::MtpScratch{});
     configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
                         state.state_destination_slot, state.mtp_proposal_extent);
 
@@ -99,7 +101,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
-                         &state.text_cache, &state.mtp_cache);
+                         &state.text_cache, &state.mtp_cache,
+                         state.execution.mtp_scratch ? *state.execution.mtp_scratch
+                                                     : execution::MtpScratch{});
         if (state.ple_plan.valid) { card.set_ple_plan(&state.ple_plan); }
         if (state.indexer != nullptr) {
             card.set_indexer_sequence(state.indexer);

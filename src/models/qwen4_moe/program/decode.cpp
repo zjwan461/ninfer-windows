@@ -37,7 +37,9 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
-                         &state.text_cache);
+                         &state.text_cache, nullptr,
+                         state.execution.mtp_scratch ? *state.execution.mtp_scratch
+                                                     : execution::MtpScratch{});
 
         card.set_ple_plan(&state.ple_plan);
         if (state.indexer != nullptr) {

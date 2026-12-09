@@ -613,6 +613,11 @@ public:
     DeviceBuffer ple_record_storage;
     DeviceBuffer ple_history_storage;
     execution::PleScratch ple_scratch;
+    // MTP planes, same reason: capture bakes their addresses.
+    DeviceBuffer mtp_wide_storage;
+    DeviceBuffer mtp_state_storage;
+    DeviceBuffer mtp_embed_storage;
+    execution::MtpScratch mtp_scratch;
     // Synthetic runtime for the capture probe: it owns nothing, it only gives the captured body a
     // valid `runtime` so the ring write is part of the graph instead of being skipped.
     execution::PleRuntime ple_capture_runtime;
@@ -1208,6 +1213,8 @@ private:
     void prepare_graphs();
     // Sizes the PLE planes and points every sequence at them (see `ple_scratch`).
     void prepare_ple_scratch();
+    // Sizes the MTP planes so a captured round body never allocates.
+    void prepare_mtp_scratch();
     // A plan for the capture probe: real planes, synthetic bookkeeping.
     [[nodiscard]] execution::PlePlan capture_ple_plan(std::int32_t tokens) const;
     void install_sampling(SequenceState& sequence, RequestControl& request,

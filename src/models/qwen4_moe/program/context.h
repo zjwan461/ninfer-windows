@@ -38,6 +38,8 @@ struct ExecutionCore {
     Tensor& prefill_hidden;
     std::uint32_t prefill_chunk;
     ProposalHead proposal_head;
+    // Program-owned MTP planes; a captured round body must not allocate (see MtpScratch).
+    const execution::MtpScratch* mtp_scratch = nullptr;
 };
 
 struct PrefillContext {

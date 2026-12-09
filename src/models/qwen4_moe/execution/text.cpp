@@ -281,11 +281,12 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
                          Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                          std::uint32_t text_kv_base, qwen4_moe::PagedKVCacheView mtp_kv,
                          const qwen4_moe::PagedKVCache* batch_text_kv,
-                         const qwen4_moe::PagedKVCache* batch_mtp_kv)
+                         const qwen4_moe::PagedKVCache* batch_mtp_kv,
+                         const MtpScratch& mtp_scratch)
     : ctx_(ctx), parameters_(weights), config_(weights.model.config().text), work_(work), kv_(kv),
       mtp_kv_(mtp_kv), state_(state), io_(io), prefill_hidden_(prefill_hidden),
       prefill_chunk_(prefill_chunk), text_kv_base_(text_kv_base), batch_text_kv_(batch_text_kv),
-      batch_mtp_kv_(batch_mtp_kv) {
+      batch_mtp_kv_(batch_mtp_kv), mtp_scratch_(mtp_scratch) {
     if (prefill_chunk_ == 0 ||
         prefill_chunk_ > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("TextContext effective prefill chunk must fit positive int32");
@@ -310,6 +311,16 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
 }
 
 TextContext::~TextContext() = default;
+
+void TextContext::ensure_mtp_plane(MtpPlane& plane, DeviceBuffer& owned, void* scratch,
+                                   std::size_t scratch_bytes, std::size_t need) {
+    if (scratch != nullptr && scratch_bytes >= need) {
+        plane = MtpPlane{scratch, scratch_bytes};
+        return;
+    }
+    if (owned.p == nullptr || owned.bytes < need) { owned = DeviceBuffer(need); }
+    plane = MtpPlane{owned.p, owned.bytes};
+}
 
 void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot) {
     if (source_slot < 0 || source_slot >= state_.slot_count() || destination_slot < 0 ||
@@ -362,12 +373,10 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
         const std::int32_t S = static_cast<std::int32_t>(config_.hyper_connection->count);
         const std::size_t state_bytes = static_cast<std::size_t>(R) * T * 2;
         const std::size_t embed_bytes = static_cast<std::size_t>(H) * T * 2;
-        if (mtp_state_.p == nullptr || mtp_state_.bytes < state_bytes) {
-            mtp_state_ = DeviceBuffer(state_bytes);
-        }
-        if (mtp_embed_.p == nullptr || mtp_embed_.bytes < embed_bytes) {
-            mtp_embed_ = DeviceBuffer(embed_bytes);
-        }
+        ensure_mtp_plane(mtp_state_, mtp_state_owned_, mtp_scratch_.state,
+                         mtp_scratch_.state_bytes, state_bytes);
+        ensure_mtp_plane(mtp_embed_, mtp_embed_owned_, mtp_scratch_.embed,
+                         mtp_scratch_.embed_bytes, embed_bytes);
         void* trunk = mtp_from_trunk_ ? mtp_wide_.p : mtp_state_.p;
         if (trunk == nullptr || (mtp_from_trunk_ && mtp_wide_.bytes < state_bytes)) {
             throw std::runtime_error("MTP stem is missing the wide trunk residual");
@@ -556,9 +565,8 @@ void TextContext::mtp_forward_hyper(const Tensor& wide, const Tensor& embedding,
                     cudaMemcpyDeviceToDevice, s);
 
     const std::size_t state_bytes = static_cast<std::size_t>(R) * T * 2;
-    if (mtp_state_.p == nullptr || mtp_state_.bytes < state_bytes) {
-        mtp_state_ = DeviceBuffer(state_bytes);
-    }
+    ensure_mtp_plane(mtp_state_, mtp_state_owned_, mtp_scratch_.state,
+                     mtp_scratch_.state_bytes, state_bytes);
     cudaMemcpyAsync(mtp_state_.p, after_mlp.data, state_bytes, cudaMemcpyDeviceToDevice, s);
 }
 
@@ -1721,9 +1729,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // Qwen4 MTP drafts from the wide residual, which the collapsed output no longer carries.
     if (mtp_ != nullptr && parameters_.mtp->fc_hidden.weight.qdata != nullptr) {
         const std::size_t wide_bytes = static_cast<std::size_t>(current->numel()) * 2;
-        if (mtp_wide_.p == nullptr || mtp_wide_.bytes < wide_bytes) {
-            mtp_wide_ = DeviceBuffer(wide_bytes);
-        }
+        ensure_mtp_plane(mtp_wide_, mtp_wide_owned_, mtp_scratch_.wide, mtp_scratch_.wide_bytes,
+                         wide_bytes);
         cudaMemcpyAsync(mtp_wide_.p, current->data, wide_bytes, cudaMemcpyDeviceToDevice,
                         ctx_.stream);
     }

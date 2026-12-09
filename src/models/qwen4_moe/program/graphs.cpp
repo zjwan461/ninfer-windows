@@ -185,6 +185,25 @@ execution::PlePlan ProgramImpl::capture_ple_plan(std::int32_t tokens) const {
     return plan;
 }
 
+void ProgramImpl::prepare_mtp_scratch() {
+    const auto& text = parameters.model.config().text;
+    if (!parameters.mtp.has_value()) { return; }
+    const std::int32_t hidden  = static_cast<std::int32_t>(text.hidden_size);
+    const std::int32_t wide    = static_cast<std::int32_t>(text.residual_width());
+    const std::int32_t max_round =
+        static_cast<std::int32_t>(std::max({std::uint32_t{1}, prefill_chunk, verify_window + 1U,
+                                            draft_window + 1U}));
+    const std::size_t wide_bytes  = static_cast<std::size_t>(wide) * max_round * 2;
+    const std::size_t state_bytes = wide_bytes;
+    const std::size_t embed_bytes = static_cast<std::size_t>(hidden) * max_round * 2;
+    mtp_wide_storage  = DeviceBuffer(wide_bytes);
+    mtp_state_storage = DeviceBuffer(state_bytes);
+    mtp_embed_storage = DeviceBuffer(embed_bytes);
+    mtp_scratch = execution::MtpScratch{mtp_wide_storage.p, mtp_wide_storage.bytes,
+                                        mtp_state_storage.p, mtp_state_storage.bytes,
+                                        mtp_embed_storage.p, mtp_embed_storage.bytes};
+}
+
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
@@ -382,7 +401,8 @@ void ProgramImpl::prepare_graphs() {
                                         io,
                                         prefill_hidden,
                                         prefill_chunk,
-                                        proposal_head};
+                                        proposal_head,
+                                        &mtp_scratch};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {

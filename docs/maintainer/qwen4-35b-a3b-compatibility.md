@@ -1084,3 +1084,36 @@ P7 面向 16 GB 产品线：专家权重以 host 驻留（binder 已支持 `Resi
 - 另发现：`--max-context` 较小（如 1200）时 MTP 启动即失败——`preparing CUDA graphs` 阶段在 capture 中 `cudaMalloc`（`cudaErrorStreamCaptureUnsupported`），需要把 MTP 验证轮的工作区改为 plan 期预分配。
 
 结论：P2 的收益已经量化（短上下文 +61%、长上下文 +27%），但正确性与小容量启动两个缺陷必须先修复，才允许关闭 P2。
+## 13. MTP verify divergence: the dense route diverges too (2026-12-09)
+
+The open defect recorded in the hand-off notes was "sparse context, MTP verify window wider than one
+column: logits disagree with the target model". Reproduced on a 2,466-token prompt, three tokens
+agree and the fourth diverges:
+
+    no MTP      279 8906 172113  369 2708 314 32871 11
+    sparse+MTP  279 8906 172113 13081 28417 639 24834 11
+    dense +MTP  279 8906 172113 13081 28417 639 24834 11   <- identical to sparse+MTP
+
+So the divergence is **not** in the attention path: `--qsa-dense` and the indexer route produce the
+same wrong continuation, which rules out both the `valid_columns` gap in the sparse branch and the
+`cache.groups`/tail arithmetic as the cause. What remains is the verify round itself.
+
+`NINFER_DUMP_VERIFY=1` prints each verify column as `(position:argmax)`; the first round reads
+
+    [verify] columns: (p2466:8906) (p2467:561) (p2468:172113) (p2469:8906)
+
+while the reference says position 2467 must predict 172113. The value it does predict, 561, is the
+MTP draft for that column - i.e. the target model behaves as if it had already seen the next draft
+token. That is the shape of a causality violation, not a numerical one: a column is attending to a
+cell that lies after it.
+
+Two things are already excluded: the verify inputs and positions are built correctly
+(`speculative_prepare_verify_inputs` writes `positions[j] = base + j`, ids `[anchor, draft0, ...]`,
+and the dump confirms p2466..p2469), and batch is one, so the `[width, batch]` versus `[batch][width]`
+layout mismatch cannot be involved. The remaining suspect is the KV the columns read: the appends and
+the per-column mask have to be checked against what the cache actually holds after a multi-column
+append.
+
+Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
+their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,
+carried tail and each column's first/last selected cells.

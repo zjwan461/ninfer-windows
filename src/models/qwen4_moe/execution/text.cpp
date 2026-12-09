@@ -51,6 +51,9 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sparse_attention.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
@@ -1070,6 +1073,28 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         project(flat_hidden, *lm_head_, flat_logits, work_, stream);
         ops::argmax(flat_logits, flat_tokens,
                     dimension(parameters_.model.resources().public_token_count), stream);
+        // Diagnostic: a verify round disagrees with the same tokens decoded one at a time. Print
+        // what each column produced together with the column's position and validity, so the
+        // disagreement can be attributed to the attention path or to the MTP head.
+        if (::getenv("NINFER_DUMP_VERIFY") != nullptr) {
+            std::vector<std::int32_t> tokens(static_cast<std::size_t>(columns));
+            std::vector<std::int32_t> pos(static_cast<std::size_t>(columns));
+            std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+            cudaMemcpyAsync(tokens.data(), flat_tokens.data, tokens.size() * 4,
+                            cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(pos.data(), cache_positions.data, pos.size() * 4,
+                            cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(valid.data(), valid_columns.data, valid.size() * 4,
+                            cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            std::fprintf(stderr, "[verify] width=%d batch=%d valid=", width, batch);
+            for (std::int32_t b = 0; b < batch; ++b) { std::fprintf(stderr, "%d ", valid[b]); }
+            std::fprintf(stderr, "\n[verify] columns:");
+            for (std::int32_t c = 0; c < columns; ++c) {
+                std::fprintf(stderr, " (p%d:%d)", pos[c], tokens[c]);
+            }
+            std::fprintf(stderr, "\n");
+        }
     }
     work_.reset();
 }

@@ -1,5 +1,8 @@
 #include "models/qwen4_moe/execution/indexer.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "ninfer/ops/indexer.h"
 #include "ninfer/ops/linear.h"
 
@@ -310,6 +313,32 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     Tensor pool_selection = make_columns(workspace, DType::I32, top_groups, tokens);
     ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream);
     ops::indexer_selection(pool_selection, positions, ratio, top_groups, selection, stream);
+    // Diagnostic: the pool count and the cells a verify column actually gets decide whether it can
+    // see the tokens the dense path gives it. Host sync is acceptable under the switch only.
+    static int dump_rounds = 0;
+    if (::getenv("NINFER_DUMP_VERIFY") != nullptr && tokens <= 8 && dump_rounds < 4) {
+        ++dump_rounds;
+        const std::int32_t rows = selection.ne[0];
+        std::vector<std::int32_t> all(static_cast<std::size_t>(rows) * static_cast<std::size_t>(tokens));
+        std::vector<std::int32_t> pos(static_cast<std::size_t>(tokens), 0);
+        cudaMemcpyAsync(pos.data(), positions.data, pos.size() * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(all.data(), selection.data, all.size() * 4, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        std::fprintf(stderr, "[indexer] groups=%d tail=%d top=%d tokens=%d rows=%d pooled=%d\n",
+                     cache.groups, cache.tail, top_groups, tokens, rows, cache.groups * ratio);
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const std::int32_t* col = all.data() + static_cast<std::size_t>(t) * rows;
+            std::int32_t used = 0;
+            while (used < rows && col[used] >= 0) { ++used; }
+            std::fprintf(stderr, "[indexer]  p%d used=%d head:", pos[t], used);
+            for (std::int32_t k = 0; k < 4 && k < used; ++k) { std::fprintf(stderr, " %d", col[k]); }
+            std::fprintf(stderr, " tail:");
+            for (std::int32_t k = used > 6 ? used - 6 : 0; k < used; ++k) {
+                std::fprintf(stderr, " %d", col[k]);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
 }
 
 } // namespace ninfer::models::qwen4_moe::execution

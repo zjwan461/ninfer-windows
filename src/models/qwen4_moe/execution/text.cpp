@@ -1631,7 +1631,61 @@ void TextContext::ple_inject_lane(const PleParameters& ple, Tensor& wide,
     (void)phase;
 }
 
+namespace {
+
+// Sparse-route breakdown: how much of a decode step goes to the indexer (scores, top-k, selection)
+// and how much to the attention that consumes it. The events are recorded and resolved at exit
+// instead of being synchronised per layer: a per-layer sync would make the host wait, leave the GPU
+// idle, and charge that idle time to whichever kernel came next.
+struct SparseProfile {
+    std::vector<cudaEvent_t> marks;
+    std::size_t indexer_marks = 0;
+    bool on = ::getenv("NINFER_PROFILE_SPARSE") != nullptr;
+
+    void mark(cudaStream_t stream) {
+        if (marks.size() < 20000) {
+            cudaEvent_t e = nullptr;
+            cudaEventCreate(&e);
+            cudaEventRecord(e, stream);
+            marks.push_back(e);
+        }
+    }
+    ~SparseProfile() {
+        if (!on || marks.size() < 4) { return; }
+        // Marks alternate: indexer start, indexer end, attention start, attention end, ... so the
+        // pairs below are (indexer, attention) per (layer, step).
+        double indexer_ms = 0.0;
+        double attn_ms = 0.0;
+        for (std::size_t i = 0; i + 1 < marks.size(); i += 2) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, marks[i], marks[i + 1]) != cudaSuccess) { continue; }
+            if ((i / 2) % 2 == 0) {
+                indexer_ms += static_cast<double>(ms);
+            } else {
+                attn_ms += static_cast<double>(ms);
+            }
+        }
+        const double pairs = static_cast<double>(marks.size()) / 4.0;
+        if (pairs <= 0.0) { return; }
+        const double per_call_indexer = indexer_ms / pairs;
+        const double per_call_attn = attn_ms / pairs;
+        std::fprintf(stderr,
+                     "[prof] indexer %.3f ms/layer  attn %.3f ms/layer  layers=%zu  "
+                     "attn_share=%.0f%%\n",
+                     per_call_indexer, per_call_attn, marks.size() / 2,
+                     100.0 * per_call_attn / (per_call_attn + per_call_indexer));
+    }
+};
+
+SparseProfile& sparse_profile() {
+    static SparseProfile profiler;
+    return profiler;
+}
+
+} // namespace
+
 template <class Tap>
+
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
     if (!config_.hyper_connection.has_value()) {
@@ -1720,12 +1774,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                                       config_.qsa->group_size - 1),
                             T);
                         const RopeConfig& rope = *config_.rope_parameters;
+                        SparseProfile& prof = sparse_profile();
+                        if (prof.on) { prof.mark(ctx_.stream); }
                         indexer_prefill(
                             *attention->indexer, *config_.qsa, rope.rope_theta,
                             static_cast<std::int32_t>(rope.rotary_dim), config_.rms_norm_eps,
                             scratch.mixed, index_positions, round_start_,
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)],
                             selection, work_, ctx_.stream);
+                        if (prof.on) { prof.mark(ctx_.stream); }
                         const auto& indexer_layer =
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)];
                         if (indexer_layer.groups > static_cast<std::int32_t>(config_.qsa->budget) /
@@ -1735,7 +1792,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     }
                 }
                 if (full) {
+                    SparseProfile& prof2 = sparse_profile();
+                    if (prof2.on) { prof2.mark(ctx_.stream); }
                     attn_mix(block, scratch.mixed, compact, ph, &sublayer);
+                    if (prof2.on) { prof2.mark(ctx_.stream); }
                     active_sparse_selection_ = nullptr;
                 } else {
                     gdn_mix(block, scratch.mixed, compact, ph, &sublayer);

@@ -175,6 +175,47 @@ bool rewind_indexer_sequence(IndexerSequence& sequence, std::int32_t positions,
     return true;
 }
 
+
+namespace {
+
+// Where the indexer's time actually goes: scores, top-k, or the selection expansion. Recorded without
+// synchronising and resolved at exit (see the note in text.cpp).
+struct IndexerProfile {
+    std::vector<cudaEvent_t> marks;
+    bool on = ::getenv("NINFER_PROFILE_INDEXER") != nullptr;
+    void mark(cudaStream_t stream) {
+        if (on && marks.size() < 30000) {
+            cudaEvent_t e = nullptr;
+            cudaEventCreate(&e);
+            cudaEventRecord(e, stream);
+            marks.push_back(e);
+        }
+    }
+    ~IndexerProfile() {
+        if (!on || marks.size() < 6) { return; }
+        double part[3] = {0.0, 0.0, 0.0};
+        std::size_t pairs = 0;
+        for (std::size_t i = 0; i + 1 < marks.size(); i += 2) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, marks[i], marks[i + 1]) != cudaSuccess) { continue; }
+            part[(i / 2) % 3] += static_cast<double>(ms);
+            ++pairs;
+        }
+        const double calls = static_cast<double>(pairs / 3);
+        if (calls <= 0.0) { return; }
+        std::fprintf(stderr,
+                     "[iprof] scores %.3f  topk %.3f  selection %.3f  ms/call  (calls=%.0f)\n",
+                     part[0] / calls, part[1] / calls, part[2] / calls, calls);
+    }
+};
+
+IndexerProfile& indexer_profile() {
+    static IndexerProfile profiler;
+    return profiler;
+}
+
+} // namespace
+
 void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, float theta,
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
                      std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
@@ -300,11 +341,17 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     const std::int32_t top_groups    = std::min(budget_groups, cache.groups);
     Tensor used   = cache_view.slice(1, 0, cache.groups);
     Tensor scores = make_columns(workspace, DType::FP32, cache.groups, tokens);
+    IndexerProfile& ip = indexer_profile();
+    ip.mark(stream);
     ops::indexer_scores(query, used, scores, heads, head_dim,
                         1.0f / std::sqrt(static_cast<float>(head_dim)), stream);
+    ip.mark(stream);
     Tensor pool_selection = make_columns(workspace, DType::I32, top_groups, tokens);
+    ip.mark(stream);
     ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream);
+    ip.mark(stream);
     ops::indexer_selection(pool_selection, positions, ratio, top_groups, selection, stream);
+    ip.mark(stream);
     // Diagnostic: the pool count and the cells a verify column actually gets decide whether it can
     // see the tokens the dense path gives it. Host sync is acceptable under the switch only.
     static int dump_rounds = 0;

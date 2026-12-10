@@ -283,8 +283,8 @@ function of the request, not of the schedule" work the rest of this document des
 
 ## 11. Root cause C (open): the GDN input projection's schedule is keyed on aggregate columns
 
-> Confirmed and localized in §15: a one-token decode step runs DecodeR8Direct with one request and
-> SplitKMmaDirect with several, so the same token is summed twice in different orders.
+> Localized in §15: a one-token decode step runs DecodeR8Direct with one request and
+> SplitKMmaDirect with several, so the same token is summed twice in different orders. The batch split is still open.
 
 The projection itself is planned by column count (`DecodeR8Direct` at `cols == 1`,
 `SplitKMmaDirect` at `2 <= cols <= 96`). A batch of `B` decode lanes has `cols == B`, so the solo and
@@ -566,48 +566,53 @@ dtypes have no quality route at all.
 - `invariance.ps1` / `sweep.ps1` - the batch-invariance pair and the 10-prompt sweep of section 8.
 - Temporary probes used above, all env-gated and reverted: `NINFER_DUMP_DECODE` (per-step logits hash / argmax / margin), `NINFER_DUMP_SELECTION` + `NINFER_DUMP_AT` (indexer selection cells per position), `NINFER_PROBE_POOL` (freshly pooled keys per chunk), `NINFER_PROBE_PREFILL` (per-layer prefill residual), `NINFER_PROBE_SLOT` (the GDN state a chunk reads).
 
-## 15. Still open: the decode projection picks its kernel by *column count*
+## 15. Still open: a batched decode step is not one arithmetic
 
 Single-request repeats are reproducible after root cause 2 (§12.4): 6/6 at 24 tokens, 4/4 at 64 and
-8/8 at 200 tokens on the repeated-sentence prompt. The *batch* route is not, and it is deterministic
-about being different - the same prompt in different lanes of one round gets different arithmetic.
+8/8 at 200 tokens on the repeated-sentence prompt. The *batch* route is not, and what it does depends
+on what else is in the round rather than on the request itself.
 
-Measured with identical natural-text requests (the prompt is reproducible alone) on a four-lane
-server:
+Measured on a two-lane server (`--no-prefix-reuse --no-cuda-graph`), same prompt, greedy, 32 tokens:
 
 | configuration | result |
 |---|---|
-| 1 request (reference) | 1 continuation |
-| 2 identical concurrent | **2 distinct**: lane 1 differs, lane 2 matches the reference |
-| 4 identical concurrent | **3 distinct**: lanes 2..4 match the reference, lane 1 differs |
-| 2 concurrent copies, two attempts | exactly the same split each time |
+| one request, serial reference | one continuation |
+| two *identical* concurrent requests | **two distinct**; one of them equals the reference |
+| two identical concurrent requests, repeated | the same split, both times |
+| two identical concurrent, `--qsa-dense` | **still two distinct** - the sparse route is not the cause |
+| the request batched with a *different* prompt | matches the reference |
 
-So this is not a race and not arrival order: the first lane is systematically the odd one out while
-the later lanes reproduce the single-request text. The arithmetic switch is in the route table:
+The last row is a weak instrument: the two requests only overlap for part of the generation, so the
+batch is not held constant for the whole run. The other rows say that when two lanes carry the same
+tokens for a whole generation, their arithmetic differs, and it differs reproducibly.
+
+Where the arithmetic can differ, and what is already excluded:
+
+- **excluded**: the sparse attention route (`--qsa-dense` still splits), a shared prefix or a fork
+  (`engine context_cache enabled=false shared_prefixes=0` for these runs), the PLE state (§12.4),
+  arrival order and races (the split is identical across attempts), the prefill path (every prefill
+  stage is byte-identical across lanes, §12.4).
+- **the decode projection picks its kernel by column count**:
 
 ```cpp
 // src/ops/gdn_input_proj/q8/q8_gdn_input_plan.cpp
 constexpr std::array<RouteSpec, 3> kRoutes{{
-    {1, 1,        Q8GdnInputScheduleId::DecodeR8Direct},    // one request decoding
+    {1, 1,        Q8GdnInputScheduleId::DecodeR8Direct},    // one lane decoding
     {2, 96,       Q8GdnInputScheduleId::SplitKMmaDirect},   // several lanes decoding
     {97, kAnyCols, Q8GdnInputScheduleId::MmaR64C128},       // prefill
 }};
 ```
 
-A decode step is one token per lane, so the aggregate column count *is* the lane count: one request
-uses `DecodeR8Direct`, two or more use `SplitKMmaDirect`, and the same token is summed in a different
-order. Prefill is unaffected (any lane count lands in `MmaR64C128`), which is why every prefill stage
-matched byte for byte in §12.4 and the difference only starts at the first decode round.
+  A decode step is one token per lane, so the aggregate column count is the lane count: one request
+  runs `DecodeR8Direct`, two or more run `SplitKMmaDirect`, i.e. the same token is summed in a
+  different order. Forcing the multi-column kernel down to one column is rejected by the kernel
+  itself (`Q8 GDN split-K MMA requires T=2..96`), so one kernel for every width needs a padded
+  activation or kernel work.
+- **still to check**: the MoE batch grouping (`src/ops/linear/gguf/ggml_bridge.cu` places routing
+  pairs with `sorted[atomicAdd(cursor + e, 1)] = p`, so the order inside an expert tile - and hence
+  the sum order - follows thread arrival), and the per-lane selection/gather workspace.
 
-Forcing one kernel does not work as-is: routing a one-column decode to the split-K MMA reaches the
-kernel and is rejected at warmup -
-
-```
-FATAL warmup failed | text/layers/0 prefill columns=1: Q8 GDN split-K MMA requires T=2..96
-```
-
-so "one kernel for every decode width" needs either a padded activation or kernel work. The options,
-with what each costs:
+Options, with their costs:
 
 1. **Fixed padded decode width**: always run the split-K MMA over a constant column count (pad with
    zeros), for one request as well as for eight. One arithmetic, deterministic by construction; the
@@ -625,5 +630,6 @@ continuations, all equal to the serial result, for N = 1, 2 and 4; the `--max-co
 tests must stay at one distinct continuation; and the decode-rate measurement must show the chosen
 option's cost.
 
-Reproduce with `out\batchdiv\lanes.ps1 -Lanes <N> -Tokens 32`, which starts a four-lane server, warms
-up and compares N identical concurrent requests.
+Reproduce with `out\batchdiv\lanes.ps1 -Lanes <N> -Tokens 32` (N identical concurrent requests on a
+four-lane server) and `out\batchdiv\laneorder.ps1 -Order real-first|real-second` (one request batched
+with a different prompt, to check the overlap weakness above).

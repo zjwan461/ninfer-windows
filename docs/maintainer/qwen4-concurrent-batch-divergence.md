@@ -696,6 +696,42 @@ attention) in a one-lane and a two-lane engine for the same request and diff the
 the capacity-keyed choice, and it has to be made independent of the configured lane count - the
 acceptance test becomes `max_concurrency 1` and `max_concurrency 4` producing the same tokens for a
 single request, on top of the existing `solo == alone == lane a == lane b`.
+## 18. The decode-shape projection route is not the one the tests covered (2026-12-11)
+
+Adding the engine's actual decode shape to the fused projection's op test reproduces the defect at op
+level. `tests/ops/test_gdn_input_proj_conv_snapshot.cpp` had the Q8 single-parent form at `B=1` (every
+width) and at `B=2` with `W=16`; the engine runs it at **`B=lanes`, `W=1`**, which no case covered. With
+that case added:
+
+```
+Q8 A16 B=2 W=1 dense query: reduction criterion failed at index 59 actual=0.287109 reference=0.285026
+Q8 A16 B=2 W=1 dense value: reduction criterion failed at index 35 actual=0.277344 reference=0.275986
+Q8 A16 B=2 W=1 dense: compared 192 output values + 576 state values, failures 2
+```
+
+The same form at `B=1, W=1` passes (the `DecodeFused` route), and `B=2, W=16` passes (the materialized
+route at a wide shape). So the failure is specific to the *narrow batched* shape, and the plan explains
+why:
+
+```cpp
+// q8_gdn_input_conv_resolve_plan
+if (batch_size > 1)          { return Materialized; }   // B=2..8, any width -> taken at W=1
+if (problem.cols == 1)       { return DecodeFused; }    // B=1, W=1 only
+```
+
+A batched decode step therefore runs `Materialized` at `W=1`, a shape its arithmetic was never calibrated
+on, while the single-lane step runs `DecodeFused`. A one-BF16-ulp deviation in the projection's output
+is enough to move the recurrent state and, a few tokens later, the argmax - which is the drift measured
+end to end in §16.2g and §17.3.
+
+The case is behind `NINFER_TEST_Q8_SNAPSHOT_W1_BATCH` so the default suite stays green until the route
+is unified; removing the switch is part of the fix.
+
+Fix direction: give the narrow batched call the single-lane arithmetic - loop the lanes through the
+fused decode launch inside the op (it already owns the tensors and the slot selectors, so no allocation
+is needed), or make the materialized accumulator reproduce the fused rounding at `W=1`. Then the case
+above, the Engine harness (`solo == alone == lane a == lane b`) and the `max_concurrency 1 == 4` check
+all become acceptance tests for one arithmetic.
 ## 15. Still open: a batched decode step is not one arithmetic
 
 Single-request repeats are reproducible after root cause 2 (§12.4): 6/6 at 24 tokens, 4/4 at 64 and

@@ -986,6 +986,36 @@ outcome: `decode.cpp` and `prefill.cpp` staged PLE with `stream = nullptr` (the 
 while the round's kernels run on the device stream, so the staging copy was never ordered against them.
 `program_impl.cpp` already passed the device stream. Both now do.
 
+### The staging inputs are per lane and correct; the first decode round is not staged
+
+Printing what the staging is handed, per lane and per round, clears the history:
+
+```
+solo row=0 pos=7  tok=22  hist=198,248044        ledger=...,198,248044,22
+solo row=0 pos=8  tok=15  hist=248044,22         ledger=...,248044,22,15
+solo row=0 pos=9  tok=4   hist=22,15             ledger=...,22,15,4
+```
+
+The history is exactly the two tokens before `position` (with `ngram_size = 3`), taken from that
+sequence's own ledger, and the ledger is per sequence. So `decode.cpp`'s staging loop is correct.
+
+What it also shows is the gap: **the first staged decode round is position 7**, while the round that
+produces the first generated token runs at position 6. That round's PLE embedding therefore does not come
+from this loop at all - it is whatever the previous staging (the prefill's) left in the lane's slice. The
+embedding probe agrees: at position 6 a batched lane read the other lane's value
+(`pair lane1 ad70a2d4...` equal to `pair lane0`), and the same position carried two different embeddings
+across the run.
+
+`stage_ple` - the prefill entry - stages lane 0 of its runtime
+(`stage_ple_lane(..., lane = 0, lanes = 1)`), so a prefill leaves a single lane's slice filled. In a
+two-lane decode, `ple_inject` reads one slice per lane, and the round at position 6 reads a slice no
+staging wrote for that lane.
+
+Next: establish which path serves the position-6 round (`decode_ordinary_batch` stages it, the probe says
+it does not, so something else does) and give it per-lane staging; or, equivalently, stage lane `row`
+from `stage_ple` too and make the first round's embedding a function of the sequence rather than of
+whatever ran before it.
+
 ### What has been ruled out inside PLE
 
 - **The convolution state.** Zeroing the per-lane PLE convolution state and skipping

@@ -906,6 +906,28 @@ Next: run the same pair with the context cache taken out of the picture (the sta
 or the cache disabled), and check whether the second lane then matches. If it does, the defect is in the
 cache's per-request bookkeeping rather than in any kernel - which is also where the "identical requests"
 condition points.
+### 21.1 The instrument exists and confirms it
+
+`program/decode.cpp` now prints the per-lane top-1 margin for every decode position when
+`NINFER_PROBE_MARGIN` is set (host-side and synchronising, so diagnosis only, with CUDA Graphs off):
+
+```
+NINFER_PROBE_MARGIN=1 out\batchdiv\engineprobe.exe out\qwen4_35b_a3b_q4e_q8.ninfer raw test
+```
+
+```
+--- position 6 ---   solo lane0 arg=15 margin=5.875    alone lane0 arg=15 margin=5.875    pair lane0 arg=15 margin=5.875
+--- position 7 ---   solo lane0 arg=22 margin=5.0625   alone lane0 arg=22 margin=5.0625   pair lane0 arg=11 margin=6.6875
+```
+
+`alone` reproduces `solo` exactly at both positions, and the **first lane's** batched margin moves at
+position 7 (5.0625 against 6.6875) even though it keeps its token. That is the defect stated as a number:
+co-batching changes the logits of every lane, and the token stream only reports it for the lane that
+happens to cross an argmax boundary.
+
+So the acceptance criterion for the remaining work is: with `NINFER_PROBE_MARGIN` set, `solo`, `alone`
+and **both** lanes of an identical pair must print the same `arg` and the same `margin` at every
+position. Anything else is the bug, and it is measurable without relying on a token continuation.
 ## 21. The criterion: the logits differ for *every* lane in a batch (2026-12-11)
 
 Worth stating plainly, because several experiments in this note were judged the wrong way. From the

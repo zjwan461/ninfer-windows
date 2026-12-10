@@ -14,6 +14,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -60,6 +63,46 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
 
         card.ordinary_decode_batch(tokens, cache_positions, rope_positions, kv_rows, state_sources,
                                    state_destinations, envelope, hidden, logits);
+        // Diagnostic: the per-lane top-1 margin at each position. This is the observable the batch
+        // determinism work needs - token continuations hide the difference, because a lane can keep
+        // its argmax while its logits have already moved. Host-side and synchronising, so it is meant
+        // for diagnosis only (set NINFER_PROBE_MARGIN, run with CUDA Graphs disabled).
+        if (::getenv("NINFER_PROBE_MARGIN") != nullptr) {
+            const std::int32_t vocab = logits.ne[0];
+            std::vector<std::uint16_t> host_logits(static_cast<std::size_t>(vocab) *
+                                                   static_cast<std::size_t>(batch_size));
+            std::vector<std::int32_t> host_positions(static_cast<std::size_t>(batch_size));
+            CUDA_CHECK(cudaMemcpy(host_logits.data(), logits.data,
+                                  host_logits.size() * sizeof(std::uint16_t),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(host_positions.data(), cache_positions.data,
+                                  host_positions.size() * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToHost));
+            for (std::int32_t lane = 0; lane < batch_size; ++lane) {
+                std::int32_t best = 0;
+                std::int32_t second = 0;
+                float best_value = -3.0e38F;
+                float second_value = -3.0e38F;
+                for (std::int32_t index = 0; index < vocab; ++index) {
+                    const std::uint16_t bits =
+                        host_logits[static_cast<std::size_t>(index) * static_cast<std::size_t>(batch_size) +
+                                    static_cast<std::size_t>(lane)];
+                    const float value = __builtin_bit_cast(float, static_cast<std::uint32_t>(bits) << 16);
+                    if (value > best_value) {
+                        second_value = best_value;
+                        second = best;
+                        best_value   = value;
+                        best         = index;
+                    } else if (value > second_value) {
+                        second_value = value;
+                        second       = index;
+                    }
+                }
+                std::fprintf(stderr, "MARGIN p=%d lane=%d arg=%d margin=%.6f second=%d\n",
+                             host_positions[static_cast<std::size_t>(lane)], lane, best,
+                             best_value - second_value, second);
+            }
+        }
         ops::scatter(hidden, state_destinations, state.continuation_hidden_store,
                      state.execution.device.stream);
         ops::sample(logits, sampled,

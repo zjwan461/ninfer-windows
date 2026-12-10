@@ -692,6 +692,30 @@ token of a batch of 2, 4 and 8, for two route patterns and all three registered 
 atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
 the MoE grouping is not the source either.
 
+### 16.2c What is left is the round orchestration, and the instrument is not ready
+
+Two more negative results this round, both narrowing the search:
+
+- **the CUDA-graph path diverges as well.** Serving two identical concurrent requests with graphs
+  enabled gives two distinct continuations (and four lanes give three), just like `--no-cuda-graph`.
+  An earlier single pair happening to agree was a coincidence of a small sample. So the graph/eager
+  split is not the discriminator.
+- **the Program-level instrument crashes on this artifact.** `ninfer_qwen3_5_verify_batch_real_test`
+  (which is exactly the "two sequences in one round" harness: it compares solo tokens against a
+  two-lane engine and against a populated peer) dies with heap corruption inside its first
+  `Engine::generate`, before any comparison. The same engine options work through
+  `ninfer.exe` and through `ninfer-serve` (`--max-context 2048 --kv-capacity 2048 --prefill-chunk 512
+  --device-state-slots 2 --max-concurrency 2` serves a request successfully), so the crash is in that
+  test's own path - it prepares raw token ids and builds its own `RequestOptions` - not in the product
+  route. Until that is fixed, there is no instrument that holds two identical sequences in one round.
+
+So the remaining gap is precise but hard to observe: every op a decode round touches reproduces a
+token exactly (§16, §16.1, §16.2, and §15 for the projection), yet a round with two lanes produces a
+different continuation per lane. The difference therefore lives in what surrounds the ops - the
+position and RoPE a lane is handed, the per-lane logits and sampling, or the KV write/gather
+addressing for a round - and the next step is either repairing that test or writing a small Program
+harness that submits two identical prompts, steps one round, and dumps each lane's hidden state at
+every layer boundary.
 ### 16.2 Attention is batch-invariant too (real 35B geometry)
 
 The earlier attempt failed on its own fixture (§16.3 kept below for the record). With the registered

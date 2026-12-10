@@ -571,7 +571,7 @@ dtypes have no quality route at all.
 - `invariance.ps1` / `sweep.ps1` - the batch-invariance pair and the 10-prompt sweep of section 8.
 - Temporary probes used above, all env-gated and reverted: `NINFER_DUMP_DECODE` (per-step logits hash / argmax / margin), `NINFER_DUMP_SELECTION` + `NINFER_DUMP_AT` (indexer selection cells per position), `NINFER_PROBE_POOL` (freshly pooled keys per chunk), `NINFER_PROBE_PREFILL` (per-layer prefill residual), `NINFER_PROBE_SLOT` (the GDN state a chunk reads).
 
-## 17. The engine's configured concurrency changes the numbers (2026-12-11)
+## 17. Retracted: the configured concurrency does not change the numbers (2026-12-11)
 
 The probes above were rebuilt with the cache position attached to every hash, so a batched lane can be
 compared against a solo run at the same position. The surprising result is not about batching at all:
@@ -586,6 +586,25 @@ the two-lane engine serving a **single** request (`alone`), and one from the pai
 runs alone through a two-lane engine does not compute what the same request computes through a one-lane
 engine - the difference needs **no batching, no second request and no overlap**, only a different
 `max_concurrency`.
+
+**This conclusion is retracted.** The probe was grouping hashes by `(layer, position)` without
+distinguishing which configuration produced them; once each hash is labelled with its phase, the
+picture is the opposite:
+
+```
+--- position 6 ---   alone lane0 37ad3665...   pair lane0 37ad3665...   pair lane1 4f36876b...
+--- position 7 ---   solo  8f256467...   alone 8f256467...   pair lane0 471e8980...   pair lane1 46c28980...
+--- position 8 ---   solo  c85e5ff3...   alone c85e5ff3...   pair lane0 2ab6b5f9...   pair lane1 2b6eb5f9...
+```
+
+`solo` and `alone` agree at every position, so a request running through a one-lane and a two-lane
+engine computes the same numbers; only the co-batched round differs. The earlier "three distinct values
+per key" was the pair's two lanes plus the reference, not three configurations.
+
+Two further corrections to the instrument: the probe indexed a lane with `nb[2]`, but the residual is
+`(hidden, columns)`, so the lane stride is `nb[1]` and every "lane 1" value printed above is invalid;
+and "pair lane 0 differs from solo at position 7" is the one trustworthy difference in this run, which
+is where the next measurement has to start.
 
 That reframes the whole search:
 

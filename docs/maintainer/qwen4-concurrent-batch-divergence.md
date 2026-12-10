@@ -390,38 +390,47 @@ existing bitonic sort still orders the result by score with ascending index. Ver
   calls agree;
 - the same three cases pass in a standalone check linked against the shipped `ninfer_ops.lib`.
 
-### 12.4 Still open: layer 0 of the first prefill chunk differs, with identical inputs
+### 12.4 Root cause 2 (fixed): `stage_ple` undid its own state reset
 
-After the tie fix the repeated prompt still cycles, so the remaining cause is upstream of the
-selection. Layer-by-layer residuals of the last column (`PROBEPREF`, per chunk and per layer) put
-it earlier than expected:
+The tie fix was necessary but not sufficient, and the residual difference turned out to sit in the
+PLE layer rather than in layer 0:
 
-- **every** layer of the **first** prefill chunk already differs between two warm identical requests
-  (39 of 40 layers; the first is enough);
-- splitting layer 0 into its mixer half and its MoE half, the **mixer output already differs**
-  (`1410098431829945` vs `57c3d14a1bd067b5`), so the MoE is not the entry point;
-- the GDN convolution/recurrent state that chunk 0 reads is **identical** for both requests
-  (`conv=b1c3695b6c660383 rec=b43a063055adc383`, and the same for chunks 1..3), and so are the
-  tokens, the token count, the weights and the hyper-connection input (the embedding).
+- with per-stage hashes (input residual, hyper-connection `normed`/`low`/`mixed`, GDN `qkv`/`z`,
+  conv `q`/`k`/`v`, recurrent output, `linear_add`, MLP output), **layer 0 is byte-identical across
+  requests in all three prefill chunks**, including requests whose *predecessors* differed;
+- the first difference is layer 1's **input residual**, and layer 1 is the PLE layer
+  (`ple.layers = [2]`). Everything from layer 1 on then differs, which is why every later probe,
+  including the first decode step's indexer selection, had looked like an independent defect.
 
-So layer 0's GDN mixer produces different numbers from identical declared inputs. Also measured:
+`execution/ple_stage.cpp` zeroed the program's staging plane for a starting sequence and then called
+`stage_ple_state`, which copies the **sequence's own** buffer into that same plane:
 
-- `CUDA_LAUNCH_BLOCKING=1` does not remove the drift (it becomes a 2-cycle), so a missing stream
-  dependency is not the mechanism;
-- the answer depends on the **predecessor**: a long prompt repeated back-to-back cycles, but the
-  same prompt preceded by a *short* request agrees with itself (`L after short` and `L after short
-  x2` identical, while `L after warmup` differs). A predecessor that leaves less context residue
-  removes the divergence, which points at a buffer whose *content or size* the previous request
-  determines.
+```cpp
+if (start_position == 0 || !runtime.state_ready) {
+    cudaMemsetAsync(runtime.state_stage.p, 0, state_bytes, stream);   // zeroed ...
+}
+stage_ple_state(runtime, stream);   // ... and immediately overwritten from the sequence buffer
+```
 
-Ruled out for this step: KV page layout (a page pool sized for exactly one request drifts
-identically), the pool slice and the freshly pooled keys, state-slot rotation (`src = dst = 0`), the
-prefill chunk size (512/1024/2048/4096), the context cache (`--no-prefix-reuse` disables it) and
-kernel-level atomics on this path (the GDN kernels contain none).
+So the zero was dead: a fresh request ran its first PLE round with the *previous* request's
+convolution state, its PLE injection differed, and the continuation diverged from layer 1 on. That is
+exactly the observed shape of the bug: prompt-shape dependent (a tie-heavy prompt amplifies a small
+hidden-state difference into a different argmax), predecessor dependent, deterministic per request
+index (a fixed point cycle of "start from the last request's tail"), dtype independent, and invisible
+on natural text where the margin is wide.
 
-Next: `compute-sanitizer --tool initcheck` over one short request, to test directly whether the GDN
-prefill path reads workspace it never wrote, and a predecessor-length experiment against the
-recurrent/conv workspace planes.
+Fix: stage the sequence's state into the planes **first**, then zero both planes when the sequence
+starts from scratch (the body reads the staging plane, and `stage_ple_state` copies the other one at
+the next round).
+
+Verification on this artifact (`--no-prefix-reuse --no-cuda-graph --max-concurrency 1`, greedy):
+
+| workload | before | after |
+|---|---|---|
+| repeated-sentence prompt (~3.9 k tokens), 24 tokens, 6 repeats | 3 distinct continuations | **6/6 identical** |
+| the same prompt, 64 tokens, 4 repeats | - | 2 distinct / 4 (residual, see §12.7) |
+| natural prose prompt (~3.7 k tokens), 24 tokens, 4 repeats | identical | identical |
+| serial repeat of two short prompts on a 2-lane server | - | identical |
 
 ### 12.5 What upstream does differently (reference design)
 
@@ -447,7 +456,7 @@ text/layers/ple: the round has no staged n-gram embedding`. The offline CausalSc
 stage PLE for Qwen4, so there is currently **no perplexity-based quality metric** for any KV dtype;
 `tools/eval` (45 tasks against a served endpoint) is the only available quality gate.
 
-### 12.7 State at handoff (2026-12-11) and the next experiments
+### 12.7 State at handoff (2026-12-11) and what is still open
 
 Fixed and verified in this tree:
 
@@ -455,28 +464,24 @@ Fixed and verified in this tree:
 - the GDN input convolution schedule (§9), which made a batch of one and a batch of N pick different
   arithmetic;
 - Qwen4 CausalScoring (§13): the route now stages PLE, so `ninfer-perplexity` scores this artifact;
+- the PLE staging order (§12.4), which made a fresh request inherit the previous request's PLE
+  convolution state and was the remaining cause of the long-context drift;
 - the fp8 KV gate is gone and the rotated-int4 modes warn (§12.1).
 
 Still open, in the order I would attack them:
 
-1. **Layer 0 of the first prefill chunk differs between two warm identical requests** (§12.4). What is
-   already excluded: the declared inputs (chunk tokens, hyper-connection input, weights), the linear
-   attention state (both planes are fully `cudaMemsetAsync`-zeroed by
-   `LinearAttentionStatePool::zero_slot`; the hash of the whole conv plane and the first 4096 floats of
-   the recurrent plane matched across requests), the workspace (zeroing the whole arena before the
-   first chunk changed nothing), a missing stream dependency (`CUDA_LAUNCH_BLOCKING=1` does not help),
-   and GPU memory errors (`compute-sanitizer --tool memcheck` reports **0 errors** on the scoring
-   route; `--tool initcheck`'s ~4e5 "uninitialized reads" are the generic bf16 linear reading padded
-   activation tails, and its first 25 are all in `bf16_linear_generic_kernel`). Next experiments, in
-   order: (a) hash the **whole** recurrent plane rather than its first 4096 floats; (b) hash the
-   `hyper_input` intermediates (`normed`, `low`, `weight_logits`) for layer 0 of chunk 0 between two
-   requests, which splits the mixer into "before the GDN input projection" and "after it"; (c) check
-   whether the difference survives with a single-chunk prompt (`--prefill-chunk 4096`) and with the
-   shortest prompt that still drifts, to bound which resource is involved; (d) instrument
-   `repeat_streams` to confirm the layer-0 input is byte-identical rather than assumed.
-2. **The real-artifact scoring test crashes intermittently on Qwen4** (4/6 in this tree, error codes
-   `0xC0000005` and `0xC0000374`, i.e. access violation and heap corruption) while `ninfer-perplexity`
-   runs many windows without crashing. GPU memory is clean under memcheck (0 errors), so the fault is
+1. **A residual difference survives at longer generations** (§12.4): with the PLE state fixed a
+   repeated-sentence prompt is stable for 24 tokens (6/6) but still produces two distinct
+   continuations in four 64-token repeats. The same class of bug ("a per-sequence buffer that the
+   previous request leaves behind") is the first thing to check, in this order: the PLE *history
+   ring* (`runtime.history` is only bounds-checked by `rewind_ple_state`, never cleared), the
+   indexer's 32-token ring (`reset_indexer_sequence` clears the counters but not the contents), and
+   the GDN conv/recurrent planes at *decode* time. A useful discriminator is the predecessor test
+   from §12.4: interleave a short request between the long ones and see whether the two variants
+   collapse into one.
+2. **The real-artifact scoring test crashes intermittently on Qwen4** (error codes `0xC0000005` and
+   `0xC0000374`, i.e. access violation and heap corruption) while `ninfer-perplexity` runs many
+   windows without crashing. GPU memory is clean under memcheck (0 errors), so the fault is
    host-side. The PLE staging change is not the cause: without it the route always throws, and the
    pre-change build crashes too (for that reason). Next: a small harness that calls `causal_score`
    twice on the same Program to reproduce it outside the test, then bisect the host staging code

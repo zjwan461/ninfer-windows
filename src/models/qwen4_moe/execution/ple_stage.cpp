@@ -231,11 +231,22 @@ void stage_ple_lane(PlePlan& plan, PleRuntime& runtime, const PleParameters& ple
         runtime.history_frontier = 0;
         runtime.history_valid_from = 0;
     }
+    // The body writes the staging planes; bring them up to date with the sequence first, so the
+    // reset below is the last word on a sequence that starts from scratch. Doing it the other way
+    // round let a fresh request inherit the previous one's convolution state: the zero landed in the
+    // staging plane and this copy immediately overwrote it from the sequence buffer.
+    stage_ple_state(runtime, stream);
+
     // Everything before `start_position` is committed by construction (the Program only advances a
     // sequence after a successful commit), so the ring covers exactly `[position - ring, position)`
     // even when the previous round recorded rejected drafts.
     if (start_position == 0 || !runtime.state_ready) {
+        // Zero both planes: the body reads the staging one, and `stage_ple_state` copies the other
+        // one into it at the next round.
         CUDA_CHECK(cudaMemsetAsync(runtime.state_stage.p, 0, state_bytes, stream));
+        if (runtime.state.p != nullptr && runtime.state.bytes >= state_bytes) {
+            CUDA_CHECK(cudaMemsetAsync(runtime.state.p, 0, state_bytes, stream));
+        }
         runtime.state_ready = true;
         if (start_position == 0) {
             runtime.history_frontier   = 0;
@@ -258,9 +269,6 @@ void stage_ple_lane(PlePlan& plan, PleRuntime& runtime, const PleParameters& ple
         throw std::logic_error("stage_ple: the program's PLE record plane is too small");
     }
     runtime.record_tokens = tokens;
-
-    // The body writes the staging planes; bring them up to date with the sequence first.
-    stage_ple_state(runtime, stream);
 
     plan.lanes                                    = lanes;
     plan.embedding[static_cast<std::size_t>(lane)] = embedding;

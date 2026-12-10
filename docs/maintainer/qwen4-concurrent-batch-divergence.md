@@ -250,7 +250,10 @@ batched run at the first decode step; the op tests (`ninfer_gdn_input_proj_conv_
 `..._conv_record_test`, `..._gdn_input_proj_test`) stay green including their FP64 references; the
 27B prompt sweep drops from 5/10 to 2/10. Qwen4 stays at 6/10 because of §10.
 
-## 10. Root cause B (open): a lane's GDN recurrent state depends on its position in the round
+## 10. Former suspect (ruled out): a lane's GDN recurrent state depended on its position in the round
+
+> Ruled out in §16: the single-sequence and batch recurrence paths agree bit for bit, and the two
+> lanes of one batch agree with each other.
 
 After the §9 fix, the first divergence moves to the **recurrent output** of the next GDN layer, with
 `q/k/v/g/beta` bitwise equal and the first 16 bytes of the recurrent state equal. Two identical
@@ -281,7 +284,9 @@ passing has to become independent of how the prefill was divided (fixed chunk-bo
 accumulation, or a canonical WY representation), which is the same "make the reduction order a
 function of the request, not of the schedule" work the rest of this document describes.
 
-## 11. Root cause C (open): the GDN input projection's schedule is keyed on aggregate columns
+## 11. Former suspect (ruled out): the GDN input projection's schedule is keyed on aggregate columns
+
+> Ruled out in §15: dispatching the single-column kernel per lane leaves the batch split unchanged.
 
 > Tested and ruled out in §15: a one-token decode step runs DecodeR8Direct with one request and
 > SplitKMmaDirect with several, but dispatching the single-column kernel per lane leaves the batch split unchanged.
@@ -601,16 +606,15 @@ What this round ruled out by experiment:
   legitimately; only requests held at the same position can be compared that way, which the engine
   does not offer today.
 
-Remaining suspects, in order:
+Remaining suspects, after the op-level work ruled the first two out:
 
-1. **the batched GDN recurrence** (`gated_delta_net_batch_update`, used when several lanes decode at
-   once) versus `gated_delta_net`, used for a single sequence: if the per-lane arithmetic of the
-   batch kernel differs from the single one, every batched step drifts a little. Comparing the two
-   kernels' per-lane outputs on identical inputs is the direct test.
-2. **the MoE batch grouping** (`src/ops/linear/gguf/ggml_bridge.cu` places routing pairs with
-   `sorted[atomicAdd(cursor + e, 1)] = p`, so the order inside an expert tile - and hence the sum
-   order - follows thread arrival).
-3. **prefill batching**: two concurrent requests can be prefilled in one round (aggregate columns
+1. ~~the batched GDN recurrence~~ - ruled out in §16 (bit for bit equal to the single path, and
+   lane-invariant).
+2. ~~the MoE batch grouping~~ - ruled out in §16.1 (a token's numbers do not change with the batch).
+3. **the attention path**: the only shared computation still unqualified at op level. An op-level
+   comparison (one request's cells against the same cells computed for a lane in a batch) is the next
+   instrument.
+4. **prefill batching**: two concurrent requests can be prefilled in one round (aggregate columns
    2 x 1024) where a serial run uses 1024, and the prefill stages were only ever compared between
    requests that were prefilled separately.
 
@@ -680,14 +684,14 @@ Instrument to use for the next attempt: build two requests that are provably in 
 compare their per-stage hashes (the server cannot be driven into that state from outside today, so it
 needs a Program-level test rather than the HTTP path).
 
-### 16.1 Also ruled out: the MoE batch grouping
-
-`tests/ops/test_sparse_moe.cpp::run_batch_invariance` runs one token's row alone and then as the first
-token of a batch of 2, 4 and 8, for two route patterns and all three registered codec profiles
-(q4+q5, q4+q6, q8+q8), and compares the destination **bit for bit**. It passes: the router's
-atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
-the MoE grouping is not the source either.
-
-That leaves the attention path as the only shared computation still unqualified at op level; the GDN
-recurrence (§16), the GDN input projection (§11) and the MoE all reproduce a token exactly regardless
+### 16.1 Also ruled out: the MoE batch grouping
+
+`tests/ops/test_sparse_moe.cpp::run_batch_invariance` runs one token's row alone and then as the first
+token of a batch of 2, 4 and 8, for two route patterns and all three registered codec profiles
+(q4+q5, q4+q6, q8+q8), and compares the destination **bit for bit**. It passes: the router's
+atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
+the MoE grouping is not the source either.
+
+That leaves the attention path as the only shared computation still unqualified at op level; the GDN
+recurrence (§16), the GDN input projection (§11) and the MoE all reproduce a token exactly regardless
 of what else is in the batch.

@@ -776,6 +776,33 @@ A first suspect checked and cleared: `stage_ple_lane` applies the lane offset a 
 to its lane's slice. Removing that double offset changes nothing - it is self-consistent, because the
 plan's embedding view is built from the same pointer it was written through - so it was reverted.
 
+### 16.2g Localized to one layer: the first difference is a GDN layer's output
+
+Aligning the runs by position (solo's first decode round and the pair's second lane both sit at
+position 6 with the same input token, because the two lanes are one position apart, §16.2e) and
+comparing the per-layer residual hashes gives the first concrete location:
+
+```
+layer 0..4 out : equal
+layer 5 out    : solo 17fa5058...  pair lane b dd9a7b56...   <-- first difference
+layer 6 out    : solo e6e121c0...  pair lane b ec1246f8...
+```
+
+Qwen4's layer pattern is three linear-attention (GDN) layers then one full-attention layer, so layer 5
+is a **GDN layer** whose input is identical to the solo run's and whose output is not. That puts the
+batch dependence inside the GDN block - the projection, the causal convolution, or the recurrent
+update - not in the attention path, the MoE, or the lm_head.
+
+The convolution is the first thing to check there, because its plan still chooses the schedule by shape
+(`if (batch_size > 1) return Materialized;` and `if (cols == 1) return DecodeFused;` in
+`q8_gdn_input_conv_resolve_plan`), so one lane and two lanes take different kernels. The §9 fix made
+their rounding agree at the epilogue and reduced the batch-invariance failures on the 27B from 5/10 to
+2/10, but it evidently does not make them identical, and on this artifact it changed nothing.
+
+Next: an op-level column-invariance check of the GDN projection+conv pair - column 0 of a one-column
+call against column 0 of a two-column call, and each column against a solo run of its own row - which
+will say whether §9's unification is complete or whether the two schedules still differ somewhere else
+(the order the convolution taps are applied, or where the per-tap rounding lands).
 The code confirms the mechanism is available: `ops::linear` dispatches by weight type and then selects
 its kernel with the token count in the key -
 

@@ -18,6 +18,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -73,6 +74,13 @@ QuantGeometry quant_geometry(QType qtype) {
     }
 }
 
+std::vector<std::uint16_t> u16_from_device(const void* device, std::size_t count) {
+    std::vector<std::uint16_t> host(count);
+    if (count != 0) {
+        cudaMemcpy(host.data(), device, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+    }
+    return host;
+}
 std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
     for (std::size_t index = 0; index < values.size(); ++index) {
@@ -571,6 +579,76 @@ public:
         return failures;
     }
 
+    // One token must produce the same numbers whether it travels through the router alone or with
+    // other tokens in the batch: the routing pairs of one expert tile are placed with atomicAdd, so
+    // the order they are summed in follows thread arrival, and a batch that changes the tile
+    // composition would change the result. Compared bit for bit, because this is exactly the
+    // "one batch, two roundings" defect the engine-level batch divergence turned out to be.
+    int run_batch_invariance(int pattern) {
+        std::vector<std::uint16_t> reference_bits;
+        int failures = 0;
+        for (const std::int32_t tokens : {1, 2, 4, 8}) {
+            std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens);
+            std::vector<float> residual(static_cast<std::size_t>(kHidden) * tokens);
+            for (std::int32_t token = 0; token < tokens; ++token) {
+                const int source = (pattern + token) % static_cast<int>(kRoutePatterns.size());
+                std::copy(inputs_[static_cast<std::size_t>(source)].begin(),
+                          inputs_[static_cast<std::size_t>(source)].end(),
+                          input.begin() + static_cast<std::size_t>(token) * kHidden);
+                std::copy(residuals_[static_cast<std::size_t>(source)].begin(),
+                          residuals_[static_cast<std::size_t>(source)].end(),
+                          residual.begin() + static_cast<std::size_t>(token) * kHidden);
+            }
+            const std::vector<std::uint16_t> input_bits    = bf16_bits(input);
+            const std::vector<std::uint16_t> residual_bits = bf16_bits(residual);
+            DeviceBuffer device_input                      = to_device(input_bits);
+            DeviceBuffer residual_seed                     = to_device(residual_bits);
+            GuardedBf16Output destination_storage(residual.size());
+            cuda_check(cudaMemcpy(destination_storage.data(), residual_seed.p, residual_seed.bytes,
+                                  cudaMemcpyDeviceToDevice),
+                       "seed SparseMoe batch-invariance destination");
+
+            const ops::SparseMoeWeights weights{
+                dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+                routed_gate_.weight(),
+                routed_down_.weight(),
+                shared_gate_.weight(),
+                shared_down_device_.weight(),
+            };
+            Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
+            Tensor destination(destination_storage.data(), DType::BF16, {kHidden, tokens});
+            const std::size_t workspace_bytes = ops::sparse_moe_workspace_capacity_bytes(
+                weights.routed_gate_up.qtype, weights.routed_down.qtype, tokens, tokens);
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination, workspace,
+                            nullptr);
+            cuda_synchronize();
+
+            const std::vector<std::uint16_t> got = u16_from_device(destination_storage.data(), kHidden);
+            if (tokens == 1) {
+                reference_bits = got;
+            } else {
+                std::optional<std::size_t> first_diff;
+                for (std::size_t i = 0; i < reference_bits.size(); ++i) {
+                    if (reference_bits[i] != got[i]) {
+                        first_diff = i;
+                        break;
+                    }
+                }
+                if (first_diff) {
+                    std::cerr << profile_.name << " batch invariance T=" << tokens
+                              << ": the first token differs from the single-token run at "
+                              << *first_diff << " (" << reference_bits[*first_diff] << " vs "
+                              << got[*first_diff] << ")\n";
+                    ++failures;
+                }
+            }
+            failures += destination_storage.verify_guards(
+                std::string(profile_.name) + " batch invariance T=" + std::to_string(tokens));
+        }
+        return failures;
+    }
+
     int verify_persistent_inputs() const {
         int failures = 0;
         failures += verify_exact((std::string(profile_.name) + " router preservation").c_str(),
@@ -629,6 +707,9 @@ int run_profile(const CodecProfile& profile) {
         ++failures;
     }
     failures += fixture.verify_persistent_inputs();
+    // One token must produce the same numbers alone and inside a batch.
+    failures += fixture.run_batch_invariance(0);
+    failures += fixture.run_batch_invariance(1);
     return failures;
 }
 

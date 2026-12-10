@@ -679,3 +679,15 @@ evidence points:
 Instrument to use for the next attempt: build two requests that are provably in the same round and
 compare their per-stage hashes (the server cannot be driven into that state from outside today, so it
 needs a Program-level test rather than the HTTP path).
+
+### 16.1 Also ruled out: the MoE batch grouping
+
+`tests/ops/test_sparse_moe.cpp::run_batch_invariance` runs one token's row alone and then as the first
+token of a batch of 2, 4 and 8, for two route patterns and all three registered codec profiles
+(q4+q5, q4+q6, q8+q8), and compares the destination **bit for bit**. It passes: the router's
+atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
+the MoE grouping is not the source either.
+
+That leaves the attention path as the only shared computation still unqualified at op level; the GDN
+recurrence (§16), the GDN input projection (§11) and the MoE all reproduce a token exactly regardless
+of what else is in the batch.

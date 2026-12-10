@@ -140,10 +140,9 @@ int run_sparse_attention() {
 }
 
 // The registered 35B-A3B Qwen4 geometry (head_dim 256, 16 query heads, 2 kv heads) with a
-// caller-owned split-K scratch, which is the documented way to run this op repeatedly. One column
-// must produce the same numbers alone and as the first lane of a two-column call, because a decode
-// round's column count is its lane count and the engine-level batch divergence is exactly a request
-// whose continuation depends on who else was in the round.
+// caller-owned split-K scratch, which is the documented way to run this op repeatedly. Each column
+// must reproduce a solo run of *its own* data: the columns carry different data on purpose, because
+// identical columns cannot detect a kernel that reads or writes a neighbour's row.
 std::vector<std::uint16_t> u16_from_device(const void* device, std::size_t count) {
     std::vector<std::uint16_t> host(count);
     if (count != 0) {
@@ -152,44 +151,49 @@ std::vector<std::uint16_t> u16_from_device(const void* device, std::size_t count
     return host;
 }
 int run_batch_invariance() {
-    constexpr std::int32_t kHeadDim   = 256;
-    constexpr std::int32_t kQueryHeads = 16;
-    constexpr std::int32_t kKvHeads    = 2;
-    constexpr std::int32_t kSlots      = 64;
+    constexpr std::int32_t kHeadDim      = 256;
+    constexpr std::int32_t kQueryHeads   = 16;
+    constexpr std::int32_t kKvHeads      = 2;
+    constexpr std::int32_t kSlots        = 64;
     constexpr std::int32_t kSelectionRows = 64;
-    const float scale                 = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+    const float scale                    = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
 
-    std::vector<float> q_column(static_cast<std::size_t>(kHeadDim) * kQueryHeads);
-    std::vector<float> kv_column(static_cast<std::size_t>(kHeadDim) * kKvHeads);
-    fill_uniform(q_column, 0x51c1, -1.0F, 1.0F);
-    fill_uniform(kv_column, 0x51c2, -1.0F, 1.0F);
-    round_to_bf16(q_column);
-    round_to_bf16(kv_column);
+    std::vector<float> q_columns[2];
+    std::vector<float> kv_columns[2];
+    for (int column = 0; column < 2; ++column) {
+        q_columns[column].resize(static_cast<std::size_t>(kHeadDim) * kQueryHeads);
+        kv_columns[column].resize(static_cast<std::size_t>(kHeadDim) * kKvHeads);
+        fill_uniform(q_columns[column], static_cast<std::uint32_t>(0x51c1 + column), -1.0F, 1.0F);
+        fill_uniform(kv_columns[column], static_cast<std::uint32_t>(0x51d1 + column), -1.0F, 1.0F);
+        round_to_bf16(q_columns[column]);
+        round_to_bf16(kv_columns[column]);
+    }
 
-    std::vector<std::uint16_t> solo_out;
-    std::vector<std::uint16_t> batch_out;
-    for (const bool batched : {false, true}) {
-        const std::int32_t tokens = batched ? 2 : 1;
-        std::vector<float> q(static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens, 0.0F);
-        std::vector<float> k(static_cast<std::size_t>(kHeadDim) * kKvHeads * tokens, 0.0F);
+    // One call with `columns` columns: column i starts at position i and attends to that position.
+    const auto run = [&](std::int32_t first, std::int32_t columns) {
+        std::vector<float> q(static_cast<std::size_t>(kHeadDim) * kQueryHeads * columns, 0.0F);
+        std::vector<float> k(static_cast<std::size_t>(kHeadDim) * kKvHeads * columns, 0.0F);
         std::vector<float> v(k.size(), 0.0F);
-        for (std::int32_t column = 0; column < tokens; ++column) {
-            std::copy(q_column.begin(), q_column.end(),
-                      q.begin() + static_cast<std::size_t>(kHeadDim) * kQueryHeads * column);
-            std::copy(kv_column.begin(), kv_column.end(),
-                      k.begin() + static_cast<std::size_t>(kHeadDim) * kKvHeads * column);
-            std::copy(kv_column.begin(), kv_column.end(),
-                      v.begin() + static_cast<std::size_t>(kHeadDim) * kKvHeads * column);
+        for (std::int32_t column = 0; column < columns; ++column) {
+            const auto source = static_cast<std::size_t>(first + column);
+            std::copy(q_columns[source].begin(), q_columns[source].end(),
+                      q.begin() + static_cast<std::size_t>(kHeadDim) * kQueryHeads *
+                                      static_cast<std::size_t>(column));
+            std::copy(kv_columns[source].begin(), kv_columns[source].end(),
+                      k.begin() + static_cast<std::size_t>(kHeadDim) * kKvHeads *
+                                      static_cast<std::size_t>(column));
+            std::copy(kv_columns[source].begin(), kv_columns[source].end(),
+                      v.begin() + static_cast<std::size_t>(kHeadDim) * kKvHeads *
+                                      static_cast<std::size_t>(column));
         }
-        // Every column attends to the position it owns, so both lanes do real work.
-        std::vector<int> selection(static_cast<std::size_t>(kSelectionRows) * tokens, -1);
-        for (std::int32_t column = 0; column < tokens; ++column) {
+        std::vector<int> selection(static_cast<std::size_t>(kSelectionRows) * columns, -1);
+        for (std::int32_t column = 0; column < columns; ++column) {
             selection[kSelectionRows * column] = column;
         }
-        std::vector<int> positions(tokens);
-        for (std::int32_t column = 0; column < tokens; ++column) { positions[column] = column; }
+        std::vector<int> positions(columns);
+        for (std::int32_t column = 0; column < columns; ++column) { positions[column] = column; }
         std::vector<int> table{0};
-        std::vector<int> rows(tokens, 0);
+        std::vector<int> rows(columns, 0);
 
         DeviceBuffer q_d     = to_device_bf16(q);
         DeviceBuffer k_d     = to_device_bf16(k);
@@ -198,7 +202,7 @@ int run_batch_invariance() {
         DeviceBuffer pos_d   = to_device_i32(positions);
         DeviceBuffer table_d = to_device_i32(table);
         DeviceBuffer rows_d  = to_device_i32(rows);
-        DeviceBuffer out_d(static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens *
+        DeviceBuffer out_d(static_cast<std::size_t>(kHeadDim) * kQueryHeads * columns *
                            sizeof(std::uint16_t));
         out_d.fill(0xff);
         DeviceBuffer cache_k(static_cast<std::size_t>(kHeadDim) * kKvHeads * kSlots *
@@ -207,7 +211,7 @@ int run_batch_invariance() {
         cache_k.fill(0);
         cache_v.fill(0);
         DeviceBuffer partials(
-            ops::sparse_attention_scratch_bytes(kSelectionRows, tokens, kKvHeads, kHeadDim));
+            ops::sparse_attention_scratch_bytes(kSelectionRows, columns, kKvHeads, kHeadDim));
         partials.fill(0);
 
         PagedKVBatchLayerView cache{};
@@ -218,48 +222,45 @@ int run_batch_invariance() {
         cache.num_kv_heads = kKvHeads;
         cache.storage      = KvCacheStorage::BFloat16;
 
-        Tensor q_t(q_d.p, DType::BF16, {kHeadDim, kQueryHeads, tokens});
-        Tensor k_t(k_d.p, DType::BF16, {kHeadDim, kKvHeads, tokens});
-        Tensor v_t(v_d.p, DType::BF16, {kHeadDim, kKvHeads, tokens});
-        Tensor sel_t(sel_d.p, DType::I32, {kSelectionRows, tokens});
-        Tensor pos_t(pos_d.p, DType::I32, {tokens});
-        Tensor rows_t(rows_d.p, DType::I32, {tokens});
-        Tensor out_t(out_d.p, DType::BF16, {kHeadDim, kQueryHeads, tokens});
+        Tensor q_t(q_d.p, DType::BF16, {kHeadDim, kQueryHeads, columns});
+        Tensor k_t(k_d.p, DType::BF16, {kHeadDim, kKvHeads, columns});
+        Tensor v_t(v_d.p, DType::BF16, {kHeadDim, kKvHeads, columns});
+        Tensor sel_t(sel_d.p, DType::I32, {kSelectionRows, columns});
+        Tensor pos_t(pos_d.p, DType::I32, {columns});
+        Tensor rows_t(rows_d.p, DType::I32, {columns});
+        Tensor out_t(out_d.p, DType::BF16, {kHeadDim, kQueryHeads, columns});
         WorkspaceArena workspace(1024);
         const ops::SparseAttentionScratch scratch{static_cast<float*>(partials.p), partials.bytes};
         ops::sparse_attention(q_t, k_t, v_t, sel_t, pos_t, {kHeadDim, kQueryHeads, kKvHeads}, scale,
                               cache, rows_t, workspace, out_t, nullptr, &scratch);
         cuda_synchronize();
-
-        const std::vector<std::uint16_t> bits = u16_from_device(
-            out_d.p, static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens);
-        std::vector<std::uint16_t> first_column(
-            bits.begin(), bits.begin() + static_cast<std::ptrdiff_t>(kHeadDim * kQueryHeads));
-        if (batched) {
-            batch_out = std::move(first_column);
-        } else {
-            solo_out = std::move(first_column);
-        }
-    }
+        return u16_from_device(out_d.p, static_cast<std::size_t>(kHeadDim) * kQueryHeads * columns);
+    };
 
     int failures = 0;
-    std::optional<std::size_t> first_diff;
-    for (std::size_t i = 0; i < solo_out.size(); ++i) {
-        if (solo_out[i] != batch_out[i]) {
-            first_diff = i;
-            break;
+    const std::vector<std::uint16_t> batched = run(0, 2);
+    for (std::int32_t column = 0; column < 2; ++column) {
+        const std::vector<std::uint16_t> solo = run(column, 1);
+        std::optional<std::size_t> first_diff;
+        for (std::size_t i = 0; i < solo.size(); ++i) {
+            const std::size_t offset =
+                static_cast<std::size_t>(column) * static_cast<std::size_t>(kHeadDim) * kQueryHeads + i;
+            if (batched[offset] != solo[i]) {
+                first_diff = i;
+                break;
+            }
         }
-    }
-    if (first_diff) {
-        std::cerr << "sparse_attention batch invariance: the first column differs from the "
-                     "single-column run at "
-                  << *first_diff << " (" << solo_out[*first_diff] << " vs "
-                  << batch_out[*first_diff] << ")\n";
-        ++failures;
+        if (first_diff) {
+            std::cerr << "sparse_attention batch invariance column " << column
+                      << ": differs from its solo run at " << *first_diff << " ("
+                      << batched[static_cast<std::size_t>(column) *
+                                     static_cast<std::size_t>(kHeadDim) * kQueryHeads + *first_diff]
+                      << " vs " << solo[*first_diff] << ")\n";
+            ++failures;
+        }
     }
     return failures;
 }
-
 } // namespace
 
 int main() {

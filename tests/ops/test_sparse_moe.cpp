@@ -584,19 +584,21 @@ public:
     // the order they are summed in follows thread arrival, and a batch that changes the tile
     // composition would change the result. Compared bit for bit, because this is exactly the
     // "one batch, two roundings" defect the engine-level batch divergence turned out to be.
-    int run_batch_invariance(int pattern) {
-        std::vector<std::uint16_t> reference_bits;
-        int failures = 0;
-        for (const std::int32_t tokens : {1, 2, 4, 8}) {
+    // One token must produce the same numbers whether it travels through the router alone or beside
+    // *different* tokens: the routing pairs of one expert tile are placed with atomicAdd, so a lane
+    // whose neighbour carries other data exercises a different tile composition. Identical lanes
+    // cannot detect cross-lane contamination, which is why this case carries distinct rows.
+    int run_batch_invariance(int first_pattern) {
+        const auto run_rows = [&](const std::vector<int>& patterns) {
+            const std::int32_t tokens = static_cast<std::int32_t>(patterns.size());
             std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens);
             std::vector<float> residual(static_cast<std::size_t>(kHidden) * tokens);
             for (std::int32_t token = 0; token < tokens; ++token) {
-                const int source = (pattern + token) % static_cast<int>(kRoutePatterns.size());
-                std::copy(inputs_[static_cast<std::size_t>(source)].begin(),
-                          inputs_[static_cast<std::size_t>(source)].end(),
+                const auto source = static_cast<std::size_t>(patterns[static_cast<std::size_t>(token)] %
+                                                             static_cast<int>(kRoutePatterns.size()));
+                std::copy(inputs_[source].begin(), inputs_[source].end(),
                           input.begin() + static_cast<std::size_t>(token) * kHidden);
-                std::copy(residuals_[static_cast<std::size_t>(source)].begin(),
-                          residuals_[static_cast<std::size_t>(source)].end(),
+                std::copy(residuals_[source].begin(), residuals_[source].end(),
                           residual.begin() + static_cast<std::size_t>(token) * kHidden);
             }
             const std::vector<std::uint16_t> input_bits    = bf16_bits(input);
@@ -607,7 +609,6 @@ public:
             cuda_check(cudaMemcpy(destination_storage.data(), residual_seed.p, residual_seed.bytes,
                                   cudaMemcpyDeviceToDevice),
                        "seed SparseMoe batch-invariance destination");
-
             const ops::SparseMoeWeights weights{
                 dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
                 routed_gate_.weight(),
@@ -623,32 +624,43 @@ public:
             ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination, workspace,
                             nullptr);
             cuda_synchronize();
+            std::vector<std::uint16_t> rows =
+                u16_from_device(destination_storage.data(),
+                                static_cast<std::size_t>(kHidden) * static_cast<std::size_t>(tokens));
+            destination_storage.verify_guards(std::string(profile_.name) + " batch row guards");
+            return rows;
+        };
 
-            const std::vector<std::uint16_t> got = u16_from_device(destination_storage.data(), kHidden);
-            if (tokens == 1) {
-                reference_bits = got;
-            } else {
+        int failures = 0;
+        for (const std::int32_t lanes : {2, 4}) {
+            std::vector<int> patterns;
+            patterns.reserve(static_cast<std::size_t>(lanes));
+            for (std::int32_t lane = 0; lane < lanes; ++lane) {
+                patterns.push_back((first_pattern + lane) % static_cast<int>(kRoutePatterns.size()));
+            }
+            const std::vector<std::uint16_t> batched = run_rows(patterns);
+            for (std::int32_t lane = 0; lane < lanes; ++lane) {
+                const std::vector<std::uint16_t> solo = run_rows({patterns[static_cast<std::size_t>(lane)]});
                 std::optional<std::size_t> first_diff;
-                for (std::size_t i = 0; i < reference_bits.size(); ++i) {
-                    if (reference_bits[i] != got[i]) {
+                for (std::size_t i = 0; i < solo.size(); ++i) {
+                    const std::size_t offset = static_cast<std::size_t>(lane) * kHidden + i;
+                    if (batched[offset] != solo[i]) {
                         first_diff = i;
                         break;
                     }
                 }
                 if (first_diff) {
-                    std::cerr << profile_.name << " batch invariance T=" << tokens
-                              << ": the first token differs from the single-token run at "
-                              << *first_diff << " (" << reference_bits[*first_diff] << " vs "
-                              << got[*first_diff] << ")\n";
+                    std::cerr << profile_.name << " batch invariance lanes=" << lanes << " lane "
+                              << lane << " (pattern " << patterns[static_cast<std::size_t>(lane)]
+                              << "): differs from its solo run at " << *first_diff << " ("
+                              << batched[static_cast<std::size_t>(lane) * kHidden + *first_diff]
+                              << " vs " << solo[*first_diff] << ")\n";
                     ++failures;
                 }
             }
-            failures += destination_storage.verify_guards(
-                std::string(profile_.name) + " batch invariance T=" + std::to_string(tokens));
         }
         return failures;
     }
-
     int verify_persistent_inputs() const {
         int failures = 0;
         failures += verify_exact((std::string(profile_.name) + " router preservation").c_str(),

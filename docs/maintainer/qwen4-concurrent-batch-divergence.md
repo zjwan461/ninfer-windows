@@ -742,9 +742,15 @@ numbers. The op cases have to be repeated with distinct per-lane data (lane b ca
 row) and lane b compared against a solo run of that row before any op can be called batch-invariant
 in the sense this bug needs.
 
-Next: (a) rerun the four op-level cases with distinct lanes; (b) if they pass, instrument the engine's
-round body to dump lane b's hidden state per layer in a co-batched round and compare it against its
-solo run, which now reproduces in seconds.
+The rerun with distinct lanes is done and all three pass: the MoE case feeds patterns p, p+1, ...
+across lanes, the GDN case gives each lane its own row, the attention case gives each column its own
+data, and in every case each lane reproduces a solo run of *its own* input bit for bit. So the ops are
+batch-invariant in the stronger sense this bug needs, and the difference is in what the engine feeds
+the second lane rather than in the ops themselves.
+
+Next: instrument the engine's round body to dump lane b's hidden state per layer in a co-batched round
+and compare it against its solo run. The reproduction above takes seconds, so that comparison is now
+cheap.
 
 ### 16.2 Attention is batch-invariant too (real 35B geometry)
 

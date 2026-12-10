@@ -692,26 +692,40 @@ token of a batch of 2, 4 and 8, for two route patterns and all three registered 
 atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
 the MoE grouping is not the source either.
 
-### 16.2 The attention route still needs a fixture
+### 16.2 Attention is batch-invariant too (real 35B geometry)
 
-An op-level batch-invariance check for `sparse_attention` was attempted: one column versus two
-columns in one call, comparing the first column bit for bit. Two results, both worth recording:
+The earlier attempt failed on its own fixture (§16.3 kept below for the record). With the registered
+35B-A3B geometry (head_dim 256, 16 query heads, 2 kv heads) and a caller-owned split-K scratch - the
+documented way to run this op repeatedly - one column produces the same numbers alone and as the
+first lane of a two-column call where *both* columns do real attention:
 
-- with the second column fully masked (`selection = -1`, no active slots), the first column is
-  identical in both calls - the op is batch-invariant in that configuration;
-- with the second column carrying a real selection, the test process died with heap corruption
-  (`0xC0000374`) before it could compare anything.
+```
+$ ninfer_sparse_attention_test
+OK sparse_attention
+```
 
-That second result is an instrument failure, not yet an op verdict: the engine runs multi-lane
-attention in production without crashes, so the small geometry in the test (3 selection rows, one KV
-page, two written positions) or its workspace sizing is the more likely culprit - note the op carves
-its split-K partials out of the workspace and the test's `sparse_attention_scratch_bytes` call was the
-one thing that had to be guessed. The check needs a fixture whose geometry is derived from a real
-decode shape (the 35B geometry: head_dim 128, kv heads 2, budget-sized selection rows) before its
-result can be used to clear or convict the attention route.
+The comparison is `tests/ops/test_sparse_attention.cpp::run_batch_invariance`, bit for bit, and it
+now runs in the default suite.
 
-Until then, the attention path is the only shared computation that has neither been ruled out nor
-confirmed.
-That leaves the attention path as the only shared computation still unqualified at op level; the GDN
-recurrence (§16), the GDN input projection (§11) and the MoE all reproduce a token exactly regardless
-of what else is in the batch.
+That clears the last shared compute op. Every op a decode round touches - the GDN recurrence, the GDN
+input projection (by the per-lane experiment of §15), the MoE and the attention - either reproduces a
+token exactly regardless of the batch or was shown not to be the cause. What has *not* been checked is
+the round orchestration around the ops: the positions and RoPE a lane is handed, the per-lane logits
+and sampling path, and the KV write/gather addressing for a round. The next instrument is a
+Program-level test that puts two identical sequences in one round and compares their per-stage
+hashes, which the HTTP path cannot arrange (the earlier engine-level attempts never held both
+requests at the same position, §15).
+
+### 16.3 Record: the first attention fixture was wrong
+
+The first attempt used a hand-written small geometry (head_dim 8, 2 query heads, 1 kv head, three
+selection rows) and got two results: with the second column fully masked the first column was
+bit-identical between the one-column and two-column calls, and with the second column carrying a real
+selection the test process died with heap corruption (`0xC0000374`) before comparing anything.
+
+That was the fixture, not the op: the geometry was invented rather than derived from the model, and
+the workspace for the split-K partials was guessed (`sparse_attention_scratch_bytes(...) + 256`). The
+rewritten case derives the geometry from the artifact's own config and passes the scratch explicitly,
+which is the contract for repeated calls. Keeping the note because "it crashed" is how a correct op
+gets a reputation it does not deserve: derive op-test geometry from the registered shapes, and size
+op scratch through the query the op documents.

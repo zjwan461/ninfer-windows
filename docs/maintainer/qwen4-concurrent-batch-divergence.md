@@ -692,6 +692,26 @@ token of a batch of 2, 4 and 8, for two route patterns and all three registered 
 atomic-based pair placement does not change a token's numbers when other tokens join the batch, so
 the MoE grouping is not the source either.
 
+### 16.2 The attention route still needs a fixture
+
+An op-level batch-invariance check for `sparse_attention` was attempted: one column versus two
+columns in one call, comparing the first column bit for bit. Two results, both worth recording:
+
+- with the second column fully masked (`selection = -1`, no active slots), the first column is
+  identical in both calls - the op is batch-invariant in that configuration;
+- with the second column carrying a real selection, the test process died with heap corruption
+  (`0xC0000374`) before it could compare anything.
+
+That second result is an instrument failure, not yet an op verdict: the engine runs multi-lane
+attention in production without crashes, so the small geometry in the test (3 selection rows, one KV
+page, two written positions) or its workspace sizing is the more likely culprit - note the op carves
+its split-K partials out of the workspace and the test's `sparse_attention_scratch_bytes` call was the
+one thing that had to be guessed. The check needs a fixture whose geometry is derived from a real
+decode shape (the 35B geometry: head_dim 128, kv heads 2, budget-sized selection rows) before its
+result can be used to clear or convict the attention route.
+
+Until then, the attention path is the only shared computation that has neither been ruled out nor
+confirmed.
 That leaves the attention path as the only shared computation still unqualified at op level; the GDN
 recurrence (§16), the GDN input projection (§11) and the MoE all reproduce a token exactly regardless
 of what else is in the batch.

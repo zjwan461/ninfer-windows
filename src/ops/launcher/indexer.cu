@@ -75,7 +75,11 @@ void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std
                            float scale, cudaStream_t stream) {
     const auto* q_data = static_cast<const __nv_bfloat16*>(q.data);
     const auto* k_data = static_cast<const __nv_bfloat16*>(k.data);
-    if (head_dim == kScoresHeadDim && heads > 0 && heads <= kScoresMaxHeads && tokens >= 8 &&
+    // `tokens >= 8` used to keep a decode round (one column) on the fallback, which launches one
+    // block per group with a single thread each - 617 blocks of one thread for a decode step against
+    // 20 blocks of 256 here. The tiled path needs only that a tile fits in shared memory, and the
+    // per-token guard inside the kernel already handles a partial tile.
+    if (head_dim == kScoresHeadDim && heads > 0 && heads <= kScoresMaxHeads && tokens >= 1 &&
         groups >= 8 &&
         (static_cast<std::size_t>(heads) + 1) * kScoresTile * kScoresHeadDim *
                 sizeof(__nv_bfloat16) <=

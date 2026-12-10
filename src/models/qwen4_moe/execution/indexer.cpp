@@ -181,15 +181,20 @@ namespace {
 // Where the indexer's time actually goes: scores, top-k, or the selection expansion. Recorded without
 // synchronising and resolved at exit (see the note in text.cpp).
 struct IndexerProfile {
+    static constexpr std::size_t kPool = 16384;
+    std::vector<cudaEvent_t> pool;
     std::vector<cudaEvent_t> marks;
     bool on = ::getenv("NINFER_PROFILE_INDEXER") != nullptr;
+    IndexerProfile() {
+        if (!on) { return; }
+        pool.resize(kPool, nullptr);
+        for (auto& e : pool) { cudaEventCreate(&e); }
+    }
     void mark(cudaStream_t stream) {
-        if (on && marks.size() < 30000) {
-            cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
-            cudaEventRecord(e, stream);
-            marks.push_back(e);
-        }
+        if (!on || marks.size() >= pool.size()) { return; }
+        cudaEvent_t e = pool[marks.size()];
+        cudaEventRecord(e, stream);
+        marks.push_back(e);
     }
     ~IndexerProfile() {
         if (!on || marks.size() < 6) { return; }
@@ -349,6 +354,7 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     Tensor pool_selection = make_columns(workspace, DType::I32, top_groups, tokens);
     ip.mark(stream);
     ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream);
+    ip.mark(stream);
     ip.mark(stream);
     ops::indexer_selection(pool_selection, positions, ratio, top_groups, selection, stream);
     ip.mark(stream);

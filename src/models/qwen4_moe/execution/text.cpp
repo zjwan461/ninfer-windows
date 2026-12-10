@@ -1638,17 +1638,23 @@ namespace {
 // instead of being synchronised per layer: a per-layer sync would make the host wait, leave the GPU
 // idle, and charge that idle time to whichever kernel came next.
 struct SparseProfile {
+    // Events are created once: creating one per mark costs tens of microseconds and lands inside the
+    // very interval being measured, which is how a 0.386 ms layer first read as 1.3 ms.
+    static constexpr std::size_t kPool = 16384;
+    std::vector<cudaEvent_t> pool;
     std::vector<cudaEvent_t> marks;
-    std::size_t indexer_marks = 0;
     bool on = ::getenv("NINFER_PROFILE_SPARSE") != nullptr;
 
+    SparseProfile() {
+        if (!on) { return; }
+        pool.resize(kPool, nullptr);
+        for (auto& e : pool) { cudaEventCreate(&e); }
+    }
     void mark(cudaStream_t stream) {
-        if (marks.size() < 20000) {
-            cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
-            cudaEventRecord(e, stream);
-            marks.push_back(e);
-        }
+        if (!on || marks.size() >= pool.size()) { return; }
+        cudaEvent_t e = pool[marks.size()];
+        cudaEventRecord(e, stream);
+        marks.push_back(e);
     }
     ~SparseProfile() {
         if (!on || marks.size() < 4) { return; }

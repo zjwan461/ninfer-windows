@@ -1183,9 +1183,33 @@ different token. That is why the draft sequence proposed by the (dense-trained) 
 accepted on the indexer route: the route's own prediction differs from its one-column behaviour, not
 from the reference.
 
-Closing this means making a multi-column round pool exactly like the one-column path, i.e. advancing
-the pools per column inside `indexer_prefill` instead of one pool per round chunk. Narrow windows
-already diverge (`--draft-tokens 1`, width 2), so any width above one is affected.
+Root cause (found, and it was not the cadence): `indexer_prefill` returned an **all -1 selection**
+whenever the step completed no pool.
+
+    if (pools == 0) {
+        ...
+        cudaMemsetAsync(selection.data, 0xFF, selection.bytes(), stream);   // every cell -1
+        return;
+    }
+
+A decode step appends one token, so three of every four steps complete no pool (`group_size` is
+four) and those three attended to **nothing** - the sparse branch ran, found no cell, and wrote
+zeros. A verify round that appends four columns at once always completes a pool, so it never showed
+the defect: that is the entire reason multi-column rounds "looked like the dense route" and the
+one-column route did not.
+
+Dumping the indexer confirmed it: with `--max-new 8` the indexer only printed at `p2467` and
+`p2471`, exactly `group_size` apart - the steps that completed a pool. The other steps returned
+early.
+
+Fixed by making only the **pooling** conditional (`if (pools > 0)`) while the scores, top-k and
+selection still run every step, so a step that completes no pool selects from the pools that already
+exist plus its own tail, as the reference does.
+
+After the fix the indexer route and the dense route agree, MTP is lossless on both, and it is also
+faster: on the 2,466-token prompt, 48 generated tokens, `draft_tokens=3` went from 76.1 to 129.3
+tok/s (1.70x) with 29 accepted tokens (16/9/4 by position) - the acceptance rate rose from about 40%
+to about 60% because the drafts are no longer accepted on a corrupted continuation.
 
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,

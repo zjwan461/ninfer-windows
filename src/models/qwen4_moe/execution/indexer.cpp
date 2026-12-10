@@ -260,37 +260,29 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
             std::max(cache.history_valid_from, cache.history_frontier - kIndexerHistoryTokens);
     }
 
-    if (pools == 0) {
-        // Not even one complete pool yet: carry every token and leave the selection empty.
-        cache.tail = total;
-        Tensor tail_k(cache.tail_k.p, DType::BF16, {head_dim, ratio});
-        Tensor tail_cos(cache.tail_cos.p, DType::FP32, {rotary, ratio});
-        Tensor tail_sin(cache.tail_sin.p, DType::FP32, {rotary, ratio});
-        ops::indexer_copy_columns(k_all, 0, total, tail_k, 0, stream);
-        ops::indexer_copy_columns(cos_all, 0, total, tail_cos, 0, stream);
-        ops::indexer_copy_columns(sin_all, 0, total, tail_sin, 0, stream);
-        cudaMemsetAsync(selection.data, 0xFF, selection.bytes(), stream);
-        return;
-    }
-
-    Tensor k_pool   = make_columns(workspace, DType::BF16, head_dim, pools);
-    Tensor cos_pool = make_columns(workspace, DType::FP32, rotary, pools);
-    Tensor sin_pool = make_columns(workspace, DType::FP32, rotary, pools);
-    Tensor k_used   = k_all.slice(1, 0, pools * ratio);
-    Tensor cos_used = cos_all.slice(1, 0, pools * ratio);
-    Tensor sin_used = sin_all.slice(1, 0, pools * ratio);
-    ops::indexer_group_mean(k_used, ratio, k_pool, stream);
-    // The reference rotates the pooled key with the group-start token's cos/sin (not a mean).
-    ops::indexer_group_first(cos_used, ratio, cos_pool, stream);
-    ops::indexer_group_first(sin_used, ratio, sin_pool, stream);
-
-    Tensor key = make_columns(workspace, DType::BF16, head_dim, pools);
-    ops::indexer_norm_rope(k_pool, parameters.key_norm, cos_pool, sin_pool, 1, rotary, eps, key,
-                           stream);
-
     Tensor cache_view(cache.keys.p, DType::BF16, {head_dim, cache.capacity_groups});
-    ops::indexer_copy_columns(key, 0, pools, cache_view, cache.groups, stream);
-    cache.groups += pools;
+    // A step that completes no pool still has to produce a selection. Returning an all -1 selection
+    // here made three of every four decode steps attend to nothing at all - the sparse branch ran,
+    // found no cell, and wrote zeros - while a verify round that appends four columns at once always
+    // completes a pool and therefore never showed it. Only the pooling below is conditional.
+    if (pools > 0) {
+        Tensor k_pool   = make_columns(workspace, DType::BF16, head_dim, pools);
+        Tensor cos_pool = make_columns(workspace, DType::FP32, rotary, pools);
+        Tensor sin_pool = make_columns(workspace, DType::FP32, rotary, pools);
+        Tensor k_used   = k_all.slice(1, 0, pools * ratio);
+        Tensor cos_used = cos_all.slice(1, 0, pools * ratio);
+        Tensor sin_used = sin_all.slice(1, 0, pools * ratio);
+        ops::indexer_group_mean(k_used, ratio, k_pool, stream);
+        // The reference rotates the pooled key with the group-start token's cos/sin (not a mean).
+        ops::indexer_group_first(cos_used, ratio, cos_pool, stream);
+        ops::indexer_group_first(sin_used, ratio, sin_pool, stream);
+
+        Tensor key = make_columns(workspace, DType::BF16, head_dim, pools);
+        ops::indexer_norm_rope(k_pool, parameters.key_norm, cos_pool, sin_pool, 1, rotary, eps, key,
+                               stream);
+        ops::indexer_copy_columns(key, 0, pools, cache_view, cache.groups, stream);
+        cache.groups += pools;
+    }
 
     // Carry the incomplete tail of the merged stream.
     const std::int32_t tail = total % ratio;
@@ -316,7 +308,9 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     // Diagnostic: the pool count and the cells a verify column actually gets decide whether it can
     // see the tokens the dense path gives it. Host sync is acceptable under the switch only.
     static int dump_rounds = 0;
-    if (::getenv("NINFER_DUMP_VERIFY") != nullptr && tokens <= 8 && dump_rounds < 4) {
+    const char* dump_at = ::getenv("NINFER_DUMP_AT");
+    const std::int32_t want = dump_at != nullptr ? std::atoi(dump_at) : -1;
+    if (::getenv("NINFER_DUMP_SELECTION") != nullptr && tokens <= 8 && dump_rounds < 400) {
         ++dump_rounds;
         const std::int32_t rows = selection.ne[0];
         std::vector<std::int32_t> all(static_cast<std::size_t>(rows) * static_cast<std::size_t>(tokens));
@@ -324,8 +318,10 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
         cudaMemcpyAsync(pos.data(), positions.data, pos.size() * 4, cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(all.data(), selection.data, all.size() * 4, cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
-        std::fprintf(stderr, "[indexer] groups=%d tail=%d top=%d tokens=%d rows=%d pooled=%d\n",
-                     cache.groups, cache.tail, top_groups, tokens, rows, cache.groups * ratio);
+        if (want >= 0 && pos[0] != want) { return; }
+        std::fprintf(stderr, "[indexer] start=%d groups=%d tail=%d top=%d tokens=%d rows=%d pooled=%d\n",
+                     start_position, cache.groups, cache.tail, top_groups, tokens, rows,
+                     cache.groups * ratio);
         for (std::int32_t t = 0; t < tokens; ++t) {
             const std::int32_t* col = all.data() + static_cast<std::size_t>(t) * rows;
             std::int32_t used = 0;

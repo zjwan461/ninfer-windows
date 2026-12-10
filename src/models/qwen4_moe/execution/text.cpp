@@ -1717,7 +1717,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                         Tensor selection = workspace::matrix(
                             work_, DType::I32,
                             static_cast<std::int32_t>(config_.qsa->budget +
-                                                      config_.qsa->group_size),
+                                                      config_.qsa->group_size - 1),
                             T);
                         const RopeConfig& rope = *config_.rope_parameters;
                         indexer_prefill(

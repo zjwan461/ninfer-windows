@@ -748,6 +748,29 @@ data, and in every case each lane reproduces a solo run of *its own* input bit f
 batch-invariant in the stronger sense this bug needs, and the difference is in what the engine feeds
 the second lane rather than in the ops themselves.
 
+### 16.2e The lanes never run in lockstep, which is why the hash comparison needs positions
+
+Dumping per-lane residuals in the co-batched rounds (`NINFER_PROBE_LANE`, printing a hash per column
+of the residual) shows how the engine actually schedules the two requests:
+
+```
+LANESHAPE phase=0 columns=6 lanes=0 width=0     prefill: one request at a time, six tokens
+LANESHAPE phase=1 columns=1 lanes=1 width=1     decode: one lane
+LANESHAPE phase=1 columns=2 lanes=2 width=1     decode: two lanes in one round
+```
+
+In the two-lane rounds the hashes are *shifted*, not equal: lane b's input at round N is lane a's
+input at round N-1 (`c1 = 32be...` at round N equals `c0 = 32be...` at round N-1). The two requests
+were submitted together but the engine admitted them one round apart, so they stay one position out of
+phase for the rest of the generation. Comparing `c0` against `c1` therefore compares different
+positions and proves nothing - the same trap as the earlier within-round comparison (§15).
+
+What is still solid from this run is the first-order result: both lanes see the *same* residual at the
+same position (each lane's sequence of hashes is a contiguous slice of one shared sequence), yet lane b
+produces a different token from index 3 onward. That means the difference is downstream of the
+last probed residual - the output head, the logits buffer, or the per-lane sampling - not in the layer
+stack. The next probe belongs there: dump the per-lane logits (or their argmax and margin) for the
+round in which the two lanes' tokens first differ.
 Next: instrument the engine's round body to dump lane b's hidden state per layer in a co-batched round
 and compare it against its solo run. The reproduction above takes seconds, so that comparison is now
 cheap.

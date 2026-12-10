@@ -283,6 +283,9 @@ function of the request, not of the schedule" work the rest of this document des
 
 ## 11. Root cause C (open): the GDN input projection's schedule is keyed on aggregate columns
 
+> Confirmed and localized in §15: a one-token decode step runs DecodeFused with one request and
+> Materialized with several, so the same token is computed twice by different kernels.
+
 The projection itself is planned by column count (`DecodeR8Direct` at `cols == 1`,
 `SplitKMmaDirect` at `2 <= cols <= 96`). A batch of `B` decode lanes has `cols == B`, so the solo and
 the batched case run different GEMM kernels. Their BF16 *outputs* agree (int8 dot products are
@@ -562,3 +565,46 @@ dtypes have no quality route at all.
 - `kvmatrix.ps1 -Dtypes bf16,int8,fp8,...` / `kvdet.ps1` - which KV dtypes start, and their long-context repeat behaviour.
 - `invariance.ps1` / `sweep.ps1` - the batch-invariance pair and the 10-prompt sweep of section 8.
 - Temporary probes used above, all env-gated and reverted: `NINFER_DUMP_DECODE` (per-step logits hash / argmax / margin), `NINFER_DUMP_SELECTION` + `NINFER_DUMP_AT` (indexer selection cells per position), `NINFER_PROBE_POOL` (freshly pooled keys per chunk), `NINFER_PROBE_PREFILL` (per-layer prefill residual), `NINFER_PROBE_SLOT` (the GDN state a chunk reads).
+
+## 15. Still open: a batch decode steps through a different projection schedule
+
+With the PLE state fixed, one request repeated is reproducible (8/8 identical over 200 tokens on the
+repeated-sentence prompt, and 6/6 at 24 tokens), but the *batch* route is not:
+
+| workload (4 lanes, `--no-prefix-reuse --no-cuda-graph`) | result |
+|---|---|
+| one request, repeated serially | identical |
+| 4 *identical* concurrent prose requests (deterministic alone) | **3 distinct continuations, 2 match the serial run** |
+| 2 identical concurrent copies of the repeated-sentence prompt | the two copies differ from each other |
+| concurrent A (long), B (prose), C (short) against their serial runs | A differs, B and C match |
+
+Because the same prompt in two lanes must produce the same continuation, this is a per-lane numeric
+difference, not an ordering artefact of arrival. The cause is visible in the planner:
+
+```cpp
+// src/ops/gdn_input_proj/q8/q8_gdn_input_plan.cpp
+if (batch_size > 1) { return {Q8GdnInputConvScheduleId::Materialized}; }   // batch decode
+if (problem.cols == 1) { return {Q8GdnInputConvScheduleId::DecodeFused}; } // single decode
+```
+
+so a decode step of one token goes through `DecodeFused` when one request is resident and through
+`Materialized` when several are, i.e. the same token is computed by two different kernels with
+different accumulation. Prefill is unaffected (both cases take `Materialized` for `cols > 16`), which
+is why every prefill stage matched byte for byte and the difference only appears once decoding
+starts. This is the same class of defect as root cause A (§9) and it needs the same treatment: one
+arithmetic for any batch size.
+
+Two ways to close it, in preference order:
+
+1. **Dispatch the batch decode per lane through `DecodeFused`** (loop the lanes, each with
+   `cols == 1`), so a batched step runs exactly the kernels a serial step runs. Deterministic by
+   construction; costs `lanes` launches instead of one, which needs a decode-rate measurement before
+   it is accepted.
+2. **Make `Materialized` and `DecodeFused` agree numerically** (round the fused accumulator to the
+   BF16 plane the materialized path writes before it convolves, as `gdn_conv_projection` does for the
+   convolution). Cheaper, but it only holds if the two kernels' accumulation orders can be matched,
+   which is the harder claim to defend.
+
+Acceptance test for either: four identical concurrent requests must return four identical
+continuations and match the serial one; the `--max-concurrency 1` repeat tests above must stay at
+1 distinct.

@@ -906,6 +906,59 @@ Next: run the same pair with the context cache taken out of the picture (the sta
 or the cache disabled), and check whether the second lane then matches. If it does, the defect is in the
 cache's per-request bookkeeping rather than in any kernel - which is also where the "identical requests"
 condition points.
+## 20. Status and handoff (2026-12-11)
+
+### What is fixed
+
+| Fix | Evidence |
+|---|---|
+| Indexer masked top-k filled tie slots in atomic arrival order | `tests/ops/test_indexer.cpp::run_topk_masked_ties`, fails on the old kernel, passes now |
+| GDN fused convolution did not round its accumulator to BF16 where the materialized path did (§9) | `ninfer_gdn_input_proj_conv_snapshot_test`, and the 27B sweep's failures dropped from 5/10 to 2/10 |
+| PLE's per-lane state was clobbered by a reset that ran after the staging, so a fresh request inherited the previous request's PLE convolution state | single-request determinism: 6/6 at 24 tokens, 4/4 at 64, 8/8 at 200 |
+
+Single-request determinism is therefore solved at the shapes that matter for greedy repeats.
+
+### What is localized but not fixed
+
+The co-batched divergence is in **PLE**, established by disabling the one `ple_inject` call site: with
+PLE off, two identical co-batched requests agree (`a == b == solo == alone`); with it on, the second lane
+diverges (`248044 22 15 20 16 ...` against `248044 22 15 4 314 ...`). Removing the convolution *state*
+does not remove the divergence, so it is in the round's own PLE mathematics rather than in the state
+handling.
+
+Everything else is cleared, each with its own evidence:
+
+- attention (sparse attention, indexer), MoE, GDN projection, GDN recurrent update: bitwise
+  single-versus-batch op tests with distinct per-lane data, all passing;
+- the fused projection at the decode shape (`B=lanes, W=1`), including the state it writes: the
+  `run_batched_case` per-lane rerun reports zero differences (§18.2);
+- `CUDA_LAUNCH_BLOCKING=1` leaves the divergence unchanged, so it is not an asynchronous-ordering race;
+- prefix identity (`prepare_tokens(..., false)`) leaves it unchanged;
+- two requests with *different* prompts co-batch exactly, so the defect needs two *identical* requests.
+
+### Reproducer
+
+```
+out\batchdiv\engineprobe.exe out\qwen4_35b_a3b_q4e_q8.ninfer raw test
+```
+
+prints `solo`, `alone`, the identical pair's two lanes, then a distinct-prompt pair. The reference
+output is `solo == alone == pair lane a`, `pair lane b` diverging from the third token on, and
+`p lane matches solo 1 | q lane matches solo 1` for the distinct pair.
+
+### Next step
+
+Bisect PLE's stages with the same switch technique, in this order: the n-gram hash and gather
+(`stage_ple_lane`), the projected key/value/gate math (`ple_inject_lane` up to `ops::ple_conv`), and the
+injection (`residual_add`). `stage_ple_lane` is a host function per lane (`ple_hash_ids` takes one lane's
+context and ids), and `ple_inject` already loops lanes, so the defect is likely an *offset* in one of
+those two loops rather than a shared buffer; the per-lane slices are the place to read closely.
+
+### Known unrelated issue
+
+`ninfer_qwen4_persistent_state_test` does not link on this tree: `prepare_indexer_sequence` is reported
+unresolved even though the symbol is present in `out/build-tests/src/models/ninfer_model_runtime.lib`
+(`dumpbin /symbols` shows it defined). The rest of the test tree builds, and the op suite is green.
 ## 15. Still open: a batched decode step is not one arithmetic
 
 Single-request repeats are reproducible after root cause 2 (§12.4): 6/6 at 24 tokens, 4/4 at 64 and

@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -426,6 +428,186 @@ int contract_rejection_cases() {
 
 } // namespace
 
+// Raw bf16 bit patterns, for comparing two routes that must agree exactly.
+std::vector<std::uint16_t> u16_from_device(const void* device, std::size_t count) {
+    std::vector<std::uint16_t> host(count);
+    if (count != 0) {
+        cudaMemcpy(host.data(), device, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+    }
+    return host;
+}
+// A decode round must compute the same tokens the same way whether one sequence is resident or
+// several: the batch update and the single-sequence recurrence are the same mathematics, so their
+// results have to agree bit for bit on the same input. They are also the two kernels a request can
+// meet depending on when it joins a round, which is what made a repeated request continue
+// differently inside a batch.
+int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
+    const gdn_ref::Inputs in = make_inputs(test_case, seed);
+    const float scale        = 1.0f / std::sqrt(static_cast<float>(kStateDim));
+    DeviceInputs device(in);
+
+    const auto as_bf16 = [](const std::vector<float>& values) {
+        return std::vector<std::uint16_t>(bf16_bits(values));
+    };
+    const std::vector<std::uint16_t> q_bits = as_bf16(in.q);
+    const std::vector<std::uint16_t> k_bits = as_bf16(in.k);
+    const std::vector<std::uint16_t> v_bits = as_bf16(in.v);
+
+    // Single-sequence path, state updated in place.
+    GuardedDeviceBuffer single_state(in.state.size() * sizeof(float));
+    GuardedDeviceBuffer single_out(in.v.size() * sizeof(std::uint16_t));
+    single_state.copy_from_host(in.state.data(), single_state.bytes());
+    single_out.fill(0xff);
+    {
+        Tensor q(device.q.p, DType::BF16, {kStateDim, test_case.qk_heads, test_case.tokens});
+        Tensor k(device.k.p, DType::BF16, {kStateDim, test_case.qk_heads, test_case.tokens});
+        Tensor v(device.v.p, DType::BF16, {kStateDim, test_case.value_heads, test_case.tokens});
+        Tensor g(device.g.p, DType::FP32, {test_case.value_heads, test_case.tokens});
+        Tensor beta(device.beta.p, DType::FP32, {test_case.value_heads, test_case.tokens});
+        Tensor state(single_state.data(), DType::FP32, {kStateDim, kStateDim, test_case.value_heads});
+        Tensor out(single_out.data(), DType::BF16,
+                   {kStateDim, test_case.value_heads, test_case.tokens});
+        const std::size_t workspace_bytes = ops::gated_delta_net_workspace_capacity_bytes(
+            test_case.qk_heads, test_case.value_heads, test_case.normalize_qk, test_case.tokens,
+            test_case.tokens);
+        WorkspaceArena workspace(std::max<std::size_t>(workspace_bytes, 256));
+        ops::gated_delta_net(q, k, v, g, beta, scale, test_case.normalize_qk, workspace, state, out,
+                             nullptr);
+        cuda_synchronize();
+    }
+
+    // Batched path: two lanes, the same row in each, each lane owning its own state slot.
+    constexpr int kLanes = 2;
+    std::vector<float> lane_state;
+    lane_state.reserve(in.state.size() * kLanes);
+    std::vector<std::uint16_t> lane_q, lane_k, lane_v;
+    std::vector<float> lane_g, lane_beta;
+    lane_q.reserve(in.q.size() * kLanes);
+    lane_k.reserve(in.k.size() * kLanes);
+    lane_v.reserve(in.v.size() * kLanes);
+    lane_g.reserve(in.g.size() * kLanes);
+    lane_beta.reserve(in.beta.size() * kLanes);
+    for (int lane = 0; lane < kLanes; ++lane) {
+        lane_state.insert(lane_state.end(), in.state.begin(), in.state.end());
+    }
+    // The batch dimension is innermost, so each lane's copy interleaves element by element.
+    for (std::size_t i = 0; i < q_bits.size(); ++i) {
+        for (int lane = 0; lane < kLanes; ++lane) { lane_q.push_back(q_bits[i]); }
+    }
+    for (std::size_t i = 0; i < k_bits.size(); ++i) {
+        for (int lane = 0; lane < kLanes; ++lane) { lane_k.push_back(k_bits[i]); }
+    }
+    for (std::size_t i = 0; i < v_bits.size(); ++i) {
+        for (int lane = 0; lane < kLanes; ++lane) { lane_v.push_back(v_bits[i]); }
+    }
+    for (std::size_t i = 0; i < in.g.size(); ++i) {
+        for (int lane = 0; lane < kLanes; ++lane) { lane_g.push_back(in.g[i]); }
+    }
+    for (std::size_t i = 0; i < in.beta.size(); ++i) {
+        for (int lane = 0; lane < kLanes; ++lane) { lane_beta.push_back(in.beta[i]); }
+    }
+
+    DeviceBuffer batch_q(lane_q.size() * sizeof(std::uint16_t));
+    DeviceBuffer batch_k(lane_k.size() * sizeof(std::uint16_t));
+    DeviceBuffer batch_v(lane_v.size() * sizeof(std::uint16_t));
+    DeviceBuffer batch_g(lane_g.size() * sizeof(float));
+    DeviceBuffer batch_beta(lane_beta.size() * sizeof(float));
+    batch_q.copy_from_host(lane_q.data(), batch_q.bytes);
+    batch_k.copy_from_host(lane_k.data(), batch_k.bytes);
+    batch_v.copy_from_host(lane_v.data(), batch_v.bytes);
+    batch_g.copy_from_host(lane_g.data(), batch_g.bytes);
+    batch_beta.copy_from_host(lane_beta.data(), batch_beta.bytes);
+
+    GuardedDeviceBuffer batch_states(lane_state.size() * sizeof(float));
+    GuardedDeviceBuffer batch_out(lane_v.size() * sizeof(std::uint16_t));
+    batch_states.copy_from_host(lane_state.data(), batch_states.bytes());
+    batch_out.fill(0xff);
+    const std::vector<std::int32_t> source_slots{0, 1};
+    const std::vector<std::int32_t> destination_slots{0, 1};
+    DeviceBuffer device_source = to_device(source_slots);
+    DeviceBuffer device_destination = to_device(destination_slots);
+    {
+        Tensor q(batch_q.p, DType::BF16,
+                 {kStateDim, test_case.qk_heads, test_case.tokens, kLanes});
+        Tensor k(batch_k.p, DType::BF16,
+                 {kStateDim, test_case.qk_heads, test_case.tokens, kLanes});
+        Tensor v(batch_v.p, DType::BF16,
+                 {kStateDim, test_case.value_heads, test_case.tokens, kLanes});
+        Tensor g(batch_g.p, DType::FP32, {test_case.value_heads, test_case.tokens, kLanes});
+        Tensor beta(batch_beta.p, DType::FP32, {test_case.value_heads, test_case.tokens, kLanes});
+        Tensor states(batch_states.data(), DType::FP32,
+                      {kStateDim, kStateDim, test_case.value_heads, kLanes});
+        Tensor out(batch_out.data(), DType::BF16,
+                   {kStateDim, test_case.value_heads, test_case.tokens, kLanes});
+        Tensor source(device_source.p, DType::I32, {kLanes});
+        Tensor destination(device_destination.p, DType::I32, {kLanes});
+        ops::gated_delta_net_batch_update(q, k, v, g, beta, scale, test_case.normalize_qk, states,
+                                          source, destination, out, nullptr);
+        cuda_synchronize();
+    }
+
+    const std::string label = std::string(test_case.name) + " single-vs-batch";
+    int failures            = 0;
+
+    const std::vector<std::uint16_t> single_out_bits =
+        u16_from_device(single_out.data(), in.v.size());
+    const std::vector<std::uint16_t> batch_out_bits = u16_from_device(batch_out.data(), lane_v.size());
+    for (int lane = 0; lane < kLanes; ++lane) {
+        std::optional<std::size_t> first_diff;
+        for (std::size_t i = 0; i < single_out_bits.size(); ++i) {
+            if (single_out_bits[i] != batch_out_bits[i * kLanes + static_cast<std::size_t>(lane)]) {
+                first_diff = i;
+                break;
+            }
+        }
+        if (first_diff) {
+            std::cerr << label << " out lane " << lane
+                      << ": batch path differs from the single path at " << *first_diff << " ("
+                      << single_out_bits[*first_diff] << " vs "
+                      << batch_out_bits[*first_diff * kLanes + static_cast<std::size_t>(lane)]
+                      << ")\n";
+            ++failures;
+        }
+    }
+    if (kLanes > 1) {
+        std::optional<std::size_t> lane_diff;
+        for (std::size_t i = 0; i < single_out_bits.size(); ++i) {
+            if (batch_out_bits[i * kLanes] != batch_out_bits[i * kLanes + 1]) {
+                lane_diff = i;
+                break;
+            }
+        }
+        if (lane_diff) {
+            std::cerr << label << ": the two lanes of one batch differ at " << *lane_diff << " ("
+                      << batch_out_bits[*lane_diff * kLanes] << " vs "
+                      << batch_out_bits[*lane_diff * kLanes + 1] << ")\n";
+            ++failures;
+        }
+    }
+
+    const std::vector<double> single_state_values = read_f32(single_state.data(), in.state.size());
+    const std::vector<double> batch_state_values = read_f32(batch_states.data(), lane_state.size());
+    for (int lane = 0; lane < kLanes; ++lane) {
+        std::optional<std::size_t> first_diff;
+        for (std::size_t i = 0; i < single_state_values.size(); ++i) {
+            const double batched = batch_state_values[i * kLanes + static_cast<std::size_t>(lane)];
+            if (single_state_values[i] != batched) {
+                first_diff = i;
+                break;
+            }
+        }
+        if (first_diff) {
+            std::cerr << label << " state lane " << lane
+                      << ": batch path differs from the single path at " << *first_diff << "\n";
+            ++failures;
+        }
+    }
+    failures += single_state.verify_guards((label + " state").c_str());
+    failures += batch_states.verify_guards((label + " batch state").c_str());
+    failures += batch_out.verify_guards((label + " batch out").c_str());
+    return failures;
+}
+
 int main() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -467,6 +649,14 @@ int main() {
     failures += distinct_state_case({"generic grouped-map chunk-tail", 3, 12, 65, true}, 12365u);
     failures += distinct_state_case({"27b two-chunk fused-qk-norm", 16, 48, 128, true}, 12128u);
     failures += inplace_case({"35b two-chunk raw-qk", 16, 32, 128, false}, 12228u);
+    // A decode round must land on the same numbers whether one sequence or several are resident.
+    // The batch update kernel and the single-sequence one do not agree today (and the two lanes of
+    // one batch do not agree with each other), which is the batch-path divergence recorded in
+    // docs/maintainer/qwen4-concurrent-batch-divergence.md section 15. Kept as an on-demand
+    // qualification until that is fixed, so the default suite does not fail for a known defect.
+    if (std::getenv("NINFER_TEST_GDN_SINGLE_VS_BATCH") != nullptr) {
+        failures += single_vs_batch_case({"35b single-vs-batch", 16, 32, 1, true}, 13001u);
+    }
 
     // The production decode path updates selected state-pool slots in place at width one.
     failures += batch_update_case({"27b selected-slot fused-qk-norm", 16, 48, 1, true}, {7}, {7}, 8,

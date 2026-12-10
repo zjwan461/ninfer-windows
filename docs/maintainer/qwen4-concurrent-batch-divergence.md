@@ -620,3 +620,43 @@ result for N = 1, 2 and 4, while the `--max-concurrency 1` repeat tests stay at 
 
 Reproduce with `out\batchdiv\lanes.ps1 -Lanes <N> -Tokens <T>` (N identical concurrent requests) and
 `out\batchdiv\laneorder.ps1` (one request batched with a different prompt).
+
+## 16. The batch divergence starts inside the GDN recurrence (op-level evidence)
+
+The engine-level chase in §15 could not tell "the batched kernel computes differently" from "the
+request was scheduled differently". An op-level comparison settles it: the same one-token input
+through `ops::gated_delta_net` (the single-sequence path) and through
+`ops::gated_delta_net_batch_update` (the path a decode round uses when several lanes are resident)
+does **not** agree, and neither do the two lanes of one batch:
+
+```
+$ NINFER_TEST_GDN_SINGLE_VS_BATCH=1 ninfer_gated_delta_net_test
+35b single-vs-batch out lane 0: batch path differs from the single path at 0 (14735 vs 47657)
+35b single-vs-batch out lane 1: batch path differs from the single path at 0 (14735 vs 47780)
+35b single-vs-batch: the two lanes of one batch differ at 0 (47657 vs 47780)
+35b single-vs-batch state lane 0: batch path differs from the single path at 0
+35b single-vs-batch state lane 1: batch path differs from the single path at 0
+```
+
+Both routes are within the FP64 oracle's tolerance (the existing tolerance-based cases still pass),
+so this is a last-bit difference - but it is a *different arithmetic*, and it is the difference a
+repeated request meets when it is batched with another copy of itself: the two lanes take different
+values from bit 0, which is why the continuations part company after about a dozen decoded tokens
+(§15) instead of immediately.
+
+The comparison is `tests/ops/test_gated_delta_net.cpp::single_vs_batch_case`: it builds the registered
+35B-A3B geometry (16 qk heads, 32 value heads, one token), runs the single path with an in-place
+state, runs the batch path with two lanes carrying the same row and two state slots seeded with the
+same values, and compares output and state **bit for bit** (a different arithmetic is exactly what a
+tolerance would hide). It is behind `NINFER_TEST_GDN_SINGLE_VS_BATCH` so the default suite does not
+fail on a known defect; remove the switch when the routes agree.
+
+Why it matters for this note: this is the mechanism the whole document is about. Root causes 1 and 2
+(§12.3, §12.4) were real defects on the same path, but the *batch* divergence - the original report -
+is this one: two ways to compute one token, chosen by how many requests are in the round.
+
+Next step for whoever picks this up: make the two routes one. The cheapest shape is to have the
+single-sequence decode call the batch kernel with one lane (so the kernel, not the caller, decides the
+arithmetic), which also removes the "two lanes of one batch disagree" half of the problem; then the
+`single_vs_batch_case` comparison becomes the regression test and the engine-level acceptance test of
+§15 should follow.

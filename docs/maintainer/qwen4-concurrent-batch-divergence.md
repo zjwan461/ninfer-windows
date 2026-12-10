@@ -986,6 +986,56 @@ outcome: `decode.cpp` and `prefill.cpp` staged PLE with `stream = nullptr` (the 
 while the round's kernels run on the device stream, so the staging copy was never ordered against them.
 `program_impl.cpp` already passed the device stream. Both now do.
 
+### Retraction: the PLE staging is complete and per lane
+
+The staging dump, read with the phase labelled rather than only its first records, shows the opposite of
+the conclusion recorded above:
+
+```
+pair  row=0 pos=6 tok=248044
+pair  row=0 pos=7 tok=22
+pair  row=1 pos=6 tok=248044      <- the position-6 round *is* staged, per lane
+pair  row=0 pos=8 tok=15
+pair  row=1 pos=7 tok=22
+```
+
+Every round is staged for every active lane, `pos=6` included, and the history is that sequence's own
+two previous tokens. The two "anomalies" in the embedding probe dissolve once the *prompt* is labelled:
+
+- `pair lane1`'s hash at position 6 equals `pair lane0`'s because the two requests are **identical**, so
+  their n-grams at the same position are the same. That is correctness, not a leak.
+- `solo`'s two different hashes at "position 6" are the two different `solo` prompts (p and q), which the
+  earlier dump did not label.
+
+So the staging is not the defect, and §"the first decode round is not staged" is withdrawn.
+
+### Retraction: "disabling PLE makes it deterministic" is weak evidence
+
+The same misreading infects the earlier headline result. Turning PLE off - or flattening its staged
+embedding - does make the two lanes agree, but it also replaces the model's continuation with degenerate
+repetition (`3056 271 3056 198 ...`), and a degenerate loop is exactly where a small numerical difference
+does *not* flip an argmax within eight tokens. Token equality after such a perturbation therefore says
+little.
+
+What that means for the record: **the PLE conclusions in §19 and §18 are not established.** They were
+drawn from an eight-token continuation of a model whose mathematics had been changed, without the
+same-position logits check that §16.2f used to establish the original divergence. The criterion for any
+perturbation experiment has to be the same-position logits or hidden values - as in §16.2f, where the
+margins at one position read 1.7500 for a one-column call, 1.6250 for lane a and 1.1875 for lane b - not
+a short token continuation.
+
+What still stands, each measured without perturbing the model's mathematics:
+
+- `solo == alone` at every position, so configured concurrency does not change the numbers (§17.2);
+- two identical co-batched requests diverge while two different ones do not (§19, token streams);
+- the embeddings are identical at the same position (§17.2), the fused projection and the state it writes
+  are lane-invariant at the decode shape (§18.2), and the op families are bitwise batch-invariant;
+- `CUDA_LAUNCH_BLOCKING=1` changes nothing;
+- the first differing residual is layer 5's output, inside a GDN layer whose input matches (§16.2g).
+
+The next experiment must use the same-position logits: run the pair, and for each lane print the top-1
+margin at the position where they diverge, with PLE on and with PLE's staged embedding perturbed *only for
+one lane*, which isolates PLE without changing the other lane's trajectory.
 ### The staging inputs are per lane and correct; the first decode round is not staged
 
 Printing what the staging is handed, per lane and per round, clears the history:

@@ -599,6 +599,30 @@ That reframes the whole search:
   aggregate columns, and the shape the planning queries expose (`..._workspace_capacity_bytes(...,
   min_tokens, max_tokens)`).
 
+### 17.1 What the schedule probes showed, and why the residual hashes are not trustworthy
+
+Two capacity-keyed candidates were probed directly and both are innocent:
+
+- **the q8 linear's inner split**: `launch_slice` sets `full_slabs = aligned_x ? k / 1024 : 0`, and
+  `aligned_x` depends on the *pointer* alignment of the activation, which follows the workspace layout
+  and therefore the configured lane count. Printing it for every call in both configurations gives
+  identical values for all six `(n, k, t)` shapes the decode round uses.
+- **the fused projection's plan**: `resolve_q8_conv_plan(width, batch)` returns
+  `gdn_input_proj_conv.q8.decode.fused` for `w1b1` in *both* configurations, i.e. one request takes the
+  same convolution kernel whether the engine is configured for one lane or two.
+
+The per-stage residual hashes from §17 are a different story: they hash `scratch.mixed`, a *workspace*
+view, and a workspace view may carry padding or a different column stride per configuration, so the
+three distinct values per `(layer, position)` may be an artefact of the instrument rather than of the
+arithmetic. The observation in §16.2f does not have that weakness - it reads `ordinary.logits`, a real
+tensor with an explicit `vocab` stride, and there the margins at one position are 1.7500 for a
+one-column call, 1.6250 for lane a of a two-column call and 1.1875 for lane b.
+
+So the reliable observable is the **logits** (and `hidden`, which the Program already keeps as a real
+tensor), not the workspace scratch. The next instrument should use the existing per-layer capture path
+(`Tap::capture_layer` writes the residual into a real buffer, the one the verify-batch test uses)
+rather than probing workspace views, and then compare one configuration against another layer by layer
+on that buffer.
 Next: print the schedule names the decode round actually chooses (projection, convolution, linear,
 attention) in a one-lane and a two-lane engine for the same request and diff them. Whatever differs is
 the capacity-keyed choice, and it has to be made independent of the configured lane count - the

@@ -776,6 +776,24 @@ A first suspect checked and cleared: `stage_ple_lane` applies the lane offset a 
 to its lane's slice. Removing that double offset changes nothing - it is self-consistent, because the
 plan's embedding view is built from the same pointer it was written through - so it was reverted.
 
+The code confirms the mechanism is available: `ops::linear` dispatches by weight type and then selects
+its kernel with the token count in the key -
+
+```cpp
+// src/ops/linear/linear.cpp
+case QType::Q8_G32_FP16: detail::q8_dispatch(x, w, out, policy, stream); return;  // -> select_q8_launch(output_rows, input_rows, tokens, policy)
+```
+
+and `linear_workspace_capacity_bytes` calls the same selector for `min_tokens` and `max_tokens`, which
+is only meaningful because the selector keys on the token count. A decode round runs *every* linear
+with `tokens == lanes`, so one request and a batch of two take different kernels, and the logits
+difference measured above is what that looks like at the end of the stack.
+
+That also makes the fix concrete rather than exploratory: the projection's kernel must not depend on how
+many columns are present. Either pick one kernel for the whole decode range (1..lanes) and let it loop
+the columns, or make the per-column arithmetic of the variants identical. The first is the same shape of
+change as the convolution fix in §9, and the acceptance tests for it already exist: the Engine harness
+(`solo == alone == lane a == lane b`) and the three op-level batch-invariance cases.
 Next: an op-level check of the lm_head projection across column counts, in the same style as the
 other op cases (column 0 of a one-column call against column 0 of a two-column call, and each column
 against a solo run of its own row). Whatever schedule it picks, it has to give one arithmetic per

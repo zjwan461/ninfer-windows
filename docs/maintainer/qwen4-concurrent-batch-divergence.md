@@ -748,6 +748,38 @@ data, and in every case each lane reproduces a solo run of *its own* input bit f
 batch-invariant in the stronger sense this bug needs, and the difference is in what the engine feeds
 the second lane rather than in the ops themselves.
 
+### 16.2f The layer stack matches; the logits do not
+
+With per-lane ingress and per-lane logits probes on the plain decode path (`NINFER_PROBE_INGRESS`,
+`NINFER_PROBE_LOGITS` in `program/decode.cpp`) the round is fully visible:
+
+- the ingress is correct for both lanes - token, cache position, rope position, KV row and state
+  slots all agree with what each sequence should be at that step;
+- the per-lane **logits differ at the same position**, and by far more than a last bit:
+
+```
+batch=1   p7 arg15 m1.7500   p8 arg15 m0.1250   p9 arg314 m0.8125
+batch=2   p7 arg15 m1.6250   p8 arg15 m0.7500   p9 arg314 m1.0000    lane a
+          p6 arg22 m5.3125   p7 arg15 m1.1875   p8 arg15 m1.0000    lane b
+```
+
+  and lane a and lane b disagree with each other at the same position as well (p7: 1.6250 vs
+  1.1875), which is a column-*index* dependent difference, not a column-*count* one.
+
+So the layer stack is not the problem (its residuals are one shared sequence across positions, §16.2e);
+the difference appears in what comes after it: the hidden collapse and the lm_head projection that
+produce `logits`. That projection is the one call in a decode round that runs with `columns ==
+lanes`, and it is the only remaining shape-dependent GEMM in the round.
+
+A first suspect checked and cleared: `stage_ple_lane` applies the lane offset a second time
+(`embedding_offset = width * tokens * lane * 2`) although `bind_ple_scratch` already bound the runtime
+to its lane's slice. Removing that double offset changes nothing - it is self-consistent, because the
+plan's embedding view is built from the same pointer it was written through - so it was reverted.
+
+Next: an op-level check of the lm_head projection across column counts, in the same style as the
+other op cases (column 0 of a one-column call against column 0 of a two-column call, and each column
+against a solo run of its own row). Whatever schedule it picks, it has to give one arithmetic per
+column regardless of how many columns are present.
 ### 16.2e The lanes never run in lockstep, which is why the hash comparison needs positions
 
 Dumping per-lane residuals in the co-batched rounds (`NINFER_PROBE_LANE`, printing a hash per column

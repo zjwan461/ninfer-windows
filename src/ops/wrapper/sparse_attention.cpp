@@ -177,7 +177,7 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     }
     if (::getenv("NINFER_DUMP_VERIFY") != nullptr) {
         static int calls = 0;
-        if (calls < 8) {
+        if (tokens <= 8 && calls < 8) {
             ++calls;
             std::fprintf(stderr, "[sp-attn] tokens=%d rows=%d heads=%d kv=%d bf16=%d\n", tokens,
                          selection.ne[0], heads, geometry.kv_heads,

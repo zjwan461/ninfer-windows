@@ -716,6 +716,36 @@ position and RoPE a lane is handed, the per-lane logits and sampling, or the KV 
 addressing for a round - and the next step is either repairing that test or writing a small Program
 harness that submits two identical prompts, steps one round, and dumps each lane's hidden state at
 every layer boundary.
+### 16.2d Reproduced through the Engine API, and it is the second lane
+
+A small harness against the public Engine (`out/batchdiv/engineprobe.cpp`, linked against the same
+libraries the CLI uses) runs four cases with the test's engine options and the raw-token prompt the
+verify-batch test uses:
+
+```
+solo 1-lane : 248044 22 15 4 314 220 22 15
+alone 2-lane: 248044 22 15 4 314 220 22 15      equal to solo
+pair lane a : 248044 22 15 4 314 220 22 15      equal to solo
+pair lane b : 248044 22 15 20 16 17 18 19       different, from its fourth token
+solo==1-lane-vs-2lane 1 | alone==a 1 | a==b 0
+```
+
+So the engine is not "two lanes make everything different": a one-lane engine, a two-lane engine with a
+single request, and the *first* of two co-batched requests all agree. The **second** request in the
+round is the one that changes, deterministically. That is the sharpest form of the defect so far, and
+it needs no HTTP, no sampling and no long prompt to reproduce.
+
+It also exposes a blind spot in the op-level work above: every batch-invariance case fed the *same*
+row to both lanes, which cannot detect cross-lane contamination - a kernel that reads the
+neighbouring lane's data, or writes into its slot, looks perfect when both lanes hold the same
+numbers. The op cases have to be repeated with distinct per-lane data (lane b carrying a different
+row) and lane b compared against a solo run of that row before any op can be called batch-invariant
+in the sense this bug needs.
+
+Next: (a) rerun the four op-level cases with distinct lanes; (b) if they pass, instrument the engine's
+round body to dump lane b's hidden state per layer in a co-batched round and compare it against its
+solo run, which now reproduces in seconds.
+
 ### 16.2 Attention is batch-invariant too (real 35B geometry)
 
 The earlier attempt failed on its own fixture (§16.3 kept below for the record). With the registered

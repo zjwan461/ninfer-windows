@@ -696,7 +696,7 @@ attention) in a one-lane and a two-lane engine for the same request and diff the
 the capacity-keyed choice, and it has to be made independent of the configured lane count - the
 acceptance test becomes `max_concurrency 1` and `max_concurrency 4` producing the same tokens for a
 single request, on top of the existing `solo == alone == lane a == lane b`.
-## 18. The decode-shape projection route is not the one the tests covered (2026-12-11)
+## 18. The decode-shape projection route: a shape the tests missed, still not a proven cause
 
 Adding the engine's actual decode shape to the fused projection's op test reproduces the defect at op
 level. `tests/ops/test_gdn_input_proj_conv_snapshot.cpp` had the Q8 single-parent form at `B=1` (every
@@ -727,6 +727,24 @@ end to end in §16.2g and §17.3.
 The case is behind `NINFER_TEST_Q8_SNAPSHOT_W1_BATCH` so the default suite stays green until the route
 is unified; removing the switch is part of the fix.
 
+**A first fix attempt did not hold, and it is worth recording why.** Routing the narrow batched case
+through the fused single-lane launch (`q8_gdn_input_decode_conv_snapshot_launch`, once per lane, inside
+the op) executes - a print confirmed `PERLANE width=1 batch=2` - and produces **bit-identical** outputs
+to the composed path. So at `W=1` the two routes agree, and the criterion failure above is not evidence
+of a route split.
+
+What it may be instead: the criterion is marginal at this shape. The deviation is ~7e-3 relative
+(`0.287109` against `0.285026`), i.e. about one BF16 ulp, and the same criterion passes at `B=1, W=1`
+and at `B=2, W=16` - but those cases use different activation and initial-state seeds
+(`run_batched_case` seeds by `1103 + width + batch`, `run_q8_case` by `701 + tokens`), so the comparison
+is not like for like. A BF16 output compared against an FP64 oracle sits one ulp away by construction,
+and whether that crosses a 3.2e-3 relative bound depends on the data.
+
+The attempt was reverted. The case stays gated behind `NINFER_TEST_Q8_SNAPSHOT_W1_BATCH` but is now a
+*pending* qualification: to settle it, run `B=1` and `B=2` on **identical** activation and initial state
+and compare bit for bit. If they differ, the route split is real after all and the fix stands; if they
+agree, the failure is an ordinary BF16 margin and the section 17.3 state difference must come from
+somewhere else.
 Fix direction: give the narrow batched call the single-lane arithmetic - loop the lanes through the
 fused decode launch inside the op (it already owns the tensors and the slot selectors, so no allocation
 is needed), or make the materialized accumulator reproduce the fused rounding at `W=1`. Then the case

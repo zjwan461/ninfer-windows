@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -942,18 +943,33 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
 #if NINFER_TARGET_COMPUTE_CAPABILITY < 120
     // Upstream's NVFP4-valued KV modes need FP4 tensor cores; the Ada build carries their
     // kernels only as stubs (ops/nvfp4_sm86_stubs.cpp), so refuse them before any allocation.
-    // The Qwen4 sparse gather has no deterministic fp8 decode yet: repeats drift once per
-    // three runs at long context.  Keep fp8 behind the explicit experimental switch until the
-    // chunked gather covers it; int8 is the supported quantized dtype.
-    if (options.kv_cache == KvCacheStorage::Fp8E4M3Row256 &&
-        std::getenv("NINFER_EXPERIMENTAL_FP8_KV") == nullptr) {
-        throw std::invalid_argument(
-            "fp8 KV storage is experimental for Qwen4 (sparse gather determinism pending); use "
-            "int8 or bf16, or set NINFER_EXPERIMENTAL_FP8_KV=1 to opt in");
-    }    if (options.kv_cache == KvCacheStorage::Nvfp4Group16 ||
+    // fp8 used to be refused here as well, on the theory that its sparse gather was the
+    // non-deterministic part. Measurement says otherwise: a repeated prompt drifts at long context
+    // for bf16 and int8 too, and a natural-text prompt is reproducible for every dtype, so the
+    // determinism gap belongs to the prefill/indexer path rather than to fp8 (see
+    // docs/maintainer/qwen4-concurrent-batch-divergence.md sections 12 and 13). fp8 also scores the
+    // same perplexity as int8 here and passes the real-artifact causal-score check, so it is no
+    // longer gated; the shared gap is tracked in that note.
+    if (options.kv_cache == KvCacheStorage::Nvfp4Group16 ||
         options.kv_cache == KvCacheStorage::Fp8KeyNvfp4Value) {
         throw std::invalid_argument(
             "nvfp4 and k8v4 KV-cache storage require compute capability 12.0");
+    }
+    // The rotated-int4 KV modes (rk8v4, rk4v4, rk4v4-e8, rk2v4-e8) are not reproducible on this
+    // model yet: a natural-text prompt repeated four times already returns two different
+    // continuations, while bf16, int8 and fp8 return one, and rk2v4-e8 is also the worst of the set
+    // by perplexity (7.90 against 7.72 for int8 on the same corpus). They stay selectable - the
+    // answers remain well-formed and only a *repeat* of the same greedy request can differ - but a
+    // caller should not assume reproducibility, so say so once instead of failing the request.
+    // See docs/maintainer/qwen4-concurrent-batch-divergence.md section 13.2.
+    if (options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+        options.kv_cache == KvCacheStorage::RK4V4E8 ||
+        options.kv_cache == KvCacheStorage::RK2V4E8) {
+        std::fprintf(stderr,
+                     "warning: this rotated-int4 KV mode is not reproducible on Qwen4 at long "
+                     "context (repeating one greedy request can return a different continuation); "
+                     "use bf16, int8 or fp8 when a repeat must match\n");
     }
 #endif
 }

@@ -447,21 +447,62 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
         __syncthreads();
     }
 
-    // Everything strictly above `prefix` is selected; the remaining slots are filled from the
-    // scores exactly equal to it (ties take whichever rows the threads reach first).
+    // Everything strictly above `prefix` is selected. The remaining slots come from the scores
+    // exactly equal to `prefix`, and that fill is where a tie becomes observable: taking whichever
+    // rows the threads reach first (an atomic counter) makes the selected *set* depend on thread
+    // scheduling, so two identical requests pick different cells wherever a repeated prompt gives
+    // many pools the same score. The reference indexer states the rule explicitly - the best blocks
+    // with "ties to the lower block index" - so fill ascending: every tied row's rank is the number
+    // of tied rows before it, and only ranks below the remaining count are written. That makes the
+    // selection a function of the scores alone.
+    const std::int32_t strict = want - remaining;
     for (std::int32_t g = tid; g < last; g += blockDim.x) {
         if (indexer_sortable(row[g]) <= prefix) { continue; }
         const std::int32_t slot = atomicAdd(&filled, 1);
-        if (slot < want) { out[slot] = g; }
+        if (slot < strict) { out[slot] = g; }
     }
     __syncthreads();
+
     const std::int32_t needed = remaining;
-    for (std::int32_t g = tid; g < last && needed > 0; g += blockDim.x) {
-        if (indexer_sortable(row[g]) != prefix) { continue; }
-        const std::int32_t slot = atomicAdd(&filled, 1);
-        if (slot < want) { out[slot] = g; }
+    if (needed > 0) {
+        constexpr std::int32_t kChunk     = 512;
+        // 2,048 chunks cover 1,048,576 tied candidates, four times the registered pool capacity.
+        constexpr std::int32_t kMaxChunks = 2048;
+        const std::int32_t chunks         = (last + kChunk - 1) / kChunk;
+        if (chunks > kMaxChunks) { return; }
+        __shared__ std::int32_t chunk_base[kMaxChunks];
+        for (std::int32_t c = tid; c < chunks; c += blockDim.x) {
+            const std::int32_t lo = c * kChunk;
+            const std::int32_t hi = min(last, lo + kChunk);
+            std::int32_t count    = 0;
+            for (std::int32_t g = lo; g < hi; ++g) {
+                if (indexer_sortable(row[g]) == prefix) { ++count; }
+            }
+            chunk_base[c] = count;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            std::int32_t running = 0;
+            for (std::int32_t c = 0; c < chunks; ++c) {
+                const std::int32_t count = chunk_base[c];
+                chunk_base[c]            = running;
+                running += count;
+            }
+        }
+        __syncthreads();
+        for (std::int32_t c = tid; c < chunks; c += blockDim.x) {
+            std::int32_t rank = chunk_base[c];
+            if (rank >= needed) { continue; }
+            const std::int32_t lo = c * kChunk;
+            const std::int32_t hi = min(last, lo + kChunk);
+            for (std::int32_t g = lo; g < hi && rank < needed; ++g) {
+                if (indexer_sortable(row[g]) != prefix) { continue; }
+                out[strict + rank] = g;
+                ++rank;
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     // Downstream ranks are part of the engine contract (the masked path asserts sorted
     // order), so finish with a bitonic sort: descending by score, ties by ascending index.

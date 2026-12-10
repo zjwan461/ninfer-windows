@@ -2,6 +2,7 @@
 #include "models/qwen4_moe/program/context_work.h"
 #include "models/qwen4_moe/program/context.h"
 #include "models/qwen4_moe/execution/linear.h"
+#include "models/qwen4_moe/execution/ple_stage.h"
 #include "core/startup.h"
 #include "core/device.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -432,6 +433,21 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
         };
 
         std::uint32_t cursor = 0;
+        // Qwen4 injects PLE at one layer, so the scoring route has to stage the n-gram embedding
+        // and carry its convolution state across the prompt's chunks exactly as generation does;
+        // without a plan the PLE layer throws "the round has no staged n-gram embedding".
+        const auto& text_config = parameters.model.config().text;
+        const bool ple_enabled  = text_config.ple.has_value();
+        execution::PleRuntime ple_runtime;
+        const execution::PleParameters* ple_parameters = nullptr;
+        if (ple_enabled) {
+            const auto& ple = text_config.ple.value();
+            ple_parameters  = &*parameters.text.layers
+                                   .at(static_cast<std::size_t>(ple.layers.front()))
+                                   .ple;
+            execution::bind_ple_scratch(ple_runtime, ple_scratch, 0);
+            execution::reset_ple_state(ple_runtime);
+        }
         while (cursor < predictor_count) {
             const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
             execution::PrefillContext schedule_state{
@@ -450,6 +466,18 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                 0,
                 nullptr};
             mark_workspace_usage(workspace_plan.text_prefill);
+            if (ple_enabled) {
+                const auto& ple = text_config.ple.value();
+                const auto all  = std::span<const TokenId>(prompt.token_ids);
+                std::vector<TokenId> history;
+                if (cursor >= static_cast<std::uint32_t>(ple.ngram_size - 1)) {
+                    history.assign(all.begin() + cursor - (ple.ngram_size - 1),
+                                   all.begin() + cursor);
+                }
+                schedule_state.ple_plan = execution::stage_ple(
+                    ple_runtime, *ple_parameters, ple, all.subspan(cursor, nominal), history,
+                    static_cast<std::int32_t>(cursor), device.stream);
+            }
             const execution::PrefillChunkResult result = execution::prefill_text_chunk(
                 schedule_state, std::span<const TokenId>(prompt.token_ids), nominal, std::nullopt,
                 false);
@@ -459,6 +487,10 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             }
             const std::uint32_t chunk_begin = cursor;
             cursor += result.processed_tokens;
+            if (ple_enabled) {
+                execution::advance_ple_history(ple_runtime, static_cast<std::int32_t>(cursor));
+                execution::unstage_ple_state(ple_runtime, device.stream);
+            }
             text_kv_addresses->commit_frontier(*address, cursor);
 
             std::uint32_t selected = std::max(chunk_begin, scored_predictor_begin);

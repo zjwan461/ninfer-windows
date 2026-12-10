@@ -1,7 +1,12 @@
 # Qwen4: concurrent requests produce a different continuation than the same requests run serially
 
-Status: **open, reproduced, not yet explained.** Written 2026-12-10 for a cold start.
-Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
+Status: **open, reproduced on two hosts, two root causes identified, one fixed.** Written
+2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
+attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
+
+§1-§7 record the original observation on the H20 host. §8 onwards is the follow-up on the RTX 4080
+SUPER (sm_89) tree, where the divergence was reproduced, attributed to concrete code, and partly
+fixed.
 
 ---
 
@@ -43,6 +48,11 @@ One real bug *was* found and fixed during that work and is worth knowing about, 
 the same symptom: the per-step pool count was uploaded through a single process-wide pinned buffer,
 so two lanes writing it and then each copying it would upload whichever write landed last. That is
 now per sequence (`cf33305`). The divergence described here survived that fix.
+
+Note what the dense route implies for the batched decode path itself: `attn_mix` only takes the
+sparse selection when `active_sequence_batch_ == 1` (`execution/text.cpp`), so a decode round with
+two or more lanes always runs `causal_softmax_attention`. That is why both routes agree on the
+batched side.
 
 ## 3. Exact reproduction
 
@@ -164,9 +174,386 @@ recurrence.
 ## 7. Notes for whoever picks this up
 
 - The engine's own claim is that greedy output does not depend on what else is in the batch. That is
-  the contract being violated here, and it matters for serving: a user's answer would depend on
-  traffic.
+  the contract being violated here. `tests/models/qwen3_5/test_engine_verify_batch_real.cpp` asserts
+  exactly that ("concurrent decode diverged from solo decode") and **fails on this artifact** (§9).
 - Measurement noise on this box is large, but this particular comparison is not a timing
   measurement - it is exact string equality, so the evidence is solid.
 - The serving path defaults to `--max-concurrency` sized from the device state slots; the runs above
   forced 2 and 3 explicitly.
+
+---
+
+## 8. Reproduction on the RTX 4080 SUPER / sm_89 tree (2026-12-10)
+
+Machine: RTX 4080 SUPER 32 GiB, CUDA 13.4, `build-4080s` (Release, `CMAKE_CUDA_ARCHITECTURES=89`),
+artifact `out/qwen4_35b_a3b_q4e_q8.ninfer`. The Windows tree has no `/tmp` or `build-verify`; the
+commands are the same with local paths:
+
+```powershell
+.\build-4080s\apps\ninfer-serve.exe out\qwen4_35b_a3b_q4e_q8.ninfer --max-context 8192 `
+  --port 8099 --host 127.0.0.1 --kv-dtype bf16 --max-concurrency 3 --greedy `
+  --default-max-tokens 48 --no-prefix-reuse --no-cuda-graph
+```
+
+Three findings changed the analysis:
+
+1. **`--no-prefix-reuse` is required to see a stable reference.** With prefix reuse on, a repeated
+   request reports `usage.prompt_tokens_details.cached_tokens = 25` and computes only the last 4
+   prompt tokens, and its answer differs from the first (cold) run. That is a *separate* instance of
+   the same class (the numbers depend on how the prompt was processed, not only on the prompt).
+2. **The divergence is engine-wide, not Qwen4-specific.** Ten prompts, each run alone and as one
+   lane of a two-lane batch, greedy, 48 tokens:
+
+   | artifact | diverging prompt pairs |
+   |---|---|
+   | `qwen4_35b_a3b_q4e_q8` | 6/10 (before and after the §9 fix) |
+   | `qwen3_8_27b_a8` | 5/10 before the §9 fix, 2/10 after |
+
+3. **The repository's own invariance test fails on this artifact.**
+   `ninfer_qwen3_5_verify_batch_real_test` with `NINFER_TEST_ARTIFACT=<qwen4 artifact>` prints
+   `concurrent decode diverged from solo decode (draft 0)` and differs at the **second** generated
+   token. The same test passes on `qwen3_8_27b_a8`, so a single fixed prompt is a weak instrument -
+   the property needs a prompt sweep, not one marker prompt.
+
+## 9. Root cause A (fixed): the GDN input convolution's schedule is keyed on batch size
+
+Stage dumps of one decode step (`NINFER_DUMP_DECODE`, per-layer and per-stage checksums of the
+hyper residual, the GDN controls, `q/k/v/z`, the recurrent output and the per-head recurrent state)
+located the first divergence at **layer 0, first decode step, stage `gdn_qc`** - the GDN input
+projection with convolution. `z` matched while `q/k/v` did not, i.e. the projection matrix product
+agreed and the depthwise convolution did not.
+
+The reason is a plan decision, not a numerical accident:
+
+```cpp
+// src/ops/gdn_input_proj/q8/q8_gdn_input_plan.cpp
+Q8GdnInputConvPlan q8_gdn_input_conv_resolve_plan(problem, batch_size) {
+    if (batch_size > 1) { return {Materialized}; }        // batched decode
+    if (problem.cols == 1) { return {DecodeFused}; }      // decode alone
+    ...
+}
+```
+
+`DecodeFused` convolves the projection's **FP32 accumulator** inside the epilogue; `Materialized`
+projects into a **BF16 plane** and convolves that. The same sequence therefore convolves a different
+value depending on whether it decodes alone or shares the round, and the published history `p`
+carries the difference into every later step. `q4_q5`, `nvfp4` and `fp8` planners contain the same
+`batch_size > 1 -> Materialized` switch.
+
+Fix (`src/ops/gdn_input_proj/gdn_conv.cuh`): the shared epilogue now rounds the projection to the
+stored BF16 value (`gdn_conv_projection`) before convolving and before publishing history, so every
+fused route computes what the materialized route computes. This is the value the materialized route
+already used, so no route becomes less accurate than the shipped batched path.
+
+Evidence: after the fix the stage dumps show `gdn_qc/kc/vc/z` bitwise equal between the solo and the
+batched run at the first decode step; the op tests (`ninfer_gdn_input_proj_conv_snapshot_test`,
+`..._conv_record_test`, `..._gdn_input_proj_test`) stay green including their FP64 references; the
+27B prompt sweep drops from 5/10 to 2/10. Qwen4 stays at 6/10 because of §10.
+
+## 10. Root cause B (open): a lane's GDN recurrent state depends on its position in the round
+
+After the §9 fix, the first divergence moves to the **recurrent output** of the next GDN layer, with
+`q/k/v/g/beta` bitwise equal and the first 16 bytes of the recurrent state equal. Two identical
+prompts in one batch (a *twin* round) reproduce it deterministically:
+
+```
+row 0 (lane A) recurrent state hash  ee82c68e...   == solo run
+row 1 (lane B) recurrent state hash  8505aa48...   != solo run
+```
+
+Per-head state sums show the difference is 1e-4..5e-3 relative on some heads and exactly zero on
+others, i.e. a *numeric* difference, not a stale or mis-indexed slot:
+
+```
+row 0  head1 0.841874   head3 2.21437   head4 0.38649   head5 identical
+row 1  head1 0.842147   head3 2.21499   head4 0.39123   head5 identical
+```
+
+Ruled out for this stage: prefill chunking (`--prefill-chunk 4096` gives the same hashes), the
+context cache (`--no-prefix-reuse` is already set), row 0 (always equal to the solo run, for both
+prompts), and the recurrent kernel's coordinate mapping (per-`blockIdx.y` row, per-row state slots -
+it has no cross-row reduction). So the difference is introduced while the state is *produced*, i.e.
+by the chunked prefill/state-passing arithmetic or by which of them ran for that lane, and 1e-4 is
+the scale of an FP32 accumulation-order difference, not of a BF16 rounding.
+
+This is the remaining cause of the Qwen4 divergence and it is not a one-line change: chunked state
+passing has to become independent of how the prefill was divided (fixed chunk-boundary-free
+accumulation, or a canonical WY representation), which is the same "make the reduction order a
+function of the request, not of the schedule" work the rest of this document describes.
+
+## 11. Root cause C (open): the GDN input projection's schedule is keyed on aggregate columns
+
+The projection itself is planned by column count (`DecodeR8Direct` at `cols == 1`,
+`SplitKMmaDirect` at `2 <= cols <= 96`). A batch of `B` decode lanes has `cols == B`, so the solo and
+the batched case run different GEMM kernels. Their BF16 *outputs* agree (int8 dot products are
+exact, and the §9 rounding makes the convolution agree), but their FP32 accumulators differ below one
+BF16 ulp, and that difference is visible through the published history `p` for the channels that
+straddle a rounding boundary. A bitwise output test can therefore pass while the state drifts, which
+is what the twin round in §10 shows after one step.
+
+Closing this means either dropping the decode-shaped projection route (it exists for a reason) or
+making both schedules accumulate the 64 group scales in the same order. Either is a performance
+decision, not just a correctness fix, so it needs an explicit product call.
+
+## 12. Long-context repeats, KV quantization, and what is still open (2026-12-10, later)
+
+The same investigation continued against the KV quantization work. Its findings are recorded here
+because they are the same class of defect and they gate every quantized-KV decision.
+
+### 12.1 Measured `--kv-dtype` matrix on this artifact (sm_89)
+
+Same artifact, same corpus (29,413 tokens, `--context 2048 --stride 1024`, `ninfer-perplexity`), and
+"natural-text prompt, four greedy repeats":
+
+| `--kv-dtype` | mean NLL | perplexity | 4 natural-text repeats | status |
+|---|---|---|---|---|
+| `bf16` | 2.045296 | 7.731447 | identical | supported |
+| `int8` | 2.043429 | 7.717024 | identical | supported |
+| `fp8` | 2.043360 | 7.716496 | identical | **experimental switch removed** |
+| `rk8v4` | 2.044051 | 7.721830 | 2 distinct / 4 | selectable, startup warning |
+| `rk4v4` | 2.046211 | 7.738528 | 2 distinct / 4 | selectable, startup warning |
+| `rk4v4-e8` | 2.045454 | 7.732667 | 2 distinct / 4 | selectable, startup warning |
+| `rk2v4-e8` | 2.066975 | 7.900884 | 3 distinct / 4 | selectable, startup warning (worst) |
+| `nvfp4`, `k8v4` | - | - | - | refused: compute capability 12.0 |
+
+The corpus is repetitive documentation prose, so the perplexity spread is small and this table ranks
+nothing; it exists to show that every quantized mode is now *measurable* (the `ninfer-perplexity`
+`--kv-dtype` list used to omit the four rotated variants) and that their cost is on the order of 1%.
+
+**fp8 no longer needs `NINFER_EXPERIMENTAL_FP8_KV`.** Its stated reason was "the Qwen4 sparse gather
+has no deterministic fp8 decode yet", but the drift is not fp8-specific: bf16 drifts on the same
+prompt, `--qsa-dense` drifts too, and on natural text bf16/int8/fp8 are all reproducible. fp8 scores
+the same perplexity as int8 and passes the real-artifact causal-score check
+(`ninfer_qwen3_5_score_real_test`, 1537-token windows, fp8 KV). The shared gap stays tracked in this
+note instead of being pinned on one dtype.
+
+**The four rotated-int4 modes stay selectable but warn once at startup.** They already diverge on a
+natural-text repeat, where bf16/int8/fp8 do not, and `rk2v4-e8` is the worst of the set by
+perplexity. Their output is still a well-formed greedy continuation - the divergence is only visible
+when the *same* greedy request is repeated, and a single request has nothing to compare against - so
+`planning/startup.cpp` prints a warning instead of refusing the mode.
+
+What the drift does and does not affect, from the measurements in this note:
+
+| scenario | affected |
+|---|---|
+| one request, any dtype | no - the continuation is a valid greedy path for the numbers it computed |
+| repeating the same greedy request at long context | **yes** - can differ; on a tie-heavy prompt (repeated sentences) every dtype drifts, on natural text only the rotated-int4 modes did |
+| temperature sampling | masked - the sampler's own randomness dominates a logit shift of a few 1e-3 |
+| session save/restore, prefix-cache replay | **yes** - replaying a retained prefix continues differently from the uninterrupted run (`cache_n 0` vs `25` measured in section 12.2) |
+| speculative decoding | output stays valid (acceptance is recomputed against the target each round); only the acceptance rate, and therefore the speed, can wobble |
+| evaluation and regression suites | **yes** - a run is not reproducible, so a diff cannot be attributed to a change |
+| crash risk | one intermittent access violation was observed once in the fp8 scoring test, and `compute-sanitizer --tool initcheck` reports ~4e5 uninitialized reads (first ones in `bf16_linear_generic_kernel`), so "only a wording difference" is not yet a safe assumption at untested shapes |
+
+### 12.2 Long-context repeats are not reproducible for *any* dtype
+
+One ~3.9 k-token prompt, greedy, `--no-prefix-reuse --no-cuda-graph --max-concurrency 1`, repeated:
+
+- `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8` all drift on a tie-heavy prompt
+  (repeated sentences); on natural text only the four rotated-int4 modes did (§12.1);
+- `--qsa-dense` still drifts at >= 2 prefill chunks; single-chunk prompts (< 512 tokens) do not;
+- `max_tokens=1` is stable; the first differing token appears later, so the drift enters during
+  prefill and is amplified by the indexer's discrete selection;
+- the pattern is *deterministic*, not random: repeating the same request sequence in two fresh
+  processes reproduces the same group sequence (e.g. `0,1,2,0,1,2,0,1`).
+
+### 12.3 Root cause 1 (fixed): the masked top-k resolved ties by thread arrival order
+
+`indexer_topk_masked_radix_kernel` (`src/ops/kernel/indexer.cuh`) selects the pools strictly above a
+radix `prefix` and then filled the remaining slots from the scores exactly equal to it with
+
+```cpp
+// ties take whichever rows the threads reach first
+const std::int32_t slot = atomicAdd(&filled, 1);
+```
+
+so *which* tied pools were selected depended on thread scheduling. A repeated prompt (logs, code,
+templates - the engine's own long-prompt fixture is repeated prose) gives hundreds of pools the same
+score, so two identical requests selected different cell sets and their greedy continuations parted
+company. The reference indexer states the rule: the best blocks with **"ties to the lower block
+index"**, and it writes selections in increasing order for the same reason.
+
+This explains the split between prompt shapes measured here:
+
+| prompt (~3.9 k tokens) | 6 greedy repeats |
+|---|---|
+| one sentence repeated 140 times (mass ties) | DRIFT, 3 distinct continuations, deterministic 3-cycle |
+| varied prose (no ties) | deterministic |
+
+Fix: each tied row now gets its rank within the tied set (chunked exclusive scan over 512-row
+chunks) and only ranks below the remaining count are written, so the lowest indices win; the
+existing bitonic sort still orders the result by score with ascending index. Verified two ways:
+
+- new `tests/ops/test_indexer.cpp::run_topk_masked_ties` asserts the rule and repeatability. On the
+  pre-fix kernel it fails with `selection 0 1 2 3 4 5 6 7 32 33 34 35 36 37 38 39` - the first eight
+  tied rows of one wave, then eight of another; with the fix it selects `0..15` and four repeated
+  calls agree;
+- the same three cases pass in a standalone check linked against the shipped `ninfer_ops.lib`.
+
+### 12.4 Still open: layer 0 of the first prefill chunk differs, with identical inputs
+
+After the tie fix the repeated prompt still cycles, so the remaining cause is upstream of the
+selection. Layer-by-layer residuals of the last column (`PROBEPREF`, per chunk and per layer) put
+it earlier than expected:
+
+- **every** layer of the **first** prefill chunk already differs between two warm identical requests
+  (39 of 40 layers; the first is enough);
+- splitting layer 0 into its mixer half and its MoE half, the **mixer output already differs**
+  (`1410098431829945` vs `57c3d14a1bd067b5`), so the MoE is not the entry point;
+- the GDN convolution/recurrent state that chunk 0 reads is **identical** for both requests
+  (`conv=b1c3695b6c660383 rec=b43a063055adc383`, and the same for chunks 1..3), and so are the
+  tokens, the token count, the weights and the hyper-connection input (the embedding).
+
+So layer 0's GDN mixer produces different numbers from identical declared inputs. Also measured:
+
+- `CUDA_LAUNCH_BLOCKING=1` does not remove the drift (it becomes a 2-cycle), so a missing stream
+  dependency is not the mechanism;
+- the answer depends on the **predecessor**: a long prompt repeated back-to-back cycles, but the
+  same prompt preceded by a *short* request agrees with itself (`L after short` and `L after short
+  x2` identical, while `L after warmup` differs). A predecessor that leaves less context residue
+  removes the divergence, which points at a buffer whose *content or size* the previous request
+  determines.
+
+Ruled out for this step: KV page layout (a page pool sized for exactly one request drifts
+identically), the pool slice and the freshly pooled keys, state-slot rotation (`src = dst = 0`), the
+prefill chunk size (512/1024/2048/4096), the context cache (`--no-prefix-reuse` disables it) and
+kernel-level atomics on this path (the GDN kernels contain none).
+
+Next: `compute-sanitizer --tool initcheck` over one short request, to test directly whether the GDN
+prefill path reads workspace it never wrote, and a predecessor-length experiment against the
+recurrent/conv workspace planes.
+
+### 12.5 What upstream does differently (reference design)
+
+`iamwavecut/ninfer-all` (`master` and `dev/rebase-698`, reachable through the local proxy) implements
+the same model family with a cleaner QSA contract (`include/ninfer/ops/qsa_indexer.h`):
+
+- "the min(512, blocks) best blocks, **ties to the lower block index**" - the tie-break is part of the
+  contract, so a selection is reproducible;
+- "writes each query's selected blocks **in increasing order**" - the cell order does not depend on
+  the scoring order;
+- "Pooled keys are deterministic functions of the cached raw keys: **an engine caches `K_b` once per
+  completed block**" - pools are written once and never rebuilt, so no rewind path can perturb them.
+
+Our fork's `rewind_indexer_sequence` re-derives pools and the carried tail from the token ring, which
+is exactly the kind of rebuild that can make a repeated request differ. Adopting the upstream shape
+(pool once per completed block; explicit lower-index tie-break; increasing cell order) is the design
+target for this fix, not a local patch.
+
+### 12.6 Also found
+
+`ninfer-perplexity` cannot score this artifact at all: `text/layers/1 prefill columns=1024:
+text/layers/ple: the round has no staged n-gram embedding`. The offline CausalScoring route does not
+stage PLE for Qwen4, so there is currently **no perplexity-based quality metric** for any KV dtype;
+`tools/eval` (45 tasks against a served endpoint) is the only available quality gate.
+
+### 12.7 State at handoff (2026-12-11) and the next experiments
+
+Fixed and verified in this tree:
+
+- the masked top-k tie rule (§12.3), with an op test that fails on the pre-fix kernel;
+- the GDN input convolution schedule (§9), which made a batch of one and a batch of N pick different
+  arithmetic;
+- Qwen4 CausalScoring (§13): the route now stages PLE, so `ninfer-perplexity` scores this artifact;
+- the fp8 KV gate is gone and the rotated-int4 modes warn (§12.1).
+
+Still open, in the order I would attack them:
+
+1. **Layer 0 of the first prefill chunk differs between two warm identical requests** (§12.4). What is
+   already excluded: the declared inputs (chunk tokens, hyper-connection input, weights), the linear
+   attention state (both planes are fully `cudaMemsetAsync`-zeroed by
+   `LinearAttentionStatePool::zero_slot`; the hash of the whole conv plane and the first 4096 floats of
+   the recurrent plane matched across requests), the workspace (zeroing the whole arena before the
+   first chunk changed nothing), a missing stream dependency (`CUDA_LAUNCH_BLOCKING=1` does not help),
+   and GPU memory errors (`compute-sanitizer --tool memcheck` reports **0 errors** on the scoring
+   route; `--tool initcheck`'s ~4e5 "uninitialized reads" are the generic bf16 linear reading padded
+   activation tails, and its first 25 are all in `bf16_linear_generic_kernel`). Next experiments, in
+   order: (a) hash the **whole** recurrent plane rather than its first 4096 floats; (b) hash the
+   `hyper_input` intermediates (`normed`, `low`, `weight_logits`) for layer 0 of chunk 0 between two
+   requests, which splits the mixer into "before the GDN input projection" and "after it"; (c) check
+   whether the difference survives with a single-chunk prompt (`--prefill-chunk 4096`) and with the
+   shortest prompt that still drifts, to bound which resource is involved; (d) instrument
+   `repeat_streams` to confirm the layer-0 input is byte-identical rather than assumed.
+2. **The real-artifact scoring test crashes intermittently on Qwen4** (4/6 in this tree, error codes
+   `0xC0000005` and `0xC0000374`, i.e. access violation and heap corruption) while `ninfer-perplexity`
+   runs many windows without crashing. GPU memory is clean under memcheck (0 errors), so the fault is
+   host-side. The PLE staging change is not the cause: without it the route always throws, and the
+   pre-change build crashes too (for that reason). Next: a small harness that calls `causal_score`
+   twice on the same Program to reproduce it outside the test, then bisect the host staging code
+   (`score_logprobs_host`, `staged_targets`, `flush`).
+3. The rotated-int4 determinism (§12.1) - they diverge on a natural-text repeat where bf16/int8/fp8 do
+   not; the warning stays until their encode/decode path is shown reproducible.
+
+1. Point the cold-start difference at its resource (dump the first-use allocations and the plan
+   widths for request 1 versus request 2 in the same process).
+2. Compare `history_frontier`/`history_valid_from`/`tail` and the state slots per round for two
+   requests whose prefill pools are byte-identical, and check whether the rewind rebuild is fed from
+   the previous request's ring.
+3. Only then re-judge the fp8 gate and the int4 variants with data.
+
+- `start-server.ps1 -Extra '--no-prefix-reuse --no-cuda-graph'` - one server, flags appended.
+- `invariance.ps1 -Model <artifact> -Pair b,a` - solo reference, then the same two prompts as one
+  batch, prints the first differing character per lane.
+- `sweep.ps1 -Model <artifact>` - the 10-prompt sweep used for the table in §8.
+- `NINFER_DUMP_DECODE=1` (a temporary tap, removed after use) printed per-layer and per-stage
+  checksums (`DECD`), the token id and cache position per row (`DECID`), the recurrent state slot
+  hash per row (`DECSTATE`/`DECHEAD`) and the top-2 logit margin per row (`DECLOGIT`).
+## 13. P1 fixed: CausalScoring stages PLE for Qwen4 (2026-12-10)
+
+`ninfer-perplexity` failed on this artifact before any window was scored:
+
+```
+error: scoring ppl.txt window 0 failed: text/layers/1 prefill columns=1024:
+       text/layers/ple: the round has no staged n-gram embedding
+```
+
+`ProgramImpl::causal_score` built its `PrefillContext` with the default `ple_plan`, and
+`TextContext::ple_inject_lane` throws when the plan is missing or too narrow. Generation's prefill
+and decode rounds stage PLE from the prompt's token history; the scoring route did not.
+
+Fix (`program/src_impl.cpp`, `causal_score`): the route now owns a `PleRuntime` bound to the
+program's fixed `PleScratch`, and per chunk calls `stage_ple` with the chunk's tokens plus the last
+`ngram_size - 1` preceding tokens, then `advance_ple_history` + `unstage_ple_state` after the chunk —
+the same lifecycle generation uses, so the PLE convolution state carries across chunks.
+
+Evidence:
+
+- `ninfer_qwen3_5_score_real_test` against this artifact (1537-token windows, **fp8 KV**, two
+  windows that must agree) prints `OK causal_score_real`. Note the test needs
+  `NINFER_EXPERIMENTAL_FP8_KV=1` for Qwen4; without it the Engine constructor throws and the process
+  aborts with no diagnostic, which is how it failed before.
+- `ninfer-perplexity --kv-dtype bf16|int8|fp8` now scores this artifact.
+
+### 13.1 First quality numbers per KV dtype (same corpus)
+
+29,413 tokens, `--context 2048 --stride 1024`, one Qwen4 artifact, mean NLL / perplexity:
+
+| `--kv-dtype` | mean NLL | perplexity |
+|---|---|---|
+| `bf16` | 2.045296 | 7.731447 |
+| `int8` | 2.043429 | 7.717024 |
+| `fp8` | 2.043360 | 7.716496 |
+
+The corpus is repetitive documentation prose, so the spread is small and this table ranks nothing;
+it exists to show the measurement now runs and to fix the command. A natural-text corpus is needed
+before any dtype decision. Also note `ninfer-perplexity`'s `--kv-dtype` list omits the int4 variants
+(`rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`), which the server accepts — until that is aligned, those
+dtypes have no quality route at all.
+
+- start-server.ps1 -Extra '<flags>' - one server, flags appended (empty args filtered).
+- drift.ps1 -Tag X -Sentences N -MaxTokensList @(1,24) -Repeats K - warms up, then repeats one long
+  prompt and reports the distinct-continuation count, plus the group id of each run.
+- kvmatrix.ps1 -Dtypes bf16,int8,fp8,... - which KV dtypes start, and their long-context repeat
+  behaviour; kvdet.ps1 is the warm-repeat variant.
+- invariance.ps1 / sweep.ps1 - the batch-invariance pair and 10-prompt sweep of §8.
+- Temporary probes used above, all env-gated and reverted: NINFER_DUMP_DECODE (per-step logits
+  hash/argmax/margin), NINFER_DUMP_SELECTION + NINFER_DUMP_AT (indexer selection cells per
+  position), and a NINFER_PROBE_POOL hash of the freshly pooled keys per chunk.
+
+## 14. Tooling used on this host (not committed; out/batchdiv)
+
+- `start-server.ps1 -Extra '<flags>'` - one server, flags appended (empty args filtered).
+- `drift.ps1 -Tag X -Sentences N -MaxTokensList @(1,24) -Repeats K` - warms up, then repeats one long prompt and reports the distinct-continuation count, plus the group id of each run.
+- `kvmatrix.ps1 -Dtypes bf16,int8,fp8,...` / `kvdet.ps1` - which KV dtypes start, and their long-context repeat behaviour.
+- `invariance.ps1` / `sweep.ps1` - the batch-invariance pair and the 10-prompt sweep of section 8.
+- Temporary probes used above, all env-gated and reverted: `NINFER_DUMP_DECODE` (per-step logits hash / argmax / margin), `NINFER_DUMP_SELECTION` + `NINFER_DUMP_AT` (indexer selection cells per position), `NINFER_PROBE_POOL` (freshly pooled keys per chunk), `NINFER_PROBE_PREFILL` (per-layer prefill residual), `NINFER_PROBE_SLOT` (the GDN state a chunk reads).

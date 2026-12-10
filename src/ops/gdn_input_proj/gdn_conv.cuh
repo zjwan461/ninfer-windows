@@ -44,6 +44,16 @@ struct NoHistoryPublish {
 // Device-side implementation detail shared by exact packed projection kernels. Projection
 // accumulators stay in the route's existing private precision; Publish changes only the side
 // effect after the convolution has consumed that accumulator.
+// The convolution's input is the *stored* projection value, not the route's private FP32
+// accumulator: routes that project into a materialized BF16 plane convolve the BF16 value, so a
+// fused epilogue must round to the same value before convolving and before publishing history.
+// Without this, the same sequence convolved from a fused and from a materialized projection
+// (decode alone vs. decode in a batch, which select different schedules) drifts by an ulp and its
+// greedy continuation changes with the batch it happens to share.
+__device__ __forceinline__ float gdn_conv_projection(float accumulator) {
+    return __bfloat162float(__float2bfloat16_rn(accumulator));
+}
+
 template <class Publish>
 struct GdnConvEpilogue {
     const __nv_bfloat16* conv_weight;
@@ -96,7 +106,7 @@ struct GdnConvEpilogue {
                 continue;
             }
 
-            const float p              = projected[token];
+            const float p              = gdn_conv_projection(projected[token]);
             float conv                 = fmaf(w0, s0, 0.0F);
             conv                       = fmaf(w1, s1, conv);
             conv                       = fmaf(w2, s2, conv);

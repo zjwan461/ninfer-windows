@@ -431,6 +431,75 @@ int run_topk_masked() {
     return check.failures;
 }
 
+// The selection is a function of the scores alone, so a tie at the k-th score has one answer: the
+// reference indexer takes the lower block indices. The fill used to take whichever rows the threads
+// reached first, which made repeated identical requests select different cells whenever a repeated
+// prompt gave many pools the same score - and every one of those choices passed the score-value
+// check the masked case above makes.
+int run_topk_masked_ties() {
+    constexpr std::int32_t kGroups = 64;
+    constexpr std::int32_t kK      = 16;
+    constexpr std::int32_t kTokens = 1;
+    constexpr std::int32_t kRatio  = 1;
+    const std::int32_t position    = kGroups - 1;
+    std::vector<std::int32_t> lowest;
+    for (std::int32_t i = 0; i < kK; ++i) { lowest.push_back(i); }
+
+    const auto run = [&](const std::vector<float>& scores) {
+        GuardedDeviceBuffer scores_device(scores.size() * sizeof(float));
+        scores_device.copy_from_host(scores.data(), scores_device.bytes());
+        GuardedDeviceBuffer positions_device(sizeof(std::int32_t));
+        positions_device.copy_from_host(&position, sizeof(position));
+        GuardedDeviceBuffer selection_device(static_cast<std::size_t>(kK) * sizeof(std::int32_t));
+        const std::vector<std::int32_t> initial(static_cast<std::size_t>(kK), -1);
+        Tensor scores_tensor(scores_device.data(), DType::FP32, {kGroups, kTokens});
+        Tensor positions_tensor(positions_device.data(), DType::I32, {kTokens, 1});
+        Tensor selection_tensor(selection_device.data(), DType::I32, {kK, kTokens});
+        std::vector<std::int32_t> first;
+        Checker check;
+        for (int repeat = 0; repeat < 4; ++repeat) {
+            selection_device.copy_from_host(initial.data(), selection_device.bytes());
+            ops::indexer_topk_masked(scores_tensor, positions_tensor, kRatio, kK, selection_tensor,
+                                     nullptr);
+            cuda_synchronize();
+            std::vector<std::int32_t> actual(static_cast<std::size_t>(kK), -1);
+            selection_device.copy_to_host(actual.data(), actual.size() * sizeof(std::int32_t));
+            if (repeat == 0) {
+                first = actual;
+                check(actual == lowest, "tied cutoff takes the lowest indices");
+                if (actual != lowest) {
+                    std::fprintf(stderr, "diag selection");
+                    for (const std::int32_t index : actual) { std::fprintf(stderr, " %d", index); }
+                    std::fprintf(stderr, "\n");
+                }
+            } else {
+                check(actual == first, "repeated call selects the same cells");
+            }
+        }
+        return check.failures;
+    };
+
+    int failures = 0;
+    {
+        std::vector<float> scores(kGroups, 0.0f);
+        for (std::int32_t g = 0; g < 40; ++g) { scores[g] = 1.0f; }
+        failures += run(scores);
+    }
+    {
+        std::vector<float> scores(kGroups, 1.0f);
+        scores[0] = 2.0f;
+        failures += run(scores);
+    }
+    {
+        std::vector<float> scores(kGroups);
+        for (std::int32_t g = 0; g < kGroups; ++g) {
+            scores[g] = static_cast<float>(kGroups - g);
+        }
+        failures += run(scores);
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -449,6 +518,7 @@ int main() {
     failures += run_group_first();
     failures += run_norm_rope();
     failures += run_topk_masked();
+    failures += run_topk_masked_ties();
     if (failures == 0) { std::cout << "OK indexer\n"; }
     return failures == 0 ? 0 : 1;
 }

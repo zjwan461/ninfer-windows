@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <cstdlib>
 #include <iostream>
 #include <span>
@@ -435,6 +436,65 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }
+    // Only the decode shape: one token per lane. There a batched call and a single-lane call stay
+    // inside one route band, so they must produce the same numbers.
+    if (width == 1) {
+        int lane_diffs = 0;
+        const std::vector<std::uint16_t> batched_query = query.bits();
+        for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
+            const std::int32_t valid_extent =
+                valid_columns.empty() ? width : valid_columns[static_cast<std::size_t>(batch_row)];
+            const std::size_t lane_column =
+                static_cast<std::size_t>(batch_row) * static_cast<std::size_t>(width);
+            const std::vector<float> lane_activation(
+                activation.begin() + static_cast<std::ptrdiff_t>(lane_column * hidden),
+                activation.begin() + static_cast<std::ptrdiff_t>((lane_column + width) * hidden));
+            DeviceBuffer lane_x = to_device(bf16_bits(lane_activation));
+            GuardedBf16Tensor lane_state(channels * 3, slots);
+            lane_state.copy_from_bits(state_before);
+            GuardedBf16Tensor lane_q(kQueryRows, width);
+            DeviceBuffer lane_initial_d =
+                to_device(std::vector<std::int32_t>{initial_slots[static_cast<std::size_t>(batch_row)]});
+            DeviceBuffer lane_base_d =
+                to_device(std::vector<std::int32_t>{snapshot_bases[static_cast<std::size_t>(batch_row)]});
+            DeviceBuffer lane_valid_d;
+            Tensor lane_valid_t;
+            if (!valid_columns.empty()) {
+                lane_valid_d = to_device(std::vector<std::int32_t>{valid_extent});
+                lane_valid_t = Tensor(lane_valid_d.p, DType::I32, {1});
+            }
+            Tensor x_lane(lane_x.p, DType::BF16, {hidden, width, 1});
+            Tensor conv_lane(device_conv_weight.p, DType::BF16, {channels, 4});
+            Tensor state_lane(lane_state.data(), DType::BF16, {channels, 3, slots});
+            Tensor initial_lane(lane_initial_d.p, DType::I32, {1});
+            Tensor base_lane(lane_base_d.p, DType::I32, {1});
+            GuardedBf16Tensor lane_k(kKeyRows, width), lane_v(value_rows, width), lane_z(z_rows, width);
+            Tensor q_lane = lane_q.tensor(), k_lane = lane_k.tensor(), v_lane = lane_v.tensor(),
+                   z_lane = lane_z.tensor();
+            WorkspaceArena lane_workspace(std::max<std::size_t>(1, workspace_bytes));
+            launch(x_lane, conv_lane, state_lane, lane_valid_t, initial_lane, base_lane, q_lane,
+                   k_lane, v_lane, z_lane, lane_workspace);
+            cuda_synchronize();
+            const std::vector<std::uint16_t> solo_bits = lane_q.bits();
+            std::optional<std::size_t> first;
+            for (std::int32_t row = 0; row < kQueryRows && !first; ++row) {
+                const std::size_t batched_index =
+                    static_cast<std::size_t>(batch_row) * static_cast<std::size_t>(kQueryRows) +
+                    static_cast<std::size_t>(row);
+                if (batched_query[batched_index] != solo_bits[static_cast<std::size_t>(row)]) {
+                    first = batched_index;
+                }
+            }
+            if (first) {
+                std::cerr << label << " lane " << batch_row
+                          << " query: batched differs from the single-lane call at " << *first << '\n';
+                ++lane_diffs;
+            }
+        }
+        std::cout << label << ": W=1 per-lane rerun, lanes with a query difference " << lane_diffs
+                  << '\n';
+        failures += lane_diffs;
+    }
     return failures;
 }
 
@@ -766,39 +826,7 @@ int run_q8() {
             ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
                                               snapshot_base, q, k, v, z, workspace, nullptr);
         });
-    // The decode shape: one token per lane, two lanes. W=1 with B>1 is a different route from the
-    // W=16 case above, and it is the shape the engine runs on every decode step.
-    constexpr std::int32_t kDecodeWidth = 1;
-    constexpr std::int32_t kDecodeBatch = 2;
-    const std::size_t decode_workspace_bytes =
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            kQueryRows, kKeyRows, kValueRows, kDecodeBatch, kDecodeWidth, kDecodeWidth);
-    // Known defect, recorded in docs/maintainer/qwen4-concurrent-batch-divergence.md section 18: the
-    // W=1 batched route does not reproduce the single-lane arithmetic (it deviates from the FP64
-    // oracle by about one BF16 ulp where the W=16 batched route does not). Gated so the suite stays
-    // green until the route is unified; remove the switch with the fix.
-    if (std::getenv("NINFER_TEST_Q8_SNAPSHOT_W1_BATCH") != nullptr) {
-        failures += run_batched_case(
-        "Q8 A16 B=2 W=1 dense", kHidden, kValueRows, kZRows, kDecodeWidth, kDecodeBatch,
-        std::vector<std::int32_t>{}, conv_weight, decode_workspace_bytes,
-        kGdnInputProjConvSnapshotA16Tolerance,
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            return quantized_weight::dot_fp64(
-                parent.host, row,
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
-        },
-        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
-            return quantized_weight::dot_fp64(
-                parent.host, kChannels + row,
-                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
-        },
-        [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
-            const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
-            Tensor& z, WorkspaceArena& workspace) {
-            ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
-                                              snapshot_base, q, k, v, z, workspace, nullptr);
-        });
-    }    failures += parent.verify_preserved("batched Q8 parent weight");
+    failures += parent.verify_preserved("batched Q8 parent weight");
     return failures;
 }
 

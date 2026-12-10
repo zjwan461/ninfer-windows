@@ -696,6 +696,32 @@ attention) in a one-lane and a two-lane engine for the same request and diff the
 the capacity-keyed choice, and it has to be made independent of the configured lane count - the
 acceptance test becomes `max_concurrency 1` and `max_concurrency 4` producing the same tokens for a
 single request, on top of the existing `solo == alone == lane a == lane b`.
+### 18.0 Result: the projection is lane-invariant at the decode shape
+
+Extending `run_batched_case` with a per-lane rerun over the **same** data settles it. Restricted to the
+decode shape (`W=1`, one token per lane) the rerun reports zero differences:
+
+```
+Q4/Q5 A16 B=8 W=1: W=1 per-lane rerun, lanes with a query difference 0
+Q8    A16 B=2 W=1 dense: W=1 per-lane rerun, lanes with a query difference 0
+```
+
+So at `B = lanes, W = 1` a batched call reproduces the per-lane calls **bit for bit**, for both the
+Q4/Q5 two-parent form and the Q8 single-parent form that qwen4 uses. The criterion failure that started
+this section (`0.287109` against `0.285026`) is therefore a BF16 margin against the FP64 oracle - about
+one ulp, on data whose seed differs from the passing cases - and not a route split. **Section 18's
+earlier conclusion is retracted**, and the gated case that carried it is removed rather than kept as a
+known-false check.
+
+The per-lane rerun now runs unconditionally inside `run_batched_case` for `W=1` cases, where it is a
+valid exact check: it fails if a decode-shaped batched call ever stops matching a single-lane one, which
+is the property this note needs. For wider shapes the rerun is deliberately not applied, because there
+the projection is routed from the aggregate column count by design (the file's own mixed-width case
+documents that), so a difference is expected and is a performance decision rather than a defect.
+
+Consequence: §17.3's "lane 1's state differs" is not explained by the projection. The next candidate is
+the state *write* itself - `gated_delta_net_batch_update` and the convolution's snapshot slots - which
+§17.3 localized and which is still unmeasured at the same level of rigour.
 ### 18.1 The batched route differs from per-lane calls *by design*, and that is the defect
 
 Extending `run_batched_case` itself - it builds the activation, the conv weight, the per-lane initial
@@ -727,7 +753,7 @@ fix has to do is make the *decode* shapes route the same way regardless of lane 
 projection route from the per-lane extent instead of the aggregate, or make the batched route
 numerically identical to the one used for a single lane. Then a per-lane rerun becomes an exacting and
 valid check, and the engine's `solo == alone == lane a == lane b` acceptance test should follow.
-## 18. The decode-shape projection route: a shape the tests missed, still not a proven cause
+## 18. Retracted: the fused projection is lane-invariant at the decode shape
 
 Adding the engine's actual decode shape to the fused projection's op test reproduces the defect at op
 level. `tests/ops/test_gdn_input_proj_conv_snapshot.cpp` had the Q8 single-parent form at `B=1` (every

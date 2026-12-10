@@ -848,6 +848,32 @@ fused decode launch inside the op (it already owns the tensors and the slot sele
 is needed), or make the materialized accumulator reproduce the fused rounding at `W=1`. Then the case
 above, the Engine harness (`solo == alone == lane a == lane b`) and the `max_concurrency 1 == 4` check
 all become acceptance tests for one arithmetic.
+### 19.1 Found it: the PLE path
+
+Disabling the PLE injection at its one call site (`ple_inject`, gated by a temporary environment
+variable for the experiment) makes the same pair deterministic:
+
+```
+=== PLE on ===   pair lane b: 248044 22 15 20 16 17 18 19
+                 solo==1-lane-vs-2lane 1 | alone==a 1 | a==b 0 | solo==a 1
+=== PLE off ===  pair lane b: 3056 271 3056 198 3056 198 ...
+                 solo==1-lane-vs-2lane 1 | alone==a 1 | a==b 1 | solo==a 1
+```
+
+The token stream with PLE off is meaningless on its own - PLE is part of the model's mathematics - but
+that is not what this comparison measures. What it measures is whether two co-batched identical requests
+compute the same thing, and with PLE out of the loop they do: `a == b == solo == alone`.
+
+So the batch-dependent arithmetic is in PLE: the n-gram hash, the gather, the per-lane convolution or the
+injection into the residual streams. That also explains the content dependency of §19 - PLE is the only
+part of this model whose work is a function of the token history rather than of the current token alone,
+so it is the only part that can behave differently for two *equal* histories while behaving correctly for
+two different ones.
+
+The temporary switch is reverted; the next step bisects PLE's stages the same way (hash, gather,
+convolution, injection), each gated by its own temporary switch, and the engine pair as the oracle. Given
+that the convolution state is committed lane by lane in `ple_commit_verify` and that the PLE plan carries
+per-lane `record`/`snapshot`/`state` buffers, that commit is the first place to look.
 ## 19. It takes two *identical* requests (2026-12-11)
 
 Three facts together finally separate the cause from the noise:

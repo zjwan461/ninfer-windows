@@ -946,6 +946,24 @@ prints `solo`, `alone`, the identical pair's two lanes, then a distinct-prompt p
 output is `solo == alone == pair lane a`, `pair lane b` diverging from the third token on, and
 `p lane matches solo 1 | q lane matches solo 1` for the distinct pair.
 
+### What has been ruled out inside PLE
+
+- **The convolution state.** Zeroing the per-lane PLE convolution state and skipping
+  `ple_conv_state_update` does not remove the divergence (`a==b 0` still), so the difference is in the
+  round's own PLE mathematics, not in what the state carries.
+- **The staging copy's completion.** `stage_ple_lane` copies the gathered n-gram embedding from a
+  `PinnedHostBuffer` that dies with the call, through `cudaMemcpyAsync` on whatever stream the caller
+  passes (`nullptr` from `decode.cpp`). That is a use-after-free unless `cudaFreeHost`'s implicit
+  synchronisation happens to order it, so an explicit `cudaStreamSynchronize` was measured - and it left
+  the divergence unchanged, so it is not the mechanism (the change was reverted rather than kept as
+  unproven hardening).
+- **The staging loop's per-lane data.** `decode.cpp` stages each lane with its own `ledger` history, its
+  own `token`, `start_position = sequence.execution_frontier`, `lane = row` and `lanes = lanes.size()`,
+  after `bind_ple_scratch(sequence.ple, ple_scratch, row)`. `ple_inject` likewise loops lanes and every
+  per-lane buffer is indexed by `slot = lane`. Reading both loops does not show a shared buffer; if the
+  defect is an offset it is inside `ple_gather_host`/`ops::ple_gate`/`ops::ple_conv` at `T=1` rather than
+  in the loops.
+
 ### Next step
 
 Bisect PLE's stages with the same switch technique, in this order: the n-gram hash and gather

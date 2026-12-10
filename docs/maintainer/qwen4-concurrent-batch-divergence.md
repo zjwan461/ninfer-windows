@@ -571,6 +571,39 @@ dtypes have no quality route at all.
 - `invariance.ps1` / `sweep.ps1` - the batch-invariance pair and the 10-prompt sweep of section 8.
 - Temporary probes used above, all env-gated and reverted: `NINFER_DUMP_DECODE` (per-step logits hash / argmax / margin), `NINFER_DUMP_SELECTION` + `NINFER_DUMP_AT` (indexer selection cells per position), `NINFER_PROBE_POOL` (freshly pooled keys per chunk), `NINFER_PROBE_PREFILL` (per-layer prefill residual), `NINFER_PROBE_SLOT` (the GDN state a chunk reads).
 
+## 17. The engine's configured concurrency changes the numbers (2026-12-11)
+
+The probes above were rebuilt with the cache position attached to every hash, so a batched lane can be
+compared against a solo run at the same position. The surprising result is not about batching at all:
+
+```
+(layer, position) keys: 210; keys with more than one distinct hash: 210
+  L5_P12 -> 709f8104b398a1a6, 7e44d2a1cc54784f, 4266a89fbfc95cc9
+```
+
+Three distinct residuals at every (layer, position): one from the one-lane engine (`solo`), one from
+the two-lane engine serving a **single** request (`alone`), and one from the pair. So a request that
+runs alone through a two-lane engine does not compute what the same request computes through a one-lane
+engine - the difference needs **no batching, no second request and no overlap**, only a different
+`max_concurrency`.
+
+That reframes the whole search:
+
+- it is not "the second lane is special" and not "sharing a round changes the arithmetic"; it is that
+  the engine's configuration leaks into the per-token arithmetic;
+- the earlier observations fit: with `--max-concurrency 1` every repeat agreed (§12.4 verification),
+  while a four-lane server produced variants (§15), and the "overlap required" result of §15 was really
+  "a server with more than one lane required";
+- the leading explanation is a schedule keyed on **planned capacity** (workspace extents, lane count,
+  token interval) instead of the live token count - the same class as §11's projection keyed on
+  aggregate columns, and the shape the planning queries expose (`..._workspace_capacity_bytes(...,
+  min_tokens, max_tokens)`).
+
+Next: print the schedule names the decode round actually chooses (projection, convolution, linear,
+attention) in a one-lane and a two-lane engine for the same request and diff them. Whatever differs is
+the capacity-keyed choice, and it has to be made independent of the configured lane count - the
+acceptance test becomes `max_concurrency 1` and `max_concurrency 4` producing the same tokens for a
+single request, on top of the existing `solo == alone == lane a == lane b`.
 ## 15. Still open: a batched decode step is not one arithmetic
 
 Single-request repeats are reproducible after root cause 2 (§12.4): 6/6 at 24 tokens, 4/4 at 64 and

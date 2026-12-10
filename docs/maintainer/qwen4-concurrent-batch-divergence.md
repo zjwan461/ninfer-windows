@@ -740,6 +740,20 @@ and at `B=2, W=16` - but those cases use different activation and initial-state 
 is not like for like. A BF16 output compared against an FP64 oracle sits one ulp away by construction,
 and whether that crosses a 3.2e-3 relative bound depends on the data.
 
+**The same-data comparison was attempted and hit the layout trap again.** A hand-written case built
+each lane's activation as one contiguous block, handed the op a `(hidden, 1, 2)` tensor whose
+auto-computed strides interleave the lane innermost, and compared the results accordingly; it reported
+every output differing at index 1 (`row 0, lane 1`). That is not usable either way: the file's own
+`run_batched_case` builds the activation through `make_bf16_activation(hidden, aggregate_columns)` and
+a `Tensor` of the same logical shape, which is the construction the op was written against, and the
+hand-rolled one disagrees with it about where lane 1 lives.
+
+The right way to settle §18 is therefore to extend `run_batched_case` itself - it already builds the
+activation, the conv weight, the per-lane initial slots and the guarded outputs the op expects - so that
+it *also* runs the same rows one lane at a time and compares the two bit for bit, instead of
+re-deriving the layout by hand. This is the third time in this note that a hand-built comparison
+reported a difference that the harness's own construction does not reproduce; the layout, not the
+kernel, keeps being the thing that differs.
 The attempt was reverted. The case stays gated behind `NINFER_TEST_Q8_SNAPSHOT_W1_BATCH` but is now a
 *pending* qualification: to settle it, run `B=1` and `B=2` on **identical** activation and initial state
 and compare bit for bit. If they differ, the route split is real after all and the fix stands; if they

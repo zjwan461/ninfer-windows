@@ -620,6 +620,32 @@ GDN layer whose input matches the solo run's.
 The earlier "the layer input differs at position 7" line was the broken `nb[2]` lane index, not a
 measurement; it is struck from the record.
 
+### 17.3 The lane-1 state write is what differs
+
+Probing layer 5's GDN state per lane (convolution and recurrent, at the slot each lane owns) gives the
+first fully aligned, unambiguous result:
+
+```
+position 6  alone lane0 conv=43d0990f... rec=92538f77...   pair lane0 43d0.../9253...   pair lane1 43d0.../9253...
+position 7  solo  lane0 conv=3f6311a2... rec=07196fe2...   pair lane0 3f63.../0719...   pair lane1 a608.../8c5a...
+position 8  solo  lane0 conv=730a3162... rec=06cf0084...   pair lane0 fc2a.../9665...   pair lane1 f87a.../2582...
+```
+
+At position 6 every configuration hands the layer the same state, and the tokens are the same
+(`248044`), yet after that step lane 1's state is different at position 7 while lane 0's is still
+identical to solo's - and by position 8 lane 0 diverges too, because it has consumed one state written
+inside a two-lane round.
+
+So the defect is in the **state write of a batched step, for every lane but the first**: lane 0 lands on
+the correct values, lane 1 does not, from the same input state and the same token. Both ops involved
+(`gdn_input_proj_conv_snapshot` for the convolution history, `gated_delta_net_batch_update` for the
+recurrent state) pass their existing oracle tests, which evaluate each lane against the FP64 reference
+with a tolerance - so the likely remaining hole is the *slot mapping*: which slot each lane's new state
+is written to, which those tests exercise with their own slot layout rather than the engine's.
+
+Next: an op-level check that writes two lanes' state through the snapshot op with the engine's exact
+slot assignment and compares each lane's written state against a one-lane call, bit for bit. If the
+slots are right and the values still differ, the same comparison moves to the recurrent update.
 Next: probe layer 5's GDN block itself - the convolution state that goes in and out, and the recurrent
 state before and after - per lane, at the same position, comparing the batched lane against the solo
 run. That is the last unmeasured link, and the ops are already known to be batch-invariant in

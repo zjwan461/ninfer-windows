@@ -906,6 +906,36 @@ Next: run the same pair with the context cache taken out of the picture (the sta
 or the cache disabled), and check whether the second lane then matches. If it does, the defect is in the
 cache's per-request bookkeeping rather than in any kernel - which is also where the "identical requests"
 condition points.
+## 21. The criterion: the logits differ for *every* lane in a batch (2026-12-11)
+
+Worth stating plainly, because several experiments in this note were judged the wrong way. From the
+same-position logits in §16.2f:
+
+```
+one-column call   p7 arg=15 margin 1.7500
+batched lane a    p7 arg=15 margin 1.6250
+batched lane b    p7 arg=16 margin 1.1875
+```
+
+The **first** lane's logits differ from the solo run too, by 0.125; it merely keeps the same argmax for
+the eight tokens measured, while the second lane crosses a boundary. So "the two lanes produced different
+tokens" is a *symptom*, and "lane a matched solo" was luck, not evidence that lane a is computed
+correctly.
+
+Consequences for how this work should continue:
+
+- The observable to fix is **`logits(batch) == logits(solo)` bitwise at every position**, not token
+  equality. A perturbation experiment judged by a short token continuation can pass or fail by accident -
+  the PLE experiments in §18/§19 are exactly that failure mode, and were withdrawn.
+- The engine harness should compare margins, not sequences: run one request alone, then the same request
+  co-batched, and diff the per-position top-1 margin. The existing `NINFER_PROBE_LOGITS` dump in
+  `program/decode.cpp` prints `p<position> arg<index> m<margin>` and is enough to do it.
+- Every "this op is batch-invariant" claim in this note is still valid, because those were bitwise
+  op-level comparisons with distinct per-lane data, not token comparisons.
+
+The first instrument to build next is therefore the margin diff: same request, alone versus co-batched,
+per position. That turns "one lane diverges after three tokens" into "the logits move by X at position p",
+which is what a fix has to drive to zero.
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

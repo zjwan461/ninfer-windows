@@ -972,11 +972,22 @@ Single-request determinism is therefore solved at the shapes that matter for gre
 
 ### What is localized but not fixed
 
-The co-batched divergence is in **PLE**, established by disabling the one `ple_inject` call site: with
-PLE off, two identical co-batched requests agree (`a == b == solo == alone`); with it on, the second lane
-diverges (`248044 22 15 20 16 ...` against `248044 22 15 4 314 ...`). Removing the convolution *state*
-does not remove the divergence, so it is in the round's own PLE mathematics rather than in the state
-handling.
+**A first version of this section said the divergence was in PLE. That is withdrawn** (§19, §21): the
+evidence was a token continuation judged after changing the model's mathematics, and the margin dump
+shows the batched logits move for *every* lane - including the one whose tokens still match - so token
+equality cannot support a conclusion either way.
+
+What is left, stated only in terms of measurements that do not perturb the model:
+
+- co-batching changes the logits of every lane at positions past the first round: at position 7 a solo
+  call and a one-request two-lane engine both read `arg=22 margin=5.0625`, while the first lane of an
+  identical pair reads `arg=11 margin=6.6875` (§21.1). Token sequences only show this for the lane whose
+  margin crosses zero.
+- the very first co-batched round still agrees (`arg=15 margin=5.875` everywhere), so whatever changes the
+  arithmetic starts after it.
+- the first differing residual is layer 5's output, inside a GDN layer whose input matches the solo run's
+  (§16.2g).
+- it needs two *identical* requests: two different prompts co-batch exactly, tokens and behaviour (§19).
 
 Everything else is cleared, each with its own evidence:
 

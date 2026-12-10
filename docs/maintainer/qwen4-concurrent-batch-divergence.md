@@ -799,6 +799,19 @@ The convolution is the first thing to check there, because its plan still choose
 their rounding agree at the epilogue and reduced the batch-invariance failures on the 27B from 5/10 to
 2/10, but it evidently does not make them identical, and on this artifact it changed nothing.
 
+A stage-by-stage probe inside the GDN block (`NINFER_PROBE_SNAPSHOT`, hashing the fused projection's
+input and its q/k/v/z outputs per lane) ran, but its result is **not** usable as evidence, and the
+reason is worth writing down: the probe printed no position, so the two-lane rounds could only be
+compared against a *set* of one-lane hashes, and almost none of the batched values appeared in that
+set. That is expected even when the arithmetic is identical, because the lanes and the solo run do not
+cover the same positions in the same order - the same alignment failure this note keeps hitting
+(§15, §16.2e).
+
+So the instrument needs one more field before it can convict anything: **print the cache position with
+every hash**, then compare a batched lane against the solo run *at the same position* (the two are one
+round apart, §16.2e, so the mapping is `pair round k, lane b` <-> `solo round k`). With positions in
+the dump, the layer-5 result above can be walked inward stage by stage - projection input, then
+q/k/v/z, then the recurrent update - and each step either matches or it does not.
 Next: an op-level column-invariance check of the GDN projection+conv pair - column 0 of a one-column
 call against column 0 of a two-column call, and each column against a solo run of its own row - which
 will say whether §9's unification is complete or whether the two schedules still differ somewhere else

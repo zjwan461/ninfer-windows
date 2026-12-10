@@ -84,7 +84,8 @@ void indexer_rope_apply(const Tensor& x, std::int32_t rotate, std::int32_t rotar
 }
 
 void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
-                    std::int32_t head_dim, float scale, cudaStream_t stream) {
+                    std::int32_t head_dim, float scale, cudaStream_t stream,
+                    const std::int32_t* groups_step, std::int32_t grid_groups) {
     require_bf16(q, "indexer_scores q");
     require_bf16(k, "indexer_scores k");
     require_f32(scores, "indexer_scores scores");
@@ -94,7 +95,8 @@ void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32
         scores.ne[0] != groups || scores.ne[1] != tokens) {
         throw std::invalid_argument("indexer_scores: shape mismatch");
     }
-    detail::indexer_scores_launch(q, k, scores, heads, head_dim, tokens, groups, scale, stream);
+    detail::indexer_scores_launch(q, k, scores, heads, head_dim, tokens, groups, scale, stream,
+                                  groups_step, grid_groups);
 }
 
 void indexer_topk(const Tensor& scores, std::int32_t k, Tensor& selection, cudaStream_t stream) {
@@ -147,7 +149,8 @@ void indexer_norm_rope(const Tensor& x, const Tensor& weight, const Tensor& cos,
 }
 
 void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
-                         std::int32_t k, Tensor& selection, cudaStream_t stream) {
+                         std::int32_t k, Tensor& selection, cudaStream_t stream,
+                         const std::int32_t* groups_step) {
     require_f32(scores, "indexer_topk_masked scores");
     if (positions.dtype != DType::I32 || selection.dtype != DType::I32) {
         throw std::invalid_argument("indexer_topk_masked: positions/selection must be i32");
@@ -156,7 +159,7 @@ void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int
         selection.ne[0] != k || selection.ne[1] != scores.ne[1]) {
         throw std::invalid_argument("indexer_topk_masked: shape mismatch");
     }
-    detail::indexer_topk_masked_launch(scores, positions, ratio, k, selection, stream);
+    detail::indexer_topk_masked_launch(scores, positions, ratio, k, selection, stream, groups_step);
 }
 
 void indexer_selection(const Tensor& pools, const Tensor& positions, std::int32_t ratio,

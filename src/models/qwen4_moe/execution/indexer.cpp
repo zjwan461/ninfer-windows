@@ -28,6 +28,7 @@ IndexerSequence make_indexer_sequence(const QsaConfig& qsa, std::int32_t max_gro
     }
     IndexerSequence sequence;
     prepare_indexer_sequence(sequence, qsa, full_layers, rotary, max_groups);
+
     for (auto& layer : sequence.layers) {
         layer.capacity_groups = max_groups;
         layer.max_groups      = max_groups;
@@ -85,6 +86,10 @@ void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
             layer.capacity_groups = max_groups;
             layer.max_groups      = max_groups;
         }
+    }
+    if (sequence.step.p == nullptr) {
+        sequence.step = DeviceBuffer(sizeof(std::int32_t) * kIndexerStepCount);
+        CUDA_CHECK(cudaMemsetAsync(sequence.step.p, 0, sequence.step.bytes, nullptr));
     }
 }
 
@@ -232,12 +237,27 @@ IndexerProfile& indexer_profile() {
     return profiler;
 }
 
+// Pinned source for the per-step upload. Pinned because a plain pageable H2D copy is not capturable;
+// one buffer is enough since the copy is consumed in stream order.
+std::int32_t* step_scratch_host() {
+    static std::int32_t* host = [] {
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, sizeof(std::int32_t) * kIndexerStepCount,
+                          cudaHostAllocPortable) != cudaSuccess) {
+            return static_cast<std::int32_t*>(nullptr);
+        }
+        return static_cast<std::int32_t*>(raw);
+    }();
+    return host;
+}
+
 } // namespace
 
 void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, float theta,
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
                      std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
-                     WorkspaceArena& workspace, cudaStream_t stream) {
+                     WorkspaceArena& workspace, cudaStream_t stream,
+                     const std::int32_t* groups_step) {
     const std::int32_t tokens = hidden.ne[1];
     const std::int32_t ratio  = qsa.group_size;
     if (tokens <= 0 || ratio <= 0) {
@@ -350,18 +370,30 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     }
     cache.tail = tail;
 
+    // Shapes are the plan's capacity, never the live count: a captured graph bakes them, and a step
+    // that appends one token changes the live count every time. The live count reaches the kernels
+    // through `groups_step`, which is what actually masks the pools that exist so far.
     const std::int32_t budget_groups = qsa.budget / ratio;
-    const std::int32_t top_groups    = std::min(budget_groups, cache.groups);
-    Tensor used   = cache_view.slice(1, 0, cache.groups);
-    Tensor scores = make_columns(workspace, DType::FP32, cache.groups, tokens);
+    const std::int32_t top_groups    = std::min(budget_groups, cache.capacity_groups);
     IndexerProfile& ip = indexer_profile();
+    if (groups_step != nullptr) {
+        // Pinned host write then a plain H2D copy: capturable, and it re-reads this source on replay.
+        std::int32_t* host = step_scratch_host();
+        host[kIndexerStepGroups] = cache.groups;
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(groups_step),
+                                   host + kIndexerStepGroups, sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+    Tensor scores = make_columns(workspace, DType::FP32, cache.capacity_groups, tokens);
     ip.mark(stream);
-    ops::indexer_scores(query, used, scores, heads, head_dim,
-                        1.0f / std::sqrt(static_cast<float>(head_dim)), stream);
+    ops::indexer_scores(query, cache_view, scores, heads, head_dim,
+                        1.0f / std::sqrt(static_cast<float>(head_dim)), stream, groups_step,
+                        cache.capacity_groups);
     ip.mark(stream);
     Tensor pool_selection = make_columns(workspace, DType::I32, top_groups, tokens);
     ip.mark(stream);
-    ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream);
+    ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream,
+                             groups_step);
     ip.mark(stream);
     ip.mark(stream);
     ops::indexer_selection(pool_selection, positions, ratio, top_groups, selection, stream);

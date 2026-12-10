@@ -31,8 +31,12 @@ void indexer_rope_apply(const Tensor& x, std::int32_t rotate, std::int32_t rotar
 
 // scores[g, t] = relu(sum over heads and channels of q[head*head_dim+c, t] * k[c, g]) * scale,
 // q is [heads*head_dim, tokens] FP32-computable BF16 input, k is [head_dim, groups] BF16.
+// `groups_step` is device memory holding the live pool count; `grid_groups` is the capacity the grid
+// was sized for, so the launch shape does not follow the request. Both are optional - a caller that
+// passes neither gets the count from the score tensor's shape.
 void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
-                    std::int32_t head_dim, float scale, cudaStream_t stream);
+                    std::int32_t head_dim, float scale, cudaStream_t stream,
+                    const std::int32_t* groups_step = nullptr, std::int32_t grid_groups = 0);
 
 // Per column (query) top-k selection over the rows (groups) of `scores` [groups, tokens] FP32.
 // selection is I32 [k, tokens] holding the selected row indices, ordered by descending value except
@@ -56,7 +60,8 @@ void indexer_norm_rope(const Tensor& x, const Tensor& weight, const Tensor& cos,
 // Per-column top-k over pools complete at the query's absolute `positions[token]`; selection is
 // I32 [k, tokens] with -1 padding.
 void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
-                         std::int32_t k, Tensor& selection, cudaStream_t stream);
+                         std::int32_t k, Tensor& selection, cudaStream_t stream,
+                         const std::int32_t* groups_step = nullptr);
 
 // Expands the per-query pool selection into physical token indices: every selected pool
 // (`rank < budget`, value >= 0) contributes its `ratio` tokens, the incomplete pool of the

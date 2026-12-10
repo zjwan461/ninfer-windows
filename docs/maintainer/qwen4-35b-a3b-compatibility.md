@@ -1214,3 +1214,41 @@ to about 60% because the drafts are no longer accepted on a corrupted continuati
 Tool: `NINFER_DUMP_VERIFY=1 ninfer ... --print-token-ids` prints four verify rounds (columns with
 their positions and argmax) and, for rounds of at most eight columns, the indexer's pool count,
 carried tail and each column's first/last selected cells.
+
+
+## 14. Making the indexer route capture-eligible
+
+The indexer route could not be captured, which is why it lost to `--qsa-dense` at every context
+length even after the indexer itself was made four times cheaper. A graph freezes kernel arguments
+and launch shapes at capture time, and this route changed both on every token.
+
+Strata's design for the same problem is a single device buffer of per-token values, written with one
+pinned H2D copy per step:
+
+    enum QsaStep : int { kStepPos, kStepNKv, kStepNBid, kStepWidth, kStepCount };
+    /// This exists so the QSA layer can be a CUDA graph... any per-token argument is frozen at its
+    /// first-token value on replay - silently, because the graph still runs and still produces
+    /// finite output.
+
+Three changes bring this route to the same shape:
+
+1. **The pool cache is sized from the plan, not on demand.** `indexer_prefill` used to grow the
+   compressed-key cache with a `cudaMalloc` when a request needed more pools than the last one -
+   inside a decode step, so never capturable, and it made the topology depend on which request
+   arrived first. It is now sized to `capacity / group_size + 2` and a step that would overflow
+   throws.
+2. **The live pool count reaches the kernels through memory** (`IndexerStep` in the sequence, one
+   pinned H2D copy per step). `indexer_scores` and `indexer_topk_masked` take a `groups_step` device
+   pointer and mask with it, so the argument list no longer carries a per-token scalar.
+3. **Shapes come from the capacity.** The score tensor and the score grid span `capacity_groups`
+   instead of the live count, so a step that appends one token launches the same topology as any
+   other. A tile beyond the live pools returns early.
+
+Opt in with `NINFER_QWEN4_INDEXER_GRAPH=1`. Capture succeeds, the twelve-token continuation is
+identical to the eager route, and in one same-window pair the sparse route went from 80.2 to 99.7
+tok/s - above `--qsa-dense`'s 97.5 measured earlier, which is the first time the indexer route has
+not been the slower one.
+
+Remaining before this can be the default: `sparse_attention`'s workspace retry loop
+(`while (clashes(...))`) still re-allocates per call, and the route has not been through a
+multi-request concurrency run.

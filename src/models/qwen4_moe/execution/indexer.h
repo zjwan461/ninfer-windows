@@ -45,8 +45,20 @@ struct IndexerLayerCache {
 };
 
 // P4 (QSA): one cache per full-attention layer, owned by the Program.
+// Per-step values the indexer kernels must not receive as host arguments: a captured graph freezes
+// kernel arguments at capture time, so a step count that changes every token has to arrive through
+// memory. One buffer per sequence because every full-attention layer of a sequence shares the count.
+enum IndexerStep : int {
+    kIndexerStepGroups = 0,   // pools that have completed, i.e. what the selection may choose from
+    kIndexerStepCount  = 1,
+};
+
 struct IndexerSequence {
     std::vector<IndexerLayerCache> layers;
+    // device: IndexerStep int32, written by a pinned H2D copy each step. Passing the live pool count
+    // through memory is what lets the indexer kernels keep a constant argument list, which is the
+    // precondition for capturing this route.
+    DeviceBuffer step;
     // False when the sequence continues a prefix whose compressed keys this Program cannot
     // restore (a shared-prefix fork). Every query then reads the dense causal mask instead of
     // the indexer's selection: a reused sequence never attends to a selection derived from pools
@@ -91,6 +103,7 @@ void copy_indexer_sequence(const IndexerSequence& source, IndexerSequence& desti
 void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, float theta,
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
                      std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
-                     WorkspaceArena& workspace, cudaStream_t stream);
+                     WorkspaceArena& workspace, cudaStream_t stream,
+                     const std::int32_t* groups_step = nullptr);
 
 } // namespace ninfer::models::qwen4_moe::execution

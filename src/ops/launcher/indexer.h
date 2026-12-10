@@ -27,7 +27,9 @@ void indexer_rope_apply_launch(const Tensor& x, std::int32_t rotate, std::int32_
 
 void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
                            std::int32_t head_dim, std::int32_t tokens, std::int32_t groups,
-                           float scale, cudaStream_t stream);
+                           float scale, cudaStream_t stream,
+                           const std::int32_t* groups_step = nullptr,
+                           std::int32_t grid_groups = 0);
 
 void indexer_topk_launch(const Tensor& scores, std::int32_t k, Tensor& selection,
                          cudaStream_t stream);
@@ -43,7 +45,8 @@ void indexer_norm_rope_launch(const Tensor& x, const Tensor& weight, const Tenso
                               std::int32_t rotary, float eps, Tensor& out, cudaStream_t stream);
 
 void indexer_topk_masked_launch(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
-                                std::int32_t k, Tensor& selection, cudaStream_t stream);
+                                std::int32_t k, Tensor& selection, cudaStream_t stream,
+                                const std::int32_t* groups_step = nullptr);
 
 void indexer_selection_launch(const Tensor& pools, const Tensor& positions, std::int32_t ratio,
                               std::int32_t budget, Tensor& out, cudaStream_t stream);

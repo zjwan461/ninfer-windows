@@ -1774,6 +1774,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     if (attention != nullptr && attention->indexer.has_value()) {
                         const Tensor& index_positions =
                             active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+                        // Sized for the plan's budget, which is constant; how many of those rows a
+                        // step fills is decided on the device.
                         Tensor selection = workspace::matrix(
                             work_, DType::I32,
                             static_cast<std::int32_t>(config_.qsa->budget +
@@ -1787,7 +1789,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                             static_cast<std::int32_t>(rope.rotary_dim), config_.rms_norm_eps,
                             scratch.mixed, index_positions, round_start_,
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)],
-                            selection, work_, ctx_.stream);
+                            selection, work_, ctx_.stream,
+                            static_cast<const std::int32_t*>(indexer_sequence_->step.p));
                         if (prof.on) { prof.mark(ctx_.stream); }
                         const auto& indexer_layer =
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)];

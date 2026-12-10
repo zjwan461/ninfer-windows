@@ -128,9 +128,14 @@ constexpr std::int32_t kScoresMaxHeads = 8;
 __global__ void indexer_scores_tiled_kernel(const __nv_bfloat16* __restrict__ q,
                                             const __nv_bfloat16* __restrict__ k, float* scores,
                                             std::int32_t heads, std::int32_t tokens,
-                                            std::int32_t groups, float scale) {
+                                            std::int32_t groups, float scale,
+                                            const std::int32_t* __restrict__ groups_step) {
     const std::int32_t token0 = static_cast<std::int32_t>(blockIdx.x) * kScoresTile;
     const std::int32_t group0 = static_cast<std::int32_t>(blockIdx.y) * kScoresTile;
+    // The grid is sized for the plan's capacity so its shape is constant; a tile beyond the pools
+    // that exist so far has nothing to score.
+    const std::int32_t live = groups_step != nullptr ? *groups_step : groups;
+    if (group0 >= live) { return; }
     extern __shared__ __nv_bfloat16 smem[];
     __nv_bfloat16* sq = smem;
     __nv_bfloat16* sk = smem + static_cast<std::size_t>(heads) * kScoresTile * kScoresHeadDim;
@@ -384,7 +389,8 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
                                                  const std::int32_t* __restrict__ positions,
                                                  std::int32_t ratio, std::int32_t groups,
                                                  std::int32_t tokens, std::int32_t k,
-                                                 std::int32_t* selection) {
+                                                 std::int32_t* selection,
+                                                 const std::int32_t* __restrict__ groups_step) {
     __shared__ std::int32_t histogram[16];
     __shared__ std::uint32_t prefix;
     __shared__ std::int32_t remaining;
@@ -393,7 +399,8 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
     const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
     const float* row         = scores + static_cast<std::int64_t>(token) * groups;
-    const std::int32_t last  = min(groups, (positions[token] + 1) / ratio);
+    const std::int32_t have  = groups_step != nullptr ? *groups_step : groups;
+    const std::int32_t last  = min(have, (positions[token] + 1) / ratio);
     const std::int32_t want  = min(k, last);
     std::int32_t* out        = selection + static_cast<std::int64_t>(token) * k;
     for (std::int32_t i = tid; i < k; i += blockDim.x) { out[i] = -1; }

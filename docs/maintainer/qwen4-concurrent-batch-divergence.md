@@ -601,6 +601,29 @@ picture is the opposite:
 engine computes the same numbers; only the co-batched round differs. The earlier "three distinct values
 per key" was the pair's two lanes plus the reference, not three configurations.
 
+### 17.2 The embedding is identical, so the difference starts inside a layer
+
+The decode entry (`ordinary_decode_batch`) embeds the round's tokens and hands the residual to
+`run_layers`, which makes the embedding the first place a per-lane difference could exist. Probing it
+per lane, with the token id and the cache position printed alongside:
+
+```
+--- position 6 ---   alone col0 tok=248044 11786cc2...   pair col0 tok=248044 11786cc2...   pair col1 tok=248044 11786cc2...
+--- position 7 ---   solo  col0 tok=22     74db2f5c...   alone col0 tok=22 74db2f5c...      pair col0 tok=22 74db2f5c...   pair col1 tok=22 74db2f5c...
+```
+
+Every configuration produces the same embedding for the same token at the same position, so the
+divergence is not in the input. Combined with §17.1's corrected alignment (`pair round k, lane b`
+against `solo round k`), the first differing residual is **layer 5's output** (§16.2g), i.e. inside a
+GDN layer whose input matches the solo run's.
+
+The earlier "the layer input differs at position 7" line was the broken `nb[2]` lane index, not a
+measurement; it is struck from the record.
+
+Next: probe layer 5's GDN block itself - the convolution state that goes in and out, and the recurrent
+state before and after - per lane, at the same position, comparing the batched lane against the solo
+run. That is the last unmeasured link, and the ops are already known to be batch-invariant in
+isolation, which points at the state a lane is handed rather than at the arithmetic.
 Two further corrections to the instrument: the probe indexed a lane with `nb[2]`, but the residual is
 `(hidden, columns)`, so the lane stride is `nb[1]` and every "lane 1" value printed above is invalid;
 and "pair lane 0 differs from solo at position 7" is the one trustworthy difference in this run, which

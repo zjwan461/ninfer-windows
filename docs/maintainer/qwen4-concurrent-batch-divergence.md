@@ -618,6 +618,22 @@ The fix has to make one arithmetic hold for any batch size, not just for one ker
 test is that N identical concurrent requests return N identical continuations equal to the serial
 result for N = 1, 2 and 4, while the `--max-concurrency 1` repeat tests stay at one continuation.
 
+**A repeated request only diverges when it overlaps another one.** Sending the same pair of identical
+requests twice into one server, with the second request delayed, isolates the condition:
+
+| delay between the two requests | result |
+|---|---|
+| 0 ms (they overlap) | 2 distinct continuations |
+| 1.5 s (no overlap) | 1 continuation, and it equals the serial reference |
+| 4 s | 1 continuation, equal to the serial reference |
+
+The server log shows why: with no delay the second request is admitted while the first is still
+decoding and reports `queue 683 ms`, and with 1.5 s it starts after the first finished. So the trigger
+is sharing a round, not the prompt length, not the dtype and not repetition - which is the same
+conclusion the op-level work reached from the other side (the recurrence and the projection are both
+one arithmetic, §16 and §11).
+
+Reproduce with `out\batchdiv\stagger.ps1 -DelayMs <ms> -Tokens 32`.
 Reproduce with `out\batchdiv\lanes.ps1 -Lanes <N> -Tokens <T>` (N identical concurrent requests) and
 `out\batchdiv\laneorder.ps1` (one request batched with a different prompt).
 

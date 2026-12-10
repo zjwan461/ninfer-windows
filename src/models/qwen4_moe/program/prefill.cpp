@@ -1227,7 +1227,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     }
                     schedule_state.ple_plan = execution::stage_ple(
                         sequence.ple, ple_parameters, ple, all.subspan(staged.cursor, remaining),
-                        history, static_cast<std::int32_t>(staged.cursor), /*stream=*/nullptr);
+                        history, static_cast<std::int32_t>(staged.cursor), device.stream);
                 }
                 if (staged.vision) {
                     if (!workspace_plan.vision) {

@@ -946,6 +946,46 @@ prints `solo`, `alone`, the identical pair's two lanes, then a distinct-prompt p
 output is `solo == alone == pair lane a`, `pair lane b` diverging from the third token on, and
 `p lane matches solo 1 | q lane matches solo 1` for the distinct pair.
 
+### The staged n-gram embedding is not a pure per-lane function
+
+Two measurements pin the defect to the staging rather than to any kernel:
+
+1. **Content matters.** Replacing the staged embedding with a constant (a `cudaMemsetAsync` of the
+   lane's slice, everything else in PLE unchanged) makes the pair deterministic:
+   `a==b 1, solo==a 1, alone==a 1`. So the divergence is produced by the *values* staged as the lane's
+   n-gram embedding.
+2. **Those values are not stable, and they leak across lanes.** Probing the embedding each lane actually
+   reads, with its cache position:
+
+```
+--- position 6 ---
+  solo   lane0 ad70a2d411ef1665
+  solo   lane0 c25b5d05ed73eadf      <- the same position, staged twice, two different values
+  alone  lane0 ad70a2d411ef1665
+  pair   lane0 ad70a2d411ef1665
+  pair   lane1 ad70a2d411ef1665      <- lane 1 reads lane 0's embedding
+  pair   lane0 ad70a2d411ef1665
+  pair   lane1 c25b5d05ed73eadf
+```
+
+For one position the staging produces two different embeddings within a single run, and a batched lane
+sometimes receives the *other* lane's value. That is the cross-lane contamination this note has been
+looking for, and it explains everything above: identical requests share a history, so a stale shift is
+indistinguishable from a correct value for the lane that happened to be staged in time; different
+requests diverge into different values, and the stale one lands on a different row of the table, which is
+why they never showed the fault.
+
+The likely mechanism is the per-lane history the staging is handed: `decode.cpp` builds it from
+`sequence.ledger` for `[position - (ngram_size - 1), position)`, and the `n-gram` for the current token
+must come from *that* history plus the current token, with nothing from the previous round. A history that
+is one token short (or one token long) makes the staged row depend on the round rather than on the
+sequence.
+
+Also fixed on the way, and kept because it is correct on its own terms even though it did not change the
+outcome: `decode.cpp` and `prefill.cpp` staged PLE with `stream = nullptr` (the legacy default stream)
+while the round's kernels run on the device stream, so the staging copy was never ordered against them.
+`program_impl.cpp` already passed the device stream. Both now do.
+
 ### What has been ruled out inside PLE
 
 - **The convolution state.** Zeroing the per-lane PLE convolution state and skipping

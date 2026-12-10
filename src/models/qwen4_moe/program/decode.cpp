@@ -377,10 +377,13 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                     history.push_back(sequence.ledger[static_cast<std::size_t>(p)]);
                 }
                 const TokenId token = sequence.ledger.back();
+                // Stage on the compute stream: the staging copy fills the lane's embedding slice,
+                // and the round's kernels read it. Issuing it on the legacy default stream leaves
+                // both orders possible, because the compute stream is created non-blocking.
                 execution::stage_ple_lane(ple_plan, sequence.ple, ple_parameters, ple,
                                           std::span<const TokenId>(&token, 1), history, position,
                                           static_cast<std::int32_t>(row),
-                                          static_cast<std::int32_t>(lanes.size()), nullptr);
+                                          static_cast<std::int32_t>(lanes.size()), device.stream);
             }
         }
 
@@ -628,7 +631,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 ple_ids.push_back(j < ple_extent ? row_drafts[j] : only.ledger.back());
             }
             ple_plan = execution::stage_ple(only.ple, ple_parameters, ple, ple_ids, history,
-                                            ple_frontier, nullptr);
+                                            ple_frontier, device.stream);
         }
 
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),

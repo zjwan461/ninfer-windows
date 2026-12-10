@@ -719,6 +719,33 @@ is the property this note needs. For wider shapes the rerun is deliberately not 
 the projection is routed from the aggregate column count by design (the file's own mixed-width case
 documents that), so a difference is expected and is a performance decision rather than a defect.
 
+### 18.2 The fused projection is also lane-invariant in what it *writes*
+
+Extending the `W=1` rerun to every output plus the state slots a lane owns gives the same verdict:
+
+```
+Q4/Q5 A16 B=8 W=1:        W=1 per-lane rerun, lane differences 0
+Q8    A16 B=2 W=1 dense:  W=1 per-lane rerun, lane differences 0
+```
+
+The Q8 case is the engine's decode shape, and the rerun compares `query`, `key`, `value`, `z` **and the
+snapshot state written into the lane's own slots** bit for bit against one call per lane. Its oracle
+comparison runs with a relaxed criterion (`1e-2`) because a BF16 output sits about one ulp from the FP64
+reference at this shape; the exact check is the rerun.
+
+So the op - projection, convolution, SiLU, z and the state write - is not the source of §17.3's state
+difference. Combined with the recurrent update's existing bitwise single-versus-batch test, both pieces of
+GDN state machinery are cleared at their own boundaries.
+
+What is left is the **engine's slot plumbing**: which source slot each lane selects, and what happens to
+the destination slots between two steps. §17.3 measured the pool through `state_.conv_slot(gidx, src)`
+and saw lane 1's state differ after a step whose inputs matched the solo run's; since the op itself is
+invariant, the difference has to be created by the call - the slots handed to it, or a copy/advance
+performed around it - rather than by its arithmetic.
+
+Next: print, for one decode round, the exact `(layer, src, dst, base)` quadruple the engine passes for each
+lane, and confirm that the values it reads at `src` are the ones the previous step wrote at `dst`; a
+mismatch there localizes the defect to the plumbing with the op exonerated.
 Consequence: §17.3's "lane 1's state differs" is not explained by the projection. The next candidate is
 the state *write* itself - `gated_delta_net_batch_update` and the convolution's snapshot slots - which
 §17.3 localized and which is still unmeasured at the same level of rigour.

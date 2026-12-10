@@ -441,6 +441,9 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     if (width == 1) {
         int lane_diffs = 0;
         const std::vector<std::uint16_t> batched_query = query.bits();
+        const std::vector<std::uint16_t> batched_key   = key.bits();
+        const std::vector<std::uint16_t> batched_value = value.bits();
+        const std::vector<std::uint16_t> batched_z     = z.bits();
         for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
             const std::int32_t valid_extent =
                 valid_columns.empty() ? width : valid_columns[static_cast<std::size_t>(batch_row)];
@@ -475,24 +478,45 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
             launch(x_lane, conv_lane, state_lane, lane_valid_t, initial_lane, base_lane, q_lane,
                    k_lane, v_lane, z_lane, lane_workspace);
             cuda_synchronize();
-            const std::vector<std::uint16_t> solo_bits = lane_q.bits();
-            std::optional<std::size_t> first;
-            for (std::int32_t row = 0; row < kQueryRows && !first; ++row) {
-                const std::size_t batched_index =
-                    static_cast<std::size_t>(batch_row) * static_cast<std::size_t>(kQueryRows) +
-                    static_cast<std::size_t>(row);
-                if (batched_query[batched_index] != solo_bits[static_cast<std::size_t>(row)]) {
-                    first = batched_index;
+            // Every output and the state this lane's own slots hold must match the batched call bit
+            // for bit: a decode step's arithmetic may not depend on how many lanes are resident.
+            const auto compare_output = [&](const char* name, const std::vector<std::uint16_t>& batched,
+                                            const GuardedBf16Tensor& solo, std::int32_t rows) -> bool {
+                const std::vector<std::uint16_t> solo_bits = solo.bits();
+                for (std::int32_t row = 0; row < rows; ++row) {
+                    const std::size_t batched_index =
+                        static_cast<std::size_t>(batch_row) * static_cast<std::size_t>(rows) +
+                        static_cast<std::size_t>(row);
+                    if (batched[batched_index] != solo_bits[static_cast<std::size_t>(row)]) {
+                        std::cerr << label << " lane " << batch_row << " " << name
+                                  << ": batched differs from the single-lane call at "
+                                  << batched_index << '\n';
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!compare_output("query", batched_query, lane_q, kQueryRows)) { ++lane_diffs; }
+            if (!compare_output("key", batched_key, lane_k, kKeyRows)) { ++lane_diffs; }
+            if (!compare_output("value", batched_value, lane_v, value_rows)) { ++lane_diffs; }
+            if (!compare_output("z", batched_z, lane_z, z_rows)) { ++lane_diffs; }
+            // Only the slots this lane owns: the batched call also writes the other lanes' slots.
+            const std::vector<std::uint16_t> lane_state_bits = lane_state.bits();
+            const std::int32_t lane_base = snapshot_bases[static_cast<std::size_t>(batch_row)];
+            const std::size_t slot_begin =
+                static_cast<std::size_t>(lane_base) * static_cast<std::size_t>(slot_stride);
+            const std::size_t slot_end =
+                slot_begin + static_cast<std::size_t>(valid_extent) * static_cast<std::size_t>(slot_stride);
+            for (std::size_t i = slot_begin; i < slot_end && i < lane_state_bits.size(); ++i) {
+                if (lane_state_bits[i] != state_after[i]) {
+                    std::cerr << label << " lane " << batch_row
+                              << " state: batched differs from the single-lane call at " << i << '\n';
+                    ++lane_diffs;
+                    break;
                 }
             }
-            if (first) {
-                std::cerr << label << " lane " << batch_row
-                          << " query: batched differs from the single-lane call at " << *first << '\n';
-                ++lane_diffs;
-            }
         }
-        std::cout << label << ": W=1 per-lane rerun, lanes with a query difference " << lane_diffs
-                  << '\n';
+        std::cout << label << ": W=1 per-lane rerun, lane differences " << lane_diffs << '\n';
         failures += lane_diffs;
     }
     return failures;
@@ -826,7 +850,33 @@ int run_q8() {
             ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
                                               snapshot_base, q, k, v, z, workspace, nullptr);
         });
-    failures += parent.verify_preserved("batched Q8 parent weight");
+    // The engine's decode shape: one token per lane. The oracle criterion is relaxed here because a
+    // BF16 output sits about one ulp from the FP64 reference at this shape; the exact check that
+    // matters is the per-lane rerun inside run_batched_case, which compares the batched call against
+    // one call per lane bit for bit.
+    constexpr std::int32_t kDecodeBatch = 2;
+    const std::size_t decode_workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+        kQueryRows, kKeyRows, kValueRows, kDecodeBatch, 1, 1);
+    constexpr ReductionCriterion kDecodeMargin{1.0e-2, 1.0e-2, 1.0e-2};
+    failures += run_batched_case(
+        "Q8 A16 B=2 W=1 dense", kHidden, kValueRows, kZRows, 1, kDecodeBatch,
+        std::vector<std::int32_t>{}, conv_weight, decode_workspace_bytes, kDecodeMargin,
+        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+            return quantized_weight::dot_fp64(
+                parent.host, row,
+                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
+        },
+        [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+            return quantized_weight::dot_fp64(
+                parent.host, kChannels + row,
+                activation.data() + static_cast<std::size_t>(flat_column) * kHidden, kHidden);
+        },
+        [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
+            const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
+            Tensor& z, WorkspaceArena& workspace) {
+            ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
+                                              snapshot_base, q, k, v, z, workspace, nullptr);
+        });    failures += parent.verify_preserved("batched Q8 parent weight");
     return failures;
 }
 

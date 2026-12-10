@@ -27,9 +27,10 @@ IndexerSequence make_indexer_sequence(const QsaConfig& qsa, std::int32_t max_gro
         throw std::invalid_argument("make_indexer_sequence: invalid geometry");
     }
     IndexerSequence sequence;
-    prepare_indexer_sequence(sequence, qsa, full_layers, rotary);
+    prepare_indexer_sequence(sequence, qsa, full_layers, rotary, max_groups);
     for (auto& layer : sequence.layers) {
         layer.capacity_groups = max_groups;
+        layer.max_groups      = max_groups;
         layer.groups          = 0;
         if (max_groups > 0) {
             layer.keys = DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) *
@@ -40,7 +41,8 @@ IndexerSequence make_indexer_sequence(const QsaConfig& qsa, std::int32_t max_gro
 }
 
 void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
-                              std::int32_t full_layers, std::int32_t rotary) {
+                              std::int32_t full_layers, std::int32_t rotary,
+                              std::int32_t max_groups) {
     if (qsa.head_dim <= 0 || qsa.group_size <= 0 || full_layers < 0 || rotary <= 0) {
         throw std::invalid_argument("prepare_indexer_sequence: invalid geometry");
     }
@@ -71,6 +73,17 @@ void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
                 DeviceBuffer(static_cast<std::size_t>(rotary) * kIndexerHistoryTokens * 4);
             layer.history_frontier   = 0;
             layer.history_valid_from = 0;
+        }
+        // Size the pool keys from the plan, once. A capture bakes this address, and a decode step must
+        // never allocate.
+        if (max_groups > 0 && (layer.keys.p == nullptr || layer.capacity_groups < max_groups)) {
+            if (layer.groups > 0) {
+                throw std::logic_error("prepare_indexer_sequence: cannot resize a live pool cache");
+            }
+            layer.keys            = DeviceBuffer(static_cast<std::size_t>(qsa.head_dim) *
+                                      static_cast<std::size_t>(max_groups) * 2);
+            layer.capacity_groups = max_groups;
+            layer.max_groups      = max_groups;
         }
     }
 }
@@ -238,16 +251,11 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
 
     // Grow the compressed-key cache on demand: a sequence never reserves a 1M-token table up
     // front.
+    // `keys` is sized from the plan capacity at prepare time, so this never allocates. It used to
+    // grow on demand, which is a `cudaMalloc` inside a decode step - illegal while a graph is being
+    // captured, and a topology change the first time a long request arrives.
     if (cache.capacity_groups < cache.groups + pools) {
-        const std::int32_t grown = std::max(cache.groups + pools, 1024);
-        DeviceBuffer keys(static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(grown) * 2);
-        if (cache.groups > 0) {
-            cudaMemcpyAsync(keys.p, cache.keys.p,
-                            static_cast<std::size_t>(cache.groups) * head_dim * 2,
-                            cudaMemcpyDeviceToDevice, stream);
-        }
-        cache.keys            = std::move(keys);
-        cache.capacity_groups = grown;
+        throw std::logic_error("indexer_prefill: pool cache is smaller than the plan capacity");
     }
 
     // Project and normalize this chunk's query rows.

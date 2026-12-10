@@ -349,7 +349,8 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 }
                 execution::prepare_indexer_sequence(
                     sequence.indexer, *text.qsa, full_layers,
-                    static_cast<std::int32_t>(text.rope_parameters->rotary_dim));
+                    static_cast<std::int32_t>(text.rope_parameters->rotary_dim),
+                    capacity / static_cast<std::int32_t>(text.qsa->group_size) + 2);
             }
             // Point the sequence at the program's fixed PLE planes before any branch touches
             // them: a captured graph refers to those addresses, not to per-sequence allocations.
@@ -1204,7 +1205,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         }
                         execution::prepare_indexer_sequence(
                             sequence.indexer, *indexer_config.qsa, full_layers,
-                            static_cast<std::int32_t>(indexer_config.rope_parameters->rotary_dim));
+                            static_cast<std::int32_t>(indexer_config.rope_parameters->rotary_dim),
+                            capacity / static_cast<std::int32_t>(indexer_config.qsa->group_size) + 2);
                     }
                     schedule_state.indexer = &sequence.indexer;
                 }

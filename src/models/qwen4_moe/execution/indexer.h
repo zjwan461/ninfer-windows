@@ -38,6 +38,10 @@ struct IndexerLayerCache {
     DeviceBuffer token_sin;
     std::int32_t history_frontier   = 0;
     std::int32_t history_valid_from = 0;
+    // Pools this cache can ever hold, from the plan's context capacity. `keys` is allocated to this
+    // once so a decode step never grows it: an allocation inside a captured body is illegal, and
+    // growing it on the first long request would make the topology depend on the request.
+    std::int32_t max_groups = 0;
 };
 
 // P4 (QSA): one cache per full-attention layer, owned by the Program.
@@ -57,7 +61,8 @@ struct IndexerSequence {
 // Ensures one cache per full-attention layer without discarding the contents of caches that
 // already exist (a consumed continuation keeps its keys across requests).
 void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
-                              std::int32_t full_layers, std::int32_t rotary);
+                              std::int32_t full_layers, std::int32_t rotary,
+                              std::int32_t max_groups = 0);
 
 // Drops every pool and the carried tail of a sequence that starts at position zero. Buffers stay
 // allocated so a recycled lane does not reallocate them; nothing from the previous request may

@@ -992,10 +992,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     const auto& graph_text = inputs.parameters->model.config().text;
     const bool qsa_uses_indexer = graph_text.qsa.has_value() && !inputs.qsa_dense &&
                                   inputs.capacity > graph_text.qsa->budget;
-    // The indexer route is capture-eligible now that its per-step values reach the kernels through
-    // device memory and its shapes come from the plan: see NINFER_QWEN4_INDEXER_GRAPH for the opt-in
-    // while the remaining pieces are verified.
-    const bool indexer_graph = ::getenv("NINFER_QWEN4_INDEXER_GRAPH") != nullptr;
+    // The indexer route is capture-eligible: its per-step values reach the kernels through device
+    // memory, its shapes come from the plan, and its split-K partials come from a Program-owned
+    // buffer rather than the bump arena. `NINFER_QWEN4_INDEXER_GRAPH=0` turns it off for a
+    // like-for-like comparison with the eager route.
+    const char* indexer_graph_env = ::getenv("NINFER_QWEN4_INDEXER_GRAPH");
+    const bool indexer_graph = indexer_graph_env == nullptr || std::atoi(indexer_graph_env) != 0;
     impl->use_cuda_graph = inputs.use_cuda_graph && (!qsa_uses_indexer || indexer_graph) &&
                            (!graph_text.ple.has_value() || inputs.max_concurrency == 1);
     impl->qsa_dense           = inputs.qsa_dense;

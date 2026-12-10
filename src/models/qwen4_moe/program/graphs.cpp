@@ -204,6 +204,23 @@ void ProgramImpl::prepare_mtp_scratch() {
                                         mtp_embed_storage.p, mtp_embed_storage.bytes};
 }
 
+void ProgramImpl::prepare_sparse_scratch() {
+    const auto& text = parameters.model.config().text;
+    if (!text.qsa.has_value()) { return; }
+    const std::int32_t ratio  = static_cast<std::int32_t>(text.qsa->group_size);
+    const std::int32_t budget = static_cast<std::int32_t>(text.qsa->budget);
+    const std::int32_t rows   = budget + ratio - 1;
+    // A decode or verify round appends at most the widest verify window.
+    const std::int32_t tokens = std::max<std::int32_t>(1, static_cast<std::int32_t>(verify_window) + 1);
+    const std::int32_t heads  = static_cast<std::int32_t>(text.qsa->kv_heads);
+    const std::int32_t dim    = static_cast<std::int32_t>(text.qsa->head_dim);
+    const std::size_t bytes   = ops::sparse_attention_scratch_bytes(rows, tokens, heads, dim);
+    if (bytes == 0) { return; }
+    sparse_scratch_storage = DeviceBuffer(bytes);
+    sparse_scratch = ops::SparseAttentionScratch{
+        static_cast<float*>(sparse_scratch_storage.p), sparse_scratch_storage.bytes};
+}
+
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
@@ -402,7 +419,8 @@ void ProgramImpl::prepare_graphs() {
                                         prefill_hidden,
                                         prefill_chunk,
                                         proposal_head,
-                                        &mtp_scratch};
+                                        &mtp_scratch,
+                                        &sparse_scratch};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {

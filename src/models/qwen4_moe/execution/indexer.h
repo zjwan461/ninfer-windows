@@ -59,6 +59,9 @@ struct IndexerSequence {
     // through memory is what lets the indexer kernels keep a constant argument list, which is the
     // precondition for capturing this route.
     DeviceBuffer step;
+    // Pinned host mirror of `step`. Per sequence, not shared: two lanes that write one process-wide
+    // buffer and then each copy it would upload whichever write landed last.
+    std::int32_t* step_host = nullptr;
     // False when the sequence continues a prefix whose compressed keys this Program cannot
     // restore (a shared-prefix fork). Every query then reads the dense causal mask instead of
     // the indexer's selection: a reused sequence never attends to a selection derived from pools
@@ -104,6 +107,7 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
                      std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
                      WorkspaceArena& workspace, cudaStream_t stream,
-                     const std::int32_t* groups_step = nullptr);
+                     const std::int32_t* groups_step = nullptr,
+                     std::int32_t* groups_step_host = nullptr);
 
 } // namespace ninfer::models::qwen4_moe::execution

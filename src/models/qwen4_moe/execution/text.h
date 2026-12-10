@@ -9,6 +9,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sparse_attention.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen4_moe/execution/indexer.h"
@@ -138,6 +139,10 @@ public:
                           std::size_t scratch_bytes, std::size_t need);
     // Program-owned MTP planes (see MtpScratch): a captured body must not allocate.
     void set_mtp_scratch(const MtpScratch& scratch) noexcept { mtp_scratch_ = scratch; }
+    // Program-owned split-K partials; a captured body must not carve them from the arena.
+    void set_sparse_scratch(const ops::SparseAttentionScratch* scratch) noexcept {
+        sparse_scratch_ = scratch;
+    }
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
 
     [[nodiscard]] const LinearParameters* proposal_head() const noexcept { return proposal_head_; }
@@ -339,6 +344,7 @@ private:
     MtpPlane mtp_state_;
     MtpPlane mtp_embed_;
     MtpScratch mtp_scratch_{};
+    const ops::SparseAttentionScratch* sparse_scratch_ = nullptr;
     DeviceBuffer mtp_wide_owned_;
     DeviceBuffer mtp_state_owned_;
     DeviceBuffer mtp_embed_owned_;

@@ -1267,7 +1267,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                  dimension(config_.attention->num_key_value_heads)},
                 static_cast<float>(
                     1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-                batch_text_kv_->batch_layer_view(fidx), kv_table_rows, work_, a, s);
+                batch_text_kv_->batch_layer_view(fidx), kv_table_rows, work_, a, s,
+                sparse_scratch_);
         } else {
             ops::causal_softmax_attention(
                 q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
@@ -1288,7 +1289,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            sparse_cache_view, kv_table_rows, work_, a, s);
+            sparse_cache_view, kv_table_rows, work_, a, s, sparse_scratch_);
     } else {
         ops::causal_softmax_attention(
             qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
@@ -1790,7 +1791,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                             scratch.mixed, index_positions, round_start_,
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)],
                             selection, work_, ctx_.stream,
-                            static_cast<const std::int32_t*>(indexer_sequence_->step.p));
+                            static_cast<const std::int32_t*>(indexer_sequence_->step.p),
+                            indexer_sequence_->step_host);
                         if (prof.on) { prof.mark(ctx_.stream); }
                         const auto& indexer_layer =
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)];

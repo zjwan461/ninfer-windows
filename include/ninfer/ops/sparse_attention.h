@@ -37,10 +37,26 @@ void kv_cache_append(const Tensor& new_k, const Tensor& new_v, const Tensor& pos
  * The weight of every selected position is exp(scale * q·k - max) within its own query's set,
  * normalized by the sum over the same set; -1 slots contribute nothing.
  */
+// Split-K partials. `scratch` is optional, caller-owned and must live as long as the call: a
+// captured graph bakes these addresses, so a caller that captures must supply it and size it for the
+// widest call it will make (`sparse_attention_scratch_bytes`). Without it the buffer is carved from
+// `workspace`, which is fine eagerly and cannot be captured.
+struct SparseAttentionScratch {
+    float* partials = nullptr;  // [slots] for m, [slots] for l, [slots * head_dim] for acc
+    std::size_t bytes = 0;
+};
+
+// Bytes the split-K partials need for a call with this geometry and selection width. One allocation
+// serves every call that fits it.
+[[nodiscard]] std::size_t sparse_attention_scratch_bytes(std::int32_t rows, std::int32_t tokens,
+                                                         std::int32_t kv_heads,
+                                                         std::int32_t head_dim);
+
 void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                       const Tensor& selection, const Tensor& positions,
                       AttentionHeadGeometry geometry, float scale,
                       const PagedKVBatchLayerView& cache, const Tensor& table_rows,
-                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                      const SparseAttentionScratch* scratch = nullptr);
 
 } // namespace ninfer::ops

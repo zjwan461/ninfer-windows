@@ -104,7 +104,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                          &state.text_cache, &state.mtp_cache,
                          state.execution.mtp_scratch ? *state.execution.mtp_scratch
                                                      : execution::MtpScratch{});
-        if (state.ple_plan.valid) { card.set_ple_plan(&state.ple_plan); }
+        if (state.ple_plan.valid) { card.set_sparse_scratch(state.execution.sparse_scratch);
+        card.set_ple_plan(&state.ple_plan); }
         if (state.indexer != nullptr) {
             card.set_indexer_sequence(state.indexer);
             card.set_round_start(state.round_start);

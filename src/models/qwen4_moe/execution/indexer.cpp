@@ -91,6 +91,15 @@ void prepare_indexer_sequence(IndexerSequence& sequence, const QsaConfig& qsa,
         sequence.step = DeviceBuffer(sizeof(std::int32_t) * kIndexerStepCount);
         CUDA_CHECK(cudaMemsetAsync(sequence.step.p, 0, sequence.step.bytes, nullptr));
     }
+    if (sequence.step_host == nullptr) {
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, sizeof(std::int32_t) * kIndexerStepCount,
+                          cudaHostAllocPortable) != cudaSuccess) {
+            throw std::runtime_error("prepare_indexer_sequence: cannot pin the step buffer");
+        }
+        sequence.step_host = static_cast<std::int32_t*>(raw);
+        sequence.step_host[kIndexerStepGroups] = 0;
+    }
 }
 
 void reset_indexer_sequence(IndexerSequence& sequence) noexcept {
@@ -108,6 +117,23 @@ void copy_indexer_sequence(const IndexerSequence& source, IndexerSequence& desti
     if (source.layers.size() != destination.layers.size()) {
         throw std::logic_error("copy_indexer_sequence: layer count mismatch");
     }
+    if (destination.step.p == nullptr) {
+        destination.step = DeviceBuffer(sizeof(std::int32_t) * kIndexerStepCount);
+        CUDA_CHECK(cudaMemsetAsync(destination.step.p, 0, destination.step.bytes, stream));
+    }
+    if (destination.step_host == nullptr) {
+        // Its own mirror: the two sequences advance independently, and a shared one would upload
+        // whichever lane wrote last.
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, sizeof(std::int32_t) * kIndexerStepCount,
+                          cudaHostAllocPortable) != cudaSuccess) {
+            throw std::runtime_error("copy_indexer_sequence: cannot pin the step buffer");
+        }
+        destination.step_host = static_cast<std::int32_t*>(raw);
+    }
+    destination.step_host[kIndexerStepGroups] = source.layers.empty()
+                                                    ? 0
+                                                    : source.layers.front().groups;
     for (std::size_t index = 0; index < source.layers.size(); ++index) {
         const auto& from = source.layers[index];
         auto& to         = destination.layers[index];
@@ -257,7 +283,7 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
                      std::int32_t rotary, float eps, const Tensor& hidden, const Tensor& positions,
                      std::int32_t start_position, IndexerLayerCache& cache, Tensor& selection,
                      WorkspaceArena& workspace, cudaStream_t stream,
-                     const std::int32_t* groups_step) {
+                     const std::int32_t* groups_step, std::int32_t* groups_step_host) {
     const std::int32_t tokens = hidden.ne[1];
     const std::int32_t ratio  = qsa.group_size;
     if (tokens <= 0 || ratio <= 0) {
@@ -378,7 +404,10 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     IndexerProfile& ip = indexer_profile();
     if (groups_step != nullptr) {
         // Pinned host write then a plain H2D copy: capturable, and it re-reads this source on replay.
-        std::int32_t* host = step_scratch_host();
+        std::int32_t* host = groups_step_host != nullptr ? groups_step_host : step_scratch_host();
+        if (host == nullptr) {
+            throw std::logic_error("indexer_prefill: no pinned host buffer for the step upload");
+        }
         host[kIndexerStepGroups] = cache.groups;
         CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(groups_step),
                                    host + kIndexerStepGroups, sizeof(std::int32_t),

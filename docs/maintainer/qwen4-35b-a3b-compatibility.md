@@ -1249,6 +1249,25 @@ identical to the eager route, and in one same-window pair the sparse route went 
 tok/s - above `--qsa-dense`'s 97.5 measured earlier, which is the first time the indexer route has
 not been the slower one.
 
-Remaining before this can be the default: `sparse_attention`'s workspace retry loop
-(`while (clashes(...))`) still re-allocates per call, and the route has not been through a
-multi-request concurrency run.
+The last two blockers are cleared and the route is the **default** (`NINFER_QWEN4_INDEXER_GRAPH=0`
+opts out for comparison):
+
+* **The split-K partials now come from a Program-owned buffer.** They used to be carved out of the
+  bump arena, which also holds the attention roots, so they could land inside `q`, `new_k`, `out`
+  and friends; a retry loop dodged that and made the addresses depend on how many retries it took,
+  which a captured graph cannot survive. Strata keeps the same data in a plan-time
+  `attn_scratch` pointer rather than the arena, and this now matches it. `sparse_attention` takes an
+  optional caller-owned `SparseAttentionScratch` and falls back to the arena only when none is given.
+* **The per-step upload has a per-sequence pinned mirror.** It was a process-wide static, so two
+  lanes that wrote it and then each copied it would upload whichever write landed last.
+
+Same-window pairing at 2,466 tokens, 16 tokens generated: eager 80.2, captured 97.7.
+
+### An independent problem the concurrency run exposed
+
+Driving three concurrent requests through the server and comparing against the same three run
+serially: the first lane matches, the second and third differ (punctuation for one, wording for the
+other), and serial replay of the same request is stable. **The dense route does exactly the same**,
+so this is not the indexer route and not this work - it is a pre-existing batch-path
+non-determinism. It needs its own investigation; it is recorded here so it is not mistaken for a
+regression from this route.

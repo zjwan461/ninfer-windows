@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sparse_attention.h"
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "models/qwen4_moe/program/storage/draft_context.h"
@@ -40,6 +41,8 @@ struct ExecutionCore {
     ProposalHead proposal_head;
     // Program-owned MTP planes; a captured round body must not allocate (see MtpScratch).
     const execution::MtpScratch* mtp_scratch = nullptr;
+    // Program-owned split-K partials for the sparse attention route, same reason.
+    const ops::SparseAttentionScratch* sparse_scratch = nullptr;
 };
 
 struct PrefillContext {

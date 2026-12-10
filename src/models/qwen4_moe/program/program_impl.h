@@ -6,6 +6,7 @@
 #include "core/host_kv_arena.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sparse_attention.h"
 #include "core/decode_graph.h"
 #include "models/qwen4_moe/frontend/prepared_prompt.h"
 #include "models/qwen4_moe/execution/ple_stage.h"
@@ -618,6 +619,9 @@ public:
     DeviceBuffer mtp_state_storage;
     DeviceBuffer mtp_embed_storage;
     execution::MtpScratch mtp_scratch;
+    // Split-K partials, sized for the widest decode the plan can produce.
+    DeviceBuffer sparse_scratch_storage;
+    ops::SparseAttentionScratch sparse_scratch;
     // Synthetic runtime for the capture probe: it owns nothing, it only gives the captured body a
     // valid `runtime` so the ring write is part of the graph instead of being skipped.
     execution::PleRuntime ple_capture_runtime;
@@ -1215,6 +1219,8 @@ private:
     void prepare_ple_scratch();
     // Sizes the MTP planes so a captured round body never allocates.
     void prepare_mtp_scratch();
+    // Sizes the split-K partials so the sparse attention route can be captured.
+    void prepare_sparse_scratch();
     // A plan for the capture probe: real planes, synthetic bookkeeping.
     [[nodiscard]] execution::PlePlan capture_ple_plan(std::int32_t tokens) const;
     void install_sampling(SequenceState& sequence, RequestControl& request,

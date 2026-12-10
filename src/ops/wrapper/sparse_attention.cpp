@@ -133,11 +133,28 @@ void kv_cache_append(const Tensor& new_k, const Tensor& new_v, const Tensor& pos
                                    tokens, stream);
 }
 
+std::size_t sparse_attention_scratch_bytes(std::int32_t rows, std::int32_t tokens,
+                                           std::int32_t kv_heads, std::int32_t head_dim) {
+    constexpr std::int32_t kCells    = 64;
+    constexpr std::int32_t kMaxGroup = 16;
+    if (rows <= 0 || tokens <= 0 || kv_heads <= 0) { return 0; }
+    const std::int32_t chunks = (rows + kCells - 1) / kCells;
+    const std::size_t slots = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                              static_cast<std::size_t>(chunks) *
+                              static_cast<std::size_t>(kMaxGroup);
+    const std::size_t head = static_cast<std::size_t>(head_dim) > 0
+                                 ? static_cast<std::size_t>(head_dim)
+                                 : 256U;
+    // m, l, then acc (slots * head_dim), all FP32.
+    return (slots * 2U + slots * head) * sizeof(float);
+}
+
 void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                       const Tensor& selection, const Tensor& positions,
                       AttentionHeadGeometry geometry, float scale,
                       const PagedKVBatchLayerView& cache, const Tensor& table_rows,
-                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                      const SparseAttentionScratch* scratch) {
     require_bf16(q, "sparse_attention q");
     require_bf16(new_k, "sparse_attention new_k");
     require_bf16(new_v, "sparse_attention new_v");
@@ -220,20 +237,39 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
             const auto b = reinterpret_cast<std::uintptr_t>(q);
             return a < b + m && b < a + n;
         };
-        Tensor part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
-        Tensor part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
-        Tensor part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
-        const auto clashes = [&](const Tensor& t, std::size_t bytes) {
-            return overlaps(part_m.data, partial_bytes, t.data, bytes) ||
-                   overlaps(part_l.data, partial_bytes, t.data, bytes) ||
-                   overlaps(part_acc.data, acc_bytes, t.data, bytes);
-        };
-        while (clashes(q, q_bytes) || clashes(new_k, kv_bytes) || clashes(new_v, kv_bytes) ||
-               clashes(selection, selection_bytes) || clashes(positions, positions_bytes) ||
-               clashes(out, q_bytes)) {
+        // The partials come from caller-owned memory when there is any. Carving them out of the bump
+        // arena meant they could land inside `q`, `new_k`, `out` and friends - the arena also holds
+        // attention roots - and the retry loop that dodged that made the addresses depend on how many
+        // retries it took, which a captured graph cannot survive.
+        Tensor part_m;
+        Tensor part_l;
+        Tensor part_acc;
+        if (scratch != nullptr && scratch->partials != nullptr && scratch->bytes >= acc_bytes + 2 * partial_bytes) {
+            auto* base = reinterpret_cast<std::uint8_t*>(scratch->partials);
+            part_m   = Tensor{base, DType::FP32, {static_cast<std::int32_t>(slots)}};
+            part_l   = Tensor{base + partial_bytes, DType::FP32, {static_cast<std::int32_t>(slots)}};
+            part_acc = Tensor{base + 2 * partial_bytes, DType::FP32,
+                              {static_cast<std::int32_t>(slots * 256)}};
+            if (overlaps(part_m.data, acc_bytes + 2 * partial_bytes, q.data, q_bytes) ||
+                overlaps(part_acc.data, acc_bytes, out.data, q_bytes)) {
+                throw std::invalid_argument("sparse_attention: scratch aliases an operand");
+            }
+        } else {
             part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
             part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
             part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+            const auto clashes = [&](const Tensor& t, std::size_t bytes) {
+                return overlaps(part_m.data, partial_bytes, t.data, bytes) ||
+                       overlaps(part_l.data, partial_bytes, t.data, bytes) ||
+                       overlaps(part_acc.data, acc_bytes, t.data, bytes);
+            };
+            while (clashes(q, q_bytes) || clashes(new_k, kv_bytes) || clashes(new_v, kv_bytes) ||
+                   clashes(selection, selection_bytes) || clashes(positions, positions_bytes) ||
+                   clashes(out, q_bytes)) {
+                part_m   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+                part_l   = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots)});
+                part_acc = workspace.alloc(DType::FP32, {static_cast<std::int32_t>(slots * 256)});
+            }
         }
         const std::size_t q_stride   = sizeof(std::uint16_t) * static_cast<std::size_t>(heads) * width;
         const std::size_t kv_stride  = sizeof(std::uint16_t) * static_cast<std::size_t>(geometry.kv_heads) * width;

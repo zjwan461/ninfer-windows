@@ -41,6 +41,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                          state.execution.mtp_scratch ? *state.execution.mtp_scratch
                                                      : execution::MtpScratch{});
 
+        card.set_sparse_scratch(state.execution.sparse_scratch);
         card.set_ple_plan(&state.ple_plan);
         if (state.indexer != nullptr) {
             card.set_indexer_sequence(state.indexer);

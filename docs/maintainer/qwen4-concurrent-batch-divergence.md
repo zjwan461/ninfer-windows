@@ -848,6 +848,38 @@ fused decode launch inside the op (it already owns the tensors and the slot sele
 is needed), or make the materialized accumulator reproduce the fused rounding at `W=1`. Then the case
 above, the Engine harness (`solo == alone == lane a == lane b`) and the `max_concurrency 1 == 4` check
 all become acceptance tests for one arithmetic.
+## 19. It takes two *identical* requests (2026-12-11)
+
+Three facts together finally separate the cause from the noise:
+
+1. `CUDA_LAUNCH_BLOCKING=1` does **not** remove the divergence, so it is not an asynchronous-ordering
+   race: the arithmetic really does differ.
+2. Two requests with **different** prompts, co-batched in one round, each reproduce their own solo run
+   exactly:
+
+```
+distinct lane a (p): 248044 22 15 4 314 220 22 15      solo p: 248044 22 15 4 314 220 22 15
+distinct lane b (q): 14265 220 95726 110738 ...        solo q: 14265 220 95726 110738 ...
+p lane matches solo 1 | q lane matches solo 1
+```
+
+3. Two requests with the **same** prompt diverge in the second lane, and they still do when the two
+requests differ in length limit (`7` against `8` tokens): `pair lane b: 248044 22 15 20 16 17 18 19`.
+So the collision is on the **token content**, not on the request object, its options, or submission time.
+
+That is the sharpest statement of the defect so far: *co-batching two identical requests makes the second
+one's arithmetic differ*, while co-batching two different requests is exact. It also explains why every
+op-level test passed: the ops are fine; something keyed by the request's content is being shared.
+
+What can be keyed by content in this engine: the context/prefix cache and the device state slots
+(`--device-state-slots`), which exist to hand a repeated prompt its earlier state. With
+`--no-prefix-reuse` the *prompt* path is disabled, but the state cache and its slot bookkeeping are still
+in play, and it is the only mechanism in the product that would treat two equal token streams as one.
+
+Next: run the same pair with the context cache taken out of the picture (the state-slot capacity option,
+or the cache disabled), and check whether the second lane then matches. If it does, the defect is in the
+cache's per-request bookkeeping rather than in any kernel - which is also where the "identical requests"
+condition points.
 ## 15. Still open: a batched decode step is not one arithmetic
 
 Single-request repeats are reproducible after root cause 2 (§12.4): 6/6 at 24 tokens, 4/4 at 64 and

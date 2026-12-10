@@ -696,6 +696,37 @@ attention) in a one-lane and a two-lane engine for the same request and diff the
 the capacity-keyed choice, and it has to be made independent of the configured lane count - the
 acceptance test becomes `max_concurrency 1` and `max_concurrency 4` producing the same tokens for a
 single request, on top of the existing `solo == alone == lane a == lane b`.
+### 18.1 The batched route differs from per-lane calls *by design*, and that is the defect
+
+Extending `run_batched_case` itself - it builds the activation, the conv weight, the per-lane initial
+slots and the guarded outputs the op expects - with a per-lane rerun over the *same* data gives the
+answer:
+
+```
+Q4/Q5 A16 B=3 W=16 masked lane 0 value: batched differs from the single-lane call at 622
+Q4/Q5 A16 B=3 W=16 masked lane 0 z:     batched differs from the single-lane call at 116
+Q4/Q5 A16 B=3 W=16 masked lane 1 query: batched differs from the single-lane call at 32816
+```
+
+The harness's own comment on that case states the reason: *"The projection is routed once for the whole
+call from that aggregate column count - so this case exercises the mixed valid prefixes and the
+exact-zero invalid tails, not three different projection routes for the three batch rows."* The
+projection kernel is chosen from the **aggregate** column count, so a batched call and a per-lane call
+take different routes and round differently - by design, and documented as such.
+
+A decode step is `B = lanes, W = 1`, so its aggregate column count *is* the lane count: one request
+selects the route for one column, two requests select the route for two, and the same token is
+projected by different kernels depending on how many requests happen to be resident. That is precisely
+the "one arithmetic per token, independent of the batch" property this note is about, and it is now
+established at the op level with the harness's own construction (§11 said the same thing before the
+search wandered).
+
+Consequence for the fix: the per-lane rerun is **not** a valid regression test as written - it fails for
+every batched case by design, including the mixed-width ones the file documents as intentional. What the
+fix has to do is make the *decode* shapes route the same way regardless of lane count: either select the
+projection route from the per-lane extent instead of the aggregate, or make the batched route
+numerically identical to the one used for a single lane. Then a per-lane rerun becomes an exacting and
+valid check, and the engine's `solo == alone == lane a == lane b` acceptance test should follow.
 ## 18. The decode-shape projection route: a shape the tests missed, still not a proven cause
 
 Adding the engine's actual decode shape to the fused projection's op test reproduces the defect at op

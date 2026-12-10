@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -490,21 +489,13 @@ int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
     for (int lane = 0; lane < kLanes; ++lane) {
         lane_state.insert(lane_state.end(), in.state.begin(), in.state.end());
     }
-    // The batch dimension is innermost, so each lane's copy interleaves element by element.
-    for (std::size_t i = 0; i < q_bits.size(); ++i) {
-        for (int lane = 0; lane < kLanes; ++lane) { lane_q.push_back(q_bits[i]); }
-    }
-    for (std::size_t i = 0; i < k_bits.size(); ++i) {
-        for (int lane = 0; lane < kLanes; ++lane) { lane_k.push_back(k_bits[i]); }
-    }
-    for (std::size_t i = 0; i < v_bits.size(); ++i) {
-        for (int lane = 0; lane < kLanes; ++lane) { lane_v.push_back(v_bits[i]); }
-    }
-    for (std::size_t i = 0; i < in.g.size(); ++i) {
-        for (int lane = 0; lane < kLanes; ++lane) { lane_g.push_back(in.g[i]); }
-    }
-    for (std::size_t i = 0; i < in.beta.size(); ++i) {
-        for (int lane = 0; lane < kLanes; ++lane) { lane_beta.push_back(in.beta[i]); }
+    // The batch dimension is outermost in memory: each lane owns a whole contiguous row.
+    for (int lane = 0; lane < kLanes; ++lane) {
+        lane_q.insert(lane_q.end(), q_bits.begin(), q_bits.end());
+        lane_k.insert(lane_k.end(), k_bits.begin(), k_bits.end());
+        lane_v.insert(lane_v.end(), v_bits.begin(), v_bits.end());
+        lane_g.insert(lane_g.end(), in.g.begin(), in.g.end());
+        lane_beta.insert(lane_beta.end(), in.beta.begin(), in.beta.end());
     }
 
     DeviceBuffer batch_q(lane_q.size() * sizeof(std::uint16_t));
@@ -555,7 +546,7 @@ int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
     for (int lane = 0; lane < kLanes; ++lane) {
         std::optional<std::size_t> first_diff;
         for (std::size_t i = 0; i < single_out_bits.size(); ++i) {
-            if (single_out_bits[i] != batch_out_bits[i * kLanes + static_cast<std::size_t>(lane)]) {
+            if (single_out_bits[i] != batch_out_bits[static_cast<std::size_t>(lane) * single_out_bits.size() + i]) {
                 first_diff = i;
                 break;
             }
@@ -564,7 +555,7 @@ int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
             std::cerr << label << " out lane " << lane
                       << ": batch path differs from the single path at " << *first_diff << " ("
                       << single_out_bits[*first_diff] << " vs "
-                      << batch_out_bits[*first_diff * kLanes + static_cast<std::size_t>(lane)]
+                      << batch_out_bits[static_cast<std::size_t>(lane) * single_out_bits.size() + *first_diff]
                       << ")\n";
             ++failures;
         }
@@ -572,15 +563,15 @@ int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
     if (kLanes > 1) {
         std::optional<std::size_t> lane_diff;
         for (std::size_t i = 0; i < single_out_bits.size(); ++i) {
-            if (batch_out_bits[i * kLanes] != batch_out_bits[i * kLanes + 1]) {
+            if (batch_out_bits[i] != batch_out_bits[single_out_bits.size() + i]) {
                 lane_diff = i;
                 break;
             }
         }
         if (lane_diff) {
             std::cerr << label << ": the two lanes of one batch differ at " << *lane_diff << " ("
-                      << batch_out_bits[*lane_diff * kLanes] << " vs "
-                      << batch_out_bits[*lane_diff * kLanes + 1] << ")\n";
+                      << batch_out_bits[*lane_diff] << " vs "
+                      << batch_out_bits[single_out_bits.size() + *lane_diff] << ")\n";
             ++failures;
         }
     }
@@ -590,7 +581,7 @@ int single_vs_batch_case(const Case& test_case, std::uint32_t seed) {
     for (int lane = 0; lane < kLanes; ++lane) {
         std::optional<std::size_t> first_diff;
         for (std::size_t i = 0; i < single_state_values.size(); ++i) {
-            const double batched = batch_state_values[i * kLanes + static_cast<std::size_t>(lane)];
+            const double batched = batch_state_values[static_cast<std::size_t>(lane) * single_state_values.size() + i];
             if (single_state_values[i] != batched) {
                 first_diff = i;
                 break;
@@ -649,14 +640,11 @@ int main() {
     failures += distinct_state_case({"generic grouped-map chunk-tail", 3, 12, 65, true}, 12365u);
     failures += distinct_state_case({"27b two-chunk fused-qk-norm", 16, 48, 128, true}, 12128u);
     failures += inplace_case({"35b two-chunk raw-qk", 16, 32, 128, false}, 12228u);
-    // A decode round must land on the same numbers whether one sequence or several are resident.
-    // The batch update kernel and the single-sequence one do not agree today (and the two lanes of
-    // one batch do not agree with each other), which is the batch-path divergence recorded in
-    // docs/maintainer/qwen4-concurrent-batch-divergence.md section 15. Kept as an on-demand
-    // qualification until that is fixed, so the default suite does not fail for a known defect.
-    if (std::getenv("NINFER_TEST_GDN_SINGLE_VS_BATCH") != nullptr) {
-        failures += single_vs_batch_case({"35b single-vs-batch", 16, 32, 1, true}, 13001u);
-    }
+    // A decode round must land on the same numbers whether one sequence or several are resident:
+    // the batch update and the single-sequence recurrence are one arithmetic, and the lanes of one
+    // batch must agree with each other. Compared bit for bit, because a tolerance hides exactly the
+    // "two kernels, two roundings" defect this protects against.
+    failures += single_vs_batch_case({"35b single-vs-batch", 16, 32, 1, true}, 13001u);
 
     // The production decode path updates selected state-pool slots in place at width one.
     failures += batch_update_case({"27b selected-slot fused-qk-norm", 16, 48, 1, true}, {7}, {7}, 8,

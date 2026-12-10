@@ -621,42 +621,45 @@ result for N = 1, 2 and 4, while the `--max-concurrency 1` repeat tests stay at 
 Reproduce with `out\batchdiv\lanes.ps1 -Lanes <N> -Tokens <T>` (N identical concurrent requests) and
 `out\batchdiv\laneorder.ps1` (one request batched with a different prompt).
 
-## 16. The batch divergence starts inside the GDN recurrence (op-level evidence)
+## 16. The GDN recurrence is one arithmetic (op-level, and a lesson about the harness)
 
-The engine-level chase in §15 could not tell "the batched kernel computes differently" from "the
-request was scheduled differently". An op-level comparison settles it: the same one-token input
-through `ops::gated_delta_net` (the single-sequence path) and through
-`ops::gated_delta_net_batch_update` (the path a decode round uses when several lanes are resident)
-does **not** agree, and neither do the two lanes of one batch:
+The engine-level chase in §15 cannot tell "a kernel computes differently" from "the request was
+scheduled differently", so this was checked at op level: the same one-token 35B-A3B row (16 qk heads,
+32 value heads) through `ops::gated_delta_net` (single-sequence path) and through
+`ops::gated_delta_net_batch_update` (the path a decode round uses with several lanes), comparing
+output and state **bit for bit**:
 
 ```
-$ NINFER_TEST_GDN_SINGLE_VS_BATCH=1 ninfer_gated_delta_net_test
-35b single-vs-batch out lane 0: batch path differs from the single path at 0 (14735 vs 47657)
-35b single-vs-batch out lane 1: batch path differs from the single path at 0 (14735 vs 47780)
-35b single-vs-batch: the two lanes of one batch differ at 0 (47657 vs 47780)
-35b single-vs-batch state lane 0: batch path differs from the single path at 0
-35b single-vs-batch state lane 1: batch path differs from the single path at 0
+$ ninfer_gated_delta_net_test
+OK gated_delta_net correctness          # includes "35b single-vs-batch"
 ```
 
-Both routes are within the FP64 oracle's tolerance (the existing tolerance-based cases still pass),
-so this is a last-bit difference - but it is a *different arithmetic*, and it is the difference a
-repeated request meets when it is batched with another copy of itself: the two lanes take different
-values from bit 0, which is why the continuations part company after about a dozen decoded tokens
-(§15) instead of immediately.
+The single path, the batch path, and the two lanes of one batch all agree exactly. That is now a
+permanent regression case (`tests/ops/test_gated_delta_net.cpp::single_vs_batch_case`): it builds the
+registered geometry, runs the single path with an in-place state, runs the batch path with two lanes
+carrying the same row and two state slots seeded identically, and compares output and state bit for
+bit. It uses an exact comparison on purpose - the tolerance-based cases in the same file cannot see
+"two kernels, two roundings", which is the class of defect this note is about.
 
-The comparison is `tests/ops/test_gated_delta_net.cpp::single_vs_batch_case`: it builds the registered
-35B-A3B geometry (16 qk heads, 32 value heads, one token), runs the single path with an in-place
-state, runs the batch path with two lanes carrying the same row and two state slots seeded with the
-same values, and compares output and state **bit for bit** (a different arithmetic is exactly what a
-tolerance would hide). It is behind `NINFER_TEST_GDN_SINGLE_VS_BATCH` so the default suite does not
-fail on a known defect; remove the switch when the routes agree.
+**A correction worth keeping on the record.** The first version of this case reported the opposite
+result - batch versus single disagreeing from element zero, and the two lanes disagreeing with each
+other. That was a bug in the *harness*, not in the kernel: the batch dimension is a whole contiguous
+row per lane, so a lane's copy is appended, not interleaved element by element. With the interleaved
+layout each lane received a different permutation of the same numbers and the comparison was
+meaningless. The engine-level expectation was wrong for the same reason: with a last-bit difference
+between two identical lanes, the first place to look is the instrument.
 
-Why it matters for this note: this is the mechanism the whole document is about. Root causes 1 and 2
-(§12.3, §12.4) were real defects on the same path, but the *batch* divergence - the original report -
-is this one: two ways to compute one token, chosen by how many requests are in the round.
+So the recurrence is ruled out as the source of the batch divergence. What remains, in the order the
+evidence points:
 
-Next step for whoever picks this up: make the two routes one. The cheapest shape is to have the
-single-sequence decode call the batch kernel with one lane (so the kernel, not the caller, decides the
-arithmetic), which also removes the "two lanes of one batch disagree" half of the problem; then the
-`single_vs_batch_case` comparison becomes the regression test and the engine-level acceptance test of
-§15 should follow.
+1. **the MoE batch grouping** (`src/ops/linear/gguf/ggml_bridge.cu` places routing pairs with
+   `sorted[atomicAdd(cursor + e, 1)] = p`, so the order inside an expert tile - and hence its sum
+   order - follows thread arrival);
+2. **prefill batching**: two concurrent requests can share one prefill round at twice the columns,
+   and every prefill comparison so far was between requests that were prefilled separately;
+3. the per-lane selection/gather workspace in the sparse route, which `--qsa-dense` was supposed to
+   exclude but which does not explain a divergence that survives the dense route.
+
+Instrument to use for the next attempt: build two requests that are provably in the same round and
+compare their per-stage hashes (the server cannot be driven into that state from outside today, so it
+needs a Program-level test rather than the HTTP path).

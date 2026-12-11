@@ -1478,6 +1478,49 @@ are not: they resume at different offsets. That is why the state hashes always d
 `--no-prefix-reuse` "fixed" it (both then resume at 0, identically), and why nothing in the fork
 machinery was ever going to explain it.
 
+## 21n. The mechanism: resume position changes the floating-point association (2026-12-11)
+
+§21m established that the two requests resume from **25** and **23** for the same 29-token prompt. That
+is not a corrupted cache - both frontiers are legitimate; they differ because one request found a
+*private continuation* covering 25 tokens (the one the solo run left behind) and the other, that
+continuation having been consumed, fell back to the *shared prefix* at 23.
+
+Folding tokens 23..28 into a state that covers 0..22 and folding 25..28 into a state that covers 0..24
+is the same mathematics but **not the same floating-point association**. The difference is small - the
+earlier margin dump shows the same argmax with a different margin - and it flips the occasional token.
+So:
+
+> A greedy answer depends on how much prefix happened to be cached when the request arrived.
+
+That is the whole defect, and it explains everything in this note without requiring any of the
+mechanism hypotheses that were tried and withdrawn: `--no-prefix-reuse` removes it because both
+requests then resume at 0 and do identical work; serial requests agree because they reuse the same
+continuation length; it needs identical prompts because only they compete for the same cache entries;
+and no op, kernel, fork or slot was ever at fault.
+
+**This is the batch/prefix-invariance class of problem.** It is not specific to Qwen4 and not specific
+to this engine; serving stacks generally have it because reductions are grouped by the actual work
+shape.
+
+### The fix, and why the first attempt failed
+
+The answer is to make the resume position a function of the **prompt alone**, not of what happened to
+be cached: round it down to a fixed quantum, so a 29-token prompt always resumes at 0 and a 600-token
+prompt always resumes at 512.
+
+The first attempt rounded `request_plan.reuse_base` where it is copied into `RequestControl::Prefill`
+(`materialization.cpp`), and every co-batched request then failed with HTTP 500. That is the right idea
+in the wrong place: by then the plan has already reserved state and KV for the planned frontier and
+computed its capture groups, so lowering the base invalidates them.
+
+**It has to be applied inside the planner, before the source is selected and resources are reserved**
+(`request_plan.cpp`, where `plan->reuse_base = selected.frontier` is assigned): quantize the frontier
+first, then let selection, reservation and capture-group planning run against the quantized value.
+
+Cost: at most `quantum - 1` extra prefill tokens per request. With 512 that is a few hundred tokens on
+top of a prompt that is usually thousands, in exchange for a greedy answer that does not depend on
+traffic.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

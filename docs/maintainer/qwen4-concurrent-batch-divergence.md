@@ -176,6 +176,39 @@ This is the answer the whole investigation was looking for, and it is the same c
 a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
 same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
 
+### Correction: the second threshold is at seventeen tokens, and it is not the cache
+
+```
+TOKENS=16            solo == lane a == lane b            (fixed)
+TOKENS=17            solo == lane a: NO, solo == lane b: NO
+TOKENS=18, 20, 22    same as 17
+TOKENS=18 NO_CACHE=1 same as 17
+```
+
+So the MoE fix is real and it closes the first cause, and a **second** difference remains from the seventeenth
+step onward. It is not the context cache (unchanged with it disabled), and it is not a slow accumulation over
+many steps either, since sixteen steps are bit-identical and seventeen are not.
+
+Seventeen output tokens from a 23-token prompt is absolute position 39, and the PLE convolution history ring is
+
+```cpp
+// execution/ple_stage.h:38
+inline constexpr std::int32_t kPleHistoryColumns = 32;
+```
+
+so by then the ring has wrapped once (position 32 is the ninth output token) and is into its second pass. That
+makes the PLE history the leading candidate for this second cause: a per-sequence ring whose write slot is
+`position % 32`, staged per lane into the batch, is exactly the shape that can differ when lanes sit at
+different positions - and `PLE staging slice constant 0` was one of the nine defects fixed earlier, which says
+this path has form.
+
+### Next
+
+Take the PLE history apart the same way the MoE was taken apart: find what is keyed on the **position** rather
+than on the lane (the ring write slot, the staging slice, the convolution window) and compare one lane's
+history contents against its solo run at the same frontier. The `[state]` probe already reports per-lane state
+slots; the PLE history needs its own.
+
 ### Still open: a second threshold at thirty-two tokens
 
 ```

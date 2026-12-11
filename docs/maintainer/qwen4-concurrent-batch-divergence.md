@@ -1329,15 +1329,31 @@ That accounts for every observation collected so far, and none of the earlier fi
 
 ### The fix
 
-The catalogue entry must be a **frozen** image at the publication frontier: reserve a destination and
-copy `sequence.state.write` into it at capture publication, then catalogue the copy and let the owner
-keep its own slot. That is the same "copy at fork" pattern `begin_fork` already uses for its
-destination, applied one level earlier - the difference is that this copy must happen before the owner
-touches the image again, which is why it belongs in the transaction, not in the fork.
+**Correction to the paragraph above.** The image *is* frozen - `prepare_active_capture` calls
+`state_store->freeze(transaction.source_state)` (`capture.cpp:684`) - but the re-binding that goes with
+it happens **only for the `DeviceFork` placement**:
 
-Alternative considered and rejected: forbidding the owner from writing after publication (it must
-keep decoding), and re-pointing `sequence.state.write` at a fresh slot at publication (equivalent to
-the copy, but it silently changes the owner's binding mid-transaction).
+```cpp
+state_store->freeze(transaction.source_state);
+if (transaction.state_placement == CaptureStatePlacement::DeviceFork) {
+    (void)state_store->begin_fork(transaction.source_state, transaction.destination_state);
+    sequence.state = {.read = transaction.source_state,
+                      .write = transaction.destination_state,
+                      .fork_pending = true};
+    refresh_state_views(sequence);
+}
+```
+
+So on the ordinary shared publication the owner's write handle is frozen while
+`sequence.state.write` **still names it**, and `freeze` does not stop a write - it only re-types the
+object. The owner's next round memcpy's straight into the catalogued checkpoint. That is the whole
+defect: **freeze without rebind.**
+
+The fix is therefore smaller than described above, and it is to make the shared publication take the
+same branch `DeviceFork` already takes: reserve a destination for the owner, fork into it, and re-point
+the binding, so the frozen image stops moving the moment it is catalogued. The alternative - copying
+the state into a separate catalogued image and leaving the owner's binding alone - is equivalent in
+effect but keeps a redundant frozen slot alive for as long as the prefix is cached.
 
 ## 20. Status and handoff (2026-12-11)
 

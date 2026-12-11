@@ -85,6 +85,32 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The probe counted columns in the wrong dimension (found and fixed 2026-12-11)
+
+A decode tensor is `[hidden, width, batch]`: a lane's column lives in `ne[2]`, and the number of columns
+is `width * batch`. The probe used `ne[1]`, which is `width`, so for a batch of two it hashed **both
+lanes as one column** and divided the plane size by one. Every "a batch of two differs from a batch of
+one" reading taken before this fix - including the whole "differs from the first block" bisection - was
+comparing a two-lane hash against a one-lane hash.
+
+Fixed, and the comparison is now genuinely per lane (`cols=2, c=0` against `cols=1, c=0`). It still
+reports a difference at every layer from block 0's input onwards, which is now the interesting part:
+
+```
+inp   round1 lane0: differ at [0, 1, 2, 3, 4, 5]  (n=40/40)
+mixin round1 lane0: differ at [0, 1, 2, 4, 5, 6]  (n=30/30)
+sub   round1 lane0: differ at [0, 1, 2, 3, 4, 5]  (n=39/40)
+```
+
+`inp` is the residual **entering** block 0, which for the first decode round is the embedding of the
+same token at the same position in both runs. Two readings are possible and they must be separated
+before any conclusion: the embedding really is batch-dependent, or the two runs are not processing the
+same token/position in their first round and the comparison is still not aligned.
+
+The next measurement removes the ambiguity by construction: print the **token id and the position**
+next to `inp`, so a difference can be attributed to the arithmetic rather than to the two runs looking
+at different inputs.
+
 ### Bisected to the entry of the first block (measured 2026-12-11)
 
 Two more probes inside the layer body, hashed per column, comparing a batch of one with a batch of two

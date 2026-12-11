@@ -1788,6 +1788,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
                 auto scope = work_.scope();
+                probe_cols("inp", *current);
                 hyper_input(block.attn_hyper, *current, scratch.normed, scratch.weight_logits,
                             scratch.low, scratch.mixed, scratch.inject, ph);
 

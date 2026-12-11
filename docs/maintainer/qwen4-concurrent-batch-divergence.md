@@ -1059,6 +1059,47 @@ The sharpest next instrument is per-lane hashing of the state image itself (not 
 tokens) before and after each round: if lane 2's *input* image already differs at round 2, the fork
 is the problem; if only its output differs, the round is.
 
+## 21d. The state hash probe: the lanes diverge in *prefill*, not in the fork (2026-12-11)
+
+`NINFER_PROBE_STATE=1` hashes each lane's GDN state slot (convolution + recurrent, every layer,
+FNV-1a) before and after every decode round, and traces `copy_slot`. That is the instrument the
+earlier attempts lacked: tokens and the per-lane margin both hide which side of a fork moved.
+
+It answers the question in one run:
+
+```
+[state] pre  lane=0 rslot=2 wslot=2 own=0 pins=0 read=8710019377c11fb7
+[state] pre  lane=1 rslot=3 wslot=3 own=0 pins=0 read=f27c9277bc808c57   <- differs on entry
+```
+
+Both lanes are already settled onto their own slots (`own=0`, `pins=0`, distinct `rslot`), so the
+fork is not what separates them - **their state differs on the first shared round, which means the
+difference was produced in prefill.**
+
+And that, in turn, needs concurrency: sending the same request three times **sequentially** gives
+`1 vs 2 SAME`, `1 vs 3 SAME`, `2 vs 3 SAME`, so the per-request path including the prefix-hit fork is
+correct. Only overlapping requests diverge.
+
+### What that clears
+
+Workspace (`work_.reset()` runs per prefill chunk, and chunks execute one after another on the
+stream), PLE staging and write-back (both fixed in §21c and symmetric now), the GDN in/out slots
+(distinct per lane and read/written correctly), the fork copy (`copy_slot` does not even run here -
+the prefill settles it), the KV tail-page COW, and state-slot capacity.
+
+### One more defect fixed on the way
+
+The `Ordinary` branch of the pending-fork settlement (`decode.cpp`) settled without copying. A fork
+that survives to that point never ran a token - `advance_prefill` settles as soon as it materializes
+anything - so the destination image was still whatever that slot held. It now copies first.
+
+### Where the probe points next
+
+Move the same hash to the **prefill** chunk boundary (`advance_prefill`, after each
+`result.processed_tokens`). Two identical prompts prefilling concurrently must produce the same hash
+after every chunk; the first chunk whose hashes differ names the stage, because everything before it
+is shared and everything after inherits the difference.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

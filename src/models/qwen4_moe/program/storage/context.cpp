@@ -1125,6 +1125,26 @@ void ProgramImpl::reserve_state_entitlement(SequenceState& sequence, std::uint32
     }
 }
 
+std::uint64_t ProgramImpl::hash_linear_slot(std::int32_t slot) {
+    const auto& pool = state_images->linear();
+    std::uint64_t hash = 1469598103934665603ull;
+    std::vector<std::uint8_t> staging;
+    const auto fold = [&](const Tensor& tensor) {
+        if (tensor.data == nullptr || tensor.bytes() == 0) { return; }
+        staging.resize(tensor.bytes());
+        cudaMemcpy(staging.data(), tensor.data, tensor.bytes(), cudaMemcpyDeviceToHost);
+        for (const std::uint8_t byte : staging) {
+            hash ^= byte;
+            hash *= 1099511628211ull;
+        }
+    };
+    for (std::uint32_t layer = 0; layer < pool.layer_count(); ++layer) {
+        fold(pool.conv_slot(layer, slot));
+        fold(pool.recurrent_slot(layer, slot));
+    }
+    return hash;
+}
+
 void ProgramImpl::settle_state_fork(SequenceState& sequence) {
     if (!sequence.state.fork_pending) { return; }
     if (has_context_transaction()) {

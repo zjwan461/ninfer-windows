@@ -1198,6 +1198,10 @@ private:
     void refresh_state_views(SequenceState& sequence);
     void reserve_state_entitlement(SequenceState& sequence, std::uint32_t slots);
     void settle_state_fork(SequenceState& sequence);
+    // Diagnostic: FNV-1a over one GDN state slot's convolution and recurrent state, every layer.
+    // This is the observable the batch-determinism work was missing - tokens and the per-lane margin
+    // both hide which side of a fork moved.
+    [[nodiscard]] std::uint64_t hash_linear_slot(std::int32_t slot);
     [[nodiscard]] detail::PhysicalResources
     release_checkpoint_reference(StateImageHandle checkpoint) noexcept;
     [[nodiscard]] bool can_release_shared_prefix_state(std::uint32_t index,

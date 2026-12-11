@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "models/qwen4_moe/state/state_image.h"
 
 #include "core/device.h"
@@ -348,6 +350,10 @@ void StateImageDevicePool::zero_all(cudaStream_t stream) {
 
 void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destination,
                                      cudaStream_t stream) {
+    // Diagnostic: whether a fork's copy ever runs is the question this answers.
+    if (::getenv("NINFER_PROBE_STATE") != nullptr) {
+        std::fprintf(stderr, "[state] copy_slot %d -> %d\n", source, destination);
+    }
     validate_slot(source, slot_count(), "StateImage copy source is out of range");
     validate_slot(destination, slot_count(), "StateImage copy destination is out of range");
     if (source == destination) { return; }

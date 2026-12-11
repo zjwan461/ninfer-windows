@@ -462,6 +462,23 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             lanes.size() == 1 ? static_cast<std::int32_t>(maximum_frontier) : 0};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
+        // Diagnostic: the GDN state each lane reads and writes, before and after the round. Two
+        // lanes that forked one prefix must read the same image and, from identical input, write
+        // the same result; anything else says which side of the fork moved.
+        const bool probe_state = ::getenv("NINFER_PROBE_STATE") != nullptr;
+        if (probe_state) {
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                SequenceState& member = active_sequence(lanes[row]);
+                std::fprintf(stderr,
+                             "[state] pre  lane=%u rslot=%d wslot=%d own=%d pins=%u read=%016llx\n",
+                             lanes[row], state_store->physical_slot(member.state.read),
+                             state_store->physical_slot(member.state.write),
+                             member.state.read_has_external_owner() ? 1 : 0,
+                             state_store->checkpoint_references(member.state.read),
+                             static_cast<unsigned long long>(
+                                 hash_linear_slot(state_store->physical_slot(member.state.read))));
+            }
+        }
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
         // Every lane that staged also has to unstage. The batch path stages each lane's
@@ -473,6 +490,18 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             execution::advance_ple_history(
                 member.ple, static_cast<std::int32_t>(member.execution_frontier) + 1);
             execution::unstage_ple_state(member.ple, device.stream);
+        }
+        if (probe_state) {
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                SequenceState& member = active_sequence(lanes[row]);
+                std::fprintf(stderr, "[state] post lane=%u read=%016llx write=%016llx pending=%d\n",
+                             lanes[row],
+                             static_cast<unsigned long long>(
+                                 hash_linear_slot(state_store->physical_slot(member.state.read))),
+                             static_cast<unsigned long long>(
+                                 hash_linear_slot(state_store->physical_slot(member.state.write))),
+                             member.state.fork_pending ? 1 : 0);
+            }
         }
         submit_range.reset();
         timing.begin_wait();
@@ -1065,6 +1094,15 @@ runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
         timing.end_wait();
         settle_state_fork(sequence);
     } else if (request.pending.kind == PendingKind::Ordinary) {
+        // A fork that survives to here never ran a token: `advance_prefill` settles the fork as soon
+        // as it materializes anything, so `fork_pending` at this point means the request was a
+        // prefix hit and the destination image is still whatever was in that slot. Settling it
+        // without copying hands the lane a foreign convolution state - which is why two identical
+        // prompts co-batched diverged, and why turning prefix reuse off hid it.
+        if (sequence.state.fork_pending) {
+            const StateImageSelectors selectors = state_selectors(sequence);
+            state_images->copy_slot(selectors.source, selectors.destination, device.stream);
+        }
         settle_state_fork(sequence);
     }
     trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));

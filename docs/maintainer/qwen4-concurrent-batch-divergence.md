@@ -85,6 +85,35 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Withdrawn: the split-K finding is real but not on this path
+
+`select_q4_linear_add` does pick a split-K kernel at two columns, and that is a genuine
+batch-invariance hazard. But it is **not what this model's GDN output projection runs**, and fixing it
+changed nothing:
+
+```
+before and after the per-column change:  lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+A one-shot probe on `linear_add` for the shape `5120 x 6144` never fired at all, which says the batched
+path does not reach that call. Reading `gdn_mix`'s tail again: it is
+
+```cpp
+if (output != nullptr) { ops::linear(normalized, p.output.weight, *output, ...); }
+else                   { ops::linear_add(normalized, p.output.weight, x, ...); }
+```
+
+and the batched path passes `output`, so the tail is **`ops::linear`**, not `linear_add`. The split-K
+selection I found belongs to a variant this path never calls. The change was reverted.
+
+So the search is back inside `ops::linear` for this weight's qtype - the GGUF vector product was cleared
+earlier (`acc[kRows][T]`, one accumulator per column, shared k-loop), so it is the *other* dispatch for
+this qtype that has to be read, with the same question: does it select a different kernel, or a different
+reduction shape, for one column than for two?
+
+Lesson, again: a shape probe (`rows == 5120 && k == 6144`) is not evidence that the call ran. The probe
+that answers "did this code run" is a print inside the branch, not a match on its arguments.
+
 ### ROOT CAUSE: the GDN output projection selects split-K at two columns (found 2026-12-11)
 
 The stage after the recurrence is `gated_rmsnorm` then `linear_add` for the output projection, and the

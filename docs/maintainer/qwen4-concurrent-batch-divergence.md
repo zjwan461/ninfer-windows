@@ -51,6 +51,40 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### The second cause is deterministic, and the instrument it needs does not exist yet
+
+At seventeen tokens, on the fixed build:
+
+```
+solo-twice@17   solo 1 == solo 2: yes
+pair@17 run 1   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+pair@17 run 2   same
+pair@17 run 3   same
+```
+
+So it is not a race: the engine is deterministic at that length, the pair is deterministic, and the two differ
+from each other. A deterministic difference that leaves sixteen tokens identical and moves the seventeenth means
+the *numbers* differ from early on and only then cross an argmax - which is the same shape as the first cause,
+one size smaller.
+
+Finding it needs a numeric observable per step, and the Engine does not expose one: `score_tokens` returns
+log p(tokens[i] | tokens[0..i)) for a prefix **scored alone**, so it can describe a solo run's distribution but
+not a batched round's. Comparing the two requires the generated distribution of a batched round.
+
+**That is a small API gap, not an investigation blocker**: a logprob (or top-k logit) field on the streamed
+delta would let a harness compare, step by step, the distribution a solo round and a batched round produce for
+the same prefix. Every remaining question in this note reduces to that comparison, and the same field would be
+useful to users who want to see model confidence.
+
+### Concrete next steps, in priority order
+
+1. **Measure the per-column replay design** and, if it holds, take it: it recovers the 4.7% and keeps the
+   invariance. It is the only outstanding item that changes what users get.
+2. **Add a logprob field to the delta** (or a debug hook returning the top-k logits of the last round), then
+   compare solo against batched step by step to localise the second cause.
+3. Leave the seventeen-token difference documented until 2 exists: it is real, deterministic, and currently
+   unobservable with the instruments in the tree.
+
 ### The cost is measured: 4.7% of single-request decode
 
 Same binary, same prompt, 8192 context, 64 greedy tokens, two runs each, only `kSparseMoeSmallTMin` changed:

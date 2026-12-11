@@ -1392,3 +1392,40 @@ KV gather itself.
 
 Both prompt kernels stay behind `NINFER_PROMPT_ATTN`, off by default. They are correct and tested, so
 they remain available, but nothing in the default path changed.
+
+## 18. Quantized KV prefill: the tiled kernel now reads the codes (2026-12-12)
+
+Prefill with fp8 or int8 KV measured 118-122 ms per layer against bf16's 6.2 ms, i.e. 19x slower, and
+that is what a long prompt hit: at a 20.4k-token prompt the run reached ~590 tok/s where bf16 reached
+3.5k, with the first chunks fast only because the pool was still short.
+
+The route was the problem, not the arithmetic. The tiled chunked kernel required
+`KvCacheStorage::BFloat16`, so quantized KV fell through to `sparse_attention_quant_kernel`, which walks
+every selection row inside one block with a 256-thread reduction and eight barriers per row - a latency
+chain over ~2051 rows, and splitting the rows does not help because the per-row dependency stays (measured:
+splitting changed 122 -> 118 ms).
+
+The chunk kernel now takes a `ChunkKvMode` (bf16, fp8, int8): the cache pointers become `void*` plus the
+two scale planes, each lane's eight key dimensions come from eight code bytes times the row (fp8) or
+64-wide group (int8) scale, and the value step multiplies its code by the same scale. A quantized cache
+already holds the chunk the op appended, so the `new_k`/`new_v` bypass is disabled for those modes and the
+scale-plane offset is staged per cell beside the row offset. The launch is tiled over 32-token steps like
+the bf16 path, which bounds the partials workspace.
+
+Measured on this artifact (RTX 4080 SUPER, one CLI thread, `--prefill-chunk 1024 --greedy --no-cuda-graph`):
+
+| KV | prompt tokens | prefill | attention ms/layer |
+|---|---|---|---|
+| fp8 (before) | 10 223 | 595 tok/s | 122.3 |
+| fp8 (after) | 10 223 | 2880 tok/s | 6.8 |
+| int8 (after) | 10 223 | 3080 tok/s | - |
+| bf16 (unchanged) | 10 223 | 3040 tok/s | 6.2 |
+| fp8 (after) | 20 423 | 3460-3540 tok/s | - |
+| bf16 | 20 423 | 3500 tok/s | - |
+
+Quality: at 20.4k tokens fp8 and bf16 produce byte-identical greedy continuations, and the tiled route
+matches the old dense route byte for byte at 10k. `NINFER_SPARSE_PREFILL_DENSE` restores the dense route
+for A/B.
+
+The rotated int4 storages (rk8v4, rk4v4, rk4v4-e8, rk2v4-e8) still take the dense route: the H256
+rotation has to be applied to the keys on load and that mode is not implemented yet.

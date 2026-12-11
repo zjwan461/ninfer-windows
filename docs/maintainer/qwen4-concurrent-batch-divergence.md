@@ -253,6 +253,33 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+## The fix does not reach the original symptom: forty tokens still diverges
+
+The report that started this was run at `--default-max-tokens 40`. On the fixed build:
+
+```
+TOKENS=24   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+TOKENS=32   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+TOKENS=40   lane a == lane b: NO  | solo == lane a: NO | solo == lane b: NO
+```
+
+So the MoE fix buys invariance up to sixteen tokens and **does not fix the case the objective is about**. That has
+to be the headline rather than the verification matrix: the matrix is real, but it describes a shorter
+continuation than the one that was reported.
+
+At forty tokens something new also appears: **the two lanes no longer agree with each other** (`lane a == lane b:
+NO`), which they did at every length up to thirty-two. Two requests in the same batch producing different text
+from each other is a different and more actionable signal than "differs from solo" - it says something in the
+round is ordered or shared between lanes, not merely that a kernel's arithmetic depends on the column count.
+
+### What to do next
+
+1. Bisect 33..39 to find exactly where the lanes stop agreeing with each other; that boundary is a new phenomenon
+   and likely a different cause from the seventeen-token one.
+2. The per-step numeric observable (logprobs on the delta) that the second cause needs would also serve this: two
+   lanes disagreeing is a comparison of two distributions in the same round.
+3. Do not describe the objective as met: it is met for short continuations and unmet for the reported one.
+
 ## Verification matrix for the fix (2026-12-12)
 
 Every row run against the build with `kSparseMoeSmallTMin = 1`:

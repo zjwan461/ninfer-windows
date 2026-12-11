@@ -51,6 +51,30 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### The cost is measured: 4.7% of single-request decode
+
+Same binary, same prompt, 8192 context, 64 greedy tokens, two runs each, only `kSparseMoeSmallTMin` changed:
+
+```
+kSparseMoeSmallTMin = 2 (old)   102.9, 103.1 tok/s
+kSparseMoeSmallTMin = 1 (fix)    98.4,  98.3 tok/s
+```
+
+**A single request decoding alone is 4.7% slower with the fix**, and with it
+`lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes` holds. The constant was restored to 1
+afterwards and both targets rebuilt clean.
+
+That is the whole trade in one number, and it is small enough to be a judgement call rather than a barrier:
+
+* **4.7% of decode** buys bitwise-identical output between a solo request and the same request served beside
+  another, for every request, always;
+* the per-column replay design described above would cost nothing on this path, at the price of one extra
+  launch per lane under concurrency - and it is still unimplemented;
+* leaving the constant at 2 restores the 4.7% and restores the divergence.
+
+So the recommendation is to keep the fix (invariance is the property that was asked for, and 4.7% is
+affordable) and treat the per-column replay as the follow-up that recovers it - not as a prerequisite.
+
 ### First measurement of the cost: 98.3 tok/s with the fix
 
 Single-request decode with `kSparseMoeSmallTMin = 1` (the fix), same prompt, 8192 context, 64 greedy tokens:

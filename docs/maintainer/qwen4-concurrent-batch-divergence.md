@@ -85,6 +85,52 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The first genuine divergence is the input to block 3, and `sub` is a misleading observable
+
+Every probe at position 24, in the first shared round, `=` matching and `X` differing:
+
+```
+inp    L0:= L1:= L2:= L3:X L4:X ...
+norm   L0:= L1:= L2:=      L4:X ...
+mixin  L0:= L1:= L2:=      L4:X ...
+gq     L0:= L1:X L2:X ...
+go     L0:= L1:X L2:= ...
+gn     L0:= L1:X L2:= ...
+sub    L0:X  L1:= L2:X ...
+```
+
+Blocks 0, 1 and 2 agree - their inputs, their normalised residual, their projections, their recurrence and
+their gated output all match. **The first thing that differs on the data path is `inp` at block 3.**
+
+`sub` at layer 0 disagrees, but it cannot be trusted: block 1's input matches, and a difference in block
+0's output could not leave block 1's *input* unchanged while changing its own output. So `sub` is not
+what carries the value forward - the mixer writes the residual through a different route - and every
+earlier reading that used `sub` as "the block's answer" was reading a buffer that does not hold it. That
+retires the GDN conclusions of the last several sections.
+
+**Block 3 is a full-attention layer** (this model interleaves three GDN layers to one attention layer), and
+that is exactly where the routing difference found above lives: a single-lane round runs the indexer's
+selection, a batched round runs dense causal attention. Blocks 0-2 are GDN, hold no attention, and agree -
+which is precisely what the routing explanation predicts.
+
+So the two halves now fit:
+
+* the **only** structural difference between a solo and a batched round is that a batched round cannot use
+  the sparse selection;
+* the first difference appears at the **first attention block** and nowhere before it.
+
+### What the fix has to be
+
+Give a batched round a per-lane selection. `OrdinaryBatchContext` carries one `IndexerSequence*` and one
+`round_start`; the batched path needs one per lane (or a selection tensor with a row per lane, which the
+sparse gather already indexes). Until then the objective is unreachable by construction.
+
+### Next
+
+Confirm block 3 is full attention from the artifact config, then measure the selection itself: print the
+cells a batched round attends to against those the solo round attends to at the same position. If the
+batched round is dense and the solo round is sparse, the counts alone settle it.
+
 ### By design, a batched round cannot use the sparse selection at all
 
 Following the comment led to the guard that decides whether the sparse selection runs

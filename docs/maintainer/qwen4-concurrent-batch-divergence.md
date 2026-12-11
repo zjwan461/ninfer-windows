@@ -4,6 +4,44 @@ Status: **open, reproduced on two hosts, two root causes identified, one fixed.*
 2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
 attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
 
+### Option 3 is out as stated, and a variant of it is the best remaining choice
+
+`sparse_moe_decode` is single-token by design, not by an accident of the plan name:
+
+```cpp
+struct SparseMoeDecodeWorkspace {
+    Tensor ids;           // alloc(DType::I32, {8}, 16) - the top-8 experts of ONE token
+    Tensor alpha;         // {8}
+    Tensor scratch;       // "D1 uses the first 257 values as scores. D3 then reuses the same lifetime for
+                          //  [9,512] natural FP32 SwiGLU results consumed by D4."
+};
+```
+
+There is no token dimension anywhere in that workspace, so the batched path cannot use that kernel. Option 3 as
+written is dead.
+
+The variant that remains is better than the other two: **keep `sparse_moe_decode` for a single token and replay
+it per column for a short batch.** Then
+
+* a solo request keeps the dedicated kernel - no decode cost, which is the path that matters most;
+* a batch of two runs the same per-token arithmetic twice rather than the `small_t` kernel once, so the two
+  agree **by construction** rather than by tuning;
+* the cost is one extra launch per extra lane, paid only when requests are concurrent.
+
+That needs the decode launcher to accept a one-column slice of `x` and of the destination. If those slices are
+strided rather than contiguous, the kernel has to be told the stride; that is the whole question, and it is a
+small one to answer by reading the kernel's indexing.
+
+### So the decision is now between two concrete designs
+
+| design | solo decode | concurrent decode | invariance |
+|---|---|---|---|
+| `kSparseMoeSmallTMin = 1` (current) | `small_t` - **unmeasured cost** | `small_t` | holds |
+| `decode` per column for a short batch | `decode` - unchanged | N launches | holds by construction |
+
+The second is preferred unless the per-column replay turns out to be much slower under concurrency than
+`small_t` is; both are measurable with the same `pure_decode` bench.
+
 ## Decision needed: the MoE fix trades single-request decode speed for invariance
 
 `kSparseMoeSmallTMin` changed from 2 to 1 so that a one-token decode runs the same MoE kernel as a short batch.

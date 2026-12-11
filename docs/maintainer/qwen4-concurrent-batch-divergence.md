@@ -144,6 +144,21 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The MLP was probed too, and the probe cannot settle it
+
+`mlp_tail` writes into the same `sublayer` buffer the attention mixer used, so a probe on `sublayer` after the
+MLP and a probe on it after the mixer read the same memory at different moments. The result is visibly
+contradictory - `mlpin` differing at layer 1 while the block's output at layer 1 matches - which means the
+buffer had already been recycled between the two reads, not that the model is inconsistent.
+
+So the MLP cannot be judged this way. The reliable records remain `inp` (the residual entering a block) and
+`mlp` (the residual leaving it): at position 24, blocks 0-2 match on both sides and block 3 matches on entry
+while it differs on exit. That is the same conclusion as before, now with the MLP checked as far as this
+instrument allows.
+
+If the MLP needs to be excluded properly, it needs its own buffer: copy `sublayer` into probe-owned memory
+immediately after `mlp_tail` and hash that, before anything else can reuse the allocation.
+
 ### The Masked instantiation is not it either - and where that leaves the objective
 
 The launch picks the kernel from `Masked = invocation.valid_columns != nullptr`, and the batched path passed

@@ -85,6 +85,52 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The context cache is not involved at all - measured with it disabled
+
+The engine can run with `context_cache.enabled = false` and an explicit root-only capacity, so nothing can
+be published or resumed. In that configuration:
+
+```
+cache off:  lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+cache on:   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Identical. **With no cache, no continuation, no resume and no prefix matching anywhere in the process, a
+batch of two still computes a different continuation from a batch of one**, deterministically, for the same
+prompt and the same greedy settings.
+
+That settles the question this section opened and, once again, the whole cache line with it: the
+discriminator in the previous section was not "a matching continuation exists" but the simpler and now
+unavoidable statement
+
+> **a batch of N >= 2 computes different arithmetic from a batch of 1.**
+
+which is where this investigation started, and every structural explanation - cache, fork, frontier,
+routing, state transition, resume - is now excluded by direct measurement rather than by argument.
+
+Note what the harness needed to get here: with the cache off the engine rejects a `kv_capacity` that is not
+root-only, and then rejects one below `max_context`. `NINFER_BATCH_INVARIANCE_NO_CACHE=1` now also zeroes
+`device_state_slots` and keeps the explicit capacity, so the experiment is one environment variable.
+
+### What is left, precisely
+
+A deterministic, cache-independent difference between one column and two. The measurements that constrain
+it:
+
+* it appears in the residual stream and is tiny (twelve tokens agree before an argmax moves);
+* both lanes of a batch agree with each other, so it is a function of the batch, not a race;
+* it survives dense attention on both sides, so it is not the sparse routing;
+* it survives a per-column replay of the GDN output projection, so it is not that projection's kernel
+  selection;
+* `ninfer_softmax_attention_test` reproduces a batch of two column by column against its oracle, so it is
+  not the attention kernel.
+
+That leaves the ops between the residual observations that have **not** been checked column-by-column at
+the unit level: the Hyper-Connection `hyper_input`/`hyper_apply` pair, the MoE grouping, and the GDN
+convolution. The cheapest next step is the one the last two sections kept deferring: an op-level test that
+runs each of those with one column and with two **identical** columns and compares column by column - the
+same form as the attention test that already exists.
+
 ### Three identical requests all agree with each other and all differ from solo
 
 ```

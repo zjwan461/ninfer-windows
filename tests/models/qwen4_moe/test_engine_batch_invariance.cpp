@@ -29,12 +29,17 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     ninfer::EngineOptions options;
     options.artifact_path                            = artifact;
     options.max_context                              = 4096;
-    options.kv_capacity                              = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    const bool cache_enabled = std::getenv("NINFER_BATCH_INVARIANCE_NO_CACHE") == nullptr;
+    // Explicit capacity is the root-only form the engine requires when the context cache is off, and it
+    // must cover max_context either way.
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(4096);
     options.prefill_chunk                            = 1024;
     options.max_concurrency                          = 3;
     options.max_pending_requests                     = 3;
-    options.context_cache.device_state_slots         = 4;
-    options.context_cache.enabled                    = true;
+    options.context_cache.device_state_slots         = cache_enabled ? 4 : 0;
+    // NINFER_BATCH_INVARIANCE_NO_CACHE disables the context cache entirely, so no request can resume
+    // from a published continuation. If the divergence is the resume path, this removes it.
+    options.context_cache.enabled = cache_enabled;
     // NINFER_BATCH_INVARIANCE_DENSE reads the whole causal mask instead of the indexer's selection,
     // which separates "the batched round" from "the sparse route" in one run.
     options.qsa_dense = std::getenv("NINFER_BATCH_INVARIANCE_DENSE") != nullptr;

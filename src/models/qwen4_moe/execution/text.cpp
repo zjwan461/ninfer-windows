@@ -1489,6 +1489,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     ops::gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, s,
                           config_.gdn_output_gate == OutputGate::Sigmoid);
 
+    gdn_probe("gn", on, T);
     Tensor normalized = on.view({dimension(config_.gdn->value_width()), T});
     // Grouped value-head order is the order Prism folded into gdn/output: no gather needed.
     if (output != nullptr) {

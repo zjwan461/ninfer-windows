@@ -85,6 +85,64 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### ROOT CAUSE: the GDN output projection selects split-K at two columns (found 2026-12-11)
+
+The stage after the recurrence is `gated_rmsnorm` then `linear_add` for the output projection, and the
+probe puts the difference in the last of them:
+
+```
+gq  projection + convolution   first difference: layer 1, position 24
+go  gated-delta-net recurrence first difference: layer 1, position 24
+gn  gated_rmsnorm              first difference: layer 1, position 24
+sub block output               first difference: layer 0, position 24
+```
+
+`gn` matches, `sub` differs, and between them there is one call: `ops::linear_add(normalized,
+p.output.weight, x, ...)`. That op selects its kernel **by the column count**
+(`src/ops/linear_add/q4/q4_linear_add.cu:72`):
+
+```cpp
+if (tokens == 1) return launch_q4_gemv<GemvR1W8, GemvResidualEpilogue>;   // one sequential reduction
+if (tokens <= 4) return launch_ksplit<4>;                                 // split-K, four partial sums
+if (tokens <= 8) return launch_ksplit<8>;
+...
+```
+
+So a decode of one column runs a **GEMV with a single reduction**, and a decode of two columns runs a
+**split-K kernel whose four partial sums are combined in a different order**. Same mathematics, different
+rounding - and that is the whole defect.
+
+It explains every property measured across this investigation:
+
+| observation | why this is the cause |
+|---|---|
+| the difference is tiny and everywhere after layer 0 | one projection, rounding level |
+| it appears in the first round carrying two columns | `tokens == 2` is the first to take the split-K branch |
+| dense and sparse routes both show it | the route does not choose this kernel |
+| `--no-prefix-reuse`, no cache, no fork involved | nothing about caching enters here |
+| every op-level test passed | none compared `tokens == 1` against `tokens == 2` on this op |
+
+The shape test confirms it is this op and no other: `select_q4_linear_add` accepts only
+`rows == 5120 && k == 6144`, which is exactly the GDN output projection of this model.
+
+### The two ways to fix it
+
+1. **One kernel for one to four columns** - route `tokens == 1` through `launch_ksplit<4>` as well. The
+   arithmetic then matches for every batch up to four, at the cost of the GEMV's speed on the
+   single-request path, which is the common one.
+2. **Keep the GEMV and make the two agree** - run the GEMV per column for `tokens <= 4`, so a batch of
+   two performs two single-column reductions. Batch one is unchanged and fast; a batch of two pays two
+   GEMV launches instead of one split-K.
+
+Option 2 is the one that keeps both properties that matter - single-request speed and invariance - and
+it is the cheaper experiment: it changes only which kernel the `tokens <= 4` branch picks.
+
+### The regression test this should leave behind
+
+`linear_add` with `tokens = 2` compared **column by column** against two calls with `tokens = 1`, for
+`rows = 5120, k = 6144`. That test does not exist today, which is why the defect survived every previous
+round of op-level verification; it would have caught it in one run.
+
 ### Inside the GDN block, only the post-recurrence stage is left
 
 With the probe taking the column count explicitly (a GDN intermediate is `[width, T]` or

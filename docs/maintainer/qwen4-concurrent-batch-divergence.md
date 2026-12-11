@@ -56,6 +56,28 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### Also cleared: my own PLE batch staging, and the hash probe is now per column
+
+Two more A/B runs, each with only one switch changed:
+
+```
+batch PLE staging off   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+batch PLE staging on    lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+So the `advance_ple_history` + `unstage_ple_state` that now run for every lane of a batched round (they
+used to run only for a single-lane round) are **not** the cause. That change stays as committed.
+
+`NINFER_PROBE_LAYER` now emits one hash **per column** (`[layer] dec L=… cols=… c=… h=…`) instead of one
+hash over a fixed prefix of columns. The fixed prefix was wrong for this: a batch of two packs two lanes
+into exactly the columns being hashed, so the hash mixed them and could never be compared with a solo
+run, which has one lane in one column.
+
+It still needs two things before it can answer the question: the **position** of each column in the
+line, and a way to line a batched round up with the solo round that reaches the same position. Without
+that the two runs produce hashes that cannot be matched, which is exactly what the first collection
+showed.
+
 ### The dense route diverges identically, and two different prompts isolate the earlier lane
 
 Two more runs of the harness, one knob at a time:

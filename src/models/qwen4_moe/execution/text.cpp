@@ -1829,30 +1829,28 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if constexpr (Tap::enabled) {
                 tap.capture_layer(static_cast<int>(layer), *current, ctx_.stream);
             }
-            // Diagnostic: FNV-1a over the first `kProbeColumns` columns after every block. Fixing
-            // the width is what makes the hashes comparable: the two requests of a pair prefill
-            // different numbers of tokens, so a whole-tensor hash can never be diffed between them.
+            // Diagnostic: FNV-1a per column after every block, so a lane's own column in a batched
+            // round can be compared against the same column in that lane's solo run. Hashing a fixed
+            // prefix of columns is not enough: a batch packs several lanes into those columns.
             if (::getenv("NINFER_PROBE_LAYER") != nullptr) {
-                constexpr std::int32_t kProbeColumns = 8;
-                const std::int32_t columns = std::min(kProbeColumns, current->ne[1]);
+                const std::int32_t columns = std::min(8, current->ne[1]);
                 const std::size_t plane =
                     current->bytes() / static_cast<std::size_t>(std::max(1, current->ne[1]));
-                std::vector<std::uint8_t> bytes(plane * static_cast<std::size_t>(columns));
+                std::vector<std::uint8_t> bytes(plane);
                 for (std::int32_t c = 0; c < columns; ++c) {
-                    cudaMemcpy(bytes.data() + static_cast<std::size_t>(c) * plane,
+                    cudaMemcpy(bytes.data(),
                                static_cast<const std::uint8_t*>(current->data) +
                                    static_cast<std::size_t>(c) * plane,
                                plane, cudaMemcpyDeviceToHost);
+                    std::uint64_t hash = 1469598103934665603ull;
+                    for (const std::uint8_t byte : bytes) {
+                        hash ^= byte;
+                        hash *= 1099511628211ull;
+                    }
+                    std::fprintf(stderr, "[layer] %s L=%d cols=%d c=%d h=%016llx\n",
+                                 prefill ? "pre" : "dec", static_cast<int>(layer), current->ne[1],
+                                 c, static_cast<unsigned long long>(hash));
                 }
-                std::uint64_t hash = 1469598103934665603ull;
-                for (const std::uint8_t byte : bytes) {
-                    hash ^= byte;
-                    hash *= 1099511628211ull;
-                }
-                std::fprintf(stderr, "[layer] %s slot=%d L=%d cols=%d probe=%d h=%016llx\n",
-                             prefill ? "pre" : "dec", lane_slot_, static_cast<int>(layer),
-                             current->ne[1], columns,
-                             static_cast<unsigned long long>(hash));
             }
             if (full) { ++full_ordinal; }
         } catch (const std::exception& error) {

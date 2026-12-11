@@ -1100,6 +1100,43 @@ Move the same hash to the **prefill** chunk boundary (`advance_prefill`, after e
 after every chunk; the first chunk whose hashes differ names the stage, because everything before it
 is shared and everything after inherits the difference.
 
+## 21e. The divergence is inside one prefill chunk (2026-12-11)
+
+The same hash moved to the prefill chunk boundary (`[pstate]` in `advance_prefill`) settles it. Two
+identical prompts prefilling concurrently, the pair's two lanes:
+
+```
+[pstate] lane=0 cursor=25 slot=0 read=fb6389a1517db6d2 write=468abb546116d1de pending=1
+[pstate] lane=1 cursor=25 slot=0 read=fb6389a1517db6d2 write=cbab884001673cd4 pending=1
+```
+
+**Same `read` hash, same cursor, same slot - different `write` hash.** Both lanes enter the chunk
+from an identical state and an identical token range, and leave it with different GDN state. So the
+defect is *inside one prefill chunk*, not in the fork, not in the prefix bookkeeping, and not in the
+round loop. The later rounds inherit it from there.
+
+That also explains why this needed three separate observations to pin down: the request is correct
+alone, correct sequentially, and only differs when a second identical request is in flight during the
+same chunk.
+
+### What this makes suspect, in order
+
+Everything in a prefill chunk that is shared or lane-indexed:
+
+1. **PLE injection.** `stage_ple` hardcodes `stage_ple_lane(..., 0, 1, stream)` - a single-lane plan -
+   while the runtime it fills is now per-lane. If `ple_inject` reads `plan.record[slot]` with a slot
+   other than 0, or if the two sequences' plans alias one plane, the injected n-gram embedding
+   differs and the whole chunk follows.
+2. `active_valid_columns_` / envelope values under two concurrent prefills.
+3. The MoE batch grouping inside a chunk.
+4. Anything reading the shared `workspace_plan.text_prefill` region without its own copy.
+
+### The next probe
+
+Hash the residual stream per layer inside a prefill chunk (`run_layers` for `Phase::Prefill`, after
+each block) for both lanes. The first layer whose hash differs is the one to read, and if it is the
+PLE layer (layer 0) then (1) is confirmed without further work.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

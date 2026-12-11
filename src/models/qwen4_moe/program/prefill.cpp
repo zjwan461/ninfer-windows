@@ -1267,6 +1267,22 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     sequence.dflash_context_frontier = staged.cursor;
                 }
                 commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+                // Diagnostic: the GDN state after every prefill chunk. Two identical prompts
+                // prefilling concurrently must agree after each chunk; the first chunk that differs
+                // names the stage, because everything before it is shared work and everything after
+                // inherits the difference.
+                if (::getenv("NINFER_PROBE_STATE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[pstate] lane=%u cursor=%u slot=%d read=%016llx write=%016llx "
+                                 "pending=%d\n",
+                                 sequence.lane, staged.cursor,
+                                 state_store->physical_slot(sequence.state.read),
+                                 static_cast<unsigned long long>(hash_linear_slot(
+                                     state_store->physical_slot(sequence.state.read))),
+                                 static_cast<unsigned long long>(hash_linear_slot(
+                                     state_store->physical_slot(sequence.state.write))),
+                                 sequence.state.fork_pending ? 1 : 0);
+                }
 
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.

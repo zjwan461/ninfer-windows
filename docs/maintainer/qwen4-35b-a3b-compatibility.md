@@ -1310,6 +1310,24 @@ That is the design to port: one block per (query, KV head), online softmax over 
 tensor-core MMAs with FP32 accumulation, no scratch and no merge. It removes both the scratch blow-up
 that blocks prefill from the fast path and the CUDA-core bottleneck.
 
+### Measured exclusion: the split-K partials are not the bottleneck either
+
+The chunked path is already what prefill uses - that branch has no `tokens <= 4` gate, it tiles 32
+tokens per launch - so the traffic hypothesis had to be tested rather than assumed. The partials are
+sized `tokens x chunks x kChunkMaxGroup x 256 x 4 x 2` bytes, about 450 MB per layer at 418 tokens
+with `kChunkMaxGroup = 16`, while the widest group Qwen4 can produce is `heads / kv_heads = 8`.
+Halving the constant therefore halves that traffic, and it changed prefill speed by nothing:
+
+    kChunkMaxGroup = 16    3.89k / 3.98k tok/s
+    kChunkMaxGroup = 8     3.79k / 3.95k tok/s
+
+So the kernel is not memory-bound on its partials; it is **instruction-issue bound on CUDA cores**,
+which is exactly what Strata's header says about their own pre-replacement kernel ("limited by
+instruction issue, not memory (~150 GB/s of logical reads, 3.4 TFLOP/s)"). The change was reverted
+because it bought nothing.
+
+That leaves the tensor-core prompt kernel as the only lever, not a smaller scratch.
+
 Precision note worth copying too: Strata splits q and p into FP16 hi + lo parts (two MMAs each) so the
 result differs from the FP32 kernel only by summation order, which keeps the prompt quality gate
 comparable. A plain FP16 cast would not.

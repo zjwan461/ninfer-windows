@@ -19,6 +19,7 @@
 #include <thread>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,8 +31,8 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.max_context                              = 4096;
     options.kv_capacity                              = ninfer::KvCapacityPolicy::explicit_capacity(4096);
     options.prefill_chunk                            = 1024;
-    options.max_concurrency                          = 2;
-    options.max_pending_requests                     = 2;
+    options.max_concurrency                          = 3;
+    options.max_pending_requests                     = 3;
     options.context_cache.device_state_slots         = 4;
     options.context_cache.enabled                    = true;
     // NINFER_BATCH_INVARIANCE_DENSE reads the whole causal mask instead of the indexer's selection,
@@ -119,8 +120,16 @@ int main() {
     }
     auto second =
         engine.submit(engine.prepare_tokens(distinct ? other_aligned : prompt), greedy_request());
+    // NINFER_BATCH_INVARIANCE_THIRD adds a third identical request. If the lane that ran alone first is
+    // the only one that moves, exactly one of three should differ from solo.
+    std::optional<ninfer::GenerationHandle> third;
+    if (std::getenv("NINFER_BATCH_INVARIANCE_THIRD") != nullptr) {
+        third.emplace(engine.submit(engine.prepare_tokens(prompt), greedy_request()));
+    }
     const std::vector<ninfer::TokenId> lane_a = first.wait().generated_token_ids;
     const std::vector<ninfer::TokenId> lane_b = second.wait().generated_token_ids;
+    std::vector<ninfer::TokenId> lane_c;
+    if (third.has_value()) { lane_c = third->wait().generated_token_ids; }
 
     print("solo  ", solo);
     print("lane a", lane_a);
@@ -130,6 +139,10 @@ int main() {
     const bool solo_matches_a = solo == lane_a;
     const bool solo_matches_b = distinct ? other_solo == lane_b : solo == lane_b;
     if (distinct) { print("other ", other_solo); }
+    if (third.has_value()) {
+        print("lane c", lane_c);
+        std::cout << "solo == lane c: " << (solo == lane_c ? "yes" : "NO") << '\n';
+    }
     std::cout << "lane a == lane b: " << (lanes_agree ? "yes" : "NO")
               << " | solo == lane a: " << (solo_matches_a ? "yes" : "NO")
               << " | solo == lane b: " << (solo_matches_b ? "yes" : "NO") << '\n';

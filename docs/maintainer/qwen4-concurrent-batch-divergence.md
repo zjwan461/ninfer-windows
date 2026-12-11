@@ -85,6 +85,51 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Three identical requests all agree with each other and all differ from solo
+
+```
+lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO | solo == lane c: NO
+lane a == lane b == lane c
+```
+
+All three lanes produce the same continuation and none of them reproduces the solo run. So the result is
+deterministic and depends only on how many requests share the batch - and the previous section's
+"the later lane is fine" reading needs correcting: in that run the later lane was compared against **its
+own** solo of a **different** prompt, so it was measuring a different thing.
+
+Putting the two measurements side by side gives the actual discriminator:
+
+| prompts | lane that matches its own solo |
+|---|---|
+| identical | **none** - all lanes differ |
+| distinct | the later lane matches, the earlier one does not |
+
+The difference between those rows is not the batch size (both are batches) and not the position (the
+lengths were equal in the second): it is whether a **matching continuation already exists in the cache**.
+With identical prompts every request can match the continuation the solo run published moments earlier;
+with distinct prompts only the first one can.
+
+So the hypothesis that survives all of today's measurements is the one §21b started with, now with the
+right detail:
+
+> **A request that resumes from a cached continuation does not compute what a fresh prefill of the same
+> tokens computes** - and `allow_prefix_reuse = false` does **not** prevent it from doing so, which is why
+> every no-reuse experiment in this note looked like it failed.
+
+That last clause is a defect in itself and a testable one: with the flag off, a request must not resume
+from the catalog at all. The state probe already shows it does (lane 0 reading `5810fa48` with
+`NINFER_BATCH_INVARIANCE_NO_REUSE=1`).
+
+### Next
+
+Two measurements, in this order:
+
+1. Confirm the discriminator: run the distinct-prompt pair twice in a row in one process (so the second
+   pair has continuations to match) and see whether the later lane stops matching its own solo.
+2. If confirmed, the fix is where the resume decision is made, not in any kernel: a request must not
+   resume from a continuation whose state is not what a fresh prefill would produce, and honouring the
+   flag is the first step.
+
 ### The asymmetry is the whole clue: only a lane that ran alone first diverges
 
 Two different prompts, made **the same token length** so both lanes sit at the same position in every round:

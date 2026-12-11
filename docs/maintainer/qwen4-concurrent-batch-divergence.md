@@ -1514,8 +1514,26 @@ in the wrong place: by then the plan has already reserved state and KV for the p
 computed its capture groups, so lowering the base invalidates them.
 
 **It has to be applied inside the planner, before the source is selected and resources are reserved**
-(`request_plan.cpp`, where `plan->reuse_base = selected.frontier` is assigned): quantize the frontier
-first, then let selection, reservation and capture-group planning run against the quantized value.
+(`request_plan.cpp`): quantize the frontier first, then let selection, reservation and capture-group
+planning run against the quantized value.
+
+A second attempt quantized `plan->reuse_base` *after* the selection block and forced the below-quantum
+case to `reuse_base = 0, reuse = Root, source_mode = Retain`. The engine refused to start a request:
+
+```
+FATAL warmup failed | 174 ms | isolated-feasible request is blocked in an idle Engine
+```
+
+because the reservation, the capture groups and the source bookkeeping had all already been computed
+for the unquantized frontier, and mutating the decision afterwards leaves them inconsistent. The
+quantization must therefore be part of the *decision*, not a correction applied to it:
+
+* it belongs before the branch that picks a private continuation, a shared prefix or a checkpoint, so
+  the selected candidate's frontier is quantized before anything is reserved from it;
+* the below-one-quantum case must go down the existing "no source" path rather than rewriting
+  `reuse`/`source_mode` afterwards - a request that resumes at 0 has no source at all;
+* a small quantum (32 rather than 512) is enough: it makes 23 and 25 both quantize to 0, and it costs
+  at most 31 re-prefilled tokens on long prompts instead of 511.
 
 Cost: at most `quantum - 1` extra prefill tokens per request. With 512 that is a few hundred tokens on
 top of a prompt that is usually thousands, in exchange for a greedy answer that does not depend on

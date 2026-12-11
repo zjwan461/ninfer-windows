@@ -51,6 +51,40 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### That loop is only correct for one column - the routing change fails
+
+The three-step change was implemented as described (a `decode_round` hint set from `Phase::Verify`, and the
+wrapper sending decode rounds into the per-column loop with `kSparseMoeSmallTMin` back at 2). The decode speed
+came back - **102.4, 102.6 tok/s** against 98.3 with the one-token patch and 102.9-103.1 before any fix - and the
+**invariance broke**:
+
+```
+TOKENS=16   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+TOKENS=17   same
+```
+
+With that routing, a solo decode takes the decode kernel on a one-column tensor and a batch takes it on
+`slice(1, token, 1)` of a two-column tensor. The two disagree, and both lanes of the batch agree with each other -
+which is exactly what a **strided view** produces: the kernel indexes `x[group * kGroupK + lane]` assuming the
+column is contiguous, and a slice of a `[hidden, 2]` tensor is not. So the existing loop is only correct when
+`tokens == 1`, which is why short batches have always gone to `small_t`.
+
+**The per-column replay therefore needs a gather**, not a routing change: copy each column into a contiguous
+scratch, run the decode kernel on that, and scatter the destination column back. That is real work, and the
+"three lines" claim in the previous section was wrong - the change was reverted and the tree rebuilt with
+`kSparseMoeSmallTMin = 1`, which is the configuration that holds invariance at a measured 4.7%.
+
+### What that leaves as the honest options
+
+| option | state |
+|---|---|
+| `kSparseMoeSmallTMin = 1` (current, pushed) | invariance holds, single-request decode 4.7% slower |
+| per-column replay with a gather | recovers the speed, needs gather/scatter code, unmeasured |
+| leave it divergent | restores 4.7%, keeps the defect |
+
+The middle option is a contained piece of work with a clear shape (two small copies per lane per layer) and the
+harness to verify it in one run; it is the right next task, and it is no longer a one-liner.
+
 ### The per-column replay already exists - it needs a phase flag, not new code
 
 `sparse_moe`'s decode branch already replays per column:

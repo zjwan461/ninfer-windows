@@ -85,6 +85,40 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### With a correct probe the GGUF linear is cleared and GDN is named instead
+
+Two corrections, both from the probe fix, invalidate the previous two sections' conclusions.
+
+**The GGUF linear is not it.** `launch_k<..., 2>` does not interleave the columns: the kernel keeps
+`acc[kRows][T]`, one accumulator per (row, column), and the k-loop is shared, so column 0's products are
+added in the same order whether `T` is 1 or 2. That branch of the previous section is closed.
+
+**Nor is the Hyper-Connection projection.** Re-measured with the probe counting columns correctly:
+
+```
+inp    first difference: layer 2, position 24
+norm   first difference: layer 4, position 24      (output of rmsnorm_grouped)
+mixin  first difference: layer 4, position 24      (input to the mixer)
+sub    first difference: layer 0, position 24      (output of the mixer)
+```
+
+At **position 24, layer 0**, the mixer's input (`mixin`) matches and the mixer's output (`sub`) differs.
+Nothing happens between them but `gdn_mix`. So the first arithmetic difference in the model is produced
+by **the GDN block of layer 0**, from an identical input - not by the projections, which was an artefact
+of the two-lane hash.
+
+The shape that fits: in that round the two lanes sit at **different positions** (the earlier lane at 24,
+the later one at 23), and the GDN kernels see two columns of one round. Any of them that treats the
+columns as consecutive tokens of one sequence - the way `sparse_attention_chunk_kernel` used to derive
+its in-round cell from `positions[0]` - would compute the convolution and the recurrence from the wrong
+neighbours for whichever lane is not first.
+
+### Next
+
+Hash the GDN intermediates for that round rather than its block output: the input projection's `qc/kc/vc`,
+the convolution's state after `causal_conv1d_silu_split`, and the recurrence's state, per column, at
+position 24 layer 0. The first of those that differs with its own input matching is the exact kernel.
+
 ### The mechanism: the GGUF linear is a template on the column count (found 2026-12-11)
 
 `hyper_input` is five ops, and the second and fourth are `ops::linear` over the artifact's quantized

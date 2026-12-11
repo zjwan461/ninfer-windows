@@ -1842,6 +1842,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     if (prof2.on) { prof2.mark(ctx_.stream); }
                     active_sparse_selection_ = nullptr;
                 } else {
+                probe_cols("norm", scratch.normed);
                 probe_cols("mixin", scratch.mixed);
                     gdn_mix(block, scratch.mixed, compact, ph, &sublayer);
                 }

@@ -1345,3 +1345,25 @@ time-to-first-token. That is the number to weigh against the cost of a new MMA k
 Precision note worth copying too: Strata splits q and p into FP16 hi + lo parts (two MMAs each) so the
 result differs from the FP32 kernel only by summation order, which keeps the prompt quality gate
 comparable. A plain FP16 cast would not.
+
+
+## 16. Single-pass prompt attention, step one (opt-in)
+
+`NINFER_PROMPT_ATTN=1` selects `sparse_attention_prompt_kernel`: one block per (query, KV head) that
+walks the whole selection - no split-K scratch, no merge kernel - which is the structure Strata
+replaced their decode-shaped prompt kernel with (`qsa_prompt_attn.hpp`).
+
+Step one keeps the same CUDA-core arithmetic on purpose, so the result is comparable token for token
+with the path it replaces, and it is:
+
+    prompt kernel   561 1727 4202 303 279 1433
+    chunked path    561 1727 4202 303 279 1433
+
+Prefill measures at **parity** - 3.66k / 3.71k against 3.48k / 3.74k tok/s - which is what the earlier
+measurements predict: removing the scratch and the merge cannot help a kernel that is bound by
+instruction issue on CUDA cores. The gain has to come from step two, the m16n8k16 FP16 MMAs with FP32
+accumulation that Strata describes, with q and p split into hi + lo parts so the result differs from
+the FP32 path only by summation order.
+
+Because it is at parity and not yet faster, the kernel is **opt-in**: the default path stays the one
+that has been exercised most. It is a tested foundation for step two, not a speed-up on its own.

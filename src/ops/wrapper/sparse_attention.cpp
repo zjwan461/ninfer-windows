@@ -210,6 +210,17 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     constexpr std::int32_t kMaxGroup = 16;
     const std::int32_t rows          = selection.ne[0];
     const std::int32_t group         = heads / geometry.kv_heads;
+    // A prompt (many queries) can go through the single-pass kernel: one block per (query, KV head)
+    // walks its whole selection, so there is no split-K scratch and no merge launch. Opt-in because
+    // it measures at parity with the chunked path - the gain has to come from the tensor-core MMAs
+    // (step two), and until then the default path stays the one that has been exercised most.
+    if (tokens >= 8 && cache.storage == KvCacheStorage::BFloat16 && width == 256 && rows >= 128 &&
+        group > 0 && group <= kMaxGroup && ::getenv("NINFER_PROMPT_ATTN") != nullptr) {
+        detail::sparse_attention_prompt_launch(q, new_k, new_v, selection, positions, cache,
+                                               table_rows, tokens, heads, geometry.kv_heads, scale,
+                                               out, stream);
+        return;
+    }
     if (cache.storage == KvCacheStorage::BFloat16 && width == 256 && rows >= 2 * kCells &&
         group > 0 && group <= kMaxGroup) {
         // One chunked launch per token tile keeps the bump-arena partials bounded while a

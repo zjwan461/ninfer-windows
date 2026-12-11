@@ -225,3 +225,48 @@ void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayer
         static_cast<__nv_bfloat16*>(out.data));
 }
 } // namespace ninfer::ops::detail
+
+namespace ninfer::ops::detail {
+
+void sparse_attention_prompt_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
+                                    const Tensor& selection, const Tensor& positions,
+                                    const PagedKVBatchLayerView& cache, const Tensor& table_rows,
+                                    std::int32_t tokens, std::int32_t heads,
+                                    std::int32_t kv_heads, float scale, Tensor& out,
+                                    cudaStream_t stream) {
+    const std::int32_t rows  = selection.ne[0];
+    const std::int32_t group = heads / kv_heads;
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads));
+    const auto launch = [&]<int kGroup>() {
+        const std::size_t smem = static_cast<std::size_t>(kGroup) * kChunkHeadDim * sizeof(float) +
+                                 static_cast<std::size_t>(kGroup) *
+                                     static_cast<std::size_t>(rows) * sizeof(float) +
+                                 static_cast<std::size_t>(rows) * sizeof(std::int64_t) +
+                                 static_cast<std::size_t>(rows);
+        static bool configured = false;
+        if (!configured) {
+            cudaFuncSetAttribute(sparse_attention_prompt_kernel<kGroup>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem));
+            configured = true;
+        }
+        sparse_attention_prompt_kernel<kGroup><<<grid, kChunkThreads, smem, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data),
+            static_cast<const __nv_bfloat16*>(new_k.data),
+            static_cast<const __nv_bfloat16*>(new_v.data),
+            static_cast<const std::int32_t*>(selection.data),
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const __nv_bfloat16*>(cache.k_pages.data),
+            static_cast<const __half*>(cache.v_pages.data),
+            static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+            static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, scale,
+            static_cast<__nv_bfloat16*>(out.data));
+    };
+    if (group == 1) { launch.template operator()<1>(); }
+    else if (group == 2) { launch.template operator()<2>(); }
+    else if (group == 4) { launch.template operator()<4>(); }
+    else if (group == 6) { launch.template operator()<6>(); }
+    else if (group == 8) { launch.template operator()<8>(); }
+}
+
+} // namespace ninfer::ops::detail

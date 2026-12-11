@@ -85,6 +85,42 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The attention op itself is not it either
+
+Two checks, both cheaper than building a new measurement:
+
+* `ninfer_softmax_attention_test` passes in full, including the cached multi-lane path whose oracle compares
+  every column of a batch of two (`packed_softmax_attention: PASS`, `context_softmax_attention: PASS`,
+  `softmax_attention: PASS`);
+* the Q8 linear selectors for the shapes a full-attention block runs at `t == 2` (`n = 8192, k = 256` and
+  `n = 256, k = 8192`, from the dispatch trace) have **no** single-column special case - unlike the GDN
+  output projection's `n = 2048, k = 4096`, which does.
+
+So the attention kernel reproduces a batch of two against its oracle, and the projections in an attention
+block do not branch on the column count.
+
+### The gap that is left
+
+Block 3 differs from an identical input, the attention op is correct, and the projections do not branch on
+the column count. What a full-attention block does that a GDN block does not, and that has not been checked
+at the op level, is:
+
+* `attn_input_proj` - the fused q/k/v projection (a paired dispatch, not `ops::linear`);
+* the RoPE application, which is the one place in the block that consumes a **position** rather than a
+  shape;
+* the KV row mapping per lane (`text_kv_table_rows`), which is per-column and could hand a lane another
+  lane's rows.
+
+Of those three, the RoPE one is worth looking at first: it is the only op in the block whose behaviour
+depends on the position, and the whole investigation keeps finding that the divergence needs two lanes at
+**different** positions.
+
+### Next
+
+Op-level, one column against two, bitwise, in this order: `attn_input_proj`, then the RoPE application, then
+the attention with two lanes whose KV table rows point at the same and at different rows. Each is a small
+test with the existing fixtures and needs no engine.
+
 ### Fixed: the probe now waits for the stream, and the result is reproducible
 
 The probes copy on the **default** stream while the model runs on `ctx_.stream`, which is created

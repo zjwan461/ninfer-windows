@@ -85,6 +85,36 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The envelope minimum is fixed; it is a real bug and not this one
+
+`decode.cpp` built the envelope as `{maximum_frontier + 1, maximum_frontier + 1}`, using the batch's
+largest frontier for both the minimum and the maximum visible key count. It now takes the **lowest**
+frontier in the round for the minimum:
+
+```
+before:  lane 0 pos=24 envelope 25/25 | lane 1 pos=23 envelope 25/25   (lane 1 told it must see 25 keys, has 24)
+after:   lane 0 pos=24 envelope 24/25 | lane 1 pos=23 envelope 24/25
+```
+
+The fix is kept: for a single lane the two bounds coincide so nothing changes, and for a batch the lane
+that is behind is no longer told to see more keys than it has.
+
+**The divergence is unchanged.** Note that this also means lane 0's own envelope changed from `{25,25}` to
+`{24,25}` and its continuation still differs from the solo run, so whatever separates the two is insensitive
+to the envelope as well. That is now twelve candidates down.
+
+### The one input that has not been compared
+
+`positions`, the KV table row and the envelope have all been compared now and either match or have been
+fixed without effect. What has not been compared is **the hidden state entering the block** - the tensor the
+attention is applied to - for the same position in a solo and a batched round. The probes that could do that
+exist and are trustworthy now; they simply have not been pointed at this pair yet, because earlier attempts
+compared block *outputs* and were misled by recycled workspace buffers before the stream-sync fix.
+
+That is the next measurement, and it decides the shape of the answer: if the hidden state differs, the
+attention is faithfully computing on different data and the search returns to the block before it; if it
+matches, the attention kernel itself is the last place left.
+
 ### The inputs are identical for the lane that moves
 
 `NINFER_PROBE_INPUTS=1` prints what each round hands the attention blocks:

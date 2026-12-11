@@ -376,7 +376,15 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         submit_range.emplace(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
-        ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
+        // The envelope bounds how many keys a round may see. A single lane's minimum and maximum are the
+        // same, but a batch's are not: the minimum must be the lowest frontier in the round, otherwise the
+        // lane that is behind is told it must see more keys than it has.
+        std::uint32_t minimum_frontier = maximum_frontier;
+        for (const std::uint32_t lane : lanes) {
+            const std::uint32_t frontier = active_sequence(lane).execution_frontier;
+            minimum_frontier = frontier < minimum_frontier ? frontier : minimum_frontier;
+        }
+        ops::CausalAttentionExecutionEnvelope envelope{minimum_frontier + 1, maximum_frontier + 1};
         if (use_cuda_graph) {
             // A frontier outside the captured ranges runs eager: coverage is an optimization, not a
             // correctness requirement, and a request that outgrew the plan must still complete.

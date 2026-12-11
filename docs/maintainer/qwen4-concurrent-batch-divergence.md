@@ -176,6 +176,47 @@ This is the answer the whole investigation was looking for, and it is the same c
 a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
 same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
 
+### MultiBatch is not it either
+
+A single lane was forced through the `MultiBatch` instantiation - the last thing in a decode round that is
+chosen purely by the batch size, and a different compilation rather than a different index:
+
+```
+TOKENS=17   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+TOKENS=32   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Unchanged, reverted. Nineteenth candidate.
+
+### Where the second cause is not
+
+Everything in a decode round that is chosen by the number of requests has now been equalised or excluded:
+
+| choice | how it was excluded |
+|---|---|
+| MoE kernel (`small_t` vs `decode`) | **fixed - this was the first cause** |
+| attention `Masked` instantiation | omitted `valid` on the batched side |
+| attention `MultiBatch` instantiation | forced on a single lane |
+| sparse vs dense attention route | `--qsa-dense` on both sides |
+| Q5 GDN projection schedule | routed a single token through `split4` |
+| split count, tile window, row index | measured or fixed |
+| context cache, fork, frontiers, state slots | disabled or compared |
+
+So the second difference is not a compile-time or branch-time choice keyed on the batch. What is left is a
+kernel whose **runtime** behaviour depends on the number of columns - the one thing that cannot be equalised by
+a switch, and the reason the honest question is now whether bitwise invariance is attainable at all in this
+engine without fixing every decode kernel's shape.
+
+### Recommendation, unchanged and now better supported
+
+The first cause is fixed and worth having: five configurations that diverged now agree. The second is a
+residual difference that only shows after seventeen steps, and the evidence says it lives in runtime
+column-count-dependent behaviour spread across the decode path rather than in one dispatch.
+
+If invariance is required, the project is: **fix the decode kernels' shapes** (pad to a fixed column count,
+mask the tail) and add the column-by-column oracle test. That is what Strata does by construction, and it is
+the only path that does not consist of chasing one `kSomethingMin` at a time.
+
 ### A schedule trace, and what it shows
 
 `NINFER_TRACE_SCHEDULE=1` now prints the choice at the two dispatches that take a token count - the MoE and

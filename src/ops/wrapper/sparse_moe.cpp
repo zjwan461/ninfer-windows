@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
 
@@ -214,6 +216,10 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     validate_weights(weights, ranges);
 
     const bool use_small_t = detail::sparse_moe_uses_small_t(tokens);
+    if (::getenv("NINFER_TRACE_SCHEDULE") != nullptr) {
+        std::fprintf(stderr, "[sched] moe tokens=%d small_t=%d\n", tokens,
+                     use_small_t ? 1 : 0);
+    }
     const bool use_prefill = detail::sparse_moe_uses_prefill(tokens, weights.routed_gate_up.qtype,
                                                              weights.routed_down.qtype);
     nvtx::ScopedRange moe_range(use_prefill   ? nvtx::Name::SparseMoePrefill

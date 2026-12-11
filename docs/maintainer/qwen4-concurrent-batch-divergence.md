@@ -176,6 +176,41 @@ This is the answer the whole investigation was looking for, and it is the same c
 a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
 same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
 
+### A schedule trace, and what it shows
+
+`NINFER_TRACE_SCHEDULE=1` now prints the choice at the two dispatches that take a token count - the MoE and
+the GDN input projection - and for a run of seventeen tokens it prints:
+
+```
+720  [sched] moe tokens=1  small_t=1     (the solo run)
+600  [sched] moe tokens=2  small_t=1     (the pair)
+120  [sched] moe tokens=23 small_t=1     (both prefills)
+```
+
+**The MoE now takes `small_t` for one token as well**, which confirms the fix is doing what it was meant to and
+that no MoE dispatch differs between the runs. The GDN projection's traced overload never fired, so this
+artifact reaches a different entry point there and that part of the trace is still missing.
+
+### The one instantiation difference left: `MultiBatch`
+
+With the MoE equalised and the GDN projection unmeasured, the remaining difference in a decode round is the
+attention kernel's **`MultiBatch` template parameter**: `causal_attention_small_t_launch_for` selects
+`<MultiBatch=false>` when `invocation.batch_size == 1` and `<MultiBatch=true>` otherwise. That is not an
+indexing detail like `Masked` (which was tested by omitting `valid` and changed nothing) - it is a different
+compilation of the same algorithm, chosen purely by how many requests share the round.
+
+That is the same shape as `kSparseMoeSmallTMin`: a compile-time choice keyed on the batch. It cannot be
+neutralised by a flag, because supporting `batch_size == 1` through the `MultiBatch` instantiation means
+launching with a batch of one in the multibatch path - one column occupied, which the kernel already handles
+for a partial tile.
+
+### Next
+
+Extend the GDN projection trace to the combined overload this artifact actually uses, and add the attention's
+`MultiBatch` choice to the trace. Then either make a single-lane decode take the `MultiBatch` instantiation, or
+show that both instantiations produce identical results for a one-column tile - the latter is cheaper and, if
+it fails, localises the second cause exactly.
+
 ### The Q5 GDN projection's single-token branch is not it either
 
 Its shape matched the MoE exactly - `x.ne[1] == 1` ran a dedicated GEMV while `<= 6` ran `split4_exact` - so a

@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "core/weight.h"
 #include "ninfer/ops/gdn_input_proj.h"
 
@@ -1015,6 +1017,10 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
                                   cudaStream_t stream) {
+    if (::getenv("NINFER_TRACE_SCHEDULE") != nullptr) {
+        std::fprintf(stderr, "[sched] gdn_proj tokens=%d qtype_qk=%d qtype_vz=%d\n", x.ne[1],
+                     static_cast<int>(qk_weight.qtype), static_cast<int>(value_z_weight.qtype));
+    }
     constexpr std::int32_t kHidden     = 5120;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;

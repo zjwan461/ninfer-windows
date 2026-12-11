@@ -209,6 +209,20 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
     const auto started                     = Clock::now();
     const std::uint32_t prompt_tokens      = staged.prompt_tokens;
     const std::uint32_t base               = staged.base;
+    // Diagnostic: how much of the prompt this request reused, through which path, and against which
+    // recorded frontier. Two identical requests must agree on all three.
+    if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+        std::fprintf(stderr,
+                     "[plan] lane=%u reuse=%d base=%u prompt=%u private=%d shared=%d "
+                     "shared_frontier=%d\n",
+                     sequence.lane, static_cast<int>(staged.reuse), base, staged.prompt_tokens,
+                     transaction.has_source ? 1 : 0, transaction.has_shared_source ? 1 : 0,
+                     transaction.has_shared_source &&
+                             transaction.shared_source_index < shared_prefix_capacity
+                         ? static_cast<int>(
+                               shared_prefix_states[transaction.shared_source_index].frontier)
+                         : -1);
+    }
     const std::uint32_t initial_mtp_extent = staged.initial_mtp_extent;
     request.lifecycle                      = Lifecycle::Empty;
     try {

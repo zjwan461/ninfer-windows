@@ -1434,6 +1434,50 @@ Two candidates, both checkable with what is already instrumented:
 The check is to print both frontiers next to the hashes above (`shared.frontier` and the continuation's
 frontier at the same moment) and compare them with the prompt length.
 
+## 21m. The two identical requests resume from different positions (2026-12-11)
+
+One line per request, printed at `start_sequence`, settles the shape:
+
+```
+[plan] lane=0 reuse=2 base=25 prompt=29 private=1 shared=0 shared_frontier=-1
+[plan] lane=1 reuse=5 base=23 prompt=29 private=0 shared=1 shared_frontier=23
+```
+
+**Both requests carry the same 29-token prompt and resume from different positions**: lane 0 from 25
+through a *private continuation*, lane 1 from 23 through the *shared prefix* (whose recorded frontier
+is 23). Lane 0 therefore prefills tokens 25..28, lane 1 prefills 23..28.
+
+That also disposes of "the second lane never prefills" (§21g): it does prefill, just six columns, which
+is below the eight-column width the earlier probe required to look like a prefill.
+
+### Why this is enough to explain the divergence
+
+Resuming at 23 and at 25 must produce the same state at 29 if both checkpoints are faithful records of
+the same token stream. They do not, and the reason the pair disagrees is simply that **the two requests
+are not doing the same work**: one folds tokens 23..28 into a state that already covers 0..24, the
+other folds them into a state recorded at 23.
+
+So the defect is a **frontier disagreement between the private continuation and the shared prefix for
+the same prefix**. Either
+
+1. the private continuation legitimately covers 25 tokens where the shared prefix only covers 23, in
+   which case the shared prefix is a *shorter* cached prefix - and lane 1's arithmetic is correct but
+   different, meaning the two answers are both "valid" for different amounts of cached history, which
+   is still a contract violation for a greedy server; or
+2. one of the two recorded 23 / 25 is off by one against the state it actually stores - the shape
+   `shared.backend_frontier = group.frontier - 1U` in `capture.cpp` is the kind of place that happens.
+
+Candidate 2 is checkable and cheap: hash the shared prefix's state at its recorded frontier and compare
+it against the state the solo run holds after exactly that many tokens. If they differ, the catalogue's
+state and its recorded frontier are inconsistent, and that is the whole bug.
+
+### Note on what this means for the earlier hypotheses
+
+Every earlier hypothesis assumed the two lanes were doing the same work on different resources. They
+are not: they resume at different offsets. That is why the state hashes always differed, why
+`--no-prefix-reuse` "fixed" it (both then resume at 0, identically), and why nothing in the fork
+machinery was ever going to explain it.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

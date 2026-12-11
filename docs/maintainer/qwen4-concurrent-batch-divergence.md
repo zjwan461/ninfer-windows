@@ -4,6 +4,51 @@ Status: **open, reproduced on two hosts, two root causes identified, one fixed.*
 2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
 attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
 
+## Resume here (2026-12-11)
+
+Work on this stopped on 2026-12-11 by the owner's direction, to prioritize prefill performance. Read
+this box first; the whole investigation is `§21b`-`§21o` below.
+
+**Where it stands.** Two identical requests that overlap resume from **different positions** -
+measured, not inferred:
+
+```
+[plan] lane=0 reuse=2 base=25 prompt=29 private=1 shared=0 shared_frontier=-1
+[plan] lane=1 reuse=5 base=23 prompt=29 private=0 shared=1 shared_frontier=23
+```
+
+Lane A resumes at 25 through a *private continuation*, lane B at 23 through the *shared prefix
+catalogue*. `serial` (base 0) agrees with lane A; lane B is the one that differs. So the suspect is the
+**catalogue entry at frontier 23** - its KV/state does not appear equivalent to a faithful record of
+the same prefix - and not the floating-point association, which was the previous reading and is
+withdrawn: base 0 and base 25 agree, so association is not what moves the answer.
+
+**Already excluded, each with a measurement in §21b-§21o:** the sparse/dense route, every op-level
+kernel (attention, MoE, indexer, GDN projection and recurrence), state-slot capacity, the fork payload
+copy (found missing, now fixed), illegal slot release and reuse, PLE staging and write-back (two bugs
+found and fixed), the prefill tail hidden written into the shared read image (fixed), and
+freeze-without-rebind (withdrawn - both placements do rebind).
+
+**Six real defects found and fixed along the way**, all on this branch: the PLE staging slice being the
+constant 0 for every sequence in prefill; PLE write-back only running for a single-lane round;
+`copy_tail` writing into the image being forked from; the `Ordinary` branch settling a fork without
+copying; the fork sites never copying their payload; and the per-step upload using a process-wide
+pinned buffer.
+
+**Next measurements, in order:**
+
+1. At the shared publication in `capture.cpp`, print `shared.frontier`, the KV's
+   `committed_frontier(sequence.kv->text)`, and `sequence.ledger.size()`.
+2. If those disagree, the recorded frontier is not the frontier that was captured, and that is the bug.
+3. If they agree, hash the shared prefix's state at publication and again at every fork naming it, and
+   compare against a state captured at the same frontier on the private path.
+
+**Three fix attempts were tried and reverted**, each with its reason recorded: quantizing the resume
+position in `materialization.cpp` (HTTP 500 - reservations already made); quantizing it after the
+selection block in `request_plan.cpp` (engine refused to start - capture groups already computed); and
+disabling prefix reuse for greedy requests (made all three requests differ - unexplained, and the
+`temperature` check it depended on was never verified). **Measure before editing.**
+
 §1-§7 record the original observation on the H20 host. §8 onwards is the follow-up on the RTX 4080
 SUPER (sm_89) tree, where the divergence was reproduced, attributed to concrete code, and partly
 fixed.

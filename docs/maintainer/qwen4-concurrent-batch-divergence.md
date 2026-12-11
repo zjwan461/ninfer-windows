@@ -85,6 +85,30 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Bisected to the entry of the first block (measured 2026-12-11)
+
+Two more probes inside the layer body, hashed per column, comparing a batch of one with a batch of two
+at the same position:
+
+```
+[sub]   (mixer output)   layers differing [0, 1, 2, 3, 4]  matching []  (n=40)
+[mixin] (mixer input)    layers differing [0, 1, 2, 4, 5]  matching []  (n=30)
+```
+
+The **input to layer 0's mixer already differs**. Block 0 of Qwen4 is a GDN block, so that clears GDN's
+own kernels from being the origin: whatever moves the numbers happened before the first block's mixer
+ran. In this architecture that leaves the embedding and the block-entry Hyper-Connection normalisation
+(`hyper_input`), and nothing else.
+
+That is as far as this round got; the next probe is one step earlier - hash `*current` immediately
+before `hyper_input` at layer 0 - and if that already differs, the embedding is the origin and the
+search is over the vocabulary projection rather than the transformer.
+
+Note on method, since it cost several rounds: the earlier probes hashed a *fixed prefix of columns* and
+then whole rounds, which for a batch packed several lanes into one hash and made every comparison
+meaningless. What finally works is exactly what is now in the tree - **one hash per column, with the
+column's position, compared at the same position between a batch of one and a batch of two**.
+
 ### What this implies for the search
 
 The difference is in a reduction whose shape follows the batch. Qwen4's batched decode carries

@@ -1751,6 +1751,28 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     Tensor* next    = &wide_b;
     std::int32_t full_ordinal = 0;
     for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
+                // Diagnostic: per-column hash of one sublayer's tensor, so a batch of two can be
+                // compared against a batch of one at the same point in the same block.
+                const auto probe_cols = [&](const char* tag, const Tensor& t) {
+                    if (::getenv("NINFER_PROBE_LAYER") == nullptr) { return; }
+                    const std::int32_t cols = std::min(8, t.ne[1]);
+                    const std::size_t plane = t.bytes() / static_cast<std::size_t>(std::max(1, t.ne[1]));
+                    std::vector<std::uint8_t> bytes(plane);
+                    for (std::int32_t c = 0; c < cols; ++c) {
+                        cudaMemcpy(bytes.data(),
+                                       static_cast<const std::uint8_t*>(t.data) +
+                                           static_cast<std::size_t>(c) * plane,
+                                       plane, cudaMemcpyDeviceToHost);
+                        std::uint64_t hash = 1469598103934665603ull;
+                        for (const std::uint8_t byte : bytes) {
+                                hash ^= byte;
+                                hash *= 1099511628211ull;
+                        }
+                        std::fprintf(stderr, "[%s] L=%d cols=%d c=%d h=%016llx\n", tag,
+                                         static_cast<int>(layer), t.ne[1], c,
+                                         static_cast<unsigned long long>(hash));
+                    }
+                };
         const auto& block  = parameters_.text.layers[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
@@ -1809,8 +1831,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     if (prof2.on) { prof2.mark(ctx_.stream); }
                     active_sparse_selection_ = nullptr;
                 } else {
+                probe_cols("mixin", scratch.mixed);
                     gdn_mix(block, scratch.mixed, compact, ph, &sublayer);
                 }
+                probe_cols("sub", sublayer);
                 hyper_apply(*current, *next, sublayer, scratch.inject, hyper.count);
             }
             std::swap(current, next);

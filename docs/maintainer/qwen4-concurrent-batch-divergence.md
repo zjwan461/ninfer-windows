@@ -56,6 +56,48 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### Reframed: the two lanes are at the same positions and differ from block 0 (measured 2026-12-11)
+
+With the probe carrying each column's position, the alignment finally works, and what it shows is not
+what the token sweep suggested:
+
+```
+pos=23 col=0: first_diff_layer=0  n_diff=39
+pos=23 col=1: first_diff_layer=0  n_diff=39
+pos=24 col=0: first_diff_layer=0  n_diff=39
+pos=25..34  : first_diff_layer=1  n_diff=34..39
+```
+
+Three things fall out.
+
+1. **The pair's very first decode round is already a batch of two** - there is a `pos=23 col=1`, so both
+   lanes share position 23 - and it differs from the solo run's first round **after the first block**.
+   Nothing about "the round where the second request joins" is special; the second request was there
+   from the start.
+2. The token sweep was misleading: tokens agree for twelve steps only because the difference is tiny,
+   and it crosses an argmax at thirteen. The *numeric* divergence is present at essentially every
+   position and every layer, including ones whose tokens still match.
+3. **CUDA Graphs are cleared**: `use_cuda_graph = false` gives the same
+   `lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO`, so a different captured profile is
+   not what separates batch one from batch two.
+
+So the defect is the textbook batch-invariance problem after all - **a batch of two computes slightly
+different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
+structural discontinuity at a particular round was chasing the symptom.
+
+### What this implies for the search
+
+The difference is in a reduction whose shape follows the batch. Qwen4's batched decode carries
+`[hidden, width, batch]` through every block, so the suspects are the ops that reduce over the `batch`
+axis or vectorise across it: the GDN input projection and its recurrence, the MoE grouping, and the
+linear/GEMM tile selection. The op-level tests that "passed" fed lanes distinct data of equal shape -
+which cannot see a reduction whose order changes with the batch dimension, because identical shapes
+reduce identically whether the data differ or not.
+
+The measurement that would settle it needs the same treatment as above but one level down: hash the
+input to each of those ops and its output, per column, for a batch of one and a batch of two at the same
+position. The first op whose output differs while its input matches is the one.
+
 ### Also cleared: my own PLE batch staging, and the hash probe is now per column
 
 Two more A/B runs, each with only one switch changed:

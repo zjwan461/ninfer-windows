@@ -35,6 +35,10 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     // NINFER_BATCH_INVARIANCE_DENSE reads the whole causal mask instead of the indexer's selection,
     // which separates "the batched round" from "the sparse route" in one run.
     options.qsa_dense = std::getenv("NINFER_BATCH_INVARIANCE_DENSE") != nullptr;
+    // NINFER_BATCH_INVARIANCE_NO_GRAPH disables CUDA Graphs: a batch of one and a batch of two use
+    // different captured profiles, and a graph bakes the kernel selection in, so this separates
+    // "the batched round" from "which graph it replayed".
+    if (std::getenv("NINFER_BATCH_INVARIANCE_NO_GRAPH") != nullptr) { options.use_cuda_graph = false; }
     return options;
 }
 

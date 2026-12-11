@@ -1209,6 +1209,42 @@ physical slot on every transition, and run the identical pair. If the source slo
 a later `begin_fork` for a different lane, (1) is confirmed; if the source's *hash* changes between
 the two forks, (2) is.
 
+## 21h. Two forks resolve to the same destination slot (2026-12-11)
+
+`NINFER_PROBE_FORK=1` prints every `begin_fork`/`commit_fork` with its source slot, destination slot,
+pin count, reference count and content epoch. One solo request followed by an identical pair:
+
+```
+[fork] begin  src_slot=0 dst_slot=1 pins=1 refs=0 epoch=3
+[fork] commit src_slot=0 dst_slot=1 pins_left=0 refs=1
+[fork] begin  src_slot=1 dst_slot=2 pins=1 refs=0 epoch=4
+[fork] commit src_slot=1 dst_slot=2 pins_left=0 refs=1
+[fork] begin  src_slot=1 dst_slot=2 pins=1 refs=1 epoch=4   <-- same destination
+[fork] commit src_slot=1 dst_slot=2 pins_left=0 refs=1
+[fork] begin  src_slot=0 dst_slot=3 pins=1 refs=1 epoch=3
+[fork] commit src_slot=0 dst_slot=3 pins_left=0 refs=1
+```
+
+**Two forks take the same `src_slot=1` into the same `dst_slot=2`**, and the second one sees
+`refs=1` where the first saw `refs=0` - i.e. by the second fork the source has become a live
+checkpoint. With `--max-concurrency 2` there are exactly two lanes, so these two forks are the two
+requests of the pair, and they are handed one destination slot between them.
+
+That is the collision: whichever lane writes second overwrites the other's GDN state, and the lane
+that never re-prefills (21g) has nothing to correct it with.
+
+### The two readings, and how to tell them apart
+
+* **Illegal reuse.** `reserve_destination()` popped `free_device_slots_`, which only contains a slot
+  after `release()` returned it. If lane A's binding is still active when that happens, B and A share
+  the slot and the defect is in the lifetime rule that allowed the release.
+* **Legal reuse with a stale binding.** The image really was dead, but a `SequenceState` still holds
+  the handle (its `read`/`write` were never refreshed), so lane B's writes land on a slot A's view
+  still names.
+
+Both are decided by one more line of tracing: print `release` and `physical_slot` per handle, and
+check whether lane A's handle was released before lane B was given its slot.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

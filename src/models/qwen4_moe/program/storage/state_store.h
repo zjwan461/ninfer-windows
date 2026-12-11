@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #pragma once
 
 #include "models/qwen4_moe/state/state_image.h"
@@ -402,6 +404,13 @@ public:
         destination_object.destination_pinned = true;
         destination_object.role               = StateImageRole::ActiveMutable;
         destination_object.content_epoch      = source_object.content_epoch;
+        if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+            std::fprintf(stderr,
+                         "[fork] begin src_slot=%d dst_slot=%d pins=%u refs=%u epoch=%llu\n",
+                         *source_object.device_slot, *destination_object.device_slot,
+                         source_object.source_pins, source_object.checkpoint_references,
+                         static_cast<unsigned long long>(source_object.content_epoch));
+        }
         return {.source      = *source_object.device_slot,
                 .destination = *destination_object.device_slot};
     }
@@ -417,6 +426,11 @@ public:
         }
         --source_object.source_pins;
         destination_object.destination_pinned = false;
+        if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+            std::fprintf(stderr, "[fork] commit src_slot=%d dst_slot=%d pins_left=%u refs=%u\n",
+                         *source_object.device_slot, *destination_object.device_slot,
+                         source_object.source_pins, source_object.checkpoint_references);
+        }
     }
 
     void abort_fork(StateImageHandle source, StateImageHandle destination) {
@@ -427,6 +441,11 @@ public:
         Object& destination_object = require(destination);
         --source_object.source_pins;
         destination_object.destination_pinned = false;
+        if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+            std::fprintf(stderr, "[fork] commit src_slot=%d dst_slot=%d pins_left=%u refs=%u\n",
+                         *source_object.device_slot, *destination_object.device_slot,
+                         source_object.source_pins, source_object.checkpoint_references);
+        }
         destination_object.role               = StateImageRole::ReservedDestination;
         destination_object.content_epoch      = 0;
     }

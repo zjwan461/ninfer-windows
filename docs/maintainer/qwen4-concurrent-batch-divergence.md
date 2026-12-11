@@ -176,6 +176,42 @@ This is the answer the whole investigation was looking for, and it is the same c
 a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
 same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
 
+### The method that worked: enumerate the dispatches that read the token count
+
+`kSparseMoeSmallTMin` was found by grepping for thresholds, not by looking at a kernel, so the same sweep is
+the right way to find the second cause. Every place in `src/ops` that branches on a single token:
+
+```
+attn_input_proj/bf16/bf16_attn_input_plan.cpp:8        if (x.ne[1] == 1)
+attn_input_proj/fp8/fp8_attn_input_plan.cpp:29         if (x.ne[1] == 1)
+attn_input_proj/q4_q5/q4_q5_attn_input_small_t.cu:262  if (x.ne[1] == 1)
+gdn_input_proj/fp8/fp8_gdn_conv_fused.cu:120           if (x.ne[1] == 1)
+gdn_input_proj/fp8/fp8_gdn_input_plan.cpp:41           if (x.ne[1] == 1)
+gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_plan.cpp:39    if (tokens == 1) DecodeFusedA16
+gdn_input_proj/q4_q5/q4_q5_gdn_input_independent.cu:263 if (x.ne[1] == 1)
+linear/bf16/shapes/n14336_k5120.cu:29                  if (tokens == 1) gemv
+linear/bf16/shapes/n5120_k6144.cu:33                   if (tokens == 1) gemv
+linear/fp8/shapes/n14336_k5120.cu:21                   if (tokens == 1) gemv
+```
+
+The GDN input projection is the most promising of these: it runs in **three of the four layers**, it fuses the
+convolution and the projection, and a one-token decode selects a decode-specific schedule
+(`DecodeFusedA16` in the nvfp4 plan, a separate branch in the fp8 plan). That is the same shape of choice that
+produced the MoE defect, and it would explain why a smaller residual difference survives the MoE fix and only
+flips an argmax by the seventeenth step.
+
+The linear shapes' `tokens == 1 → gemv` are the same pattern, but the GDN output projection was replayed
+per column earlier with no effect, so those are less likely on their own.
+
+### Next, in order
+
+1. For the GDN input projection, compare the schedule for `tokens == 1` against `tokens == 2` and make the
+   single-token case take the multi-token one (or vice versa) - the same one-line class of change that fixed
+   the MoE.
+2. Re-run the harness at `TOKENS=17`, then 32, then 64.
+3. If a third threshold remains, repeat this sweep for `tokens <= 4`, `<= 8`, `<= 16` and `batch_size > 1`
+   branches, which is the complete set of ways a round can change its own arithmetic.
+
 ### Correction: the second threshold is at seventeen tokens, and it is not the cache
 
 ```

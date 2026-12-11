@@ -85,6 +85,46 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The asymmetry is the whole clue: only a lane that ran alone first diverges
+
+Two different prompts, made **the same token length** so both lanes sit at the same position in every round:
+
+```
+DISTINCT=1                  lane a == lane b: NO | solo == lane a: NO | solo == lane b: yes
+DISTINCT=1 SAME_LENGTH=1    lane a == lane b: NO | solo == lane a: NO | solo == lane b: yes
+```
+
+Equal length changes nothing, so position is not the variable - and the signature is the same as every other
+run in this note: **the later lane reproduces its own solo output exactly, and the earlier lane does not.**
+
+That rules out "being in a batch of two changes the arithmetic", because **lane b is in a batch of two for
+its entire life and matches its solo run**. What distinguishes the two lanes is history:
+
+* **lane b**: every round it ever ran was a batch of two, and it matches solo;
+* **lane a**: it ran alone for its first rounds, and from the round where lane b joined, its results diverge.
+
+So the trigger is not the batch and not the position but the **transition**: a lane whose convolution and
+recurrence state was produced by a single-lane round, then continued by a batched round, diverges - and the
+state hash chain says exactly that, `f3d8edff` in (matching solo) and `5810fa48` out where solo wrote
+`4517207d`.
+
+### The code that has to be responsible
+
+The per-lane staging before a batched round: each lane's convolution state is copied into its slice of the
+round's state image from `active_linear_state_source_slots_`, and the destination slot is where the round
+writes back. A lane whose source slot was written by a **single-lane** round is staged from a different
+place than one whose slot was written by a batched round - and if the staging or the write-back assumes the
+source was always produced by the same shape of round, that lane reads or writes the wrong image.
+
+That is also why `NINFER_PROBE_FORK=1` made the whole thing pass: the probes change the staging path's
+timing and allocations.
+
+### Next
+
+Print, for the first batched round, the **source and destination slot numbers and the staging offsets** for
+both lanes, and compare the bytes staged for lane a with the state its solo run held at the same frontier.
+The state probe already reports the slots; what it does not report is the staging offset and the byte range.
+
 ### The attention op itself is not it either
 
 Two checks, both cheaper than building a new measurement:

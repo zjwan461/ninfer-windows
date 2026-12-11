@@ -92,8 +92,19 @@ int main() {
         "Summarise in one short sentence why the sky appears blue during the day.";
     const std::vector<ninfer::TokenId> other = engine.tokenize_text(other_text);
     const bool distinct = std::getenv("NINFER_BATCH_INVARIANCE_DISTINCT") != nullptr;
+    // NINFER_BATCH_INVARIANCE_SAME_LENGTH forces the second prompt to the first one's token length, so both
+    // lanes sit at the same position in every round. That separates "two lanes" from "two lanes at
+    // different positions" without a probe.
+    std::vector<ninfer::TokenId> other_aligned = other;
+    if (std::getenv("NINFER_BATCH_INVARIANCE_SAME_LENGTH") != nullptr) {
+        other_aligned.resize(prompt.size());
+        for (std::size_t i = 0; i < other_aligned.size(); ++i) {
+            if (other_aligned[i] == 0) { other_aligned[i] = prompt[i]; }
+        }
+    }
     const std::vector<ninfer::TokenId> other_solo =
-        distinct ? engine.generate(engine.prepare_tokens(other), greedy_request()).generated_token_ids
+        distinct ? engine.generate(engine.prepare_tokens(other_aligned), greedy_request())
+                       .generated_token_ids
                  : std::vector<ninfer::TokenId>{};
 
     auto first = engine.submit(engine.prepare_tokens(prompt), greedy_request());
@@ -106,7 +117,8 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
         }
     }
-    auto second = engine.submit(engine.prepare_tokens(distinct ? other : prompt), greedy_request());
+    auto second =
+        engine.submit(engine.prepare_tokens(distinct ? other_aligned : prompt), greedy_request());
     const std::vector<ninfer::TokenId> lane_a = first.wait().generated_token_ids;
     const std::vector<ninfer::TokenId> lane_b = second.wait().generated_token_ids;
 

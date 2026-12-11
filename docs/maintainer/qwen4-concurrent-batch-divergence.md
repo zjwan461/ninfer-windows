@@ -51,6 +51,43 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### The per-column replay already exists - it needs a phase flag, not new code
+
+`sparse_moe`'s decode branch already replays per column:
+
+```cpp
+const detail::SparseMoeDecodePlan plan = detail::resolve_sparse_moe_decode_plan(...);
+for (std::int32_t token = 0; token < tokens; ++token) {
+    const Tensor x_column     = x.slice(1, token, 1);
+    Tensor destination_column = destination.slice(1, token, 1);
+    detail::sparse_moe_decode_launch(x_column, weights, destination_column, plan, views, stream);
+}
+```
+
+So the design recorded above as "unimplemented" is in fact a matter of **routing short batches into this
+already-written loop** instead of into `small_t`. Disabling `small_t` entirely (`kSparseMoeSmallTMin = 47`)
+proves the loop handles a batch, and breaks something else:
+
+```
+engine ready | qwen4-35b-a3b
+error: text/layers/0 prefill columns=26: arena allocation must be nonzero
+```
+
+The MoE op cannot tell a **prefill of a 26-token prompt** from a **decode of a 26-lane batch** - both call it with
+`tokens == 26` - so a threshold on the token count cannot express "batches replay per column, prefills keep
+`small_t`". The constant was restored to 1 and the tree rebuilt and re-verified: 98.3 tok/s, invariance holds.
+
+### The change that would recover the 4.7%, in three steps
+
+1. add `bool decode_round` to `ops::SparseMoeHints`;
+2. set it in `mlp_tail` from the phase it already receives (`ph`), which is the only place that knows;
+3. in the wrapper choose: `decode_round && tokens <= some_max` → the per-column decode loop; otherwise the
+   existing prefill/small-t/decode selection.
+
+That keeps prefill on `small_t` (where its throughput was tuned), gives every decode round - one lane or many -
+the same per-token kernel, and costs one extra launch per lane only under concurrency. It is a contained change
+with a measurable payoff, and it is the last item on this objective that changes what users get.
+
 ### A second Engine in-process is not an option either
 
 The obvious way to get the missing observable without touching the Engine API is to score both continuations

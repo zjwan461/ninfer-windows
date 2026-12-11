@@ -356,7 +356,12 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
             }
             // Point the sequence at the program's fixed PLE planes before any branch touches
             // them: a captured graph refers to those addresses, not to per-sequence allocations.
-            execution::bind_ple_scratch(sequence.ple, ple_scratch);
+            // The slice is the request lane, not a constant: two sequences that start in the same
+            // round stage their convolution state side by side, and a fixed slice made them share
+            // one plane - which is what made two identical prompts co-batched diverge, because only
+            // identical prompts land in the same prefill chunk.
+            execution::bind_ple_scratch(sequence.ple, ple_scratch,
+                                        static_cast<std::int32_t>(lane));
             if (consuming_source) {
                 // The lane owns the continuation object itself; its state is the prefix's state.
                 // A shorter resume frontier still has to cut the pools back to the prefix, and the

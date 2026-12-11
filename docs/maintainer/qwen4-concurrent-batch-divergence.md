@@ -1016,6 +1016,49 @@ the margin dump then tells you whether lane 2's *first* round is already slightl
 before round one) or only its second round is (copy or `read` handover after round one). The margin
 at position 6 in §21.1 is currently identical everywhere, which argues for the handover.
 
+## 21c. Three more shared resources found and fixed; the divergence survives (2026-12-11)
+
+Chasing the shared-prefix fork (§21b) turned up three genuine defects in the batched path. All three
+are fixed, the single-request continuation is unchanged, and **none of them removes the divergence** -
+recorded here so the next attempt does not re-find them.
+
+1. **The PLE staging slice was the constant 0 for every sequence in prefill** (`prefill.cpp`,
+   `bind_ple_scratch(sequence.ple, ple_scratch)` with the default `lane = 0`), while decode bound each
+   lane to its own `row`. Two sequences starting in one round staged their convolution state into the
+   same plane. Now bound to `lane`.
+2. **The PLE write-back only ran for a single-lane round** (`decode.cpp`, `unstage_ple_state` inside
+   `if (lanes.size() == 1)`). The batch path staged each lane's state into its slice every round and
+   never copied it back, so the next round staged the same stale state over it. Now every lane that
+   staged also unstages.
+3. **The prefill tail hidden was written into the image being forked from**
+   (`copy_tail` -> `sequence.tail_hidden`, which `refresh_state_views` points at `state.read` while
+   `fork_pending`). Two lanes forking the same shared prefix wrote their tail into that one slot. A
+   separate `tail_hidden_destination` view now always names `state.write`.
+
+Measured after all three, same-prompt pair against solo: `lane1 == lane2` DIFFER,
+`serial == lane1` SAME, `serial == lane2` DIFFER - exactly as before. Single-request tokens are
+unchanged (`279 8906 172113 13081 28417 639 24834 11`) and the indexer, Qwen4, sparse, PLE, GDN and
+MoE suites pass (18/18).
+
+### What this narrows
+
+The divergence is not PLE staging, not PLE write-back, not the tail hidden, not GDN in/out slots, not
+the KV tail-page COW (that one is correct: `copy_payload` only when the frontier is not page aligned),
+not state-slot capacity, not `CUDA_LAUNCH_BLOCKING`, and not attention/MoE/indexer at the op level.
+
+What remains shared between two lanes that fork one prefix, and is not yet cleared:
+
+* whether `settle_state_fork`'s release of the read image can run for the second lane while the first
+  still reads it (`read_ownership` is `ExternalOwner` at fork time, which suppresses the release, so
+  this looks right - but it is the one thing that would explain "the *second* lane is the wrong one");
+* the `rewrite_state` / `rewrite_checkpoint_hidden` pair, which the same code path also re-points;
+* the shared-prefix *catalog* bookkeeping (`shared_prefix_states[index].state`), if the two forks
+  resolve to one handle and one of them settles it.
+
+The sharpest next instrument is per-lane hashing of the state image itself (not the residual, not the
+tokens) before and after each round: if lane 2's *input* image already differs at round 2, the fork
+is the problem; if only its output differs, the round is.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

@@ -1088,6 +1088,7 @@ bool ProgramImpl::state_exclusive_to_sequence(const SequenceState& sequence,
 
 void ProgramImpl::refresh_state_views(SequenceState& sequence) {
     sequence.tail_hidden               = {};
+    sequence.tail_hidden_destination   = {};
     sequence.rewrite_checkpoint_hidden = {};
     if (state_store->valid(sequence.state.read) && state_store->valid(sequence.state.write) &&
         state_store->residency(sequence.state.read) != StateReplicaResidency::HostOnly &&
@@ -1096,6 +1097,9 @@ void ProgramImpl::refresh_state_views(SequenceState& sequence) {
             sequence.state.fork_pending ? sequence.state.read : sequence.state.write;
         sequence.tail_hidden =
             state_images->continuation_hidden_slot(state_store->physical_slot(committed));
+        // A write always targets the image this sequence owns, never the one it is forking from.
+        sequence.tail_hidden_destination =
+            state_images->continuation_hidden_slot(state_store->physical_slot(sequence.state.write));
     }
     if (sequence.rewrite_state && state_store->valid(*sequence.rewrite_state) &&
         state_store->residency(*sequence.rewrite_state) != StateReplicaResidency::HostOnly) {
@@ -1208,6 +1212,7 @@ void ProgramImpl::release_active_sequence_state_strict(SequenceState& sequence) 
     sequence.endpoint_valid = false;
     sequence.long_anchors.clear();
     sequence.tail_hidden               = {};
+    sequence.tail_hidden_destination   = {};
     sequence.rewrite_checkpoint_hidden = {};
 }
 
@@ -1278,6 +1283,7 @@ void ProgramImpl::release_sequence_state_strict(SequenceState& sequence) noexcep
     sequence.endpoint_valid = false;
     sequence.long_anchors.clear();
     sequence.tail_hidden               = {};
+    sequence.tail_hidden_destination   = {};
     sequence.rewrite_checkpoint_hidden = {};
 }
 
@@ -1344,6 +1350,7 @@ void ProgramImpl::release_sequence_state(SequenceState& sequence) noexcept {
     sequence.endpoint_valid = false;
     sequence.long_anchors.clear();
     sequence.tail_hidden               = {};
+    sequence.tail_hidden_destination   = {};
     sequence.rewrite_checkpoint_hidden = {};
 }
 

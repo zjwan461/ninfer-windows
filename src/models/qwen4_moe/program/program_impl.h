@@ -358,6 +358,10 @@ struct SequenceState {
     std::optional<StateImageHandle> rewrite_state;
     std::optional<StateImageHandle> reserved_state;
     Tensor tail_hidden;
+    // The hidden of the state image this sequence WRITES. `tail_hidden` follows the read image while
+    // a fork is pending, which is correct for sampling but would send a fresh tail into the shared
+    // checkpoint the fork was taken from.
+    Tensor tail_hidden_destination;
     Tensor rewrite_checkpoint_hidden;
     std::uint32_t lane = 0;
 

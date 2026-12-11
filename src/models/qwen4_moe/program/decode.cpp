@@ -225,7 +225,13 @@ void ProgramImpl::copy_tail(SequenceState& sequence, const Tensor& source) {
         source.ne[1] != 1) {
         throw std::logic_error("target tail hidden has an invalid shape");
     }
-    CUDA_CHECK(cudaMemcpyAsync(sequence.tail_hidden.data, source.data, sequence.tail_hidden.bytes(),
+    // Written through the destination view: while a fork is pending `tail_hidden` still names the
+    // shared read image, and two lanes forking the same prefix would overwrite each other's tail
+    // there. That is what made two identical prompts co-batched diverge.
+    const Tensor& destination = sequence.tail_hidden_destination.data != nullptr
+                                    ? sequence.tail_hidden_destination
+                                    : sequence.tail_hidden;
+    CUDA_CHECK(cudaMemcpyAsync(destination.data, source.data, destination.bytes(),
                                cudaMemcpyDeviceToDevice, device.stream));
     sequence.tail_hidden_valid = true;
 }
@@ -458,13 +464,15 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
-        if (lanes.size() == 1) {
-            for (const std::uint32_t lane : lanes) {
-                SequenceState& member = active_sequence(lane);
-                execution::advance_ple_history(
-                    member.ple, static_cast<std::int32_t>(member.execution_frontier) + 1);
-                execution::unstage_ple_state(member.ple, device.stream);
-            }
+        // Every lane that staged also has to unstage. The batch path stages each lane's
+        // convolution state into its own slice before the round, so the round advances that slice -
+        // and with the write-back limited to a single-lane round the batched state never landed,
+        // leaving the next round to stage the same stale state over it again.
+        for (const std::uint32_t lane : lanes) {
+            SequenceState& member = active_sequence(lane);
+            execution::advance_ple_history(
+                member.ple, static_cast<std::int32_t>(member.execution_frontier) + 1);
+            execution::unstage_ple_state(member.ple, device.stream);
         }
         submit_range.reset();
         timing.begin_wait();

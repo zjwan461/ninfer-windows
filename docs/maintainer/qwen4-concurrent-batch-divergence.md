@@ -28,12 +28,26 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
-### A probe that does not fire
+### A probe that does not fire, and what was checked
 
-`NINFER_PROBE_FORK` no longer prints `[plan]` or `[pub]` lines in this build (`pub=0 plan=0` over a full
-pair run), although the same probe printed `base=25 / base=23` earlier in the investigation. Check that
-the code is still present and reachable on the server's path before trusting any measurement that
-depends on it; the earlier numbers came from a build where it fired.
+`NINFER_PROBE_FORK` no longer prints `[plan]` or `[pub]` lines in this build - `pub=0 plan=0` over a
+full pair run, and also over a *single* request. Everything that would explain a missing print has been
+checked and ruled out:
+
+| checked | result |
+|---|---|
+| the code is still in the tree | `grep -c NINFER_PROBE_FORK prefill.cpp` = 3 |
+| the format string is in the binary | `strings ninfer-serve` contains `[plan] lane=%u ... slot=%d` |
+| the variable reaches the process | `/proc/<pid>/environ` shows `NINFER_PROBE_FORK=1` |
+| it is not behind a condition | the print is unconditional inside `start_sequence` |
+| it is not a buffering artefact | `fprintf(stderr, ...)` is unbuffered |
+
+So the conclusion has to be that **`start_sequence` is not on the path this request takes**, even though
+`commit.cpp:115` calls it during materialization. That is the next thing to establish, and it is cheaper
+than any further work on the defect: put a bare print at `advance_prefill`'s entry (a site a served
+request certainly reaches) and one at `start_sequence`'s entry, and see which appears. Until the probe's
+reachability is understood, no measurement built on it can be trusted - the earlier `base=25 / base=23`
+numbers came from a build where it did fire, and that is a real difference worth explaining.
 
 
 

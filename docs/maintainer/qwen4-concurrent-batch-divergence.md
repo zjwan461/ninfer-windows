@@ -85,6 +85,47 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### By design, a batched round cannot use the sparse selection at all
+
+Following the comment led to the guard that decides whether the sparse selection runs
+(`execution/text.cpp:1836`):
+
+```cpp
+if (full && config_.qsa.has_value() && indexer_sequence_ != nullptr &&
+    indexer_sequence_->sparse_allowed) {
+    ... indexer_prefill(...) ... active_sparse_selection_ = &selection;
+```
+
+and `indexer_sequence_` is only set when the round carries a single sequence (it comes from
+`OrdinaryBatchContext::indexer`, which is null with several lanes). So:
+
+* **one lane: sparse attention** through the indexer's top-k selection;
+* **two or more lanes: no selection**, and `active_sparse_selection_` stays null, so the attention runs
+  the dense causal path over the envelope.
+
+Those two are not the same function. Sparse drops every cell below the indexer's top-k; dense keeps them
+all. A request served alone and the same request served beside another therefore run **different
+attention** by construction, and their outputs must differ - no arithmetic subtlety required.
+
+This is a designed fallback rather than a bug in itself, but it has a consequence that matters for the
+objective: **greedy batch invariance cannot hold while it exists**, whatever else is fixed. It also
+explains why the divergence is insensitive to shapes, positions, caching and the sparse kernel's own
+behaviour - it is a routing decision, taken per round, before any kernel runs.
+
+Open question it does not settle: the first differing block measured is layer 0, which is a GDN layer, not
+a full-attention one. So either the earlier per-block probing is still misattributing (it has before), or
+there is a second cause in the GDN path and this is one of two. The probe now has every fix it needs to
+answer that: re-run the per-column, per-position comparison and check whether the first differing block is
+now a full-attention layer.
+
+### Next
+
+Two things, in this order:
+
+1. Re-measure the first differing block with the corrected probe. If it is a full-attention layer, this
+   routing difference is the whole story and the fix is to give a batched round a per-lane selection.
+2. If it is still layer 0 (GDN), find the second cause in the GDN path.
+
 ### That asymmetry is cleared: the field is `round_start`, unused with several lanes
 
 Reading the struct settles it in one step (`program/context.h:68`):

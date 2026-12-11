@@ -85,6 +85,35 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The column count cannot be the trigger, and the earlier data said so
+
+Before writing the column-by-column test, one fact already in this note rules it out: **position 23 does
+not differ anywhere.** Both lanes were in that round - there is a `pos=23 col=1` in the probe output - so
+that round already ran at `t == 2` against the solo run's `t == 1`, and it came out bit-identical.
+
+If the column count changed any column's arithmetic, round one would have differed. It did not. So every
+hypothesis of the form "the kernel does something different for T = 2" is contradicted by data collected
+several rounds ago, and the whole line of work since then - the split-K selection, the Q8 ksplit capacity
+argument, the column-by-column test I was about to write - is aimed at the wrong variable.
+
+**The trigger is lanes at different positions in one round**, not the number of lanes:
+
+* round at position 23: both lanes at 23, `t == 2`, identical to solo;
+* round at position 24: one lane at 24 and one at 23, `t == 2`, and the layer-0 GDN block differs from
+  solo with an identical input.
+
+That is a much sharper statement, and it points at the ops that read a **position** rather than a shape:
+the convolution's window, the delta-rule gate, the indexer's selection, anything with `positions[t]` in
+it. The GDN block is where the probe puts it, and the GDN kernels take `positions` for exactly this.
+
+### Next measurement
+
+Compare the same lane between solo and batch at the round where it is **not** the only position: print
+`positions` for the round and hash layer 0's GDN intermediates for the lane at position 24, then re-run
+with the two requests artificially staggered so that both lanes sit at the **same** position - the
+divergence should disappear if unequal positions are the trigger, and that is a one-knob experiment on
+the harness (`NINFER_BATCH_INVARIANCE_STAGGER`), not an engine change.
+
 ### Reading the ksplit kernel does not show a T-dependent reduction
 
 `q8_ksplit_mma_kernel` uses the live column count in three places, and none of them changes a column's

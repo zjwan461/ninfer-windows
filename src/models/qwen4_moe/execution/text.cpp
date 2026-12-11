@@ -1797,6 +1797,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                         cudaMemcpy(col_pos.data(), active_cache_positions_->data,
                                    col_pos.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
                     }
+                    // The probe copies on the default stream while the model runs on ctx_.stream, a
+                    // non-blocking stream: without this the copy can execute before the kernels that
+                    // produce the tensor have finished, and the hash then describes whatever the
+                    // buffer held at an arbitrary point. That is what made two runs of the same binary
+                    // on the same comparison disagree.
+                    cudaStreamSynchronize(ctx_.stream);
                     std::vector<std::uint8_t> bytes(plane);
                     for (std::int32_t c = 0; c < cols; ++c) {
                         cudaMemcpy(bytes.data(),

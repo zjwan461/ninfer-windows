@@ -85,6 +85,58 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Fixed: the probe now waits for the stream, and the result is reproducible
+
+The probes copy on the **default** stream while the model runs on `ctx_.stream`, which is created
+non-blocking. The copy could therefore execute before the kernels that produce the tensor had finished, and
+the hash described whatever the buffer held at an arbitrary moment. That, not buffer recycling, is why two
+runs of the same binary disagreed.
+
+With `cudaStreamSynchronize(ctx_.stream)` before each copy, two consecutive runs give **identical**
+results:
+
+```
+run 1  inp L0:= L1:= L2:= L3:= L4:X | norm L0:= L1:= L2:= L3:X | mixin same | sub same
+run 2  inp L0:= L1:= L2:= L3:= L4:X | norm L0:= L1:= L2:= L3:X | mixin same | sub same
+```
+
+### The first reproducible attribution: block 3, with an identical input
+
+```
+inp   pos24  L0:= L1:= L2:= L3:= L4:X
+norm  pos24  L0:= L1:= L2:= L3:X L4:X
+```
+
+The residual **entering block 3 matches**, and the residual **entering block 4 does not** - so block 3
+produced a different output from an identical input. Block 3 is a **full-attention** block; blocks 0-2 are
+GDN and agree throughout.
+
+**Dense routing gives exactly the same picture:**
+
+```
+dense inp L0:= L1:= L2:= L3:= L4:X L5:X
+dense norm L0:= L1:= L2:= L3:X L4:X L5:X
+```
+
+So with both sides dense - no routing difference left anywhere - block 3 still diverges. Routing is
+therefore not the cause, twice over.
+
+### What this leaves, now on solid ground
+
+Blocks 0-2 agree; the first block whose **output** differs is block 3, given an identical input. That
+block's own internals (`norm`, `mixin`, `sub`) also differ at L3 while agreeing at L0-L2. The two candidate
+explanations for a full-attention block behaving differently at `T == 2` with dense attention on both sides
+are:
+
+1. the attention kernel itself computes differently for a batch of two columns;
+2. `scratch.normed` at a full-attention layer is not the tensor the probe thinks it is, because the
+   workspace plan can allocate differently for a full-attention block than for a GDN block - in which case
+   only `inp` is meaningful at L3 and the attention kernel is the sole suspect anyway.
+
+Both point at the same next measurement, which is also the cheapest thing left: an **op-level** test of the
+attention kernel with one column against two, compared bitwise. No engine, no probes, no streams - just the
+kernel and two tensors.
+
 ### The per-block probes are not a valid comparison, and this invalidates the attributions
 
 `hyper_apply` was probed on its input and output at position 24, and the result contradicts the previous

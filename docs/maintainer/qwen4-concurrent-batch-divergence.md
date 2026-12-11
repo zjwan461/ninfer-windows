@@ -85,6 +85,52 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The defect is a state write in the round where the second lane joins
+
+Sequencing the `[state]` reads with their slot makes it unambiguous. Numbering the reads in order:
+
+```
+ 0..14   lane=0 slot=0  312da442 -> f3d8edff -> 4517207d -> fb0e4b1d -> ...   (the solo run)
+15      lane=0 slot=1  312da442      <- the pair's first round, fresh, correct
+16      lane=0 slot=1  f3d8edff      <- pair round two, correct
+17      lane=1 slot=2  312da442      <- the second lane joins here
+18      lane=0 slot=1  5810fa48      <- should be 4517207d
+```
+
+Lane 0's own chain says its third read must be `4517207d`. It is `5810fa48`. And the round that wrote
+that state is read 16 - **the round in which lane 1 first appears**.
+
+So this is not arithmetic, not shape, not position, and not the resume path: **the round that first
+carries two lanes writes a wrong state for the lane that was already running.** That is a state-write
+defect, and it explains everything downstream:
+
+* the divergence appears one round after two lanes first share a round, which is why the token sweep put
+  it at thirteen and never at one;
+* layer 0's GDN block differs with an identical input, because the state it starts from is wrong;
+* `NINFER_PROBE_FORK=1` makes it disappear, because the probes change what that round does;
+* the resumed-continuation reading of the earlier sections was a red herring - `5810fa48` is not a
+  resumed state at all, it is a state this round wrote incorrectly.
+
+`5810fa48` matches nothing: not the fresh state, not any state of lane 0's chain, not lane 1's chain
+(`312da442 -> 68cf5b1e`). A state that belongs to no sequence is what a write to the wrong slot, or a
+write that races another lane's, produces.
+
+### Next: read the write side of that round
+
+The probe prints `wslot=` and it was `1` for lane 0 throughout, so the destination slot is not obviously
+wrong - which leaves two candidates worth checking in this order:
+
+1. **the write happens before the round's second lane has finished**, so the state captures a partially
+   updated tensor;
+2. **the two lanes' state writes overlap**, because the destination slot is per lane but the region
+   written is keyed by something shared (the same class of bug as the six already fixed here: the PLE
+   staging slice, the batch PLE unstage, `copy_tail` into a forked image, `Ordinary` settle without copy,
+   the fork sites never copying payload, and the process-wide pinned step buffer).
+
+Hashing the slot's contents immediately after the round - before the next round reads it - separates the
+two: if the bytes written by that round are already wrong, it is the write; if they are right and the next
+read sees something else, it is a race or an overwrite.
+
 ### Reuse is not the flag's business, and the defect is timing-dependent
 
 Two runs settle two questions.

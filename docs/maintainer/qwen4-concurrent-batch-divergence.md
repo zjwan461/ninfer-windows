@@ -1355,6 +1355,42 @@ the binding, so the frozen image stops moving the moment it is catalogued. The a
 the state into a separate catalogued image and leaving the owner's binding alone - is equivalent in
 effect but keeps a redundant frozen slot alive for as long as the prefix is cached.
 
+## 21k. Withdrawn: §21j and the freeze-without-rebind reading (2026-12-11)
+
+Both are withdrawn. `CaptureStatePlacement` has exactly two values, `DeviceFork` and `HostSnapshot`,
+and **both re-bind the owner and refresh its views**:
+
+```cpp
+// DeviceFork
+state_store->freeze(transaction.source_state);
+begin_fork(source, destination); sequence.state = {source, destination, pending}; refresh_state_views(...);
+
+// HostSnapshot
+state_store->split_device_replica_identity(source, destination);
+sequence.state = {destination, destination}; refresh_state_views(...);
+```
+
+So the owner does not keep writing the catalogued image, and the catalogue entry is a frozen handle
+distinct from the owner's new destination. The `begin src_slot=0 dst_slot=1` in the fork trace is
+precisely the owner being re-bound, i.e. the mechanism working, not failing.
+
+Two rounds of mechanism hypotheses have now been written and withdrawn (`§21j`, `§21k`). The lesson is
+the one this note keeps repeating: reading the code has produced three wrong theories, while each
+probe has produced one right fact. **Do the measurement first.**
+
+### The measurement that is actually needed
+
+Hash the **catalogued shared checkpoint** (not the lanes' slots) at two moments:
+
+1. immediately after publication, and
+2. at every `begin_fork` that names it as `source`.
+
+If the hash at (2) differs from (1), the catalogue entry moved. If it does not, the entry is correctly
+frozen and the divergence is in what each lane does *after* forking - which the fork trace already
+shows is asymmetric: the first lane forks the original checkpoint (`src_slot=0`), the second forks the
+first lane's post-fork image (`src_slot=1`), so the two lanes resume from **different frontier
+states**, and a difference in the prefix they cover is the remaining candidate.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

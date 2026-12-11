@@ -85,6 +85,48 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The split count is a function of the batch size by design - the mechanism
+
+`causal_attention_split_capacity` (`small_t.cu:223`) returns the split count for the small-T attention
+route, and it **changes with the batch**:
+
+```cpp
+const int capacity = causal_small_t_launch_capacity<CausalD256H24Kv4>(envelope, tokens, cache_storage);
+if (batch_size > 1) {
+    ... wave rounding: target_ctas = kOneWave or kTwoWaves; grid_limit = div_up(target_ctas, 4 * batch);
+    const int page_limit = div_up(envelope.max_visible_keys, 3968);
+    return std::min(capacity, std::max({4, grid_limit, page_limit}));
+}
+return capacity;
+```
+
+For a single lane the answer is `capacity`; for a batch it is at least 4. **A split count is the number of
+partial softmax reductions that are later combined**, so the two paths add the same keys in a different
+number of groups, in a different order - the same mathematics with different rounding.
+
+That is precisely the signature measured across this whole investigation: a tiny, deterministic difference
+that appears only when two requests share a round, is independent of every routing and caching decision, and
+flips an argmax only after a dozen tokens have accumulated the discrepancy.
+
+It also explains why the run of `ninfer_softmax_attention_test` passes: it exercises batch 1 and batch n
+**each against their own oracle within tolerance**, never one against the other bitwise.
+
+### Why the obvious experiment fails, and what the real fix has to be
+
+Forcing the split count to be batch-independent by returning `capacity` in both cases makes the batched
+kernel **hang**: `capacity` can be 1 or 2, while the batch path's workspace and the kernel's group stepping
+assume the `max({4, ...})` floor. The change was reverted.
+
+So invariance here needs the split count to be a function of the **request's own geometry** rather than the
+batch, and the batch path's floor of 4 has to move with it: either a single-lane round also uses the wave
+rule (the change attempted last, `if (batch_size > 1)` → always, which keeps the floor and equalises the
+two), or the small-T route chooses splits from `(envelope, tokens, storage)` alone and the workspace and
+group stepping are made to accept any count.
+
+The first is one line and is where the next session should start: replace the condition with an
+unconditional block, check that a single-lane decode still meets its latency target, then verify with
+`NINFER_BATCH_INVARIANCE_*`. If `solo == lane a == lane b == lane c` after that, the mechanism is confirmed.
+
 ### Control: the engine is deterministic on its own
 
 The measurement this investigation never took, and should have taken first:

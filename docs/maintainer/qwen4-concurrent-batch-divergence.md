@@ -85,6 +85,44 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Reuse is not the flag's business, and the defect is timing-dependent
+
+Two runs settle two questions.
+
+**`allow_prefix_reuse = false` does not stop lane 0 from resuming.** With
+`NINFER_BATCH_INVARIANCE_NO_REUSE=1` the batched section still opens with
+
+```
+[state] pre lane=1 read=312da442e1e62ee8     <- fresh prefill, same as solo
+[state] pre lane=0 read=5810fa4857133d1c     <- resumed
+```
+
+so the flag governs matching *another request's prefix*, not resuming the request's **own** published
+continuation. That is why "no-reuse does not help" was measured all those rounds ago: it was never
+touching this path.
+
+And `5810fa48` is **not on the honest run's chain** - solo goes `312da442 -> f3d8edff -> 4517207d ->
+fb0e4b1d`, and `5810fa48` appears nowhere in it. The state a lane resumes from is not the state any
+honest run held at any frontier.
+
+**With `NINFER_PROBE_FORK=1` the whole test passes**: `lane a == lane b: yes | solo == lane a: yes |
+solo == lane b: yes`, where the same binary without the switch reports `lane a == lane b: NO |
+solo == lane a: NO | solo == lane b: yes`. The fork probes add work in the middle of the transaction and
+the divergence disappears - the same "turning the probes on changes the result" behaviour that made the
+serving path useless, now reproduced in-process.
+
+So the defect is not a fixed arithmetic difference at all: **it depends on the timing of the second
+request against the first request's publication**, i.e. on whether lane 0 ends up resuming from a
+continuation that was published moments earlier in the same batch.
+
+### Next
+
+Reproduce the passing case deliberately instead of by probe side-effect: submit the second request with a
+delay of a few token times (the knob exists, it just needs 20-40 ms rather than 150 ms) and check whether
+the divergence disappears **and** whether lane 0's first `read` becomes `312da442`. If both, the trigger
+is exactly "resumed from a continuation published in the same batch", which is a much narrower thing to
+fix than a batch-invariance problem, and it is consistent with every measurement in this note.
+
 ### The two lanes do not start from the same state, and the resumed one is the one that moves
 
 `NINFER_PROBE_STATE=1` prints the state a round reads before it runs, and the first three lines of the

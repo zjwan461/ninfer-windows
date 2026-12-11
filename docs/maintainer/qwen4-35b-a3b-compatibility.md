@@ -1271,3 +1271,45 @@ other), and serial replay of the same request is stable. **The dense route does 
 so this is not the indexer route and not this work - it is a pre-existing batch-path
 non-determinism. It needs its own investigation; it is recorded here so it is not mistaken for a
 regression from this route.
+
+
+## 15. Prefill: the sparse route is 1.31x behind, and why
+
+Measured on the 6k prompt, four tokens generated, same window:
+
+    sparse  prefill  3.89k / 3.98k tok/s
+    dense   prefill  5.14k / 5.22k tok/s
+
+The "9.4x behind" figure quoted earlier in this note is **stale**: it predates the indexer fixes
+(parallel selection, tiled scores) and must not be used.
+
+`NINFER_PROFILE_SPARSE` on the same run puts the split at **indexer 0.632 ms/layer against attention
+4.674 ms/layer** - 88% of the layer is attention, so prefill is not indexer-bound.
+
+The cause is dispatch. Every chunked path in `sparse_attention` is gated on `tokens <= 4`, and a
+prefill chunk arrives with hundreds of tokens, so it falls through to `sparse_attention_launch`, the
+generic per-query kernel: FP32 dot products with a warp reduction per head and cell. For a 418-token
+chunk that is 418 x 2052 cells x 2 KV heads x 256 dim, about 439 MMAC per layer, on CUDA cores. Dense
+prompt attention runs the same arithmetic on tensor cores, which is where the 1.31x comes from.
+
+The gate cannot simply be relaxed: the chunked path sizes its split-K scratch as
+`tokens x kv_heads x chunks x 16` accumulators of 256 floats, which at 418 tokens is ~450 MB.
+
+### What Strata does, and what to copy
+
+`qsa_prompt_attn.hpp` describes exactly this situation and its replacement:
+
+> `qsa_decode_attn_batch` serves a prompt one query at a time with the decode kernel ... 64-cell chunks
+> whose partial sums go through global scratch to a second (merge) kernel. At 32K that is 21% of the
+> prompt. ... This kernel keeps the same per-query selection (no masking, no union) and reads the same
+> pools, but: one block per (query, KV head) walks all its selected cells in chunks of 32 with an
+> **online softmax: no split-K scratch and no merge kernel**; q.k and p.v are m16n8k16 FP16 MMAs with
+> FP32 accumulation.
+
+That is the design to port: one block per (query, KV head), online softmax over 32-cell chunks,
+tensor-core MMAs with FP32 accumulation, no scratch and no merge. It removes both the scratch blow-up
+that blocks prefill from the fast path and the CUDA-core bottleneck.
+
+Precision note worth copying too: Strata splits q and p into FP16 hi + lo parts (two MMAs each) so the
+result differs from the FP32 kernel only by summation order, which keeps the prompt quality gate
+comparable. A plain FP16 cast would not.

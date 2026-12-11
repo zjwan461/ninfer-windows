@@ -214,14 +214,18 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
     if (::getenv("NINFER_PROBE_FORK") != nullptr) {
         std::fprintf(stderr,
                      "[plan] lane=%u reuse=%d base=%u prompt=%u private=%d shared=%d "
-                     "shared_frontier=%d\n",
-                     sequence.lane, static_cast<int>(staged.reuse), base, staged.prompt_tokens,
+                     "shared_frontier=%d temp=%.3f greedy=%d slot=%d\n",
+                     static_cast<unsigned>(sequence.lane), static_cast<int>(staged.reuse), base,
+                     staged.prompt_tokens,
                      transaction.has_source ? 1 : 0, transaction.has_shared_source ? 1 : 0,
                      transaction.has_shared_source &&
                              transaction.shared_source_index < shared_prefix_capacity
                          ? static_cast<int>(
                                shared_prefix_states[transaction.shared_source_index].frontier)
-                         : -1);
+                         : -1,
+                     static_cast<double>(request.sampling_host.temperature),
+                     request.sampling_host.temperature <= 0.0F ? 1 : 0,
+                     state_store->physical_slot(sequence.state.write));
     }
     const std::uint32_t initial_mtp_extent = staged.initial_mtp_extent;
     request.lifecycle                      = Lifecycle::Empty;

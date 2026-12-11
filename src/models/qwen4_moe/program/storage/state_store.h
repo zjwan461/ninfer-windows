@@ -703,6 +703,12 @@ public:
             object.host_slot.reset();
         }
         if (object.device_slot) {
+            if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+                std::fprintf(stderr, "[fork] release handle=%u slot=%d refs=%u pins=%u epoch=%llu\n",
+                             handle.index_, *object.device_slot, object.checkpoint_references,
+                             object.source_pins,
+                             static_cast<unsigned long long>(object.content_epoch));
+            }
             return_device_slot(*object.device_slot);
             object.device_slot.reset();
         }
@@ -765,7 +771,13 @@ private:
         const std::uint32_t index = free_objects_[--free_object_count_];
         Object& object            = objects_[index];
         object                    = Object{.generation = object.generation, .role = role};
-        if (with_device) { object.device_slot = free_device_slots_[--free_device_count_]; }
+        if (with_device) {
+            object.device_slot = free_device_slots_[--free_device_count_];
+            if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+                std::fprintf(stderr, "[fork] alloc handle=%u slot=%d role=%d\n", index,
+                             *object.device_slot, static_cast<int>(role));
+            }
+        }
         return StateImageHandle(this, index, object.generation);
     }
 

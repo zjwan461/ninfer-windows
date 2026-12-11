@@ -283,6 +283,12 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 sequence.state = ActiveStateBinding{.read = current, .write = current};
             } else {
                 const StateImageSelectors selectors = state_store->begin_fork(selected, current);
+                // The destination holds whatever slot was free, so it has to be seeded from the
+                // prefix before anything writes to it. `fork_pending` defers *settling* the fork, not
+                // this copy: a lane whose prompt is fully cached never runs a prefill chunk, so
+                // nothing else would ever fill the destination and it would start from the previous
+                // request's state - which is exactly how two identical prompts co-batched diverged.
+                state_images->copy_slot(selectors.source, selectors.destination, device.stream);
                 if (is_masked_draft_backend(speculative_backend)) {
                     state_images->copy_dflash_local(selectors.source, selectors.destination,
                                                     device.stream);
@@ -564,6 +570,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                                                      : StateReadOwnership::ExternalOwner;
                 const StateImageSelectors selectors =
                     state_store->begin_fork(selected, destination);
+                // Seed the destination from the prefix here for the same reason as the shared-prefix
+                // site above: settling is deferred, the payload copy is not.
+                state_images->copy_slot(selectors.source, selectors.destination, device.stream);
                 if (is_masked_draft_backend(speculative_backend)) {
                     state_images->copy_dflash_local(selectors.source, selectors.destination,
                                                     device.stream);

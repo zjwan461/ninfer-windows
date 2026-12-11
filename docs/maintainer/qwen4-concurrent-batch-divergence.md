@@ -1245,6 +1245,59 @@ that never re-prefills (21g) has nothing to correct it with.
 Both are decided by one more line of tracing: print `release` and `physical_slot` per handle, and
 check whether lane A's handle was released before lane B was given its slot.
 
+## 21i. The fork never copied its payload - fixed, and the divergence still stands (2026-12-11)
+
+Full `alloc`/`release`/`begin`/`commit` tracing of the pair shows a fork being settled immediately
+with no state transfer anywhere between:
+
+```
+[fork] alloc handle=2 slot=2 role=3
+[fork] begin  src_slot=1 dst_slot=2 pins=1 refs=1 epoch=4
+[fork] commit src_slot=1 dst_slot=2 pins_left=0 refs=1
+```
+
+`copy_slot` is traced as well and **never appears**. So the destination kept whatever the released
+slot held, and the lane started from the previous request's state. Both fork sites in `prefill.cpp`
+now call `state_images->copy_slot(selectors.source, selectors.destination, device.stream)` right
+after `begin_fork`; `fork_pending` defers *settling*, not the payload copy.
+
+That is a real correctness fix and it changes nothing else: tests 18/18, single-request tokens
+unchanged.
+
+**The divergence survives it.** The two lanes still enter the first shared decode round with
+different state hashes:
+
+```
+[state] pre lane=0 rslot=2 read=f8f1ec2fdabf6123
+[state] pre lane=1 rslot=3 read=4140146cfb75ac11
+```
+
+### What the trace now shows instead
+
+The fork lifecycle is more interesting than a simple collision. Reading the sequence in order:
+
+```
+alloc slot=0, release slot=0, alloc slot=0
+alloc slot=1,  fork src=0 -> dst=1   (lane A seeds its own state from the checkpoint)
+alloc slot=2,  fork src=1 -> dst=2   (a second fork, from lane A's own state)
+release slot=2                        (lane A finishes and frees it)
+alloc slot=2,  fork src=1 -> dst=2   (lane B forks from lane A's state in slot 1)
+alloc slot=3,  fork src=0 -> dst=3
+```
+
+Lane B forks `src_slot=1`, which is **lane A's mutable state**, not an immutable prefix checkpoint:
+`begin_fork` requires `role == CheckpointImmutable`, so slot 1 has been re-typed as a checkpoint, but
+its contents are the state of a lane that has already advanced past the prefix boundary. Lane A also
+keeps decoding from it afterwards, in place.
+
+So the remaining question is precise and no longer about slots:
+
+> Does the state a lane hands to `begin_fork` correspond to the *prefix frontier* the other request
+> is resuming from, or to wherever that lane has since advanced to?
+
+That is a frontier-correctness question, and it is checkable by hashing slot 1 at every fork and
+comparing against a hash taken right after the prefix was materialized.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

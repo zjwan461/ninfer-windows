@@ -6,6 +6,37 @@ attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`
 
 ## Resume here (2026-12-11)
 
+### The reproduction is stable, the lane that diverges is not (measured 3x)
+
+The same pair run three times back to back:
+
+```
+r1: lane1==lane2 DIFFER | serial==lane1 DIFFER | serial==lane2 SAME
+r2: lane1==lane2 DIFFER | serial==lane1 SAME   | serial==lane2 DIFFER
+r3: lane1==lane2 DIFFER | serial==lane1 DIFFER | serial==lane2 SAME
+```
+
+Every run reproduces the defect - the two lanes never agree - but **the lane that matches the serial
+result alternates**, 2 runs to 1. So exactly one lane always agrees with a solo request and the other
+never does, and which lane that is depends on scheduling.
+
+That is the strongest confirmation of the §21m reading yet: whichever lane takes the **private
+continuation** reproduces the solo run exactly, and whichever takes the **shared prefix catalogue**
+does not. It also means every earlier statement of the form "lane B is the wrong one" was an artefact of
+a single run - the correct statement is "the shared-prefix lane is the wrong one, whichever it is".
+
+Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
+the pair several times before concluding anything.
+
+### A probe that does not fire
+
+`NINFER_PROBE_FORK` no longer prints `[plan]` or `[pub]` lines in this build (`pub=0 plan=0` over a full
+pair run), although the same probe printed `base=25 / base=23` earlier in the investigation. Check that
+the code is still present and reachable on the server's path before trusting any measurement that
+depends on it; the earlier numbers came from a build where it fired.
+
+
+
 Work on this stopped on 2026-12-11 by the owner's direction, to prioritize prefill performance. Read
 this box first; the whole investigation is `§21b`-`§21o` below.
 

@@ -51,6 +51,34 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### First measurement of the cost: 98.3 tok/s with the fix
+
+Single-request decode with `kSparseMoeSmallTMin = 1` (the fix), same prompt, 8192 context, 64 greedy tokens:
+
+```
+decode summary     decode speed    98.3 tok/s
+decode summary     decode speed    98.3 tok/s
+```
+
+Stable across two runs, so this is usable as the "after" number. **The "before" number has not been taken** -
+flipping the constant back to 2 needs its own build, and the attempt was made inside a shell chain whose
+`grep -c` returned non-zero on a clean build and short-circuited the measurement. The constants were toggled and
+restored correctly (the tree is at 1 and rebuilds clean), only the timing did not run.
+
+The exact sequence for the next session:
+
+```bash
+F=src/ops/sparse_moe/small_t/sparse_moe_small_t.h
+sed -i 's/kSparseMoeSmallTMin = 1;/kSparseMoeSmallTMin = 2;/' $F
+cmake --build build-verify -j 48 --target ninfer        # ~10 min
+LD_LIBRARY_PATH=/workspaces/tools/ffmpeg/lib ./build-verify/apps/ninfer \
+  /tmp/qwen4-models/qwen4_35b_a3b_q4e_q8.ninfer --prompt "The capital of France is" \
+  --max-context 8192 --kv-dtype bf16 --max-new 64 --greedy    # twice
+# restore to 1 and rebuild both targets
+```
+
+A shell chain is the wrong way to sequence this: each step must be able to fail without skipping the rest.
+
 ## Decision needed: the MoE fix trades single-request decode speed for invariance
 
 `kSparseMoeSmallTMin` changed from 2 to 1 so that a one-token decode runs the same MoE kernel as a short batch.

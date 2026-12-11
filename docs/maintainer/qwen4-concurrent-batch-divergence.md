@@ -51,6 +51,23 @@ small one to answer by reading the kernel's indexing.
 The second is preferred unless the per-column replay turns out to be much slower under concurrency than
 `small_t` is; both are measurable with the same `pure_decode` bench.
 
+### A second Engine in-process is not an option either
+
+The obvious way to get the missing observable without touching the Engine API is to score both continuations
+with a second `ninfer::Engine` inside the same process. That does not work: the harness loads one copy of the
+35B-model weights, and constructing another loads a second copy, which runs out of memory before printing
+anything. The run produced no output at all, which is how the failure announced itself.
+
+So the logprob has to come from the engine that is already running - a field on the generated delta, or a debug
+hook that returns the last round's top-k logits - and not from a side engine. The probe was reverted.
+
+That closes the cheap routes to the second cause. What remains for it is the API addition described above, which
+is a small piece of work with a clear shape:
+
+* the sampler already computes the distribution to pick a token from;
+* recording the chosen token's logprob (and optionally the top-k) alongside each emitted id is a few lines;
+* then the harness compares solo and batched step by step, which localises the second cause immediately.
+
 ### The second cause is deterministic, and the instrument it needs does not exist yet
 
 At seventeen tokens, on the fixed build:

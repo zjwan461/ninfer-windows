@@ -85,6 +85,33 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Attempted the first half of the fix and backed out - the obstacle is worth recording
+
+The plan was to add `row_width` to the decode kernels and derive it in the launcher as
+`tokens / table_rows.ne[0]`, which needs no change at any call site. It does not go in cleanly, for two
+reasons that are worth knowing before the next attempt:
+
+* `sparse_attention_quant.cuh` holds **several** kernels, and three of them read `table_rows[0]`. A
+  parameter added to the decode kernel is not in scope in the others, so a mechanical replacement of
+  `table_rows[0]` breaks them;
+* `src/ops/launcher/sparse_attention.cu` is not one function. `row_width` derived in one launcher is out of
+  scope in the others, so each launcher needs its own derivation from the tensors it already has.
+
+Both are ordinary, but they turn a "one integer" change into a change that has to be made with the compiler
+and the tests in hand, file by file. The attempt was reverted rather than half-landed: the working tree is
+back at `c0766e1` with a clean build.
+
+That is the second time this session that a cross-file change was started with too little budget and
+reverted - the first was `state_store.h`. The rule that keeps costing rounds is the same one: **a change
+that spans files belongs at the start of a session, not at the end of one**.
+
+### Where the next session starts
+
+`c0766e1` names the ten sites and the formula. The work is: add `row_width` to each kernel that reads
+`table_rows[0]` (all of them, in all three headers), derive it locally in each launcher, then extend the
+attention test so its lanes hold **different** KV rows - without that last part the fix cannot be shown to
+do anything, and the existing test passes either way.
+
 ### Confirmed: the batched decode runs these kernels, and the site list is complete
 
 The dense cached path (`softmax_attention/dense/causal_cache/`) contains only `prompt*` kernels - it serves

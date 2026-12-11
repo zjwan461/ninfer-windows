@@ -32,6 +32,9 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.max_pending_requests                     = 2;
     options.context_cache.device_state_slots         = 4;
     options.context_cache.enabled                    = true;
+    // NINFER_BATCH_INVARIANCE_DENSE reads the whole causal mask instead of the indexer's selection,
+    // which separates "the batched round" from "the sparse route" in one run.
+    options.qsa_dense = std::getenv("NINFER_BATCH_INVARIANCE_DENSE") != nullptr;
     return options;
 }
 
@@ -76,8 +79,19 @@ int main() {
     const std::vector<ninfer::TokenId> solo =
         engine.generate(engine.prepare_tokens(prompt), greedy_request()).generated_token_ids;
 
+    // NINFER_BATCH_INVARIANCE_DISTINCT=1 sends a different prompt in the second lane, so each lane can
+    // be compared against its own solo run. That separates "a batch of two" from "two identical
+    // requests", which the identical-pair form cannot distinguish.
+    const std::string other_text =
+        "Summarise in one short sentence why the sky appears blue during the day.";
+    const std::vector<ninfer::TokenId> other = engine.tokenize_text(other_text);
+    const bool distinct = std::getenv("NINFER_BATCH_INVARIANCE_DISTINCT") != nullptr;
+    const std::vector<ninfer::TokenId> other_solo =
+        distinct ? engine.generate(engine.prepare_tokens(other), greedy_request()).generated_token_ids
+                 : std::vector<ninfer::TokenId>{};
+
     auto first  = engine.submit(engine.prepare_tokens(prompt), greedy_request());
-    auto second = engine.submit(engine.prepare_tokens(prompt), greedy_request());
+    auto second = engine.submit(engine.prepare_tokens(distinct ? other : prompt), greedy_request());
     const std::vector<ninfer::TokenId> lane_a = first.wait().generated_token_ids;
     const std::vector<ninfer::TokenId> lane_b = second.wait().generated_token_ids;
 
@@ -85,9 +99,10 @@ int main() {
     print("lane a", lane_a);
     print("lane b", lane_b);
 
-    const bool lanes_agree = lane_a == lane_b;
+    const bool lanes_agree    = lane_a == lane_b;
     const bool solo_matches_a = solo == lane_a;
-    const bool solo_matches_b = solo == lane_b;
+    const bool solo_matches_b = distinct ? other_solo == lane_b : solo == lane_b;
+    if (distinct) { print("other ", other_solo); }
     std::cout << "lane a == lane b: " << (lanes_agree ? "yes" : "NO")
               << " | solo == lane a: " << (solo_matches_a ? "yes" : "NO")
               << " | solo == lane b: " << (solo_matches_b ? "yes" : "NO") << '\n';

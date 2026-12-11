@@ -56,6 +56,41 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### The dense route diverges identically, and two different prompts isolate the earlier lane
+
+Two more runs of the harness, one knob at a time:
+
+```
+sparse, identical prompts   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+dense,  identical prompts   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+dense,  distinct  prompts   lane a == lane b: NO  | solo == lane a: NO | solo == lane b: yes
+```
+
+Three things follow.
+
+1. **The sparse route is not involved.** `--qsa-dense`, which never touches the indexer, the pool
+   selection or `sparse_attention`, reproduces the defect exactly. Everything cleared at the op level
+   for the sparse route is cleared for the dense one too, and the defect lives in the part the two
+   routes share.
+2. **It is not "two identical requests".** With two *different* prompts, the second lane reproduces its
+   own solo run exactly and the **first** lane is the one that moves. So the trigger is sharing a round,
+   not sharing a prefix - which also finally explains the identical-prompt case: both lanes are in the
+   batch, so both move, and they move the same way, which is why they agree with each other.
+3. **Which lane moves is the one that was already running.** The lane that arrives later is unaffected;
+   the lane whose round gets a second member is the one whose arithmetic changes.
+
+### What that leaves
+
+The defect is in the orchestration both routes share, and it is triggered by a round serving more than
+one lane. The strongest remaining candidate of that shape is **workspace aliasing**: `work_` is one bump
+arena, a batched round allocates per-lane buffers from it, and a block handed to one lane can land
+inside a buffer another lane still reads. The sparse path already carried a `while (clashes(...))` retry
+loop for exactly this reason (removed when the split-K partials moved to a Program-owned buffer), so the
+hazard is known to exist in this codebase.
+
+The check is to print the arena offset and size of every buffer a batched round allocates, per lane,
+and look for a range that is live for one lane and handed out again for the other.
+
 ### The lanes really are at different positions, and one latent bug was found there
 
 `NINFER_PROBE_POS=1` prints what a batched round is built from:

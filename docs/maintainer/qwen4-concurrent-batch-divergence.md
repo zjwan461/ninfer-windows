@@ -4,6 +4,15 @@ Status: **open, reproduced on two hosts, two root causes identified, one fixed.*
 2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
 attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
 
+## Latest finding (2026-12-12, newest first)
+
+The sections before "Resume here" are the most recent; the chronological record follows after it. Read them in
+this order:
+
+1. **this section** - the best design for the MoE fix, which trades nothing;
+2. `Decision needed` - the trade the current fix makes;
+3. `Resume here` - the state of the investigation and the measurements that can be trusted.
+
 ### Option 3 is out as stated, and a variant of it is the best remaining choice
 
 `sparse_moe_decode` is single-token by design, not by an accident of the plan name:

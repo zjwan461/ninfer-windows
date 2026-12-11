@@ -85,6 +85,44 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Correcting the correction: the lanes are never at the same position
+
+The full event stream for the batched section, with `pre`/`post` alternating:
+
+```
+30  pre  lane=0  312da442      batched round 1 - lane 0 alone, T=1
+31  post lane=0  f3d8edff
+32  pre  lane=0  f3d8edff      batched round 2 - lane 0 alone, wins the race, T=1
+33  pre  lane=1  312da442      lane 1 joins the same round, at position 23 while lane 0 is at 24
+34  post lane=0  5810fa48      solo's round at the same position writes 4517207d
+35  post lane=1  68cf5b1e
+```
+
+That fixes two things this note got wrong in the last two sections.
+
+**`5810fa48` is what the round wrote, not something a later round overwrote.** The very next `pre` (36)
+reads `5810fa48`, so the write itself went wrong - candidate 1 of the two, not a race between lanes.
+
+**The two lanes never share a position, and the earlier withdrawal of the unequal-position hypothesis was
+mistaken.** Rounds 30 and 31 are lane 0 running *alone* - that is why they match solo, and it is not
+evidence that `T == 2` is harmless. From round 2 onward lane 0 is at 24 and lane 1 at 23, and that round
+produces a different state for lane 0 than its solo counterpart. So the earlier statement stands after
+all:
+
+> a round that carries two lanes **at different positions** computes a different state for the lane that
+> was already running, from an identical starting state.
+
+The state hash chain is the clean evidence for it: `f3d8edff` in, `5810fa48` out in the batch, and
+`4517207d` out in solo.
+
+### Next
+
+That is a state computation that depends on the *other* lane's position, which is exactly the shape of a
+kernel that derives its window or its index from `positions[0]` for the whole round - the hazard already
+found once in `sparse_attention_chunk_kernel` during this investigation. The GDN block's convolution and
+recurrence both take `positions`; the next step is to print, for that one round, the position each kernel
+is given for lane 0 and for lane 1.
+
 ### The defect is a state write in the round where the second lane joins
 
 Sequencing the `[state]` reads with their slot makes it unambiguous. Numbering the reads in order:

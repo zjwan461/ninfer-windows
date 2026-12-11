@@ -253,6 +253,39 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+### The boundary is exact: 33 tokens the lanes agree, 34 they do not
+
+```
+TOKENS=32   lane a == lane b: yes
+TOKENS=33   lane a == lane b: yes   <- last agreeing length
+TOKENS=34   lane a == lane b: NO    <- first disagreeing length
+TOKENS=36, 38, 40   lane a == lane b: NO
+```
+
+Thirty-three output tokens from a 23-token prompt is absolute position 56, and thirty-four is 57. Nothing in the
+code has a boundary at 56 or 57 that this investigation has found - no page (64), no PLE ring (32), no split
+tile that was checked. So the number itself is not yet explained, and it should not be guessed at.
+
+What matters is that this is a **different kind of failure** from everything before it. Until now the two lanes
+always agreed with each other and disagreed with the solo run - a property of the batch. From thirty-four tokens
+the two lanes **disagree with each other**, which cannot be explained by "a kernel's arithmetic follows the column
+count", because both lanes share the same columns. Something is being shared, ordered, or consumed between lanes
+in a way that makes one lane's result depend on the other's progress.
+
+### The experiment this enables, which needs no solo run
+
+Two lanes in one round are already an A/B pair: same code, same batch, same shapes, different data. So the next
+measurement is not solo-versus-batched but **lane-a-versus-lane-b inside round 34**:
+
+* print both lanes' `positions`, `valid`, envelope and KV rows for that round (the `NINFER_PROBE_INPUTS` probe
+  already prints all four);
+* if the inputs are consistent with each lane's own history, the difference is in a shared buffer or in the order
+  the two lanes' kernels are issued;
+* if one lane's inputs are the other's, it is an indexing or slot binding bug, which the nine already-fixed
+  defects were all instances of.
+
+That is a single run with a probe that exists, and it is where the next session should start.
+
 ## The fix does not reach the original symptom: forty tokens still diverges
 
 The report that started this was run at `--default-max-tokens 40`. On the fixed build:

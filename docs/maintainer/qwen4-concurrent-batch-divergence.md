@@ -4,6 +4,65 @@ Status: **open, reproduced on two hosts, two root causes identified, one fixed.*
 2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
 attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
 
+## Resume here (2026-12-12) - read this first
+
+### Where this stands after a full day
+
+**Status: open, and now characterised.** Sixteen candidate causes have been excluded by measurement, nine
+real defects have been found and fixed along the way, and the conclusion is that this is a design property
+rather than a missing line:
+
+> A batch of one and a batch of two do not compute identical arithmetic. For the lane that moves, every input
+> to the attention block - position, KV block-table row, envelope, the residual entering the block - has been
+> compared against its solo run and is **identical**, while the output differs.
+
+### What to do next, in order
+
+1. **Do not resume the line-level search.** Sixteen exclusions with identical inputs is the evidence for that,
+   and the reasoning behind each one is in this note with the measurement that produced it.
+2. **If invariance is required, treat it as a project**, not a fix: hold the decode kernels' shapes and
+   reduction orders fixed across batch sizes (Strata does this by construction with fixed-width masked tiles
+   and a compile-time selection width) and add the column-by-column oracle test that does not exist today.
+   That test would have caught all nine defects found here.
+3. **Document the property** where users will meet it: a greedy continuation can differ between a solo
+   request and the same request served beside another. Reproducibility under concurrency, not correctness of
+   any single response.
+
+### The measurements you can trust
+
+* `tests/models/qwen4_moe/test_engine_batch_invariance.cpp` - in-process, seconds per run, no HTTP, no
+  cancellation. Knobs: `NINFER_BATCH_INVARIANCE_ARTIFACT` (required), `_TOKENS`, `_DENSE`, `_DISTINCT`,
+  `_SAME_LENGTH`, `_DELAY_MS`, `_THIRD`, `_NO_REUSE`, `_NO_CACHE`, `_NO_GRAPH`, `_SOLO_TWICE`.
+* `_SOLO_TWICE=1` is the determinism control: two single-request runs agree, so the batch difference is real.
+* The serving path **cannot** carry diagnostics - turning the probe switches on cancels every request - so
+  all engine-level conclusions come from the in-process harness.
+
+### The probes, and the three faults they had
+
+`NINFER_PROBE_LAYER` prints one hash per column per block, `_STATE` the per-lane state slot, `_INPUTS` the
+per-lane position/valid/envelope. Each of these bit this investigation once:
+
+1. a harness comparing three **empty** responses and reporting SAME;
+2. columns counted from `ne[1]` (width) instead of `ne[1] * ne[2]` (width x batch), so a batch of two hashed
+   as one column and produced a false bisection;
+3. **copies made without synchronising `ctx_.stream`**, so a hash described a buffer at an arbitrary moment;
+   this one silently invalidated a dozen rounds of per-block attribution.
+
+Check the instrument before trusting it: print the counts and positions it used and confirm they are the ones
+expected.
+
+### The nine defects fixed (all pushed)
+
+PLE staging slice constant 0; batch PLE never unstaged; `copy_tail` into the forked-from image; `Ordinary`
+settle without copying; fork sites never copying payload; the process-wide pinned step buffer; the sparse
+attention KV block table indexed by column zero; the attention envelope's minimum taken from the batch
+maximum; the batched KV append writing every lane through lane 0's pages at `positions[0] + token`.
+
+Every one is the same assumption - *all columns of a round belong to one sequence* - which is false for a
+batch of requests and is why they were invisible to tests that only ever batch one sequence.
+
+---
+
 ## Resume here (2026-12-11)
 
 ### The harness produced false "SAME" results (fixed 2026-12-11)

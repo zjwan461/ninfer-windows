@@ -85,6 +85,34 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### That asymmetry is cleared: the field is `round_start`, unused with several lanes
+
+Reading the struct settles it in one step (`program/context.h:68`):
+
+```cpp
+// QSA indexer state of the single sequence this round serves (null with several lanes: the
+// sparse gather reads one KV row). `round_start` is that sequence's frontier.
+execution::IndexerSequence* indexer = nullptr;
+std::int32_t round_start            = 0;
+```
+
+`round_start` is the indexer's frontier, not a workspace size, and the two are set from the same
+condition on purpose: with several lanes the indexer is null and its frontier is meaningless. Zero there
+is correct, and no workspace is sized from it. Withdrawn before it cost a round - which is what reading
+the declaration first would have done every time today.
+
+The comment carries something worth following up, though: **with several lanes "the sparse gather reads
+one KV row"**. A batched round has no per-lane indexer state, so its attention cannot select cells the way
+the single-lane round does. If the batched selection differs from the solo selection, the attention output
+differs - and the GDN block's input is the previous block's output, so a first-block difference would show
+up one block later exactly as measured.
+
+### Next
+
+Print, for the round where the two lanes first share a batch, whether the sparse gather ran per lane or
+used that single-row fallback, and compare the cells it selected with the solo round's selection at the
+same position. `NINFER_TRACE_INDEXER` already exists in this file for the rewind path.
+
 ### A concrete asymmetry: a batched round is planned with frontier zero
 
 Reading where a round is assembled (`decode.cpp:462`):

@@ -85,6 +85,41 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Confirmed: the batched decode runs these kernels, and the site list is complete
+
+The dense cached path (`softmax_attention/dense/causal_cache/`) contains only `prompt*` kernels - it serves
+prefill and verify. **Decode attention is the sparse kernel**, which is why `--qsa-dense` changed nothing: it
+widens the selection to every cell but runs the same kernel, and that kernel takes its block table from
+`table_rows[0]`.
+
+Exact sites, all of which read the first lane's row for every lane:
+
+```
+src/ops/kernel/sparse_attention.cuh          29, 65, 183, 422
+src/ops/kernel/sparse_attention_quant.cuh    79, 231, 444
+src/ops/kernel/sparse_attention_rot64.cuh    65
+src/ops/kernel/paged_kv_address.cuh          38   (shared helper: block_table())
+src/ops/kernel/paged_kv_address.cuh          35   (valid_columns[0], same mistake)
+```
+
+The last two matter because `paged_kv_address.cuh` is the helper the prompt kernels use, so the same
+assumption is baked into the shared abstraction - and its `valid_columns[0]` gives every lane lane 0's valid
+count, which is harmless for a decode (all one) and wrong for anything else.
+
+`sparse_attention_launch` already receives `tokens` and is called with the round's column count; the lane is
+`t / round_width` with `round_width = tokens / batch`, so the parameter is one integer threaded through the
+three sparse launchers. The `paged_kv_address` helper instead needs a lane argument on `block_table()` and
+`valid_tokens()`, with its 16 call sites passing the lane they already have.
+
+### Order of work for the next session
+
+1. `sparse_attention*.cuh`: add `round_width`, index `table_rows[t / round_width]`, use `positions[t]` for
+   the causal bound and the column's own index for the in-round offset - 8 sites.
+2. Extend `ninfer_softmax_attention_test` (and the sparse test) with a case whose lanes hold **different**
+   KV rows, so the constant-row shortcut fails the oracle. Without this the fix cannot be shown to work.
+3. Verify with `NINFER_BATCH_INVARIANCE_*`: expect `solo == lane a == lane b == lane c`.
+4. Then the end-to-end pair script, and only then the `paged_kv_address` sweep.
+
 ### The exact fix: one index formula covers both cases
 
 The kernels cannot simply use `table_rows[t]`, because `t` is a **column** and `table_rows` has one entry

@@ -85,6 +85,52 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The mechanism: the GGUF linear is a template on the column count (found 2026-12-11)
+
+`hyper_input` is five ops, and the second and fourth are `ops::linear` over the artifact's quantized
+weights. Following the column count into that linear lands on this:
+
+```cpp
+// src/ops/linear/gguf/ggml_bridge_vec.cuh:1055
+template <ggml_type type, bool Fused, bool Cooperative = false>
+void launch_columns(const VecArgs& args, int columns, cudaStream_t stream) {
+    switch (columns) {
+    case 1: return launch_k<type, 1, Fused, Cooperative>(args, stream);
+    case 2: return launch_k<type, 2, Fused, Cooperative>(args, stream);
+    ...
+```
+
+with `kMaxVectorColumns = 8` (`ggml_bridge.h:61`), so a decode of one column and a decode of two
+**both take the vector path** - and then take *different kernels*, because the kernel is templated on
+the column count. `t == 1` runs `launch_k<…, 1>` and `t == 2` runs `launch_k<…, 2>`.
+
+That is the mechanism behind every observation in this note:
+
+* the difference is tiny, appears in every projection, and is present from the first round that carries
+  two lanes - which is exactly what a differently-scheduled but mathematically equivalent kernel gives;
+* it is route-independent (dense and sparse both go through these projections);
+* it needs no cache, no fork and no shared state, which is why `--no-prefix-reuse` never helped;
+* it is invisible to the op-level tests, which compare a kernel against an oracle or a single-shape
+  reference, never `t == 1` against `t == 2` column by column.
+
+### Next: decide whether the two specialisations are bitwise equal per column
+
+Read `launch_k` (`ggml_bridge_vec.cuh`, above 1055) and answer one question: does the `kCols == 2`
+kernel compute each column's dot product with the same k-loop and the same partial-sum tree as
+`kCols == 1`, or does it interleave the columns?
+
+* If the per-column accumulation is **identical**, the difference is elsewhere and this is a dead end -
+  cheap to rule out by comparing one column of a two-column call against a one-column call at the op
+  level, which is the unit test the suite is missing.
+* If it **interleaves** (vectorised loads across columns, a shared reduction), that is the whole defect,
+  and the fix is to make the column count not change the arithmetic: either compute columns
+  independently with the `kCols == 1` reduction, or pad to a fixed width so both callers run the same
+  kernel.
+
+Either way the test that should exist is `launch_columns(..., 2)` compared **column by column** against
+two `launch_columns(..., 1)` calls - the batch-invariance test the op suite never had, and the reason
+this survived every previous round of op-level verification.
+
 ### The first divergence is produced by the Hyper-Connection input projection (measured 2026-12-11)
 
 With the probe finally counting columns as `width * batch` and carrying each column's position, the

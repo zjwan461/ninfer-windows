@@ -1118,6 +1118,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     }
 
     RequestControl::Prefill& staged = *request.prefill;
+    // Diagnostic, placed here rather than in start_sequence because this site is known to run for a
+    // served request ([pstate] prints from it) while the one there does not fire.
+    if (::getenv("NINFER_PROBE_FORK") != nullptr) {
+        std::fprintf(stderr, "[plan] lane=%u reuse=%d base=%u cursor=%u prompt=%u\n",
+                     static_cast<unsigned>(sequence.lane), static_cast<int>(staged.reuse),
+                     staged.base, staged.cursor, staged.prompt_tokens);
+    }
     if (staged.pending_capture_offer != 0) {
         throw std::logic_error("prefill cannot advance while a capture offer is pending");
     }

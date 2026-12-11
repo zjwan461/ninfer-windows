@@ -6,6 +6,34 @@ attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`
 
 ## Resume here (2026-12-11)
 
+### The harness produced false "SAME" results (fixed 2026-12-11)
+
+Two earlier runs reported that the pair agreed on all three comparisons. They did not: the server had
+cancelled every request, and a cancelled response is a well-formed JSON with an empty continuation, so
+three empty strings compare equal.
+
+```
+{"choices":[{"finish_reason":"stop",...,"message":{"content":"",...}}], "timings":{"predicted_n":0}}
+INFO req#1 done | cancelled | prompt 29 | output 0 | cache 0 (0.0%) | TTFT 680 us
+```
+
+The harness is now `tools/bench/qwen4-identical-pair.sh`, and it **refuses to compare** unless all three
+continuations are non-empty, printing `INVALID (empty response: a/b/c)` instead. Any earlier result in
+this note that was not length-checked should be re-read with that in mind - the ones quoted with
+`len 160/160/160` are sound.
+
+With the guard in place, three runs at `--default-max-tokens 40`:
+
+```
+v1: len 160/160/160 | lane1==lane2 DIFFER | serial==lane1 SAME | serial==lane2 DIFFER
+v2: len 160/160/160 | lane1==lane2 DIFFER | serial==lane1 SAME | serial==lane2 DIFFER
+v3: len 160/160/160 | lane1==lane2 DIFFER | serial==lane1 SAME | serial==lane2 DIFFER
+```
+
+Stable, and lane 1 is the one that matches serial here - three for three, against the 2:1 alternation
+seen with a different token cap, which is worth keeping in mind before attributing anything to a lane
+index.
+
 ### The reproduction is stable, the lane that diverges is not (measured 3x)
 
 The same pair run three times back to back:

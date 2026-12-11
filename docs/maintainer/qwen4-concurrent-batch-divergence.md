@@ -958,6 +958,64 @@ Consequences for how this work should continue:
 The first instrument to build next is therefore the margin diff: same request, alone versus co-batched,
 per position. That turns "one lane diverges after three tokens" into "the logits move by X at position p",
 which is what a fix has to drive to zero.
+## 21b. The shared-prefix fork is the cause (verified 2026-12-11)
+
+§19 pointed at "something keyed by the request's content". Two experiments on the serving path settle
+it. Same prompt sent twice concurrently, `--max-concurrency 2`, greedy, 48 tokens, compared with the
+same request run alone:
+
+| configuration | lane 1 == lane 2 | serial == lane 1 | serial == lane 2 |
+|---|---|---|---|
+| default | DIFFER | SAME | **DIFFER** |
+| `--no-prefix-reuse` | SAME | SAME | **SAME** |
+| `--device-state-slots 8` | DIFFER | SAME | **DIFFER** |
+
+So:
+
+* **The context/prefix cache is the cause.** With prefix reuse off, both lanes reproduce the solo run
+  exactly - no arithmetic difference at all. Everything the op-level tests cleared really is fine.
+* **It is not state-slot capacity.** Eight slots instead of two changes nothing, so this is not a
+  destination that ran out or got recycled; the fork itself is wrong.
+
+That also explains why only *identical* requests collide (§19): the shared-prefix path is the only
+thing in the engine that treats two equal token streams as one, and it is the only path where two
+requests point at the same checkpoint.
+
+### Where it points
+
+`prefill.cpp` (retained materialization) is the fork site:
+
+```cpp
+const StateImageHandle selected = private_source_ready
+    ? selected_state(continuation_states[transaction.source_index], ...)
+    : shared_prefix_states[transaction.shared_source_index].state;   // both lanes, same handle
+const StateImageHandle current = transaction.reserved_states[0];
+state_store->begin_fork(selected, current);                          // pins source, marks destination
+sequence.state = {.read = selected, .write = current, .fork_pending = true, ...};
+```
+
+`read` stays on the shared, immutable checkpoint and `write` is the private destination, with
+`fork_pending` deferring the copy until the first write. Three things in that arrangement can produce
+"first round agrees, later rounds do not":
+
+1. the deferred copy of `selected` into `current` is not actually issued for this route before the
+   first GDN write (the `copy_dflash_local` beside it is the dflash branch only), so round two reads a
+   destination that only received round one's incremental update rather than a full base;
+2. `commit_fork` does not move `read` from `selected` to `current`, so every later round reads the
+   shared checkpoint plus this lane's deltas applied to the wrong base;
+3. the KV side of the same fork (`transaction.text_prefix_fork`, `prefix_forks_ready`) shares pages and
+   its copy-on-write is wrong.
+
+Evidence favours (1) or (2) over (3): the first differing residual is layer 5's output, a GDN layer
+(§16.2g), and a KV-page defect would have shown at an attention layer first.
+
+### The next check that would separate them
+
+Turn `NINFER_PROBE_MARGIN` on and run the identical pair with `--no-prefix-reuse` as the reference:
+the margin dump then tells you whether lane 2's *first* round is already slightly off (copy missing
+before round one) or only its second round is (copy or `read` handover after round one). The margin
+at position 6 in §21.1 is currently identical everywhere, which argues for the handover.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

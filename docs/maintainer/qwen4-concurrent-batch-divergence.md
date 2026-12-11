@@ -85,6 +85,48 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The path is ops::linear, Q8_G32_FP16, and one kernel instance takes both column counts
+
+Withdrawing the above also required finding what the batched path really runs. A print inside
+`ops::linear` (not a shape match - that was the mistake) for `t == 2` names it:
+
+```
+[lin] t=2 n=2048 k=4096 qtype=3
+```
+
+`qtype=3` is `Q8_G32_FP16` (`src/core/qtype.h:15`), and `n=2048 k=4096` is the GDN output projection.
+Its selector (`src/ops/linear/q8/shapes/n2048_k4096.cu:37`) is:
+
+```cpp
+if (tokens <= 4) return launch_q8_ksplit<Geometry, 4, C4>;
+if (tokens <= 8) return launch_q8_ksplit<Geometry, 8, C8>;
+```
+
+The launcher's comment (`q8_ksplit_launch.cuh:11`) says the second template argument is a **capacity**:
+
+> The launcher supplies the live T, so every T in the selected interval reuses this compiled instance.
+
+So `tokens == 1` and `tokens == 2` run the **same** compiled kernel with a different runtime `T`, which
+means the difference is not in kernel selection at all - it is inside `q8_ksplit_mma_kernel` as a
+function of the live column count. That is a much smaller question than the last four hypotheses, and it
+is the right one.
+
+### Next
+
+Read `q8_ksplit_mma_kernel` (`src/ops/linear/q8/q8_ksplit_mma.cuh`) looking for the places where the
+runtime `T` can change a column's arithmetic rather than merely how many columns are stored:
+
+* the k-split partial accumulation: is the number of partials, or the order they are combined in, a
+  function of `T`?
+* any `T`-dependent mask or early exit on the column index, which would let an inactive column truncate a
+  row's work;
+* the epilogue's row/column stride, if it writes with a `T`-derived pitch.
+
+And the test that should exist regardless: `linear` at `t == 2` compared **column by column** with two
+calls at `t == 1`, for `n = 2048, k = 4096, Q8_G32_FP16`. It is the same test shape this note has now
+asked for three times on three different ops - and the reason a defect this small survived every prior
+round of verification.
+
 ### Withdrawn: the split-K finding is real but not on this path
 
 `select_q4_linear_add` does pick a split-K kernel at two columns, and that is a genuine

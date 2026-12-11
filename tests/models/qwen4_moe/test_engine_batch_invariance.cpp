@@ -39,7 +39,11 @@ ninfer::RequestOptions greedy_request() {
     ninfer::RequestOptions request;
     request.execution.requested_output_tokens = 16;
     request.execution.sampling.temperature    = 0.0F;
-    request.execution.allow_prefix_reuse      = true;
+    // NINFER_BATCH_INVARIANCE_NO_REUSE reproduces the §21b experiment in this harness: with prefix
+    // reuse off there is no cache entry for the second request to share, and the pair should match the
+    // solo run exactly.
+    request.execution.allow_prefix_reuse =
+        std::getenv("NINFER_BATCH_INVARIANCE_NO_REUSE") == nullptr;
     request.stop.include_model_defaults       = false;
     return request;
 }

@@ -56,6 +56,35 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### The prefix cache is not the cause - the batch shape is (measured 2026-12-11)
+
+Running the in-process harness with prefix reuse turned off reproduces the divergence **unchanged**:
+
+```
+with reuse:     solo ... 15346 51123 2029 8559 279   lanes ... 15346 2029 303 51356 321
+without reuse:  solo ... 15346 51123 2029 8559 279   lanes ... 15346 2029 303 51356 321
+```
+
+Same tokens, same first difference at position 13. So the whole `§21b` chain - "two identical requests
+compete for a shared prefix, resume at different frontiers, and that changes the answer" - **does not
+hold in this harness**. It described something real on the serving path, but not the arithmetic defect.
+
+What is left is smaller and much easier to attack:
+
+> A batch of two computes different arithmetic from a batch of one, for the same request.
+
+That also re-reads the earlier evidence: `--no-prefix-reuse` "fixing" it on the server was a change of
+*scheduling* as much as of caching, and the lane alternation, the frontier differences and the fork
+trace were all symptoms of which path a request happened to take, not of the arithmetic itself.
+
+### The probes are usable again
+
+Every diagnostic switch that made the serving path cancel its requests is harmless here, because there
+is no request to cancel: `NINFER_PROBE_STATE`, `NINFER_PROBE_LAYER` and `NINFER_PROBE_FORK` can be set
+around this harness and their output goes straight to the terminal. That is where the next measurements
+belong - per-layer residual hashes for a batch of one against a batch of two, on the same prompt, with
+nothing else in the way.
+
 ### A usable reproduction at last: the Engine, not the server (2026-12-11)
 
 `tests/models/qwen4_moe/test_engine_batch_invariance.cpp` drives two identical greedy requests through

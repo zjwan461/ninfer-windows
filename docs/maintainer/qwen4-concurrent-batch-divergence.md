@@ -85,6 +85,42 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### A second confirmed write bug: the batched KV append uses lane 0's block table
+
+Chasing what writes to the cache rather than what reads it turned up this, in the shared metadata:
+
+```cpp
+// src/ops/kernel/paged_kv_address.cuh:36
+__device__ __forceinline__ const std::int32_t* block_table() const {
+    return tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+}
+```
+
+`src/ops/kv_cache/append/kernel.cuh:92` uses exactly that (`metadata.block_table()`), and
+`launch.cu:225` populates `table_rows` with the **whole per-lane array**. So in a batched round **every lane
+appends its new K/V through lane 0's block table** - lane 1 writes its tokens into lane 0's pages, at lane
+1's positions.
+
+This is a write, not a read, which is why none of the input comparisons could see it: `positions`, the KV
+row the attention *reads*, and the envelope are all correct for the lane that moves, while the data those
+positions point at has been overwritten by the other lane.
+
+It also explains why the effect only appears once the lanes sit at **different** positions: with two
+identical prompts at the same position the two lanes write the same K/V to the same place, so the corruption
+is invisible; the moment their frontiers differ, each lane writes into the other's future.
+
+### The fix
+
+`block_table()` must take the column, and the append kernels pass the token they are writing
+(`blockIdx.x`), with `table_rows[t / round_width]` as in the sparse fix. That is one signature change in
+`paged_kv_address.cuh` and five call sites in `kv_cache/append/*.cuh`, plus the read side in the prompt
+kernels which are single-sequence and can keep row 0 (or pass a stride of 0).
+
+Unlike the previous attempts, this one is worth doing even if it does not close the divergence: a batched
+append that writes into another lane's pages is wrong regardless of what the outputs look like, and the
+reason it has not been caught is the same blind spot as before - no test batches two sequences with
+different KV.
+
 ### The envelope minimum is fixed; it is a real bug and not this one
 
 `decode.cpp` built the envelope as `{maximum_frontier + 1, maximum_frontier + 1}`, using the batch's

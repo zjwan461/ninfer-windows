@@ -4,6 +4,34 @@ Status: **open, reproduced on two hosts, two root causes identified, one fixed.*
 2026-12-10 for a cold start; updated 2026-12-10 with the Windows/sm_89 reproduction and the stage
 attribution. Branch `analysis/qwen4-35b-a3b`, first observed at commit `cf33305`.
 
+## Decision needed: the MoE fix trades single-request decode speed for invariance
+
+`kSparseMoeSmallTMin` changed from 2 to 1 so that a one-token decode runs the same MoE kernel as a short batch.
+That fixed the first cause of the divergence, and it also moved the **most common path in the engine** - a
+single request decoding alone - from the dedicated `sparse_moe_decode` kernel to `sparse_moe_small_t`.
+
+That is a real trade and it has not been measured. Before this fix lands anywhere that matters, two runs of
+
+```
+python3 tools/bench/run_ninfer_bench_matrix.py ... --case pure_decode
+```
+
+(which reports `tg` token-generation throughput) are needed: one with `kSparseMoeSmallTMin = 2` and one with
+`1`. If the single-request cost is material, the options are:
+
+1. **keep the fix** and accept the decode cost - invariance for every request, always;
+2. **keep the old kernel for one token** and accept that a solo request and the same request beside another
+   differ, which is where this note started;
+3. **make the batch path use the decode kernel** if it can take two tokens - the only option that costs
+   nothing, and unexplored: `sparse_moe_decode` is one grep away from being asked.
+
+Option 3 should be tried first. It was not tried because the MoE was found at the very end of a session, and
+because the plan's name (`decode`) suggested it is single-token by design - which is the same kind of
+assumption that cost sixteen candidates earlier, so it deserves a check rather than a guess.
+
+Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
+residual difference appearing after seventeen steps) is unrelated to this trade.
+
 ## Resume here (2026-12-12) - read this first
 
 ### Where this stands after a full day

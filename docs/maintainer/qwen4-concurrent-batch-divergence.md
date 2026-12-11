@@ -85,6 +85,40 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The two lanes do not start from the same state, and the resumed one is the one that moves
+
+`NINFER_PROBE_STATE=1` prints the state a round reads before it runs, and the first three lines of the
+run say more than the rest of this investigation:
+
+```
+solo  lane=0 rslot=0 read=312da442e1e62ee8
+pair  lane=1 rslot=2 read=312da442e1e62ee8     <- same starting state as solo
+pair  lane=0 rslot=1 read=5810fa4857133d1c     <- a different starting state
+```
+
+The hash is slot-independent evidence of content: lane 1 reads exactly what the solo run read, in a
+different slot, so that lane begins from a **fresh prefill of the same prompt**. Lane 0 does not - it
+begins from `5810fa48`, which is not the fresh-prefill state.
+
+That is the prefix cache: lane 0 resumes from the continuation the solo run published. And it is the
+lane that moves in every measurement this investigation has taken - `solo == lane a: NO | solo == lane b:
+yes`, repeatedly, under identical prompts and under distinct ones.
+
+So §21b was right about the mechanism and wrong about the detail: it is not "two lanes resume at
+different frontiers", it is that **a state resumed from the cache is not equivalent to a state built by a
+fresh prefill of the same tokens**, and everything else in this note has been a search for the arithmetic
+consequence of that.
+
+### Why `--no-prefix-reuse` appeared not to help
+
+That has to be re-measured now, because it should have made lane 0 start fresh as well. Two readings:
+either the flag does not stop a request from resuming its *own* continuation (only from matching another
+request's prefix), or the harness's `NINFER_BATCH_INVARIANCE_NO_REUSE` does not reach the same switch.
+The state probe answers it directly: run with reuse off and check whether lane 0's first `read` becomes
+`312da442` like lane 1's.
+
+That is the next measurement, and it is one run.
+
 ### The stagger experiment is inconclusive, and it also rules out unequal positions
 
 The harness now has `NINFER_BATCH_INVARIANCE_DELAY_MS`, which waits between the two submits:

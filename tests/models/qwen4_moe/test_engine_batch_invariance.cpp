@@ -113,6 +113,16 @@ int main() {
                        .generated_token_ids
                  : std::vector<ninfer::TokenId>{};
 
+    // Control: the same request twice, one at a time. If this pair differs the engine is not
+    // deterministic on its own and nothing measured about batching means anything.
+    if (std::getenv("NINFER_BATCH_INVARIANCE_SOLO_TWICE") != nullptr) {
+        const std::vector<ninfer::TokenId> again =
+            engine.generate(engine.prepare_tokens(prompt), greedy_request()).generated_token_ids;
+        print("solo 1", solo);
+        print("solo 2", again);
+        std::cout << "solo 1 == solo 2: " << (solo == again ? "yes" : "NO") << '\n';
+        return solo == again ? 0 : 1;
+    }
     auto first = engine.submit(engine.prepare_tokens(prompt), greedy_request());
     // NINFER_BATCH_INVARIANCE_DELAY_MS submits the second request late, so the two lanes start from
     // different positions. If unequal positions are what makes a batched round differ from a solo one,

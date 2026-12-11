@@ -85,6 +85,55 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Control: the engine is deterministic on its own
+
+The measurement this investigation never took, and should have taken first:
+
+```
+NINFER_BATCH_INVARIANCE_SOLO_TWICE=1
+run 1  solo 1 == solo 2: yes
+run 2  solo 1 == solo 2: yes
+```
+
+Two single-request runs of the same prompt in the same process produce identical continuations. So the
+batch difference is not one of two nondeterministic runs differing - it is a real, reproducible consequence
+of serving two requests together, which is what every earlier measurement assumed without checking.
+
+The knob is in the harness now (`NINFER_BATCH_INVARIANCE_SOLO_TWICE=1`) and returns nonzero if the two solo
+runs differ, so the assumption is checkable rather than assumed.
+
+### Where the batched attention actually goes
+
+`attn_mix` dispatches on the lane count:
+
+```cpp
+if (active_sparse_selection_ != nullptr && active_sequence_batch_ == 1 && !kAttendDenseProbe) {
+    ops::sparse_attention(...);            // one lane only
+} else {
+    ops::causal_softmax_attention(...);    // a batch, and also one lane with no selection
+}
+```
+
+so a batched decode runs `causal_softmax_attention`, whose SmallT kernels index the KV table per lane
+correctly (`table_rows[batch]`, not `table_rows[0]`). That clears the row-index hypothesis for the path that
+actually runs, and means the `row_stride` fix committed earlier, while correct, is not on this path.
+
+A second candidate on that path - `small_t_fp8.cuh:147` deriving the KV window as
+`positions[TokenTile - 1] + 1`, which for `positions = [24, 23]` truncates the earlier lane to the later
+lane's frontier - was changed to bound the window by the extremes over all columns. **The divergence was
+unchanged, and the change was reverted** (a run of the attention oracle afterwards showed the file's tests
+just take ten minutes; they pass).
+
+### What is left
+
+On `causal_softmax_attention`'s SmallT route, for one column against two, these have been excluded by
+measurement or by reading: the KV row index, the window bound, the envelope (a lane at the maximum frontier
+gets the same envelope either way), sparse routing, the projections, and the op's own oracle. What has not
+been examined is how the kernel handles a **token tile that is only partly populated** - `TokenTile` is a
+compile-time tile and a decode carries one or two columns - and the split/reduction shape that follows from
+it. That is where the next session should look, and the op-level test that would settle it is one column
+against two written directly against this op, with the harness's determinism control alongside it.
+
 ### The row-index fix landed and changed nothing
 
 The fix is in: `row_stride` added to all eight kernels that read `table_rows[0]` across the three sparse

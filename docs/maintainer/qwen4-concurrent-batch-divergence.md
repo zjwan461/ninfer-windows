@@ -85,6 +85,37 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Unifying the split count does not remove the divergence
+
+The one-line experiment - run the wave rule for every batch size so a single lane and a pair choose the
+same split count - builds and runs, and the answer is unchanged:
+
+```
+lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+So the split count is a real batch-invariance hazard **and not the cause of this defect**. The change was
+reverted rather than kept: it gives up the single-lane occupancy tuning, which is the common path, in
+exchange for nothing measurable.
+
+That is the eleventh candidate to fall, and the pattern across them is now clear enough to state:
+
+> every candidate so far has been a place where the **shape or the schedule** of a kernel depends on the
+> batch, and none of them has been the cause.
+
+Which suggests the difference is not in how the work is decomposed at all. The remaining possibility that
+has never been excluded is that a batched round and a solo round **do not compute the same thing** - that
+some input to the block differs, and the arithmetic faithfully reflects it. That was the hypothesis space
+before the per-block probes were discredited, and the probes are now trustworthy (stream synchronised,
+reproducible across runs), so it can be revisited with a method that works.
+
+### Next: compare inputs, not outputs
+
+Hash, for the same position, the **inputs** a batched round gives the first attention block against the solo
+round's, column by column: `positions`, the KV block-table row, the `valid` count, the envelope, and the
+hidden state entering the block. If any of them differs, the arithmetic is not at fault and the search
+returns to the orchestration with a concrete input to blame.
+
 ### The split count is a function of the batch size by design - the mechanism
 
 `causal_attention_split_capacity` (`small_t.cu:223`) returns the split count for the small-T attention

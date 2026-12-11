@@ -1172,6 +1172,43 @@ shapes each lane happens to run, so there is no layer-by-layer pair to diff. The
 a **fixed prefix width** (dump the first `min(T, 8)` columns only), which makes every prefill run
 comparable regardless of how many tokens it processed. That is the next change, and it is small.
 
+## 21g. The divergent lane never prefills at all (2026-12-11)
+
+The per-layer probe now hashes a **fixed 8-column prefix** instead of the whole residual, which is
+what makes runs of different widths comparable. One solo request followed by an identical pair, with
+the run structure and the comparable runs:
+
+```
+runs:            (0,22,8) (0,1,1) (0,23,8) (0,2,2) (1,3,3) (2,1,1) (1,3,3) (2,1,1) (0,2,2) (3,3,3) (3,1,1)
+                 ^slot, cols, probe-width
+probe=8 runs:    only two - (slot 0, 22 cols) and (slot 0, 23 cols)
+```
+
+**Only one of the pair's lanes ever runs a `probe >= 8` prefill.** The other lane appears only with
+1-, 2- and 3-column runs, which are continuation and verify shapes. The lane that diverges therefore
+never recomputes its prefix: every bit of its state comes from the fork's `copy_slot`.
+
+That is the sharpest statement of the defect so far, and it makes the remaining question narrow:
+
+> If a lane's entire state comes from `copy_slot(source, destination)`, is the source still the
+> prefix's state at the moment of the copy?
+
+Three ways for it not to be, all of them reachable in this code:
+
+1. the shared checkpoint's state slot was **reused** after the first lane settled - `settle_state_fork`
+   releases the source when `checkpoint_references(source) == 0` and the source is not externally
+   owned, and the second lane is still reading it;
+2. the first lane's prefill mutated the shared slot in place before the second lane copied it
+   (`GdnStateAction::UpdateInPlace`);
+3. the copy happens after the destination has already been written for this round.
+
+### Next
+
+Instrument `settle_state_fork` and `begin_fork` with the pin count, the reference count and the
+physical slot on every transition, and run the identical pair. If the source slot number reappears in
+a later `begin_fork` for a different lane, (1) is confirmed; if the source's *hash* changes between
+the two forks, (2) is.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

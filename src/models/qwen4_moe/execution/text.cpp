@@ -1315,9 +1315,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                           Tensor* output) {
     // Diagnostic: per-column hash of a GDN intermediate, so the same column can be compared between a
     // batch of one and a batch of two at the same position.
-    const auto gdn_probe = [&](const char* tag, const Tensor& t) {
+    const auto gdn_probe = [&](const char* tag, const Tensor& t, std::int32_t columns) {
         if (::getenv("NINFER_PROBE_LAYER") == nullptr) { return; }
-        const std::int32_t columns = t.ne[1] * t.ne[2] * t.ne[3];
+
         const std::int32_t cols    = std::min(8, columns);
         const std::size_t plane    = t.bytes() / static_cast<std::size_t>(std::max(1, columns));
         std::vector<std::int32_t> col_pos(static_cast<std::size_t>(cols), -1);
@@ -1421,7 +1421,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                       s);
     }
 
-    gdn_probe("gq", qc);
+    gdn_probe("gq", qc, T);
     Tensor q_recurrent = qc.view({dimension(config_.gdn->linear_key_head_dim),
                                   dimension(config_.gdn->linear_num_key_heads), T});
     Tensor k_recurrent = kc.view({dimension(config_.gdn->linear_key_head_dim),
@@ -1460,7 +1460,6 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                 recurrent_states, valid, *active_linear_state_source_slots_, records.key,
                 records.value, records.gate, out_batch, s);
-    gdn_probe("go", o);
         } else {
             ops::gated_delta_net_batch_update(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,
@@ -1468,6 +1467,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                 /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
                 *active_linear_state_destination_slots_, out_batch, s);
+        }
+        gdn_probe("go", o, T);
+        {
         }
     } else {
         Tensor recurrent_state_in =

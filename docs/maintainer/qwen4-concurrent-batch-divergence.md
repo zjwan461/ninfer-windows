@@ -85,6 +85,33 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Inside the GDN block, only the post-recurrence stage is left
+
+With the probe taking the column count explicitly (a GDN intermediate is `[width, T]` or
+`[head_dim, heads, T]`, and a `T` of 1 defeats any heuristic), all three stages report:
+
+```
+gq  (fused projection + convolution)  first difference: layer 1, position 24
+go  (gated-delta-net recurrence)      first difference: layer 1, position 24
+sub (block output)                    first difference: layer 0, position 24
+```
+
+At **position 24, layer 0**, the projection matches, the recurrence matches, and the block's answer
+differs. Everything the block computes up to and including the recurrence is bitwise identical; what
+remains between `go` and the block's answer is the **output gate and the normalisation that follow the
+recurrence**.
+
+That is the whole search, narrowed to a handful of lines: the gated output path at the end of
+`gdn_mix`. It is also the stage an op-level test would naturally skip, because it reads as scaling and
+a norm rather than as "the GDN kernel".
+
+### The probe rule that cost three attempts
+
+A per-column hash is only meaningful if the probe knows which axis is the column. For these tensors it
+is `ne[1]` for `[width, T]` and `ne[2]` for `[head_dim, heads, T]`, and a heuristic based on "the last
+axis that is not 1" silently falls back to the head count when `T` is 1 - which made the recurrence
+probe print nothing usable for three runs. Pass the column count in from the caller; do not infer it.
+
 ### Inside the GDN block: the projection matches, the block output does not
 
 A probe inside `gdn_mix` on `qc` (the fused projection, which includes the convolution) and on the

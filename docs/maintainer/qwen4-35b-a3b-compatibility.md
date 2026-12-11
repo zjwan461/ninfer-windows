@@ -1326,7 +1326,21 @@ which is exactly what Strata's header says about their own pre-replacement kerne
 instruction issue, not memory (~150 GB/s of logical reads, 3.4 TFLOP/s)"). The change was reverted
 because it bought nothing.
 
-That leaves the tensor-core prompt kernel as the only lever, not a smaller scratch.
+A second structural knob was tested the same way and also bought nothing: raising `kChunkCells` from
+64 to 256 cuts the cell chunks per query from 33 to 9, which shrinks both the merge work and the number
+of split-K partials by 3.6x (and costs ~6 KB of shared memory, because K is read straight from global
+and never staged). Prefill measured 3.93k / 3.87k tok/s against a 3.89k / 3.98k baseline, i.e. inside
+the noise. That change was reverted too.
+
+So neither the partials' size nor the number of chunks matters, which is what "instruction-issue bound
+on CUDA cores" predicts: the same number of multiply-accumulates is issued either way, on the same 32
+lanes. That leaves the tensor-core prompt kernel as the only lever.
+
+### The ceiling, stated plainly
+
+Dense prompt attention runs the same arithmetic on tensor cores and measures 5.14k-5.22k tok/s, so a
+perfect sparse prompt kernel can recover **at most 1.31x on prefill** - and prefill is only part of
+time-to-first-token. That is the number to weigh against the cost of a new MMA kernel.
 
 Precision note worth copying too: Strata splits q and p into FP16 hi + lo parts (two MMAs each) so the
 result differs from the FP32 kernel only by summation order, which keeps the prompt quality gate

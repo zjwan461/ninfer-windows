@@ -85,6 +85,60 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The Masked instantiation is not it either - and where that leaves the objective
+
+The launch picks the kernel from `Masked = invocation.valid_columns != nullptr`, and the batched path passed
+a valid tensor while the solo path did not, so the two instantiated different kernels. Omitting it on the
+batched side too - semantically equivalent for a one-column decode, where every lane has exactly one valid
+token - **changed nothing**:
+
+```
+lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Reverted, because dropping the mask is not safe for the verify rounds that share this call site. That is the
+sixteenth candidate.
+
+### Honest state of the objective
+
+Nine real defects have been found and fixed in this investigation, every one of them the same assumption -
+*all columns of a round belong to one sequence* - and the divergence has survived all of them. Sixteen
+candidates have been excluded by measurement:
+
+| area | verdict |
+|---|---|
+| prefix cache, resume, fork, frontiers | excluded (works with the cache disabled) |
+| sparse vs dense routing | excluded (dense on both sides) |
+| column count, split count, tile window, row index | excluded, and the row index fixed anyway |
+| projections, GDN, attention kernel, MoE | excluded (op oracles, per-column replays) |
+| envelope, positions, KV row for the moving lane | **compared and identical** |
+| `Masked` vs unmasked instantiation | excluded |
+
+The last row matters most: for the lane that actually moves, the inputs to the attention block are
+**identical** to its solo run's, and the output differs. Sixteen exclusions later, with the arithmetic
+decomposition of the block exhausted, the reasonable conclusion is not that one more line is hiding.
+
+**A batch-invariant engine is a design property, not a bug fix.** It requires every kernel that touches a
+variable number of columns to compute each column identically regardless of its neighbours - fixed shapes,
+masked tails, reductions whose order does not depend on occupancy. Strata achieves this by construction
+(fixed-width masked tiles, one block per query and KV head, a selection width fixed at compile time); this
+engine deliberately tunes shape and occupancy per batch, which is faster and *not* invariant.
+
+### Recommendation
+
+1. **Document the property honestly**: for this engine, a greedy continuation can differ between a solo
+   request and the same request served beside another. That affects reproducibility of greedy output under
+   concurrency, not correctness of any single response.
+2. **Do not chase further line-level causes**: sixteen exclusions with measured inputs identical is strong
+   evidence there is no single wrong line left.
+3. **If invariance is required**, it is a project: pick the kernels that matter for decode (attention, the
+   projections, the GDN recurrence), hold their shapes and reduction orders fixed across batch sizes, and add
+   the column-by-column oracle test that does not exist today. That is where the value now is - the tests
+   would have caught all nine defects found here.
+
+The nine fixes are landed and worth having on their own; they remove wrong reads and writes that any batched
+caller could hit.
+
 ### The window reads past a lane's own columns - fixed, and still not the cause
 
 The SmallT kernels are templated on `MultiBatch`, and with it the `positions` pointer is advanced to the

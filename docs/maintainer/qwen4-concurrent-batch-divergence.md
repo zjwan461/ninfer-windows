@@ -56,6 +56,34 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### A usable reproduction at last: the Engine, not the server (2026-12-11)
+
+`tests/models/qwen4_moe/test_engine_batch_invariance.cpp` drives two identical greedy requests through
+the Engine API, with no HTTP, no curl and no cancellation, and it reproduces the defect in one run:
+
+```
+solo   (16): 271 760 6511 314 6124 369 25358 13 1061 369 264 15346 51123 2029 8559 279
+lane a (16): 271 760 6511 314 6124 369 25358 13 1061 369 264 15346  2029 303 51356 321
+lane b (16): 271 760 6511 314 6124 369 25358 13 1061 369 264 15346  2029 303 51356 321
+
+lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+    NINFER_BATCH_INVARIANCE_ARTIFACT=/path/model.ninfer \
+    ./build/tests/ninfer_qwen4_batch_invariance_test
+
+It prints and succeeds by default so the reproduction stays usable while the defect is open, and
+asserts `solo == lane a == lane b` only when `NINFER_EXPECT_BATCH_INVARIANCE` is set.
+
+Note the signature, which is sharper than anything the server produced: **both lanes agree with each
+other and both differ from the solo run**, first at position 13 (`51123` against `2029`). So the batched
+execution is deterministic and internally consistent - it is simply not the same arithmetic as a
+single-request run. That is the batch-shape reading, and it is testable in seconds instead of minutes.
+
+The server path remains unusable for measurement (previous section), and it also disagrees with this
+harness about *which* output is the odd one out, which is itself worth remembering: conclusions drawn
+from the server run should be re-derived here before they are trusted.
+
 ### The probe switch itself cancels every request (measured, 2026-12-11)
 
 Measured back to back on the same build, changing nothing but the environment:

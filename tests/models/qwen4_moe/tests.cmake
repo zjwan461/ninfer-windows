@@ -21,3 +21,11 @@ ninfer_add_test(ninfer_qwen4_template_contract_test
 ninfer_add_test(ninfer_qwen4_persistent_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_persistent_state.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
+
+# Batch invariance at the Engine level: a greedy continuation must not depend on what else shares the
+# batch. Runs only when NINFER_BATCH_INVARIANCE_ARTIFACT names a real artifact, and asserts only when
+# NINFER_EXPECT_BATCH_INVARIANCE is set, so the reproduction stays usable while the defect is open.
+# See docs/maintainer/qwen4-concurrent-batch-divergence.md.
+ninfer_add_test(ninfer_qwen4_batch_invariance_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_batch_invariance.cpp"
+  LIBRARIES ninfer_engine)

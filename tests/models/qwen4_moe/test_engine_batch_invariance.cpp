@@ -1,0 +1,93 @@
+// Qwen4 batch invariance at the Engine level: a greedy request must produce the same continuation
+// whether it runs alone or alongside an identical request.
+//
+// This reproduces the defect recorded in docs/maintainer/qwen4-concurrent-batch-divergence.md without
+// the HTTP server: the serving path cancels requests when the diagnostic switches are on, so it cannot
+// carry an instrument, while this harness is a plain sequence of Engine calls.
+//
+//   NINFER_BATCH_INVARIANCE_ARTIFACT=/path/model.ninfer \
+//   NINFER_EXPECT_BATCH_INVARIANCE=1 ./ninfer_qwen4_batch_invariance_test
+//
+// Without the artifact the test does nothing. Without the expectation variable it prints the three
+// continuations and succeeds, so the reproduction is usable while the defect is open; with it, the
+// three must match and the test fails otherwise.
+
+#include "ninfer/engine.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+ninfer::EngineOptions engine_options(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path                            = artifact;
+    options.max_context                              = 4096;
+    options.kv_capacity                              = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    options.prefill_chunk                            = 1024;
+    options.max_concurrency                          = 2;
+    options.max_pending_requests                     = 2;
+    options.context_cache.device_state_slots         = 4;
+    options.context_cache.enabled                    = true;
+    return options;
+}
+
+ninfer::RequestOptions greedy_request() {
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 16;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+    return request;
+}
+
+void print(const char* label, const std::vector<ninfer::TokenId>& tokens) {
+    std::cout << label << " (" << tokens.size() << "):";
+    for (const ninfer::TokenId token : tokens) { std::cout << ' ' << token; }
+    std::cout << '\n';
+}
+
+} // namespace
+
+int main() {
+    const char* artifact = std::getenv("NINFER_BATCH_INVARIANCE_ARTIFACT");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::cout << "skipped: set NINFER_BATCH_INVARIANCE_ARTIFACT to an artifact path\n";
+        return 0;
+    }
+    ninfer::Engine engine(engine_options(artifact));
+
+    const std::string prompt_text =
+        "The user is asking a simple factual question: what is the capital of Japan?\n"
+        "Answer in one short sentence.";
+    const std::vector<ninfer::TokenId> prompt = engine.tokenize_text(prompt_text);
+
+    const std::vector<ninfer::TokenId> solo =
+        engine.generate(engine.prepare_tokens(prompt), greedy_request()).generated_token_ids;
+
+    auto first  = engine.submit(engine.prepare_tokens(prompt), greedy_request());
+    auto second = engine.submit(engine.prepare_tokens(prompt), greedy_request());
+    const std::vector<ninfer::TokenId> lane_a = first.wait().generated_token_ids;
+    const std::vector<ninfer::TokenId> lane_b = second.wait().generated_token_ids;
+
+    print("solo  ", solo);
+    print("lane a", lane_a);
+    print("lane b", lane_b);
+
+    const bool lanes_agree = lane_a == lane_b;
+    const bool solo_matches_a = solo == lane_a;
+    const bool solo_matches_b = solo == lane_b;
+    std::cout << "lane a == lane b: " << (lanes_agree ? "yes" : "NO")
+              << " | solo == lane a: " << (solo_matches_a ? "yes" : "NO")
+              << " | solo == lane b: " << (solo_matches_b ? "yes" : "NO") << '\n';
+
+    if (std::getenv("NINFER_EXPECT_BATCH_INVARIANCE") != nullptr &&
+        !(lanes_agree && solo_matches_a && solo_matches_b)) {
+        std::cerr << "batch invariance violated: a greedy request depends on what shares its batch\n";
+        return 1;
+    }
+    return 0;
+}

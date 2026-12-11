@@ -69,6 +69,10 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         // for diagnosis only (set NINFER_PROBE_MARGIN, run with CUDA Graphs disabled).
         if (::getenv("NINFER_PROBE_MARGIN") != nullptr) {
             const std::int32_t vocab = logits.ne[0];
+            // logits is a slice of a wider tensor, so a row's stride is the slice's own pitch and not
+            // batch_size; indexing by batch_size read the wrong element for every lane.
+            const std::int32_t lane_stride =
+                static_cast<std::int32_t>(logits.nb[1] / sizeof(std::uint16_t));
             std::vector<std::uint16_t> host_logits(static_cast<std::size_t>(vocab) *
                                                    static_cast<std::size_t>(batch_size));
             std::vector<std::int32_t> host_positions(static_cast<std::size_t>(batch_size));
@@ -85,7 +89,8 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                 float second_value = -3.0e38F;
                 for (std::int32_t index = 0; index < vocab; ++index) {
                     const std::uint16_t bits =
-                        host_logits[static_cast<std::size_t>(index) * static_cast<std::size_t>(batch_size) +
+                        host_logits[static_cast<std::size_t>(index) *
+                                        static_cast<std::size_t>(lane_stride) +
                                     static_cast<std::size_t>(lane)];
                     const float value = __builtin_bit_cast(float, static_cast<std::uint32_t>(bits) << 16);
                     if (value > best_value) {

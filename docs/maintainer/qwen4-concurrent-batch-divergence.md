@@ -253,6 +253,26 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+### The margin probe had the same strided-slice bug
+
+`NINFER_PROBE_MARGIN` indexes its host copy as `host_logits[index * batch_size + lane]`, but `logits` is
+`ordinary.logits.slice(1, 0, batch_size)` - a **view of a wider tensor**, whose row pitch is the parent's, not
+`batch_size`. For a single-lane run that reads the wrong element for almost every vocabulary entry, which is why
+the first comparison showed the argmax differing wholesale at p=25 while the tokens had agreed for sixteen steps:
+the probe was comparing garbage.
+
+Fixed to use the slice's own pitch (`logits.nb[1] / sizeof(std::uint16_t)`), which equals `batch_size` when the
+slice is contiguous, so the change is a no-op where the old code happened to be right.
+
+This is the fourth instrument fault of the investigation, and it is the same species as the other three: an
+observable that silently measured something other than what it claimed. The pattern is now unmistakable - **every
+one of them was found by disbelieving a result that contradicted a measurement already trusted**, never by
+inspecting the probe first.
+
+The re-run after the fix produced no lane-1 margin lines at all, so the solo/pair split had nothing to compare. That
+needs a run where both lanes are present in the same round with the cache disabled - the next attempt, and a
+one-command question once the harness prints which rounds carry both lanes.
+
 ### The margin instrument already exists, and the first comparison was confounded
 
 `NINFER_PROBE_MARGIN` (added earlier for exactly this) prints, per round and per lane, the argmax token, its

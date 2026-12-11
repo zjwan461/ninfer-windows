@@ -1298,6 +1298,47 @@ So the remaining question is precise and no longer about slots:
 That is a frontier-correctness question, and it is checkable by hashing slot 1 at every fork and
 comparing against a hash taken right after the prefix was materialized.
 
+## 21j. Root cause: a shared prefix catalogues the owner's *writable* image (2026-12-11)
+
+`transactions/capture.cpp` publishes a shared prefix with
+
+```cpp
+transaction.source_state = sequence.state.write;      // the owner's WRITABLE image
+...
+shared.state = transaction.source_state;              // catalogued as the prefix checkpoint
+```
+
+and does not copy it. The only placements that get a destination copy are `HostSnapshot` and
+`recycles_private_state`; the ordinary device placement catalogues the live handle itself.
+
+The owner then keeps decoding and prefilling, writing **in place** through `sequence.state.write`,
+which is that same handle. So the catalogued "immutable checkpoint" is a moving target: a second
+request that forks it receives the owner's state at whatever frontier the owner has since reached,
+not the state at the prefix boundary the request is resuming from.
+
+That accounts for every observation collected so far, and none of the earlier fixes could have helped:
+
+* it needs a second request with the **same prefix** - only then does the catalogue entry get forked;
+* it needs them **overlapping** - sequential requests find the owner finished and the entry settled at
+  the right frontier;
+* `--no-prefix-reuse` removes it because nothing is forked;
+* the resuming lane **never re-prefills** (21g), so it has no way to recompute what it was handed;
+* the two lanes enter decode with different state hashes (21i) even though both forked "the same"
+  checkpoint, because the owner advanced in between;
+* `copy_slot` was missing as well (21i) and adding it only copies the wrong contents faithfully.
+
+### The fix
+
+The catalogue entry must be a **frozen** image at the publication frontier: reserve a destination and
+copy `sequence.state.write` into it at capture publication, then catalogue the copy and let the owner
+keep its own slot. That is the same "copy at fork" pattern `begin_fork` already uses for its
+destination, applied one level earlier - the difference is that this copy must happen before the owner
+touches the image again, which is why it belongs in the transaction, not in the fork.
+
+Alternative considered and rejected: forbidding the owner from writing after publication (it must
+keep decoding), and re-pointing `sequence.state.write` at a fresh slot at publication (equivalent to
+the copy, but it silently changes the owner's binding mid-transaction).
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

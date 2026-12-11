@@ -85,6 +85,49 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The per-block probes are not a valid comparison, and this invalidates the attributions
+
+`hyper_apply` was probed on its input and output at position 24, and the result contradicts the previous
+run of the *same* binary on the *same* comparison:
+
+```
+this run:      inp   pos24 L0:= L1:= L2:= L3:= L4:=
+previous run:  inp   pos24 L0:= L1:= L2:= L3:X ...
+```
+
+and within this run the probes disagree with each other in a way the model cannot produce - `hpre`
+differs at layer 0 while `hpost` at layer 0 matches, and `hpost` differs at layer 3 while `inp` at layer 3
+matches.
+
+The explanation is that `current`, `next`, `sublayer` and the rest are **workspace buffers recycled between
+blocks**, and their recycling depends on the allocation layout, which depends on how large the batch is.
+Hashing one at a point in the block is therefore not a comparison of the model's state at that point - it
+is a comparison of whatever memory happened to be handed out, plus whatever the previous block left there.
+
+That means **every per-block attribution in this note is unproven**: layer 0, layer 3, "blocks 0-2 agree",
+"GDN is where it starts", `sub` as the block's answer. Each of them came from reading one of these
+buffers. What survives is only what was measured end to end - the tokens - and the facts about routing and
+control flow that were read from the code.
+
+### The method that would be valid
+
+Copy the tensor into memory owned by the probe before hashing it:
+
+```cpp
+static std::vector<std::uint8_t> snapshot;      // grown once, never reused by the arena
+snapshot.resize(plane * columns);
+cudaMemcpyAsync(snapshot.data(), t.data, /* whole tensor */, cudaMemcpyDeviceToDevice, stream);
+cudaStreamSynchronize(stream);
+// hash snapshot
+```
+
+A dedicated `cudaMalloc` per probe is the safest form, and it must be outside `work_`. Then a hash is a
+hash of the value, not of a memory address's history, and the per-block comparison becomes meaningful for
+the first time.
+
+Until that exists, do not attribute the divergence to a block on the strength of a workspace hash -
+including to `hyper_apply`, which this round was about to name and did not.
+
 ### Two experiments that failed, and what they leave standing
 
 **Dense attention on both sides does not remove the divergence.**

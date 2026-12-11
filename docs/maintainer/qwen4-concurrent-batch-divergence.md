@@ -85,6 +85,41 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The first divergence is produced by the Hyper-Connection input projection (measured 2026-12-11)
+
+With the probe finally counting columns as `width * batch` and carrying each column's position, the
+comparison is valid, and it names a point instead of a region:
+
+```
+inp    (residual entering block 0)    first difference: layer 4, position 24
+mixin  (output of hyper_input)        first difference: layer 0, position 24
+sub    (output of the mixer)          first difference: layer 0, position 24
+```
+
+Read against the order the probes run in - `inp`, then `hyper_input`, then `mixin`, then the mixer, then
+`sub` - that says:
+
+* **position 23 does not differ anywhere**: the first batched round is bit-identical to the solo run.
+* at **position 24, layer 0**, `inp` matches and `mixin` differs. Nothing between them but
+  `hyper_input`.
+
+So the first arithmetic difference in the whole model is produced by the **Hyper-Connection input
+projection**, from an identical input, in a round that carries two lanes. That is a projection - a GEMM
+over `[hidden * streams, width * batch]` - so the natural explanation is the one this note has been
+circling: the tile and reduction shape follows the column count, so a batch of two sums in a different
+order from a batch of one.
+
+This also explains why position 23 matched: it is the round where both lanes are alone (the second
+request is still prefilling), and position 24 is the first round that actually carries two columns.
+
+### Next
+
+`hyper_input` is one call in `text.cpp` and its kernel is a shape-selected linear. Confirm by hashing
+its input and output directly (they are `scratch.normed`/`scratch.mixed`) and then compare the tile
+selection for one column against two: if the kernel picks a different tile width for `columns == 2`, the
+fix is to make that selection independent of the column count - the same rule that makes a batched
+reduction reproducible.
+
 ### Instrument state at the end of this session
 
 The probes currently in the tree (`1d4fb04` and earlier) are the ones that work: per-column, with the

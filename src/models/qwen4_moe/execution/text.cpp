@@ -1755,8 +1755,17 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 // compared against a batch of one at the same point in the same block.
                 const auto probe_cols = [&](const char* tag, const Tensor& t) {
                     if (::getenv("NINFER_PROBE_LAYER") == nullptr) { return; }
-                    const std::int32_t cols = std::min(8, t.ne[1]);
-                    const std::size_t plane = t.bytes() / static_cast<std::size_t>(std::max(1, t.ne[1]));
+                    // [hidden, width, batch]: a lane's column is in ne[2], so the column count is
+                    // width * batch. Using ne[1] alone hashes every lane of a batch into one column.
+                    const std::int32_t columns = t.ne[1] * t.ne[2];
+                    const std::int32_t cols    = std::min(8, columns);
+                    const std::size_t plane =
+                        t.bytes() / static_cast<std::size_t>(std::max(1, columns));
+                    std::vector<std::int32_t> col_pos(static_cast<std::size_t>(cols), -1);
+                    if (active_cache_positions_ != nullptr) {
+                        cudaMemcpy(col_pos.data(), active_cache_positions_->data,
+                                   col_pos.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
+                    }
                     std::vector<std::uint8_t> bytes(plane);
                     for (std::int32_t c = 0; c < cols; ++c) {
                         cudaMemcpy(bytes.data(),
@@ -1768,8 +1777,9 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                 hash ^= byte;
                                 hash *= 1099511628211ull;
                         }
-                        std::fprintf(stderr, "[%s] L=%d cols=%d c=%d h=%016llx\n", tag,
-                                         static_cast<int>(layer), t.ne[1], c,
+                        std::fprintf(stderr, "[%s] L=%d cols=%d c=%d pos=%d h=%016llx\n", tag,
+                                         static_cast<int>(layer), cols, c,
+                                         col_pos[static_cast<std::size_t>(c)],
                                          static_cast<unsigned long long>(hash));
                     }
                 };

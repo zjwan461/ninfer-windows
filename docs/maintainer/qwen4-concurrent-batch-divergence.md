@@ -85,6 +85,28 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Instrument state at the end of this session
+
+The probes currently in the tree (`1d4fb04` and earlier) are the ones that work: per-column, with the
+column's position, in the layer body (`[sub]` on the mixer output, `[mixin]` on its input) and per block
+(`[layer]`). The position print for the block-entry probe (`[inp]`, the residual entering block 0) was
+started in this session and reverted before it built: it needs its own `pos` vector inside the lambda,
+which the edit put in the wrong lambda and left the file uncompilable. That is a five-line change and
+the obvious first task for the next session, because `[inp]` is the probe that decides whether the
+divergence starts in the embedding or in the block-entry normalisation.
+
+Two instrument faults have now cost whole rounds, both of the same kind - an observable that silently
+measured something other than what it claimed:
+
+1. a harness that compared three *empty* responses and reported "SAME" (fixed: the harness now refuses
+   to compare unless all three continuations are non-empty);
+2. a column count taken from `ne[1]` (width) instead of `ne[1] * ne[2]` (width times batch), which
+   hashed a batch of two as a single column and produced a convincing "differs from the first block"
+   bisection that meant nothing.
+
+Before the next measurement, check the instrument the same way the arithmetic is checked: print the
+counts and positions it used, and confirm they are the ones expected.
+
 ### The probe counted columns in the wrong dimension (found and fixed 2026-12-11)
 
 A decode tensor is `[hidden, width, batch]`: a lane's column lives in `ne[2]`, and the number of columns

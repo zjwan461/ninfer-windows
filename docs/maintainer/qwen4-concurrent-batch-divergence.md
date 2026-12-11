@@ -1391,6 +1391,49 @@ shows is asymmetric: the first lane forks the original checkpoint (`src_slot=0`)
 first lane's post-fork image (`src_slot=1`), so the two lanes resume from **different frontier
 states**, and a difference in the prefix they cover is the remaining candidate.
 
+## 21l. The two lanes resume through *different* paths, with different state (2026-12-11)
+
+Hashing the fork source and destination at the fork sites gives the first measurement that explains
+the lane asymmetry observed all along:
+
+```
+[fork] begin src_slot=0 dst_slot=1                       (capture publication)
+[fork] begin src_slot=1 dst_slot=2
+[ckpt] private-fork src=1 src_hash=468abb546116d1de dst=2 dst_hash=cee88307237ad921
+[fork] begin src_slot=1 dst_slot=2
+[ckpt] before-fork  src=0 src_hash=fb6389a1517db6d2 dst=3 dst_hash=6dd643f6882b0383
+[fork] begin src_slot=0 dst_slot=3
+```
+
+The two requests of the pair do not share a resume path at all:
+
+| lane | site | source | state hash |
+|---|---|---|---|
+| A | **private continuation** (`prefill.cpp` private fork) | slot 1 | `468abb546116d1de` |
+| B | **shared prefix** (retained materialization fork) | slot 0 | `fb6389a1517db6d2` |
+
+So lane A resumes through the same private-continuation path the solo run used, which is exactly why
+`serial == lane1` and `serial != lane2` in every reproduction: **A is not just similar to the solo run,
+it takes the identical path.** Lane B is the one that goes through the shared-prefix catalogue, and it
+receives a different state for what is nominally the same prefix.
+
+That reframes the whole investigation. The question is no longer "why does co-batching change the
+arithmetic" but:
+
+> For the same prompt prefix, why does the shared-prefix catalogue yield a different state than the
+> private continuation?
+
+Two candidates, both checkable with what is already instrumented:
+
+1. the two paths record **different frontiers** - the catalogue stores `transaction.group.frontier`
+   while the private continuation stores the continuation's own frontier, and a one-token difference
+   is enough;
+2. the catalogue's state was captured **before** the last prefix token was folded in (e.g. at the
+   capture group's frontier rather than the cursor the request actually reached).
+
+The check is to print both frontiers next to the hashes above (`shared.frontier` and the continuation's
+frontier at the same moment) and compare them with the prompt length.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

@@ -14,7 +14,9 @@
 
 #include "ninfer/engine.h"
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -94,7 +96,16 @@ int main() {
         distinct ? engine.generate(engine.prepare_tokens(other), greedy_request()).generated_token_ids
                  : std::vector<ninfer::TokenId>{};
 
-    auto first  = engine.submit(engine.prepare_tokens(prompt), greedy_request());
+    auto first = engine.submit(engine.prepare_tokens(prompt), greedy_request());
+    // NINFER_BATCH_INVARIANCE_DELAY_MS submits the second request late, so the two lanes start from
+    // different positions. If unequal positions are what makes a batched round differ from a solo one,
+    // the divergence should then appear at once instead of in the second shared round.
+    if (const char* delay = std::getenv("NINFER_BATCH_INVARIANCE_DELAY_MS"); delay != nullptr) {
+        const int milliseconds = std::atoi(delay);
+        if (milliseconds > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+        }
+    }
     auto second = engine.submit(engine.prepare_tokens(distinct ? other : prompt), greedy_request());
     const std::vector<ninfer::TokenId> lane_a = first.wait().generated_token_ids;
     const std::vector<ninfer::TokenId> lane_b = second.wait().generated_token_ids;

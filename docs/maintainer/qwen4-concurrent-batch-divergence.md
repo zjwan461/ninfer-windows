@@ -85,6 +85,48 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The stagger experiment is inconclusive, and it also rules out unequal positions
+
+The harness now has `NINFER_BATCH_INVARIANCE_DELAY_MS`, which waits between the two submits:
+
+```
+delay=0     tokens=4   all three match
+delay=0     tokens=8   all three match
+delay=150   tokens=4   all three match
+delay=150   tokens=8   all three match
+```
+
+Neither half of that says what it looks like. At 150 ms the first request has already produced ten or so
+tokens, so the two requests **never overlap** and matching is trivial; the knob is too coarse to be
+useful and needs a delay of a few token times, not 150 ms.
+
+The `delay=0` rows matter more: the two lanes start from the **same** position there, and the pair still
+diverges once the output is long enough (13 tokens, measured many times). So **unequal positions are not
+required either** - the previous section's conclusion is also withdrawn.
+
+### Where that leaves it
+
+Two hypotheses died this round, both killed by data already in the note rather than by new runs:
+
+| hypothesis | killed by |
+|---|---|
+| the column count changes a column's arithmetic | position 23 ran at `t == 2` and matched |
+| lanes at different positions trigger it | `delay=0` starts both at the same position and it still diverges |
+
+What survives is only the observation itself: **the first batched round matches, and a later one does
+not**, with layer 0's GDN block named as the first place they differ. What changes between those rounds
+is the *state* the block starts from - the convolution and recurrence state, advanced by the batched
+round that preceded it - and not the shape of the round or the positions in it.
+
+That points at the state path rather than the arithmetic: the conv/recurrent slots and the per-lane
+staging around them, which is also where six of the defects fixed during this investigation lived.
+
+### Next measurement
+
+Hash the **conv and recurrent state slots** for each lane before and after the first two batched rounds,
+at layer 0. If the state entering round two differs between solo and batch while round one matched, the
+state write is the thing that moved - and that is a different code path from everything ruled out so far.
+
 ### The column count cannot be the trigger, and the earlier data said so
 
 Before writing the column-by-column test, one fact already in this note rules it out: **position 23 does

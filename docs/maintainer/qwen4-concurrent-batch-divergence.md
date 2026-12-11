@@ -144,6 +144,43 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Re-reading that data: the MLP is the first stage that differs
+
+The previous section called those probes contradictory. They are not - `hyper_apply` mixes the sublayer into
+the residual stream with weights, so a tiny difference in the MLP output can round away and leave the residual
+identical. Read as a sequence of stages in one layer rather than as one buffer read twice:
+
+```
+at position 24, per layer:   sub (attention output)      mlpin (MLP output)
+  layer 0                    match                        match
+  layer 1                    match                        DIFFER
+  layer 3                    differ                       differ
+```
+
+So at position 24 the **attention output matches at layers 0 and 1**, and the **first stage whose output
+differs is the MLP at layer 1**, whose input is the identical residual. Every one of the sixteen exclusions
+before this was about attention, projection, routing, cache or state; the MLP - the 256-expert top-8 MoE - had
+never been isolated until now.
+
+That fits what a grouped-expert kernel does: the work is a set of (token, expert) pairs, eight per token, so a
+round of one token and a round of two present **16 pairs instead of 8**. Any tiling, capacity or accumulation
+that follows the pair count changes the order in which a token's expert outputs are summed - the same
+mathematics, different rounding, exactly the signature measured. It also explains why layer 0 matched and layer
+1 did not: nothing needs to differ structurally, only the rounding budget.
+
+### Next, precisely
+
+Read `mlp_tail` and the MoE dispatch for anything keyed on the number of **tokens** or **pairs** rather than
+per token:
+
+* the expert-grouping and the tile/capacity assignment in the grouped GEMM;
+* the order in which the top-8 expert outputs are accumulated for one token;
+* any capacity factor computed from `tokens * top_k`.
+
+The op-level test that settles it: route **one** token and then **two identical** tokens and compare the first
+token's output bitwise. That is the same test shape the note keeps asking for, now aimed at the one op that has
+not had it.
+
 ### The MLP was probed too, and the probe cannot settle it
 
 `mlp_tail` writes into the same `sublayer` buffer the attention mixer used, so a probe on `sublayer` after the

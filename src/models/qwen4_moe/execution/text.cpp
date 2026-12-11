@@ -1313,6 +1313,32 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
 
 void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase ph,
                           Tensor* output) {
+    // Diagnostic: per-column hash of a GDN intermediate, so the same column can be compared between a
+    // batch of one and a batch of two at the same position.
+    const auto gdn_probe = [&](const char* tag, const Tensor& t) {
+        if (::getenv("NINFER_PROBE_LAYER") == nullptr) { return; }
+        const std::int32_t columns = t.ne[1] * t.ne[2] * t.ne[3];
+        const std::int32_t cols    = std::min(8, columns);
+        const std::size_t plane    = t.bytes() / static_cast<std::size_t>(std::max(1, columns));
+        std::vector<std::int32_t> col_pos(static_cast<std::size_t>(cols), -1);
+        if (active_cache_positions_ != nullptr) {
+            cudaMemcpy(col_pos.data(), active_cache_positions_->data,
+                       col_pos.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
+        }
+        std::vector<std::uint8_t> bytes(plane);
+        for (std::int32_t c = 0; c < cols; ++c) {
+            cudaMemcpy(bytes.data(),
+                       static_cast<const std::uint8_t*>(t.data) +
+                           static_cast<std::size_t>(c) * plane,
+                       plane, cudaMemcpyDeviceToHost);
+            std::uint64_t hash = 1469598103934665603ull;
+            for (const std::uint8_t byte : bytes) { hash ^= byte; hash *= 1099511628211ull; }
+            std::fprintf(stderr, "[%s] L=%d cols=%d c=%d pos=%d h=%016llx\n", tag,
+                         static_cast<int>(gidx), cols, c, col_pos[static_cast<std::size_t>(c)],
+                         static_cast<unsigned long long>(hash));
+        }
+    };
+
     const auto& p  = std::get<GdnParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
@@ -1395,6 +1421,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                       s);
     }
 
+    gdn_probe("gq", qc);
     Tensor q_recurrent = qc.view({dimension(config_.gdn->linear_key_head_dim),
                                   dimension(config_.gdn->linear_num_key_heads), T});
     Tensor k_recurrent = kc.view({dimension(config_.gdn->linear_key_head_dim),
@@ -1433,6 +1460,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                 recurrent_states, valid, *active_linear_state_source_slots_, records.key,
                 records.value, records.gate, out_batch, s);
+    gdn_probe("go", o);
         } else {
             ops::gated_delta_net_batch_update(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,

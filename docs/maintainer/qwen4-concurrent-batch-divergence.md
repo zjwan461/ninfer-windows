@@ -85,6 +85,35 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Inside the GDN block: the projection matches, the block output does not
+
+A probe inside `gdn_mix` on `qc` (the fused projection, which includes the convolution) and on the
+block's answer:
+
+```
+gq  (projection output)  first difference: layer 1, position 24
+sub (block output)       first difference: layer 0, position 24
+```
+
+At **position 24, layer 0** the projection matches and the block's output differs, so inside the block
+the difference is produced *after* `qc` - that is, by the gated-delta-net recurrence or by the output
+gate that follows it, and not by the projection or the convolution, which were the two suspects of the
+previous section.
+
+The probe for the recurrence's own output (`go`, placed on `o` after `gated_delta_net`) produced nothing
+in that run: its insertion landed in the non-batched branch of `gdn_mix`, so the batched path never
+reached it. That is the first thing to fix next time - place it immediately after the
+`gated_delta_net(...)` call inside the `if (active_sequence_batch_ != 0)` branch - and it should name the
+kernel outright, because only two remain.
+
+### What is established, in one line each
+
+- batches of one and two differ in the **arithmetic**, not in scheduling, caching or the route;
+- the first difference is produced by **layer 0's GDN block**, from an identical input;
+- inside it, the **projection and convolution match** and the block's output does not;
+- so the culprit is the **recurrence or the output gate**, and the recurrence is the one that has to
+  handle two lanes at different positions in one round.
+
 ### With a correct probe the GGUF linear is cleared and GDN is named instead
 
 Two corrections, both from the probe fix, invalidate the previous two sections' conclusions.

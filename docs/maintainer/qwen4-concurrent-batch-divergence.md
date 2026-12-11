@@ -85,6 +85,40 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The inputs are identical for the lane that moves
+
+`NINFER_PROBE_INPUTS=1` prints what each round hands the attention blocks:
+
+```
+solo    lanes=1 pos=24  envelope_min=25 envelope_max=25
+batch   lanes=2 pos=24  envelope_min=25 envelope_max=25      <- lane 0, same as solo
+batch   lanes=2 pos=23  envelope_min=25 envelope_max=25      <- lane 1, should be 24
+```
+
+Two conclusions, one of them unexpected.
+
+**Lane 0's inputs are identical to the solo run's** - same position, same envelope, same lane count of 1 in
+its own terms. So for the lane that moves, nothing in the input differs, and the difference really is
+produced inside the computation. That reopens the arithmetic reading that the previous section had begun to
+doubt, and it does so with the probe that is now trustworthy.
+
+**And the envelope is wrong for every lane except the last one.** `decode.cpp:379` builds
+`envelope{maximum_frontier + 1, maximum_frontier + 1}` - the same value for the minimum and the maximum
+visible key count, taken from the batch's largest frontier. For a single lane that is correct because the
+two coincide; for a batch it tells lane 1, at frontier 23, that it must see exactly 25 keys when it has 24.
+`min_visible_keys` should be the **minimum** over the lanes and `max_visible_keys` the maximum.
+
+That second bug does not explain why lane 0 moves, but it is a real one and the fix is local: build the
+envelope from the min and max frontier over `lanes` rather than from `maximum_frontier` twice.
+
+### Where this leaves the search
+
+Inputs for the moving lane are identical, so the difference is inside the attention computation for a
+two-column tile - and every decomposition hypothesis tried so far (row index, window bound, split count) has
+been shown not to be it. The next measurement should look at the tile itself: what the kernel does with a
+`TokenTile` of which only two columns are populated, comparing the per-column partial softmax denominators
+for one column against two.
+
 ### Unifying the split count does not remove the divergence
 
 The one-line experiment - run the wave rule for every batch size so a single lane and a pair choose the

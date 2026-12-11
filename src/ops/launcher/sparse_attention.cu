@@ -36,7 +36,8 @@ void kv_cache_append_launch(const Tensor& new_k, const Tensor& new_v, const Tens
         static_cast<__nv_bfloat16*>(cache.k_pages.data),
         static_cast<__half*>(cache.v_pages.data),
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const std::int32_t*>(table_rows.data), width, kv_heads, tokens);
+        static_cast<const std::int32_t*>(table_rows.data),
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0, width, kv_heads, tokens);
 }
 
 void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
@@ -47,6 +48,9 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
                                    Tensor& part_m, Tensor& part_l, Tensor& part_acc, Tensor& out,
                                    cudaStream_t stream) {
     const std::int32_t rows = selection.ne[0];
+    // 0 keeps every column on row 0 (single-sequence round); 1 gives each column its own row.
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
                     static_cast<unsigned>(chunks));
     const std::int32_t group = heads / kv_heads;
@@ -60,7 +64,7 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
             static_cast<const __nv_bfloat16*>(cache.k_pages.data),
             static_cast<const __half*>(cache.v_pages.data),
             static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-            static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads,
+            static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads, kv_heads,
             chunks, scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
             static_cast<float*>(part_acc.data));
     };
@@ -89,6 +93,9 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
     require(width > 0 && width <= kThreads, "sparse_attention: head width outside [1, 256]");
     require(selection.ne[0] > 0, "sparse_attention: empty selection");
     const std::int32_t rows = selection.ne[0];
+    // 0 keeps every column on row 0 (single-sequence round); 1 gives each column its own row.
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
     if (cache.storage != KvCacheStorage::BFloat16) {
         const auto* k_codes  = static_cast<const std::uint8_t*>(cache.k_pages.data);
@@ -104,7 +111,7 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const __nv_bfloat16*>(new_k.data),
                 static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes,
-                k_scale, v_scale, tables, cache.block_tables.ne[0], rows_ptr, rows, tokens, heads,
+                k_scale, v_scale, tables, cache.block_tables.ne[0], rows_ptr, row_stride, rows, tokens, heads,
                 kv_heads, width, scale, static_cast<__nv_bfloat16*>(out.data));
         };
         switch (cache.storage) {
@@ -126,7 +133,7 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
                     static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes,
                     static_cast<const __half*>(cache.k_scale_pages.data),
                     static_cast<const __half*>(cache.v_scale_pages.data), tables,
-                    cache.block_tables.ne[0], rows_ptr, rows, tokens, heads, kv_heads, width, scale,
+                    cache.block_tables.ne[0], rows_ptr, row_stride, rows, tokens, heads, kv_heads, width, scale,
                     static_cast<__nv_bfloat16*>(out.data));
             };
             if (e8_root) {
@@ -150,7 +157,7 @@ void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor&
         static_cast<const __nv_bfloat16*>(cache.k_pages.data),
         static_cast<const __half*>(cache.v_pages.data),
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, width,
+        static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads, kv_heads, width,
         scale, static_cast<__nv_bfloat16*>(out.data));
 }
 
@@ -166,6 +173,9 @@ void sparse_attention_quant_split_launch(const Tensor& q, const Tensor& new_k,
                                          Tensor& out, cudaStream_t stream) {
     require(splits > 0, "sparse_attention: empty split count");
     const std::int32_t rows = selection.ne[0];
+    // 0 keeps every column on row 0 (single-sequence round); 1 gives each column its own row.
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads),
                     static_cast<unsigned>(splits));
     const auto* k_codes  = static_cast<const std::uint8_t*>(cache.k_pages.data);
@@ -181,7 +191,7 @@ void sparse_attention_quant_split_launch(const Tensor& q, const Tensor& new_k,
             static_cast<const __nv_bfloat16*>(q.data),
             static_cast<const __nv_bfloat16*>(new_k.data),
             static_cast<const __nv_bfloat16*>(new_v.data), sel, pos, k_codes, v_codes, k_scale,
-            v_scale, tables, cache.block_tables.ne[0], rows_ptr, rows, tokens, heads, kv_heads,
+            v_scale, tables, cache.block_tables.ne[0], rows_ptr, row_stride, rows, tokens, heads, kv_heads,
             width, splits, scale, static_cast<float*>(part_m.data),
             static_cast<float*>(part_l.data), static_cast<float*>(part_acc.data));
     };
@@ -205,6 +215,9 @@ void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayer
                                         Tensor& part_l, Tensor& part_acc, Tensor& out,
                                         cudaStream_t stream) {
     const std::int32_t rows = selection.ne[0];
+    // 0 keeps every column on row 0 (single-sequence round); 1 gives each column its own row.
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
                     static_cast<unsigned>(chunks));
     sparse_attention_chunk_int8_kernel<<<grid, kThreads, 0, stream>>>(
@@ -215,7 +228,7 @@ void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayer
         static_cast<const std::int32_t*>(selection.data),
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, chunks,
+        static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads, kv_heads, chunks,
         scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
         static_cast<float*>(part_acc.data));
     const dim3 merge_grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
@@ -235,6 +248,8 @@ void sparse_attention_prompt_launch(const Tensor& q, const Tensor& new_k, const 
                                     std::int32_t kv_heads, float scale, Tensor& out,
                                     cudaStream_t stream, bool use_mma) {
     const std::int32_t rows  = selection.ne[0];
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
     const std::int32_t group = heads / kv_heads;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads));
     const auto launch = [&]<int kGroup, bool kMma>() {
@@ -256,7 +271,7 @@ void sparse_attention_prompt_launch(const Tensor& q, const Tensor& new_k, const 
             static_cast<const __nv_bfloat16*>(cache.k_pages.data),
             static_cast<const __half*>(cache.v_pages.data),
             static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-            static_cast<const std::int32_t*>(table_rows.data), rows, tokens, heads, kv_heads, scale,
+            static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads, kv_heads, scale,
             static_cast<__nv_bfloat16*>(out.data));
     };
     const auto dispatch = [&]<int kGroup>() {

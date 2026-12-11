@@ -51,7 +51,7 @@ __global__ void sparse_attention_rot64_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
     const std::int32_t* selection, const std::int32_t* positions, const std::uint8_t* cache_k,
     const std::uint8_t* cache_v, const __half* cache_k_scale, const __half* cache_v_scale,
-    const std::int32_t* tables, std::int32_t table_stride, const std::int32_t* table_rows,
+    const std::int32_t* tables, std::int32_t table_stride, const std::int32_t* table_rows, std::int32_t row_stride,
     std::int32_t rows, std::int32_t tokens, std::int32_t heads, std::int32_t kv_heads,
     std::int32_t width, float scale, __nv_bfloat16* out) {
     __shared__ float reduction[256];
@@ -64,7 +64,7 @@ __global__ void sparse_attention_rot64_kernel(
     const std::int32_t pos   = positions[t];
     const std::int32_t first = positions[0];
     const std::int32_t* block_table =
-        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+        tables + static_cast<std::int64_t>(table_rows[t * row_stride]) * table_stride;
     const std::int64_t q_base =
         static_cast<std::int64_t>(width) * (h + static_cast<std::int64_t>(heads) * t);
     const float q_value = tid < width ? __bfloat162float(q[q_base + tid]) : 0.0F;

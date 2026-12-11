@@ -24,9 +24,9 @@ __global__ void kv_cache_append_bf16_kernel(const __nv_bfloat16* new_k,
                                             const std::int32_t* positions, __nv_bfloat16* cache_k,
                                             __half* cache_v, const std::int32_t* tables,
                                             std::int32_t table_stride,
-                                            const std::int32_t* table_rows, std::int32_t width,
+                                            const std::int32_t* table_rows, std::int32_t row_stride, std::int32_t width,
                                             std::int32_t kv_heads, std::int32_t tokens) {
-    const std::int32_t* block_table = tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    const std::int32_t* block_table = tables + static_cast<std::int64_t>(table_rows[blockIdx.x * row_stride]) * table_stride;
     const std::int32_t t  = blockIdx.x;
     const std::int32_t kv = blockIdx.y;
     if (t >= tokens) { return; }
@@ -48,7 +48,7 @@ __global__ void sparse_attention_bf16_kernel(const __nv_bfloat16* q, const __nv_
                                              const __nv_bfloat16* cache_k,
                                              const __half* cache_v,
                                              const std::int32_t* tables, std::int32_t table_stride,
-                                             const std::int32_t* table_rows, std::int32_t rows,
+                                             const std::int32_t* table_rows, std::int32_t row_stride, std::int32_t rows,
                                              std::int32_t tokens,
                                              std::int32_t heads, std::int32_t kv_heads,
                                              std::int32_t width, float scale,
@@ -62,7 +62,7 @@ __global__ void sparse_attention_bf16_kernel(const __nv_bfloat16* q, const __nv_
     const std::int32_t pos    = positions[t];
     const std::int32_t first_position = positions[0];
     const std::int32_t* block_table =
-        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+        tables + static_cast<std::int64_t>(table_rows[t * row_stride]) * table_stride;
     const std::int64_t q_base = static_cast<std::int64_t>(width) * (h + static_cast<std::int64_t>(heads) * t);
     const float q_value       = tid < width ? __bfloat162float(q[q_base + tid]) : 0.0F;
 
@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
     const std::int32_t* selection, const std::int32_t* positions, const __nv_bfloat16* cache_k,
     const __half* cache_v, const std::int32_t* tables, std::int32_t table_stride,
-    const std::int32_t* table_rows, std::int32_t rows, std::int32_t tokens, std::int32_t heads,
+    const std::int32_t* table_rows, std::int32_t row_stride, std::int32_t rows, std::int32_t tokens, std::int32_t heads,
     std::int32_t kv_heads, std::int32_t chunks, float scale, float* part_m, float* part_l,
     float* part_acc) {
     __shared__ float sq[kChunkMaxGroup][kChunkHeadDim]; // the group's queries, read once
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     const std::int32_t pos            = positions[t];
     const std::int32_t first_position = positions[0];
     const std::int32_t* block_table =
-        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+        tables + static_cast<std::int64_t>(table_rows[t * row_stride]) * table_stride;
 
     // The group's queries live in shared for the whole chunk: a cell's key row is loaded once and
     // multiplied against every head, so no head re-reads it.
@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
     const __nv_bfloat16* __restrict__ new_v, const std::int32_t* __restrict__ selection,
     const std::int32_t* __restrict__ positions, const __nv_bfloat16* __restrict__ cache_k,
     const __half* __restrict__ cache_v, const std::int32_t* __restrict__ tables,
-    std::int32_t table_stride, const std::int32_t* __restrict__ table_rows, std::int32_t rows,
+    std::int32_t table_stride, const std::int32_t* __restrict__ table_rows, std::int32_t row_stride, std::int32_t rows,
     std::int32_t tokens, std::int32_t heads, std::int32_t kv_heads, float scale,
     __nv_bfloat16* __restrict__ out) {
     extern __shared__ float smem[];
@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
     const std::int32_t pos            = positions[t];
     const std::int32_t first_position = positions[0];
     const std::int32_t* block_table =
-        tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+        tables + static_cast<std::int64_t>(table_rows[t * row_stride]) * table_stride;
 
     for (std::int32_t i = tid; i < group * kChunkHeadDim; i += kChunkThreads) {
         const std::int32_t h = i / kChunkHeadDim;

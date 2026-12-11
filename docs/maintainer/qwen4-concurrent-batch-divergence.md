@@ -85,6 +85,42 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The row-index fix landed and changed nothing
+
+The fix is in: `row_stride` added to all eight kernels that read `table_rows[0]` across the three sparse
+headers, threaded through every launch site, derived once per launcher as
+`(table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0`. It compiles, and all three attention oracles
+still pass:
+
+```
+ninfer_sparse_attention_test        OK sparse_attention
+ninfer_sparse_attention_wide_test   OK sparse_attention_wide
+ninfer_softmax_attention_test       softmax_attention: PASS
+```
+
+**And the divergence is exactly where it was:**
+
+```
+lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Two readings, and they must be separated before anything else is concluded:
+
+1. the batched decode does **not** reach these kernels, so the fix is correct but irrelevant to this defect;
+2. it does reach them, and the constant row was not the cause.
+
+The first is more likely, and it is cheap to check: the kernels only take the per-column path when
+`table_rows.ne[0] == tokens`, and if the batched decode goes through a different op entirely - the cached
+causal path, or `causal_softmax_attention` directly - then nothing in this session's fix executes for it.
+
+### What the fix is worth keeping for
+
+It is a correctness fix by inspection regardless: a per-column tensor was indexed with a constant, which is
+right only when every column belongs to one sequence. Keeping it costs a `row_stride` argument and removes a
+latent wrong-KV read for any future caller that batches requests through these kernels. The tests pass
+either way, which is exactly the blind spot recorded above - no test has lanes with different KV rows, so
+none of them can see whether the constant is right or wrong.
+
 ### Attempted the first half of the fix and backed out - the obstacle is worth recording
 
 The plan was to add `row_width` to the decode kernels and derive it in the launcher as

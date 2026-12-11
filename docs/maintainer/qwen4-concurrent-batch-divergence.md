@@ -85,6 +85,31 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### A concrete asymmetry: a batched round is planned with frontier zero
+
+Reading where a round is assembled (`decode.cpp:462`):
+
+```cpp
+lanes.size() == 1 ? &active_sequence(lanes.front()).indexer : nullptr,
+lanes.size() == 1 ? static_cast<std::int32_t>(maximum_frontier) : 0};
+```
+
+The same struct that receives the indexer state receives `maximum_frontier` for a single-lane round and
+**`0` for a batched round**. Whatever that field sizes - and the name suggests the frontier a workspace or
+an allocation is planned against - a batched round asking for a frontier of zero is asking for the
+smallest possible buffers while doing the largest amount of work.
+
+If it sizes workspace, this is the aliasing hazard this note has suspected twice: buffers handed out for
+one lane overlapping another's, which corrupts state **silently**, depends on the lane count, is
+insensitive to positions and shapes, and changes the moment a probe adds an allocation - which is exactly
+the set of properties measured today.
+
+### Next
+
+Identify that field and what it is used to size, then print the arena's peak against its capacity for a
+batched round. If the batched round plans against frontier zero and the arena is smaller than the work
+requires, the overflow is the defect and the fix is to pass the same frontier a single-lane round does.
+
 ### Correcting the correction: the lanes are never at the same position
 
 The full event stream for the batched section, with `pre`/`post` alternating:

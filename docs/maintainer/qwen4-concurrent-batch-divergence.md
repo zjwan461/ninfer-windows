@@ -253,6 +253,29 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+### The lanes' inputs are consistent, so it is not binding
+
+`NINFER_PROBE_INPUTS=1` at 34 tokens captures 67 rounds, and in **every one of them** `lane0.position -
+lane1.position == 1` - sixty-seven for sixty-seven, from the first two-lane round to the last. The envelope is
+identical for both lanes by construction. So neither lane is being handed the other's position, envelope or (by
+the same probe) KV row, and the disagreement between lanes is not an input binding bug of the kind the nine
+fixed defects were.
+
+That removes the cheap explanation and leaves two, both about state rather than inputs:
+
+1. **one lane's persisted state gets corrupted** at some round and the other's does not, so from then on they
+   compute from different histories - the state probe (`NINFER_PROBE_STATE`) would show it, but its hashes are not
+   comparable across slots as it stands;
+2. **a tile boundary**: thirty-three output tokens from a 23-token prompt is a window of 56 keys and thirty-four
+   is 57. `56 = 7 x 8` and `57` is the first window needing an eighth tile of eight. The SmallT kernels are
+   templated on `TokenTile` and the profile is chosen from the query width, so a window crossing a whole-tile
+   boundary is exactly where a masking or tail-handling difference could appear - and it would appear for both
+   lanes at the same round, which is what the data shows.
+
+The second is testable without new instrumentation: run the same comparison at a prompt length that shifts the
+boundary (e.g. a 24-token prompt with 33 and 34 output tokens) and see whether the divergence follows the window
+size or the step count. If it follows the window, the tile boundary is the answer.
+
 ### The boundary is exact: 33 tokens the lanes agree, 34 they do not
 
 ```

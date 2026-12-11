@@ -513,6 +513,11 @@ void ProgramImpl::prepare_graphs() {
         capture_family(mtp_graphs, draft_window);
         if (verify_window > draft_window) {
             // Load the wide routes' modules before capturing them.
+            // A wide round verifies `verify_window` drafts, so it injects one n-gram embedding column
+            // per verified column - `verify_window + 1` of them. The plan staged above describes the
+            // narrow family's width, so restage here: both the warm-up below and every wide capture
+            // read this plan, and a narrower one throws "the round has no staged n-gram embedding".
+            mtp_state.ple_plan = capture_ple_plan(static_cast<std::int32_t>(verify_window + 1U));
             mtp_state.execution.replay_records = round_replay_records(verify_window + 1U);
             prepare_representative(code_warm.min, 1);
             device.synchronize();

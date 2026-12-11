@@ -395,6 +395,14 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             ordinary_host_ingress->tokens[row] = sequence.ledger.back();
             ordinary_host_ingress->cache_positions[row] =
                 checked_i32(frontier, "ordinary batch position");
+            // Diagnostic: the per-lane positions a batched round is built from. Lanes at different
+            // positions in one round are the case the defect needs, and they are what the envelope
+            // and the per-lane valid_columns have to make harmless.
+            if (::getenv("NINFER_PROBE_POS") != nullptr) {
+                std::fprintf(stderr, "[pos] row=%zu lane=%u pos=%u envelope=%u\n", row,
+                             static_cast<unsigned>(lanes[row]), frontier,
+                             maximum_frontier + 1);
+            }
             ordinary_host_ingress->rope_positions[row] =
                 checked_i32(frontier, "ordinary batch RoPE position") + sequence.rope_delta;
             ordinary_host_ingress->text_kv_table_rows[row] =

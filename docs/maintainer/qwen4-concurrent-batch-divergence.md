@@ -56,6 +56,32 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### The lanes really are at different positions, and one latent bug was found there
+
+`NINFER_PROBE_POS=1` prints what a batched round is built from:
+
+```
+[pos] row=0 lane=0 pos=27 envelope=28
+[pos] row=1 lane=1 pos=25 envelope=28
+```
+
+Confirmed: one round, two lanes, **different absolute positions**, one shared envelope. That is the
+shape the defect needs and the shape no op-level test covered.
+
+Chasing it found a latent bug: `sparse_attention_chunk_kernel` derived a column's in-round cell from
+`positions[0]` (`index >= first_position && index < first_position + tokens`) and offset into `new_k`
+by `index - first_position`. That is right for a verify round of one request, where the columns are
+consecutive positions, and wrong for a batch at different positions - a lane below the first lane's
+position had its own fresh cell classified as a cache cell. Changing it to `index == pos` with the
+column offset `t` was correct and **changed nothing**: the cache has already been appended to by the
+time attention runs, so both routes read the same K/V. It was reverted rather than kept, because a
+change that cannot be shown to matter is a change that has not been justified - but it is worth
+knowing the kernel depends on that append-before-attend ordering.
+
+So the envelope and this ordering are both cleared of being the cause. What is left is the one thing
+that differs for a lane in a batch and not in its solo run: the round computes for several lanes at
+once, and something in that composition - not the positions, not the cache - moves its logits.
+
 ### It starts on the round where the second request joins (measured 2026-12-11)
 
 Sweeping the requested output length in the in-process harness, everything up to twelve tokens agrees

@@ -135,6 +135,8 @@ public:
     void set_mtp_proposal_extent(std::uint32_t extent) noexcept { mtp_proposal_extent_ = extent; }
 
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
+    // Diagnostic only: labels the per-layer probe, since a state slot identifies the lane.
+    void set_probe_lane(std::int32_t slot) noexcept { lane_slot_ = slot; }
     void ensure_mtp_plane(MtpPlane& plane, DeviceBuffer& owned, void* scratch,
                           std::size_t scratch_bytes, std::size_t need);
     // Program-owned MTP planes (see MtpScratch): a captured body must not allocate.
@@ -345,6 +347,7 @@ private:
     MtpPlane mtp_embed_;
     MtpScratch mtp_scratch_{};
     const ops::SparseAttentionScratch* sparse_scratch_ = nullptr;
+    std::int32_t lane_slot_ = -1;
     DeviceBuffer mtp_wide_owned_;
     DeviceBuffer mtp_state_owned_;
     DeviceBuffer mtp_embed_owned_;

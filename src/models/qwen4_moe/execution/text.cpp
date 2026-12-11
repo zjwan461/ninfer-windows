@@ -1829,6 +1829,21 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if constexpr (Tap::enabled) {
                 tap.capture_layer(static_cast<int>(layer), *current, ctx_.stream);
             }
+            // Diagnostic: FNV-1a over the whole residual stream after every block. Two requests
+            // carrying the same tokens must produce the same hash at the same layer; the first
+            // layer that differs is the one to read.
+            if (::getenv("NINFER_PROBE_LAYER") != nullptr) {
+                std::vector<std::uint8_t> bytes(static_cast<std::size_t>(current->bytes()));
+                cudaMemcpy(bytes.data(), current->data, bytes.size(), cudaMemcpyDeviceToHost);
+                std::uint64_t hash = 1469598103934665603ull;
+                for (const std::uint8_t byte : bytes) {
+                    hash ^= byte;
+                    hash *= 1099511628211ull;
+                }
+                std::fprintf(stderr, "[layer] %s slot=%d L=%d cols=%d h=%016llx\n",
+                             prefill ? "pre" : "dec", lane_slot_, static_cast<int>(layer),
+                             current->ne[1], static_cast<unsigned long long>(hash));
+            }
             if (full) { ++full_ordinal; }
         } catch (const std::exception& error) {
             throw std::runtime_error("text/layers/" + std::to_string(layer) +

@@ -1137,6 +1137,41 @@ Hash the residual stream per layer inside a prefill chunk (`run_layers` for `Pha
 each block) for both lanes. The first layer whose hash differs is the one to read, and if it is the
 PLE layer (layer 0) then (1) is confirmed without further work.
 
+## 21f. Per-layer probe: the two lanes do not run the same prefill (2026-12-11)
+
+`NINFER_PROBE_LAYER=1` FNV-hashes the whole residual stream after every block, labelled with the
+state slot (which identifies the lane). One solo request followed by an identical pair:
+
+```
+slot=0 x40 cols=22    <- solo prefill (22 prompt tokens)
+slot=0 x40 cols=1     <- solo decode
+slot=0 x40 cols=23    <- ONE prefill of 23 columns
+slot=0 x40 cols=2
+slot=1 x40 cols=3
+slot=2 x40 cols=1
+slot=1 x40 cols=3
+slot=2 x40 cols=1
+slot=0 x40 cols=2
+slot=3 x40 cols=3
+slot=3 x40 cols=1
+```
+
+The pair does **not** produce two comparable prefill runs of the same width. One lane runs a
+23-column prefill; the others show 1-3 column runs in the prefill phase, which are the continuation
+and verify shapes. So the two requests genuinely take different prefill paths, and the lane that
+skips most of prefill has its state come from the fork alone.
+
+That is consistent with every earlier measurement: the divergence is created when one request reuses
+the other's prefix and the fork is the only thing carrying its state, and it disappears when prefix
+reuse is off (§21b) because both then prefill from zero.
+
+### Why the probe still needs one more iteration
+
+The per-layer hashes for the two lanes are not yet directly comparable: they are only emitted for the
+shapes each lane happens to run, so there is no layer-by-layer pair to diff. The probe needs to hash
+a **fixed prefix width** (dump the first `min(T, 8)` columns only), which makes every prefill run
+comparable regardless of how many tokens it processed. That is the next change, and it is small.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

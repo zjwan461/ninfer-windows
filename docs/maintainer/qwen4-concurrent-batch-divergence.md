@@ -85,6 +85,45 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Two experiments that failed, and what they leave standing
+
+**Dense attention on both sides does not remove the divergence.**
+
+```
+sparse   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+dense    lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+So the sparse/dense routing difference is real and would prevent invariance on its own, but it is **not
+what is producing this divergence** - with both sides dense there is nothing left to route differently and
+the outputs still differ.
+
+**Replaying the GDN output projection one column at a time does not remove it either.** The Q8 dispatch
+was made to run `t = 2..4` of shape `n = 2048, k = 4096` as `t` separate single-column launches:
+
+```
+before and after:  lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+The change was reverted. That is the third arithmetic hypothesis to fall - GGUF vector product, split-K
+selection in `linear_add`, and now the Q8 ksplit kernel - and it is worth stating the pattern: **every
+one of them was an arithmetic difference, and none of them survived.**
+
+### What is left, and the only trustworthy observable
+
+`inp` - the residual entering a block - is the only probe that reads a tensor the model actually carries
+forward. The others (`sub`, `gn`, `gq`, `go`) read workspace buffers that are reused between blocks, which
+is why they matched at a layer whose input had already diverged, and why `sub` disagreed at layer 0 while
+block 1's input matched.
+
+On that observable the first difference is the residual **entering block 3**, i.e. produced by block 2,
+which is a GDN block whose own probes matched. Between block 2's matched `gn` and block 3's differing
+`inp` there are two ops: the output projection (now replayed per column with no effect) and
+`hyper_apply`, the block-exit Hyper-Connection mixer.
+
+**`hyper_apply` is therefore the next and last suspect in this chain**, and it is the one op in the block
+that has never been probed directly.
+
 ### The first genuine divergence is the input to block 3, and `sub` is a misleading observable
 
 Every probe at position 24, in the first shared round, `=` matching and `X` differing:

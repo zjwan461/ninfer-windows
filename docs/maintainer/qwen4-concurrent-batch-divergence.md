@@ -1539,6 +1539,27 @@ Cost: at most `quantum - 1` extra prefill tokens per request. With 512 that is a
 top of a prompt that is usually thousands, in exchange for a greedy answer that does not depend on
 traffic.
 
+## 21o. Third attempt: disabling reuse for greedy makes it worse (2026-12-11)
+
+The safest-looking policy fix - turn prefix reuse off for greedy requests, since only greedy needs
+determinism and a sampling request is non-deterministic anyway - was tried at the point where the
+request's plan is built (`base->allow_prefix_reuse = options.allow_prefix_reuse &&
+options.sampling.temperature > 0`). It made things **worse**: three requests that previously gave
+`serial == lane1 != lane2` now give `serial != lane1 != lane2`, all three differing, with no error in
+the log and all three answers well-formed (160, 160 and 165 characters).
+
+That is not the expected outcome for "everyone resumes at 0", and it is worth recording as an
+unexplained result rather than dismissing: with reuse disabled there is no cache entry to compete for,
+so the remaining difference must come from something that varies between requests even at
+`reuse_base == 0` - the first candidate is that `--greedy` does not reach
+`options.sampling.temperature` as exactly `0.0F` and the flag is therefore not doing what the
+experiment assumed, the second that disabling reuse also clears
+`summary.publish_continuation` and something downstream depends on it.
+
+**Both are cheap to check** (print `options.sampling.temperature` and `allow_prefix_reuse` per request)
+and neither was verified before the change was reverted. Written down so the next attempt measures
+before it edits, which is the lesson §21k already recorded and this round repeated.
+
 ## 20. Status and handoff (2026-12-11)
 
 ### What is fixed

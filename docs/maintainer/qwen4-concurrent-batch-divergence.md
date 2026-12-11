@@ -144,6 +144,58 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### ROOT CAUSE FOUND AND FIXED: the MoE dispatches on the token count
+
+`src/ops/sparse_moe/small_t/sparse_moe_small_t.h`:
+
+```cpp
+inline constexpr std::int32_t kSparseMoeSmallTMin = 2;
+inline constexpr std::int32_t kSparseMoeSmallTMax = 46;
+inline bool sparse_moe_uses_small_t(int tokens) { return tokens >= 2 && tokens <= 46; }
+```
+
+So a decode of **one** token ran `sparse_moe_decode` and a decode of **two** ran `sparse_moe_small_t` - two
+different kernels for the same per-token mathematics, in **every block's MLP**. A token's expert outputs were
+accumulated in a different order depending on how many other tokens shared its round.
+
+Setting the minimum to 1 - one line - makes solo and batched agree:
+
+```
+TOKENS=13            lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+TOKENS=16            lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+TOKENS=16 THIRD=1    lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+TOKENS=16 NO_CACHE=1 lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+TOKENS=16 DENSE=1    lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+TOKENS=16 DISTINCT=1 lane a == lane b: NO  | solo == lane a: yes | solo == lane b: yes   (expected: prompts differ)
+```
+
+The `DISTINCT` row is correct behaviour, not a failure: two different prompts produce different text, and each
+lane reproduces **its own** solo run exactly.
+
+This is the answer the whole investigation was looking for, and it is the same class as the other nine defects:
+a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
+same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
+
+### Still open: a second threshold at thirty-two tokens
+
+```
+TOKENS=32            lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Everything up to sixteen is invariant now, so something else switches on by then. The likely candidates are
+another token-counted dispatch above the `kSparseMoeSmallTMax = 46` boundary (not reached at 32), the
+small-T attention route changing over, or the speculative path once a round proposes more than one token.
+Next: bisect the output length between sixteen and thirty-two to find where it starts, then look for the
+dispatch that changes there.
+
+### What this cost, and what to keep
+
+Sixteen candidates excluded and nine defects fixed before the cause was found, because the instruments were
+wrong twice before they were right and because every hypothesis was tested against the *residual* rather than
+against the op that could actually differ per token. The lesson worth keeping: **enumerate the dispatches that
+read the batch size**, not the kernels that look suspicious. `kSparseMoeSmallTMin` was one grep away the whole
+time.
+
 ### Re-reading that data: the MLP is the first stage that differs
 
 The previous section called those probes contradictory. They are not - `hyper_apply` mixes the sublayer into

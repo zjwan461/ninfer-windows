@@ -12,7 +12,9 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr std::int32_t kSparseMoeSmallTMin = 2;
+// 1 as well: a decode of one token and a decode of two must run the same kernel, or the same token's
+// expert outputs are accumulated in a different order depending on what shares its round.
+inline constexpr std::int32_t kSparseMoeSmallTMin = 1;
 // The fixed kernel domain covers the largest codec-specific small-T frontier.
 inline constexpr std::int32_t kSparseMoeSmallTMax = 46;
 

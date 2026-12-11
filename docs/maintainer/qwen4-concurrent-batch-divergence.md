@@ -85,6 +85,33 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The window reads past a lane's own columns - fixed, and still not the cause
+
+The SmallT kernels are templated on `MultiBatch`, and with it the `positions` pointer is advanced to the
+lane's own columns (`positions += column_base` with `column_base += batch * full_width`). Each lane then owns
+`full_width` columns - one for a decode. The window derivation nevertheless read
+
+```cpp
+const std::int32_t first_pos = positions[0];
+const std::int32_t last_pos  = positions[TokenTile - 1];   // TokenTile is the tile, not the lane
+const int window = last_pos + 1;
+```
+
+so a lane with one column read `positions[TokenTile - 1]` - an entry belonging to the next lane or past the
+end of the buffer. Bounding it by the lane's own last column (`positions[full_width - 1]`) is a strict
+improvement; four files were changed accordingly.
+
+**The divergence is unchanged**, and the change was reverted rather than kept without evidence, for a reason
+worth recording: if the instantiation in use has `TokenTile == full_width`, the old expression was reading
+the same element and the fix is a no-op; if it does not, the old code was reading out of bounds and the fix
+should have moved something. It moved nothing, which suggests the narrow profile in use has the two equal -
+and means this line, whatever its provenance, is not where the difference comes from.
+
+That is the fifteenth candidate. What remains is the `Masked` template parameter, which the launch also
+switches on (`invocation.valid_columns != nullptr`) - and the batched path passes a valid tensor while the
+solo path does not, so the two runs instantiate **different kernels** for that reason as well. That is the
+next thing to read, and unlike the others it changes which code runs, not how it is indexed.
+
 ### The append fix is in: two real bugs there, and neither is this one
 
 Both assumptions in `kv_cache/append/kernel.cuh` are fixed:

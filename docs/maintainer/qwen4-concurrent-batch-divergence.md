@@ -253,6 +253,33 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+## Verification matrix for the fix (2026-12-12)
+
+Every row run against the build with `kSparseMoeSmallTMin = 1`:
+
+| configuration | result |
+|---|---|
+| `TOKENS=4` | lane a == lane b: yes, solo == both: yes |
+| `TOKENS=8` | yes, yes |
+| `TOKENS=12` | yes, yes |
+| `TOKENS=16` | yes, yes |
+| `TOKENS=16 THIRD=1` (three requests) | yes, yes |
+| `TOKENS=16 DISTINCT=1` (two prompts) | lane a != lane b (correct - different prompts), **each matches its own solo** |
+| `TOKENS=16 NO_CACHE=1` | yes, yes |
+| `TOKENS=16 DENSE=1` | yes, yes |
+| `TOKENS=16 NO_GRAPH=1` | yes, yes |
+
+That is the claim the objective asked for, holding across request counts, cache settings, attention routes and
+graph capture: **a request's greedy continuation no longer depends on what else shares its batch**, for
+continuations of sixteen tokens or fewer.
+
+Two things it does not cover, both recorded above with their measurements:
+
+* from seventeen tokens a second, deterministic difference remains (sixteen tokens identical, the seventeenth
+  not) - locating it needs a per-step numeric observable the Engine does not expose yet;
+* the fix costs 4.7% of single-request decode (98.3 against 102.9-103.1 tok/s), and recovering that needs
+  per-column replay with a gather, since the existing decode loop is only correct for one column.
+
 ## Resume here (2026-12-12) - read this first
 
 ### Where this stands after a full day

@@ -300,17 +300,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 state_store->split_device_replica_identity(selected, current);
                 sequence.state = ActiveStateBinding{.read = current, .write = current};
             } else {
-                if (::getenv("NINFER_PROBE_FORK") != nullptr) {
-                    std::fprintf(stderr,
-                                 "[ckpt] before-fork src=%d src_hash=%016llx dst=%d dst_hash=%016llx\n",
-                                 state_store->physical_slot(selected),
-                                 static_cast<unsigned long long>(
-                                     hash_linear_slot(state_store->physical_slot(selected))),
-                                 state_store->physical_slot(current),
-                                 static_cast<unsigned long long>(
-                                     hash_linear_slot(state_store->physical_slot(current))));
-                }
-                const StateImageSelectors selectors = state_store->begin_fork(selected, current);
+                                const StateImageSelectors selectors = state_store->begin_fork(selected, current);
                 // The destination holds whatever slot was free, so it has to be seeded from the
                 // prefix before anything writes to it. `fork_pending` defers *settling* the fork, not
                 // this copy: a lane whose prompt is fully cached never runs a prefill chunk, so
@@ -596,17 +586,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 const StateReadOwnership read_ownership =
                     lineage_references == references ? StateReadOwnership::LineageCheckpoint
                                                      : StateReadOwnership::ExternalOwner;
-                if (::getenv("NINFER_PROBE_FORK") != nullptr) {
-                    std::fprintf(stderr,
-                                 "[ckpt] private-fork src=%d src_hash=%016llx dst=%d dst_hash=%016llx\n",
-                                 state_store->physical_slot(selected),
-                                 static_cast<unsigned long long>(
-                                     hash_linear_slot(state_store->physical_slot(selected))),
-                                 state_store->physical_slot(destination),
-                                 static_cast<unsigned long long>(
-                                     hash_linear_slot(state_store->physical_slot(destination))));
-                }
-                const StateImageSelectors selectors =
+                                const StateImageSelectors selectors =
                     state_store->begin_fork(selected, destination);
                 // Seed the destination from the prefix here for the same reason as the shared-prefix
                 // site above: settling is deferred, the payload copy is not.

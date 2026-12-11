@@ -948,17 +948,18 @@ ActiveCaptureResult ProgramImpl::publish_active_capture(ActiveCaptureTransaction
         shared.identity = transaction.group.identity;
         shared.frontier = transaction.group.frontier;
         if (::getenv("NINFER_PROBE_FORK") != nullptr) {
-            // The catalogue entry's frontier against the KV it actually committed. A shared prefix
-            // is only usable if these agree - the resuming request trusts `frontier` and never
-            // re-prefills what it believes is already covered.
-            std::fprintf(stderr,
-                         "[pub] shared frontier=%u kv_committed=%d ledger=%zu state=%d "
-                         "capture_group_frontier=%u\n",
-                         shared.frontier,
-                         static_cast<int>(text_kv_addresses->committed_frontier(sequence.kv->text)),
-                         sequence.ledger.size(),
-                         state_store->physical_slot(shared.state),
-                         transaction.group.frontier);
+            // Wrapped: this runs inside the transaction, and an exception here would fail the
+            // request rather than the probe. That is what made every request cancel with the switch on.
+            try {
+                std::fprintf(stderr,
+                             "[pub] shared frontier=%u kv_committed=%d ledger=%zu state=%d\n",
+                             shared.frontier,
+                             static_cast<int>(
+                                 text_kv_addresses->committed_frontier(sequence.kv->text)),
+                             sequence.ledger.size(), state_store->physical_slot(shared.state));
+            } catch (...) {
+                std::fprintf(stderr, "[pub] shared frontier=%u (query failed)\n", shared.frontier);
+            }
         }
         shared.backend_frontier =
             speculative_backend == SpeculativeBackend::Mtp      ? transaction.group.frontier - 1U

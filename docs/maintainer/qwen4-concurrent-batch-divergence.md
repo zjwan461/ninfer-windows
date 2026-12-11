@@ -56,6 +56,29 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### The probe switch itself cancels every request (measured, 2026-12-11)
+
+Measured back to back on the same build, changing nothing but the environment:
+
+```
+NINFER_PROBE_FORK=1   pk4: INVALID (empty response: 0/0/0)   pub=0 plan=0
+unset                 ok4: len 160/160/160 | lane1==lane2 DIFFER | serial==lane1 SAME | serial==lane2 DIFFER
+```
+
+So it is not that the probes fail to fire: **turning them on cancels every request** (`cancelled |
+output 0 | cache 0 | TTFT ~600 us`) before the probe sites that are supposed to print are reached. The
+`[fork]` lines still appear (8 of them in the run), so the switch does reach `state_store`; `[pub]` and
+`[plan]` never do.
+
+That makes the serving path unusable as the place to instrument this defect. The `[ckpt]` probes that
+called `hash_linear_slot` were removed and the `[pub]` probe was wrapped in `try/catch` first, which did
+not change the behaviour, so the failure is not an exception from the hashing.
+
+**Next attempt should not add diagnostics to the serving path at all.** Two options that avoid it: a
+diagnostic build that writes the probe output to a memory ring drained at shutdown instead of `stderr`,
+or the in-process `engineprobe` the owner already runs, where the probe can be a plain `fprintf` between
+Engine calls with no request cancellation involved.
+
 ### A probe that does not fire, and what was checked
 
 `NINFER_PROBE_FORK` no longer prints `[plan]` or `[pub]` lines in this build - `pub=0 plan=0` over a

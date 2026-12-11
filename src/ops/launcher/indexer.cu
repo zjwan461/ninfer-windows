@@ -73,7 +73,8 @@ void indexer_rope_apply_launch(const Tensor& x, std::int32_t rotate, std::int32_
 void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
                            std::int32_t head_dim, std::int32_t tokens, std::int32_t groups,
                            float scale, cudaStream_t stream, const std::int32_t* groups_step,
-                           std::int32_t grid_groups) {
+                           std::int32_t grid_groups, std::int32_t group_offset,
+                           std::int32_t column_stride) {
     const auto* q_data = static_cast<const __nv_bfloat16*>(q.data);
     const auto* k_data = static_cast<const __nv_bfloat16*>(k.data);
     // `tokens >= 8` used to keep a decode round (one column) on the fallback, which launches one
@@ -93,12 +94,13 @@ void indexer_scores_launch(const Tensor& q, const Tensor& k, Tensor& scores, std
                         static_cast<unsigned>((span + kScoresTile - 1) / kScoresTile));
         indexer_scores_tiled_kernel<<<grid, 256, smem_bytes, stream>>>(
             q_data, k_data, static_cast<float*>(scores.data), heads, tokens, groups, scale,
-            groups_step);
+            groups_step, group_offset);
         return;
     }
     const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(tokens));
     indexer_scores_kernel<<<grid, 1, 0, stream>>>(
-        q_data, k_data, static_cast<float*>(scores.data), heads, head_dim, tokens, groups, scale);
+        q_data, k_data, static_cast<float*>(scores.data), heads, head_dim, tokens, groups, scale,
+        group_offset, groups_step, column_stride > 0 ? column_stride : groups);
 }
 
 void indexer_topk_launch(const Tensor& scores, std::int32_t k, Tensor& selection,
@@ -139,11 +141,34 @@ void indexer_norm_rope_launch(const Tensor& x, const Tensor& weight, const Tenso
 
 void indexer_topk_masked_launch(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
                                 std::int32_t k, Tensor& selection, cudaStream_t stream,
-                                const std::int32_t* groups_step) {
+                                const std::int32_t* groups_step, std::int32_t group_offset,
+                                std::int32_t column_stride) {
     const std::int32_t tokens = scores.ne[1];
     indexer_topk_masked_radix_kernel<<<tokens, kBlock, 0, stream>>>(
         static_cast<const float*>(scores.data), static_cast<const std::int32_t*>(positions.data),
-        ratio, scores.ne[0], tokens, k, static_cast<std::int32_t*>(selection.data), groups_step);
+        ratio, scores.ne[0], tokens, k, static_cast<std::int32_t*>(selection.data), groups_step,
+        group_offset, column_stride > 0 ? column_stride : scores.ne[0]);
+}
+
+void indexer_gather_selected_launch(const Tensor& scores, const Tensor& selection,
+                                    std::int32_t group_offset, Tensor& values,
+                                    cudaStream_t stream, std::int32_t column_stride) {
+    const std::int32_t tokens = scores.ne[1];
+    const std::int32_t k      = selection.ne[0];
+    indexer_gather_selected_kernel<<<tokens, kBlock, 0, stream>>>(
+        static_cast<const float*>(scores.data), static_cast<const std::int32_t*>(selection.data),
+        scores.ne[0], k, group_offset, static_cast<float*>(values.data),
+        column_stride > 0 ? column_stride : scores.ne[0]);
+}
+
+void indexer_topk_merge_launch(const Tensor& a_indices, const Tensor& a_values,
+                               const Tensor& b_indices, const Tensor& b_values, std::int32_t k,
+                               Tensor& out_indices, Tensor& out_values, cudaStream_t stream) {
+    const std::int32_t tokens = a_indices.ne[1];
+    indexer_topk_merge_kernel<<<tokens, 1, 0, stream>>>(
+        static_cast<const std::int32_t*>(a_indices.data), static_cast<const float*>(a_values.data),
+        static_cast<const std::int32_t*>(b_indices.data), static_cast<const float*>(b_values.data),
+        k, static_cast<std::int32_t*>(out_indices.data), static_cast<float*>(out_values.data));
 }
 
 void indexer_selection_launch(const Tensor& pools, const Tensor& positions, std::int32_t ratio,

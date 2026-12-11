@@ -85,7 +85,8 @@ void indexer_rope_apply(const Tensor& x, std::int32_t rotate, std::int32_t rotar
 
 void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
                     std::int32_t head_dim, float scale, cudaStream_t stream,
-                    const std::int32_t* groups_step, std::int32_t grid_groups) {
+                    const std::int32_t* groups_step, std::int32_t grid_groups,
+                    std::int32_t group_offset, std::int32_t column_stride) {
     require_bf16(q, "indexer_scores q");
     require_bf16(k, "indexer_scores k");
     require_f32(scores, "indexer_scores scores");
@@ -96,7 +97,7 @@ void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32
         throw std::invalid_argument("indexer_scores: shape mismatch");
     }
     detail::indexer_scores_launch(q, k, scores, heads, head_dim, tokens, groups, scale, stream,
-                                  groups_step, grid_groups);
+                                  groups_step, grid_groups, group_offset, column_stride);
 }
 
 void indexer_topk(const Tensor& scores, std::int32_t k, Tensor& selection, cudaStream_t stream) {
@@ -150,7 +151,8 @@ void indexer_norm_rope(const Tensor& x, const Tensor& weight, const Tensor& cos,
 
 void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
                          std::int32_t k, Tensor& selection, cudaStream_t stream,
-                         const std::int32_t* groups_step) {
+                         const std::int32_t* groups_step, std::int32_t group_offset,
+                         std::int32_t column_stride) {
     require_f32(scores, "indexer_topk_masked scores");
     if (positions.dtype != DType::I32 || selection.dtype != DType::I32) {
         throw std::invalid_argument("indexer_topk_masked: positions/selection must be i32");
@@ -159,9 +161,40 @@ void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int
         selection.ne[0] != k || selection.ne[1] != scores.ne[1]) {
         throw std::invalid_argument("indexer_topk_masked: shape mismatch");
     }
-    detail::indexer_topk_masked_launch(scores, positions, ratio, k, selection, stream, groups_step);
+    detail::indexer_topk_masked_launch(scores, positions, ratio, k, selection, stream, groups_step,
+                                     group_offset, column_stride);
 }
 
+void indexer_gather_selected(const Tensor& scores, const Tensor& selection,
+                             std::int32_t group_offset, Tensor& values, cudaStream_t stream,
+                             std::int32_t column_stride) {
+    require_f32(scores, "indexer_gather_selected scores");
+    if (selection.dtype != DType::I32 || values.dtype != DType::FP32) {
+        throw std::invalid_argument("indexer_gather_selected: selection/values must be i32/f32");
+    }
+    if (scores.ne[1] != selection.ne[1] || selection.ne[0] != values.ne[0] ||
+        selection.ne[1] != values.ne[1]) {
+        throw std::invalid_argument("indexer_gather_selected: shape mismatch");
+    }
+    detail::indexer_gather_selected_launch(scores, selection, group_offset, values, stream,
+                                           column_stride);
+}
+
+void indexer_topk_merge(const Tensor& a_indices, const Tensor& a_values, const Tensor& b_indices,
+                        const Tensor& b_values, std::int32_t k, Tensor& out_indices,
+                        Tensor& out_values, cudaStream_t stream) {
+    if (a_indices.dtype != DType::I32 || b_indices.dtype != DType::I32 ||
+        out_indices.dtype != DType::I32 || a_values.dtype != DType::FP32 ||
+        b_values.dtype != DType::FP32 || out_values.dtype != DType::FP32) {
+        throw std::invalid_argument("indexer_topk_merge: indices/values dtype mismatch");
+    }
+    if (k <= 0 || a_indices.ne[0] != k || b_indices.ne[0] != k || out_indices.ne[0] != k ||
+        a_indices.ne[1] != b_indices.ne[1] || a_indices.ne[1] != out_indices.ne[1]) {
+        throw std::invalid_argument("indexer_topk_merge: shape mismatch");
+    }
+    detail::indexer_topk_merge_launch(a_indices, a_values, b_indices, b_values, k, out_indices,
+                                      out_values, stream);
+}
 void indexer_selection(const Tensor& pools, const Tensor& positions, std::int32_t ratio,
                        std::int32_t budget, Tensor& out, cudaStream_t stream) {
     if (pools.dtype != DType::I32 || positions.dtype != DType::I32 || out.dtype != DType::I32) {

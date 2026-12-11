@@ -36,7 +36,8 @@ void indexer_rope_apply(const Tensor& x, std::int32_t rotate, std::int32_t rotar
 // passes neither gets the count from the score tensor's shape.
 void indexer_scores(const Tensor& q, const Tensor& k, Tensor& scores, std::int32_t heads,
                     std::int32_t head_dim, float scale, cudaStream_t stream,
-                    const std::int32_t* groups_step = nullptr, std::int32_t grid_groups = 0);
+                    const std::int32_t* groups_step = nullptr, std::int32_t grid_groups = 0,
+                    std::int32_t group_offset = 0, std::int32_t column_stride = 0);
 
 // Per column (query) top-k selection over the rows (groups) of `scores` [groups, tokens] FP32.
 // selection is I32 [k, tokens] holding the selected row indices, ordered by descending value except
@@ -58,10 +59,24 @@ void indexer_norm_rope(const Tensor& x, const Tensor& weight, const Tensor& cos,
                        Tensor& out, cudaStream_t stream);
 
 // Per-column top-k over pools complete at the query's absolute `positions[token]`; selection is
-// I32 [k, tokens] with -1 padding.
+// I32 [k, tokens] with -1 padding. `scores` may hold a *slice* of the pool, in which case
+// `group_offset` is the absolute index of its first row and the selection indices stay absolute.
 void indexer_topk_masked(const Tensor& scores, const Tensor& positions, std::int32_t ratio,
                          std::int32_t k, Tensor& selection, cudaStream_t stream,
-                         const std::int32_t* groups_step = nullptr);
+                         const std::int32_t* groups_step = nullptr, std::int32_t group_offset = 0,
+                         std::int32_t column_stride = 0);
+
+// values[r, t] = scores[selection[r, t] - group_offset, t], or -inf where selection is negative or
+// outside the slice. Recovers the scores of a slice's candidates so two selections can be merged.
+void indexer_gather_selected(const Tensor& scores, const Tensor& selection, std::int32_t group_offset,
+                             Tensor& values, cudaStream_t stream, std::int32_t column_stride = 0);
+
+// Merges two per-column candidate lists into the best `k` of their union: `a`/`b` are I32 [k, tokens]
+// selections with their FP32 [k, tokens] scores, negative entries meaning "empty". The output keeps
+// descending value order and resolves ties to the lower pool index, matching indexer_topk_masked.
+void indexer_topk_merge(const Tensor& a_indices, const Tensor& a_values, const Tensor& b_indices,
+                        const Tensor& b_values, std::int32_t k, Tensor& out_indices,
+                        Tensor& out_values, cudaStream_t stream);
 
 // Expands the per-query pool selection into physical token indices: every selected pool
 // (`rank < budget`, value >= 0) contributes its `ratio` tokens, the incomplete pool of the

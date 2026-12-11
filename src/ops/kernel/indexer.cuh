@@ -87,10 +87,20 @@ __global__ void indexer_rope_copy_kernel(const __nv_bfloat16* x, __nv_bfloat16* 
 __global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
                                       const __nv_bfloat16* __restrict__ k, float* scores,
                                       std::int32_t heads, std::int32_t head_dim,
-                                      std::int32_t tokens, std::int32_t groups, float scale) {
+                                      std::int32_t tokens, std::int32_t groups, float scale,
+                                      std::int32_t group_offset,
+                                      const std::int32_t* __restrict__ groups_step,
+                                      std::int32_t column_stride) {
     const std::int32_t g     = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t token = static_cast<std::int32_t>(blockIdx.y);
     if (g >= groups || token >= tokens) { return; }
+    // `k` holds the whole pool; this launch scored the slice starting at `group_offset`. A slice past
+    // the live count still writes a score so the buffer is fully initialised, and the masked top-k
+    // discards it.
+    if (groups_step != nullptr && group_offset + g >= *groups_step) {
+        scores[static_cast<std::int64_t>(token) * column_stride + g] = -1.0f;
+        return;
+    }
     float total = 0.0f;
     for (std::int32_t head = 0; head < heads; ++head) {
         float sum                = 0.0f;
@@ -103,7 +113,7 @@ __global__ void indexer_scores_kernel(const __nv_bfloat16* __restrict__ q,
         // The reference applies relu per head and sums the heads afterwards.
         if (sum > 0.0f) { total += sum; }
     }
-    scores[static_cast<std::int64_t>(token) * groups + g] = total * scale;
+    scores[static_cast<std::int64_t>(token) * column_stride + g] = total * scale;
 }
 
 __global__ void indexer_copy_columns_f32_kernel(const float* __restrict__ src,
@@ -129,12 +139,15 @@ __global__ void indexer_scores_tiled_kernel(const __nv_bfloat16* __restrict__ q,
                                             const __nv_bfloat16* __restrict__ k, float* scores,
                                             std::int32_t heads, std::int32_t tokens,
                                             std::int32_t groups, float scale,
-                                            const std::int32_t* __restrict__ groups_step) {
+                                            const std::int32_t* __restrict__ groups_step,
+                                            std::int32_t group_offset = 0) {
     const std::int32_t token0 = static_cast<std::int32_t>(blockIdx.x) * kScoresTile;
     const std::int32_t group0 = static_cast<std::int32_t>(blockIdx.y) * kScoresTile;
     // The grid is sized for the plan's capacity so its shape is constant; a tile beyond the pools
-    // that exist so far has nothing to score.
-    const std::int32_t live = groups_step != nullptr ? *groups_step : groups;
+    // that exist so far has nothing to score. `k` may be one slice of the pool, so the live count is
+    // shifted into slice-local indices here.
+    const std::int32_t live =
+        (groups_step != nullptr ? *groups_step : group_offset + groups) - group_offset;
     if (group0 >= live) { return; }
     extern __shared__ __nv_bfloat16 smem[];
     __nv_bfloat16* sq = smem;
@@ -390,7 +403,9 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
                                                  std::int32_t ratio, std::int32_t groups,
                                                  std::int32_t tokens, std::int32_t k,
                                                  std::int32_t* selection,
-                                                 const std::int32_t* __restrict__ groups_step) {
+                                                 const std::int32_t* __restrict__ groups_step,
+                                                 std::int32_t group_offset = 0,
+                                                 std::int32_t column_stride = 0) {
     __shared__ std::int32_t histogram[16];
     __shared__ std::uint32_t prefix;
     __shared__ std::int32_t remaining;
@@ -398,9 +413,12 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
 
     const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
-    const float* row         = scores + static_cast<std::int64_t>(token) * groups;
-    const std::int32_t have  = groups_step != nullptr ? *groups_step : groups;
-    const std::int32_t last  = min(have, (positions[token] + 1) / ratio);
+    const std::int32_t stride = column_stride > 0 ? column_stride : groups;
+    const float* row         = scores + static_cast<std::int64_t>(token) * stride;
+    // `scores` may be one slice of the pool: `group_offset` is its first absolute row, `have` is the
+    // live count, and the emitted indices are absolute so two slices can be merged.
+    const std::int32_t have  = (groups_step != nullptr ? *groups_step : group_offset + groups) - group_offset;
+    const std::int32_t last  = min(have, (positions[token] + 1) / ratio - group_offset);
     const std::int32_t want  = min(k, last);
     std::int32_t* out        = selection + static_cast<std::int64_t>(token) * k;
     for (std::int32_t i = tid; i < k; i += blockDim.x) { out[i] = -1; }
@@ -459,7 +477,7 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
     for (std::int32_t g = tid; g < last; g += blockDim.x) {
         if (indexer_sortable(row[g]) <= prefix) { continue; }
         const std::int32_t slot = atomicAdd(&filled, 1);
-        if (slot < strict) { out[slot] = g; }
+        if (slot < strict) { out[slot] = g + group_offset; }
     }
     __syncthreads();
 
@@ -497,7 +515,7 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
             const std::int32_t hi = min(last, lo + kChunk);
             for (std::int32_t g = lo; g < hi && rank < needed; ++g) {
                 if (indexer_sortable(row[g]) != prefix) { continue; }
-                out[strict + rank] = g;
+                out[strict + rank] = g + group_offset;
                 ++rank;
             }
         }
@@ -513,7 +531,7 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
     for (std::int32_t i = tid; i < width; i += blockDim.x) {
         if (i < want) {
             sort_indices[i] = out[i];
-            sort_values[i]  = sort_indices[i] >= 0 ? row[sort_indices[i]] : -1.0f;
+            sort_values[i]  = sort_indices[i] >= 0 ? row[sort_indices[i] - group_offset] : -1.0f;
         } else {
             sort_indices[i] = -1;
             sort_values[i]  = -1.0f;
@@ -543,6 +561,69 @@ __global__ void indexer_topk_masked_radix_kernel(const float* __restrict__ score
         }
     }
     for (std::int32_t i = tid; i < k; i += blockDim.x) { out[i] = sort_indices[i]; }
+}
+
+// values[r, t] = scores[selection[r, t] - group_offset, t], or -inf where the selection is empty or
+// outside the slice. Recovers a slice's candidate scores so two selections can be merged.
+__global__ void indexer_gather_selected_kernel(const float* __restrict__ scores,
+                                               const std::int32_t* __restrict__ selection,
+                                               std::int32_t rows, std::int32_t k,
+                                               std::int32_t group_offset,
+                                               float* __restrict__ values,
+                                               std::int32_t column_stride) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t stride = column_stride > 0 ? column_stride : rows;
+    const float* row         = scores + static_cast<std::int64_t>(token) * stride;
+    const std::int32_t* sel  = selection + static_cast<std::int64_t>(token) * k;
+    float* out               = values + static_cast<std::int64_t>(token) * k;
+    for (std::int32_t r = tid; r < k; r += static_cast<std::int32_t>(blockDim.x)) {
+        const std::int32_t index = sel[r];
+        const std::int32_t local = index - group_offset;
+        const bool inside        = index >= 0 && local >= 0 && local < rows;
+        out[r]                   = inside ? row[local] : -INFINITY;
+    }
+}
+
+// Merges two descending candidate lists per column into the best `k` of their union, ties to the
+// lower pool index - the order indexer_topk_masked emits. Both inputs are already sorted, so one
+// thread per column walks the two heads.
+__global__ void indexer_topk_merge_kernel(const std::int32_t* __restrict__ a_indices,
+                                          const float* __restrict__ a_values,
+                                          const std::int32_t* __restrict__ b_indices,
+                                          const float* __restrict__ b_values, std::int32_t k,
+                                          std::int32_t* __restrict__ out_indices,
+                                          float* __restrict__ out_values) {
+    const std::int32_t token = static_cast<std::int32_t>(blockIdx.x);
+    if (threadIdx.x != 0) { return; }
+    const std::int64_t base = static_cast<std::int64_t>(token) * k;
+    const std::int32_t* ai  = a_indices + base;
+    const float* av         = a_values + base;
+    const std::int32_t* bi  = b_indices + base;
+    const float* bv         = b_values + base;
+    std::int32_t* oi        = out_indices + base;
+    float* ov               = out_values + base;
+    std::int32_t i = 0;
+    std::int32_t j = 0;
+    for (std::int32_t r = 0; r < k; ++r) {
+        const bool have_a = i < k && ai[i] >= 0;
+        const bool have_b = j < k && bi[j] >= 0;
+        if (!have_a && !have_b) {
+            oi[r] = -1;
+            ov[r] = -INFINITY;
+            continue;
+        }
+        const bool take_a = have_a && (!have_b || av[i] > bv[j] || (av[i] == bv[j] && ai[i] < bi[j]));
+        if (take_a) {
+            oi[r] = ai[i];
+            ov[r] = av[i];
+            ++i;
+        } else {
+            oi[r] = bi[j];
+            ov[r] = bv[j];
+            ++j;
+        }
+    }
 }
 
 } // namespace ninfer::ops

@@ -413,17 +413,94 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
                                    host + kIndexerStepGroups, sizeof(std::int32_t),
                                    cudaMemcpyHostToDevice, stream));
     }
-    Tensor scores = make_columns(workspace, DType::FP32, cache.capacity_groups, tokens);
-    ip.mark(stream);
-    ops::indexer_scores(query, cache_view, scores, heads, head_dim,
-                        1.0f / std::sqrt(static_cast<float>(head_dim)), stream, groups_step,
-                        cache.capacity_groups);
-    ip.mark(stream);
+    // The score plane is (pool groups x columns) FP32. Sizing it to the whole pool capacity is what
+    // makes the route capture-eligible, but a prefill chunk multiplies that capacity by up to a
+    // thousand columns: at a 262144-token context and 1024 columns the plane is 256 MiB, larger than
+    // the whole prefill workspace. Score the pool in slices instead and merge the per-slice
+    // selections; a slice is a top-k over a subset, so any globally selected pool is in its own
+    // slice's selection and merging keeps the result exact. A decode round (one column) keeps the
+    // single-shot shape, which is the one a captured graph replays.
+    constexpr std::size_t kScorePlaneBudgetBytes = std::size_t{32} << 20;
+    constexpr std::int32_t kMinSliceGroups       = 1024;
+    // Diagnostic/test hook: force the slice budget so the sliced and single-shot routes can be
+    // compared on the same input. Unset means the production budget above.
+    std::size_t score_budget_bytes = kScorePlaneBudgetBytes;
+    if (const char* override_bytes = ::getenv("NINFER_INDEXER_SLICE_BYTES")) {
+        const long long parsed = std::atoll(override_bytes);
+        if (parsed > 0) { score_budget_bytes = static_cast<std::size_t>(parsed); }
+    }
+    const std::int32_t per_column_bytes = static_cast<std::int32_t>(sizeof(float)) * tokens;
+    const std::int32_t slice_budget_groups =
+        per_column_bytes > 0
+            ? static_cast<std::int32_t>(score_budget_bytes /
+                                              static_cast<std::size_t>(per_column_bytes))
+            : cache.capacity_groups;
+    // The last slice must still hold `top_groups` rows: the masked top-k rejects a k larger than
+    // its score plane. Shrink the slice count until it does - fewer, slightly larger slices.
+    std::int32_t slices =
+        std::max(1, (cache.capacity_groups + std::max(1, slice_budget_groups) - 1) /
+                        std::max(1, slice_budget_groups));
+    std::int32_t slice_groups = cache.capacity_groups;
+    while (slices > 1) {
+        const std::int32_t candidate_slice =
+            (cache.capacity_groups + slices - 1) / slices;
+        const std::int32_t tail =
+            cache.capacity_groups - (slices - 1) * candidate_slice;
+        if (candidate_slice >= kMinSliceGroups && tail >= top_groups) {
+            slice_groups = candidate_slice;
+            break;
+        }
+        --slices;
+    }
+    if (slices <= 1) { slices = 1; slice_groups = cache.capacity_groups; }
+
+    Tensor scores = make_columns(workspace, DType::FP32,
+                                 slices > 1 ? slice_groups : cache.capacity_groups, tokens);
     Tensor pool_selection = make_columns(workspace, DType::I32, top_groups, tokens);
-    ip.mark(stream);
-    ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream,
-                             groups_step);
-    ip.mark(stream);
+    if (slices <= 1) {
+        ip.mark(stream);
+        ops::indexer_scores(query, cache_view, scores, heads, head_dim,
+                            1.0f / std::sqrt(static_cast<float>(head_dim)), stream, groups_step,
+                            cache.capacity_groups);
+        ip.mark(stream);
+        ops::indexer_topk_masked(scores, positions, ratio, top_groups, pool_selection, stream,
+                                 groups_step);
+        ip.mark(stream);
+    } else {
+        // Best selection so far, and one slice's candidates. Both are fixed shapes.
+        Tensor best_values = make_columns(workspace, DType::FP32, top_groups, tokens);
+        Tensor candidate   = make_columns(workspace, DType::I32, top_groups, tokens);
+        Tensor candidate_values = make_columns(workspace, DType::FP32, top_groups, tokens);
+        Tensor merged_indices   = make_columns(workspace, DType::I32, top_groups, tokens);
+        Tensor merged_values    = make_columns(workspace, DType::FP32, top_groups, tokens);
+        for (std::int32_t slice = 0; slice < slices; ++slice) {
+            const std::int32_t offset = slice * slice_groups;
+            const std::int32_t span   = std::min(slice_groups, cache.capacity_groups - offset);
+            Tensor keys_slice(static_cast<std::uint8_t*>(cache_view.data) +
+                                  static_cast<std::int64_t>(offset) * head_dim * 2,
+                              DType::BF16, {head_dim, span});
+            // The last slice is shorter than the buffer; the view carries its real extent so
+            // the keys view and the score view agree.
+            Tensor score_slice(scores.data, DType::FP32, {span, tokens});
+            ops::indexer_scores(query, keys_slice, score_slice, heads, head_dim,
+                                1.0f / std::sqrt(static_cast<float>(head_dim)), stream, groups_step,
+                                span, offset);
+            ops::indexer_topk_masked(score_slice, positions, ratio, top_groups, candidate, stream,
+                                     groups_step, offset);
+            ops::indexer_gather_selected(score_slice, candidate, offset, candidate_values, stream,
+                                         scores.ne[0]);
+            if (slice == 0) {
+                std::swap(pool_selection, candidate);
+                std::swap(best_values, candidate_values);
+                continue;
+            }
+            ops::indexer_topk_merge(pool_selection, best_values, candidate, candidate_values,
+                                    top_groups, merged_indices, merged_values, stream);
+            std::swap(pool_selection, merged_indices);
+            std::swap(best_values, merged_values);
+        }
+        ip.mark(stream);
+    }
     ip.mark(stream);
     ops::indexer_selection(pool_selection, positions, ratio, top_groups, selection, stream);
     ip.mark(stream);

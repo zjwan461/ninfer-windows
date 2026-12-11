@@ -253,6 +253,33 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+### The margin instrument already exists, and the first comparison was confounded
+
+`NINFER_PROBE_MARGIN` (added earlier for exactly this) prints, per round and per lane, the argmax token, its
+margin over the runner-up, and the runner-up. It works:
+
+```
+MARGIN p=24 lane=0 arg=760 margin=3.500000 second=47122
+MARGIN p=25 lane=0 arg=6511 margin=4.750000 second=1156
+```
+
+At seventeen tokens, splitting the log into the solo leg and the pair leg and comparing lane 0 by position gives
+14 of 14 common positions differing - and the argmax tokens differ **wholesale** (6511 against 124540 at p=25),
+which cannot be reconciled with the sixteen tokens that agree at sixteen output length. So the comparison is
+confounded rather than informative: the pair's lane 0 is almost certainly resuming from the continuation the solo
+leg published moments earlier, which shifts its absolute position and therefore the row it is compared against.
+
+**That is a known trap in this note** - `allow_prefix_reuse = false` does not stop a request resuming its own
+published continuation - so the margin comparison has to be run with **`NINFER_BATCH_INVARIANCE_NO_CACHE=1`** to
+mean anything. That run is the next step and it is one command.
+
+### Why this matters more than the previous attempts
+
+The margin is the observable the whole investigation has lacked: it sees the difference **before** it changes a
+token, which is the only way to tell "a small numeric difference" from "a different computation". With the cache
+disabled and both legs on the same absolute positions, a per-position margin comparison answers in one run whether
+the second cause exists from the first round or appears later.
+
 ### The boundary is not structural - it follows the trajectory
 
 The window argument predicted that a one-token-longer prompt would move the disagreement one step earlier (window

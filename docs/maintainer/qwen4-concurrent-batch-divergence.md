@@ -176,6 +176,32 @@ This is the answer the whole investigation was looking for, and it is the same c
 a choice keyed on the batch that changes the arithmetic rather than just the schedule. It was invisible for the
 same reason - nothing tests `tokens == 1` against `tokens == 2` for this op.
 
+### The Q5 GDN projection's single-token branch is not it either
+
+Its shape matched the MoE exactly - `x.ne[1] == 1` ran a dedicated GEMV while `<= 6` ran `split4_exact` - so a
+single token was routed through `split4<1>` (extending the guard from `[2,6]` to `[1,6]`). Built, and:
+
+```
+TOKENS=17   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+TOKENS=32   lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO
+```
+
+Unchanged, and reverted - a single-token Q5 GDN projection now behaves like a two-token one and the divergence
+does not care, which means either this model's GDN input projection is not Q5 (the artifact is q4/q8; only the
+Q5 branch was extended) or the difference is not there.
+
+### What the MoE result does and does not say
+
+The MoE fix is solid: five configurations that diverged before now agree, and one that should differ
+(`DISTINCT`) still does in the right way. So **the first cause is genuinely closed**. What remains begins at
+the seventeenth step, is unaffected by the cache, by routing, by the Q5 GDN branch, and by every structural
+candidate tried - which is the same shape of evidence that preceded the MoE find, and the same method should
+find it: enumerate the dispatches, and check which ones this artifact's qtypes actually reach.
+
+The next thing to do is not a fix but a **trace**: print the schedule chosen for every op in one decode round
+(`tokens`, qtype, chosen kernel) for a solo round and a batched round, and diff the two lists. The MoE one
+would have appeared immediately; whatever differs now will too.
+
 ### The method that worked: enumerate the dispatches that read the token count
 
 `kSparseMoeSmallTMin` was found by grepping for thresholds, not by looking at a kernel, so the same sweep is

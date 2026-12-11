@@ -216,9 +216,10 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     // (step two), and until then the default path stays the one that has been exercised most.
     if (tokens >= 8 && cache.storage == KvCacheStorage::BFloat16 && width == 256 && rows >= 128 &&
         group > 0 && group <= kMaxGroup && ::getenv("NINFER_PROMPT_ATTN") != nullptr) {
-        detail::sparse_attention_prompt_launch(q, new_k, new_v, selection, positions, cache,
-                                               table_rows, tokens, heads, geometry.kv_heads, scale,
-                                               out, stream);
+        detail::sparse_attention_prompt_launch(
+            q, new_k, new_v, selection, positions, cache, table_rows, tokens, heads,
+            geometry.kv_heads, scale, out, stream,
+            ::getenv("NINFER_PROMPT_ATTN_MMA") != nullptr);
         return;
     }
     if (cache.storage == KvCacheStorage::BFloat16 && width == 256 && rows >= 2 * kCells &&

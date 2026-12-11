@@ -312,13 +312,87 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_merge_kernel(
 }
 
 
+// m16n8k16 FP16 MMA with FP32 accumulation. K arrives as BF16 in this engine and every BF16 value is
+// exactly representable in FP16 (8 mantissa bits against 10), so the conversion on load is lossless;
+// q is split into an FP16 hi + lo pair so the product keeps ~22 bits, as Strata's prompt kernel does.
+__device__ __forceinline__ void sparse_attention_mma16816(float* c, const uint32_t* a,
+                                                          const uint32_t* b) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+__device__ __forceinline__ uint32_t sparse_attention_pack_half2(float lo, float hi) {
+    const __half2 pair = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&pair);
+}
+
+// One warp scores `cells` cells for `rows` queries with the tensor cores. `qh`/`ql` hold the query
+// group as FP16 hi and lo parts, `rows`-major; K is gathered per lane for the 8 cells of the current
+// group. `out_scores` is the same [row][row stride] layout the CUDA-core path writes.
+template <int kGroup>
+__device__ __forceinline__ void sparse_attention_score_mma(
+    const __half* qh, const __half* ql, const __nv_bfloat16* new_k,
+    const __nv_bfloat16* cache_k, const std::int64_t* srow, const std::uint8_t* schunk,
+    std::int32_t rows, float* out_scores, std::int32_t lanes_shift) {
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x) & 31;
+    const std::int32_t gid  = lane >> 2;
+    const std::int32_t tig  = lane & 3;
+    for (std::int32_t c0 = 0; c0 < rows; c0 += 8) {
+        float c_frag[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (std::int32_t k0 = 0; k0 < kChunkHeadDim; k0 += 16) {
+            const uint32_t a_hi[4] = {
+                *reinterpret_cast<const uint32_t*>(&qh[gid * kChunkHeadDim + k0 + 2 * tig]),
+                *reinterpret_cast<const uint32_t*>(&qh[(gid + 8) * kChunkHeadDim + k0 + 2 * tig]),
+                *reinterpret_cast<const uint32_t*>(&qh[gid * kChunkHeadDim + k0 + 2 * tig + 8]),
+                *reinterpret_cast<const uint32_t*>(&qh[(gid + 8) * kChunkHeadDim + k0 + 2 * tig + 8])};
+            const uint32_t a_lo[4] = {
+                *reinterpret_cast<const uint32_t*>(&ql[gid * kChunkHeadDim + k0 + 2 * tig]),
+                *reinterpret_cast<const uint32_t*>(&ql[(gid + 8) * kChunkHeadDim + k0 + 2 * tig]),
+                *reinterpret_cast<const uint32_t*>(&ql[gid * kChunkHeadDim + k0 + 2 * tig + 8]),
+                *reinterpret_cast<const uint32_t*>(&ql[(gid + 8) * kChunkHeadDim + k0 + 2 * tig + 8])};
+            // B is [k][n]: lane's column is the cell c0 + gid, its k rows are 2*tig(+1) and 2*tig+8(+1).
+            const std::int32_t cell = c0 + gid;
+            float b_lo[4]           = {0.0F, 0.0F, 0.0F, 0.0F};
+            if (cell < rows && srow[cell] >= 0) {
+                const __nv_bfloat16* k_row = schunk[cell] != 0 ? new_k : cache_k;
+                const std::int32_t d0      = k0 + 2 * tig;
+                b_lo[0] = __bfloat162float(k_row[srow[cell] + d0]);
+                b_lo[1] = __bfloat162float(k_row[srow[cell] + d0 + 1]);
+                b_lo[2] = __bfloat162float(k_row[srow[cell] + d0 + 8]);
+                b_lo[3] = __bfloat162float(k_row[srow[cell] + d0 + 9]);
+            }
+            const uint32_t b[2] = {sparse_attention_pack_half2(b_lo[0], b_lo[1]),
+                                   sparse_attention_pack_half2(b_lo[2], b_lo[3])};
+            sparse_attention_mma16816(c_frag, a_hi, b);
+            sparse_attention_mma16816(c_frag, a_lo, b);
+        }
+        // C is 16x8: lane holds rows gid and gid+8 at cells 2*tig and 2*tig+1.
+        const std::int32_t col0 = c0 + 2 * tig;
+        if (gid < kGroup) {
+            if (col0 < rows) { out_scores[gid * rows + col0] = c_frag[0]; }
+            if (col0 + 1 < rows) { out_scores[gid * rows + col0 + 1] = c_frag[1]; }
+        }
+        if (gid + 8 < kGroup) {
+            if (col0 < rows) { out_scores[(gid + 8) * rows + col0] = c_frag[2]; }
+            if (col0 + 1 < rows) { out_scores[(gid + 8) * rows + col0 + 1] = c_frag[3]; }
+        }
+    }
+    (void)lanes_shift;
+}
+
+
 // Single-pass prompt attention: one block per (query, KV head) walks the whole selection with no
 // split-K scratch and no merge kernel. This is the structure Strata replaced their decode-shaped
 // prompt kernel with (`qsa_prompt_attn.hpp`): the decode-shaped path paid for global partials and a
 // second launch, and was limited by instruction issue on CUDA cores. Step one keeps the same
 // CUDA-core arithmetic as `sparse_attention_chunk_kernel` so the result is comparable token for
 // token; the tensor-core MMAs come next.
-template <int kGroup>
+template <int kGroup, bool kMma>
 __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ new_k,
     const __nv_bfloat16* __restrict__ new_v, const std::int32_t* __restrict__ selection,
@@ -333,6 +407,8 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
     float* scores                = sq + group * kChunkHeadDim;        // group * rows
     std::int64_t* srow           = reinterpret_cast<std::int64_t*>(scores + group * rows);
     std::uint8_t* schunk         = reinterpret_cast<std::uint8_t*>(srow + rows);
+    __half* qh                   = reinterpret_cast<__half*>(schunk + ((rows + 15) & ~15));
+    __half* ql                   = qh + 16 * kChunkHeadDim;
 
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t kv   = static_cast<std::int32_t>(blockIdx.y);
@@ -368,7 +444,86 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
     }
     __syncthreads();
 
-    // Scores: one warp per cell, one 16-byte key load per lane serves the whole group.
+    if constexpr (kMma) {
+        // q as an FP16 hi + lo pair, pre-scaled by a power of two so its largest value sits near 2^14:
+        // the scaling is exact and it keeps the lo halves out of FP16's subnormal range.
+        float qmax = 0.0F;
+        for (std::int32_t i = tid; i < group * kChunkHeadDim; i += kChunkThreads) {
+            qmax = fmaxf(qmax, fabsf(sq[i]));
+        }
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            qmax = fmaxf(qmax, __shfl_xor_sync(0xffffffffu, qmax, delta));
+        }
+        __shared__ float s_qmax[kChunkWarps];
+        if (lane == 0) { s_qmax[warp] = qmax; }
+        __syncthreads();
+        qmax = s_qmax[0];
+        for (std::int32_t w = 1; w < kChunkWarps; ++w) { qmax = fmaxf(qmax, s_qmax[w]); }
+        int exponent = 0;
+        if (qmax > 0.0F) { frexpf(qmax, &exponent); }
+        const float up = ldexpf(1.0F, 14 - exponent);
+        for (std::int32_t i = tid; i < 16 * kChunkHeadDim; i += kChunkThreads) {
+            const std::int32_t h = i / kChunkHeadDim;
+            const float x = h < group ? sq[i] * up : 0.0F;
+            const __half hi = __float2half_rn(x);
+            qh[i]          = hi;
+            ql[i]          = __float2half_rn(x - __half2float(hi));
+        }
+        __syncthreads();
+        for (std::int32_t c0 = warp * 8; c0 < rows; c0 += kChunkWarps * 8) {
+            float c_frag[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+            for (std::int32_t k0 = 0; k0 < kChunkHeadDim; k0 += 16) {
+                const uint32_t a_hi[4] = {
+                    *reinterpret_cast<const uint32_t*>(&qh[(lane >> 2) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3)]),
+                    *reinterpret_cast<const uint32_t*>(&qh[((lane >> 2) + 8) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3)]),
+                    *reinterpret_cast<const uint32_t*>(&qh[(lane >> 2) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3) + 8]),
+                    *reinterpret_cast<const uint32_t*>(&qh[((lane >> 2) + 8) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3) + 8])};
+                const uint32_t a_lo[4] = {
+                    *reinterpret_cast<const uint32_t*>(&ql[(lane >> 2) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3)]),
+                    *reinterpret_cast<const uint32_t*>(&ql[((lane >> 2) + 8) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3)]),
+                    *reinterpret_cast<const uint32_t*>(&ql[(lane >> 2) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3) + 8]),
+                    *reinterpret_cast<const uint32_t*>(&ql[((lane >> 2) + 8) * kChunkHeadDim + k0 +
+                                                           2 * (lane & 3) + 8])};
+                const std::int32_t cell = c0 + (lane >> 2);
+                float kb[4]             = {0.0F, 0.0F, 0.0F, 0.0F};
+                if (cell < rows && srow[cell] >= 0) {
+                    const __nv_bfloat16* k_row = schunk[cell] != 0 ? new_k : cache_k;
+                    const std::int32_t d0      = k0 + 2 * (lane & 3);
+                    kb[0] = __bfloat162float(k_row[srow[cell] + d0]);
+                    kb[1] = __bfloat162float(k_row[srow[cell] + d0 + 1]);
+                    kb[2] = __bfloat162float(k_row[srow[cell] + d0 + 8]);
+                    kb[3] = __bfloat162float(k_row[srow[cell] + d0 + 9]);
+                }
+                const uint32_t b[2] = {sparse_attention_pack_half2(kb[0], kb[1]),
+                                       sparse_attention_pack_half2(kb[2], kb[3])};
+                sparse_attention_mma16816(c_frag, a_hi, b);
+                sparse_attention_mma16816(c_frag, a_lo, b);
+            }
+            const std::int32_t gid  = lane >> 2;
+            const std::int32_t col0 = c0 + 2 * (lane & 3);
+            const float down        = ldexpf(1.0F, exponent - 14) * scale;
+            if (gid < group) {
+                if (col0 < rows) { scores[gid * rows + col0] = c_frag[0] * down; }
+                if (col0 + 1 < rows) { scores[gid * rows + col0 + 1] = c_frag[1] * down; }
+            }
+            if (gid + 8 < group) {
+                if (col0 < rows) { scores[(gid + 8) * rows + col0] = c_frag[2] * down; }
+                if (col0 + 1 < rows) { scores[(gid + 8) * rows + col0 + 1] = c_frag[3] * down; }
+            }
+        }
+        for (std::int32_t c = tid; c < rows; c += kChunkThreads) {
+            if (srow[c] < 0) {
+                for (std::int32_t h = 0; h < group; ++h) { scores[h * rows + c] = -CUDART_INF_F; }
+            }
+        }
+    } else {
     for (std::int32_t c = warp; c < rows; c += kChunkWarps) {
         if (srow[c] < 0) {
             if (lane < group) { scores[lane * rows + c] = -CUDART_INF_F; }
@@ -395,6 +550,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
             }
             if (lane == 0) { scores[h * rows + c] = partial * scale; }
         }
+    }
     }
     __syncthreads();
 
@@ -438,5 +594,6 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_prompt_kernel(
             tid] = __float2bfloat16(acc[h]);
     }
 }
+
 
 } // namespace ninfer::ops::detail

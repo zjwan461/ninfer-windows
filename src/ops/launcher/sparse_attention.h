@@ -28,7 +28,7 @@ void sparse_attention_prompt_launch(const Tensor& q, const Tensor& new_k, const 
                                     const PagedKVBatchLayerView& cache, const Tensor& table_rows,
                                     std::int32_t tokens, std::int32_t heads,
                                     std::int32_t kv_heads, float scale, Tensor& out,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream, bool use_mma = false);
 
 void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                                    const Tensor& selection, const Tensor& positions,

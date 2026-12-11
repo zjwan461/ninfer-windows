@@ -1367,3 +1367,28 @@ the FP32 path only by summation order.
 
 Because it is at parity and not yet faster, the kernel is **opt-in**: the default path stays the one
 that has been exercised most. It is a tested foundation for step two, not a speed-up on its own.
+
+
+## 17. Tensor-core prompt attention: parity, not a win
+
+`NINFER_PROMPT_ATTN_MMA=1` (with `NINFER_PROMPT_ATTN=1`) runs the score phase on the tensor cores:
+`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` with FP32 accumulation, q split into an FP16 hi +
+lo pair (pre-scaled by a power of two so its largest value sits near 2^14, exactly, which also keeps the
+lo halves out of FP16's subnormal range) so the product keeps ~22 bits. K arrives as BF16 and every
+BF16 value is exactly representable in FP16, so the conversion on load is lossless.
+
+It is correct: tokens are identical to the CUDA-core path
+
+    mma         561 1727 4202 303 279 1433
+    cuda cores  561 1727 4202 303 279 1433
+
+and it is at parity in speed - 3.67k against 3.54k tok/s on the first pair.
+
+That is where this stops. Prefill is not the problem it looked like: 3.9k tok/s against dense's 5.2k,
+a 1.31x gap, reached only through the sparse route that the model's own semantics require. Four
+independent levers were measured and none of them moved it (indexer share, split-K partials, cell-chunk
+size, tensor cores for the score phase), which is consistent with a route whose remaining cost is the
+KV gather itself.
+
+Both prompt kernels stay behind `NINFER_PROMPT_ATTN`, off by default. They are correct and tested, so
+they remain available, but nothing in the default path changed.

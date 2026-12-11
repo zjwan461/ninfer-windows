@@ -85,6 +85,52 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The sparse attention kernels index the KV table by column 0 for every column
+
+With the cache off, the residual first differs entering **block 4**, i.e. block 3's output is wrong - the
+first full-attention block again. Chasing what a full-attention block does with a *position* rather than a
+shape led to the sparse attention kernels, and they carry the same hazard at five sites:
+
+```cpp
+const std::int32_t first_position = positions[0];
+const std::int32_t* block_table =
+    tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+```
+
+(`src/ops/kernel/sparse_attention.cuh` lines 63, 181, 420 and the equivalents in
+`sparse_attention_quant.cuh:77,229` and `sparse_attention_rot64.cuh:65`.)
+
+**`table_rows` is a per-column tensor** - one KV block-table row per lane - and the kernels read
+`table_rows[0]` for **every** column. For a verify round of one request that is correct, because every
+column of the round belongs to the same sequence and shares one row. For a batch of two requests it is
+wrong: the second lane reads the **first lane's** KV.
+
+This is the same assumption as the in-chunk classification fixed and reverted earlier in this note
+(`index >= positions[0] && index < positions[0] + tokens`), and it now explains the whole shape of the
+result:
+
+* both lanes of a batch agree with each other in the identical-prompt case, because they do read the same
+  rows when the rows happen to be the same content;
+* the divergence is tiny and only flips an argmax after a dozen tokens, because the two lanes' KV is
+  similar early on;
+* `--qsa-dense` changes nothing, because dense selection still runs these kernels - it selects every cell
+  rather than a sparse subset, but the row lookup is the same code;
+* the op-level attention test passes, because it supplies each lane its own row and the kernel then
+  ignores all but the first - with identical content in the test, that is invisible.
+
+`positions[0]` is wrong for the same reason and at the same sites: each column must use its own position
+for the causal bound and the in-round classification.
+
+### The fix
+
+Index both by the column: `table_rows[t]` and `positions[t]`, at every one of the five sites, and use the
+column's own index for the in-round offset (`t`, not `index - positions[0]`). The decode-path site
+(line 29, `width == 1`) needs the batch column, not the token column, since there `T` is the lane index.
+
+That is a small, mechanical change across two files, and it is the first candidate in this investigation
+that is wrong **by inspection** rather than by inference from a measurement - a per-column tensor indexed
+with a constant.
+
 ### The context cache is not involved at all - measured with it disabled
 
 The engine can run with `context_cache.enabled = false` and an explicit root-only capacity, so nothing can

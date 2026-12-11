@@ -85,6 +85,43 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The exact fix: one index formula covers both cases
+
+The kernels cannot simply use `table_rows[t]`, because `t` is a **column** and `table_rows` has one entry
+per **lane**: the launchers pass `tokens` = total columns and, separately, the head width as `width`
+(`sparse_attention_launch`, and `kv_cache_append_bf16_kernel`). The mapping is
+
+```
+lane = t / round_width
+```
+
+where `round_width` is how many columns one lane contributes: **1 for a decode round**, and **`tokens` for
+a verify or prefill round of a single sequence**. So
+
+```cpp
+const std::int32_t* block_table =
+    tables + static_cast<std::int64_t>(table_rows[t / round_width]) * table_stride;
+```
+
+is correct for both: with `round_width == 1` it is `table_rows[t]`, which is what a batched decode needs,
+and with `round_width == tokens` it is `table_rows[0]`, which is what a single-sequence verify round needs
+and what the code does today. The same expression fixes `positions[0]` uses for the causal bound, and the
+in-round offset becomes the column's own index rather than `index - positions[0]`.
+
+`round_width` is known at every call site (it is the `width` of the round, i.e. `tokens / batch`, and the
+callers of `sparse_attention_launch` already carry both), so this is a parameter added to three kernels and
+their launchers - mechanical, but it touches every site and must be done with the tests in hand rather than
+at the end of a session.
+
+### Why the existing tests could not catch it
+
+`ninfer_softmax_attention_test` gives each lane its own KV row but populates those rows with **identical**
+content, so using row 0 for every lane is invisible: the answer is the same either way. The test that would
+catch it needs lanes whose rows hold **different** KV and an oracle that compares column by column - and
+that is the test this fix has to land with.
+
+Note also that `sparse_attention` tests pass for the same reason: they exercise one sequence.
+
 ### The sparse attention kernels index the KV table by column 0 for every column
 
 With the cache off, the residual first differs entering **block 4**, i.e. block 3's output is wrong - the

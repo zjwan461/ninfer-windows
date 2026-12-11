@@ -55,14 +55,16 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
                     static_cast<unsigned>(chunks));
     const std::int32_t group = heads / kv_heads;
     const auto launch = [&]<int kGroup>() {
-        sparse_attention_chunk_kernel<kGroup><<<grid, kThreads, 0, stream>>>(
+        sparse_attention_chunk_kernel<kGroup, ChunkKvMode::Bf16><<<grid, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data),
             static_cast<const __nv_bfloat16*>(new_k.data),
             static_cast<const __nv_bfloat16*>(new_v.data),
             static_cast<const std::int32_t*>(selection.data),
             static_cast<const std::int32_t*>(positions.data),
-            static_cast<const __nv_bfloat16*>(cache.k_pages.data),
-            static_cast<const __half*>(cache.v_pages.data),
+            cache.k_pages.data,
+            cache.v_pages.data,
+            nullptr,
+            nullptr,
             static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
             static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads, kv_heads,
             chunks, scale, static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
@@ -85,6 +87,52 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
         static_cast<__nv_bfloat16*>(out.data));
 }
 
+void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selection,
+                                         const Tensor& positions, const PagedKVBatchLayerView& cache,
+                                         const Tensor& table_rows, std::int32_t tokens,
+                                         std::int32_t heads, std::int32_t kv_heads,
+                                         std::int32_t chunks, float scale, Tensor& part_m,
+                                         Tensor& part_l, Tensor& part_acc, Tensor& out,
+                                         cudaStream_t stream) {
+    const std::int32_t rows = selection.ne[0];
+    // 0 keeps every column on row 0 (single-sequence round); 1 gives each column its own row.
+    const std::int32_t row_stride =
+        (table_rows.ne[0] > 1 && table_rows.ne[0] == tokens) ? 1 : 0;
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
+                    static_cast<unsigned>(chunks));
+    const std::int32_t group = heads / kv_heads;
+    const auto launch = [&]<int kGroup, ChunkKvMode kMode>() {
+        sparse_attention_chunk_kernel<kGroup, kMode><<<grid, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), nullptr, nullptr,
+            static_cast<const std::int32_t*>(selection.data),
+            static_cast<const std::int32_t*>(positions.data), cache.k_pages.data,
+            cache.v_pages.data, cache.k_scale_pages.data, cache.v_scale_pages.data,
+            static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+            static_cast<const std::int32_t*>(table_rows.data), row_stride, rows, tokens, heads,
+            kv_heads, chunks, scale, static_cast<float*>(part_m.data),
+            static_cast<float*>(part_l.data), static_cast<float*>(part_acc.data));
+    };
+    const bool fp8 = cache.storage == KvCacheStorage::Fp8E4M3Row256;
+    if (fp8) {
+        switch (group) {
+        case 1: launch.template operator()<1, ChunkKvMode::Fp8>(); break;
+        case 2: launch.template operator()<2, ChunkKvMode::Fp8>(); break;
+        case 4: launch.template operator()<4, ChunkKvMode::Fp8>(); break;
+        case 8: launch.template operator()<8, ChunkKvMode::Fp8>(); break;
+        case 16: launch.template operator()<16, ChunkKvMode::Fp8>(); break;
+        default: throw std::invalid_argument("sparse_attention: unsupported group for fp8 chunk");
+        }
+    } else {
+        switch (group) {
+        case 1: launch.template operator()<1, ChunkKvMode::Int8>(); break;
+        case 2: launch.template operator()<2, ChunkKvMode::Int8>(); break;
+        case 4: launch.template operator()<4, ChunkKvMode::Int8>(); break;
+        case 8: launch.template operator()<8, ChunkKvMode::Int8>(); break;
+        case 16: launch.template operator()<16, ChunkKvMode::Int8>(); break;
+        default: throw std::invalid_argument("sparse_attention: unsupported group for int8 chunk");
+        }
+    }
+}
 void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                              const Tensor& selection, const Tensor& positions,
                              const PagedKVBatchLayerView& cache, const Tensor& table_rows,

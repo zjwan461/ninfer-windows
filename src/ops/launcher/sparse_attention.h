@@ -40,6 +40,13 @@ void sparse_attention_chunk_launch(const Tensor& q, const Tensor& new_k, const T
 
 // Chunked path for the int8-group64 cache: the same partial layout, every cell decoded from the
 // appended paged cache.
+void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selection,
+                                        const Tensor& positions, const PagedKVBatchLayerView& cache,
+                                        const Tensor& table_rows, std::int32_t tokens,
+                                        std::int32_t heads, std::int32_t kv_heads,
+                                        std::int32_t chunks, float scale, Tensor& part_m,
+                                        Tensor& part_l, Tensor& part_acc, Tensor& out,
+                                        cudaStream_t stream);
 void sparse_attention_chunk_int8_launch(const Tensor& q, const PagedKVBatchLayerView& cache,
                                         const Tensor& selection, const Tensor& positions,
                                         const Tensor& table_rows, std::int32_t tokens,

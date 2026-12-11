@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <cstdio>
 #include <math_constants.h>
@@ -146,17 +147,41 @@ constexpr int kChunkHeadDim  = 256;
 constexpr int kChunkMaxGroup = 16;
 constexpr int kChunkBatch     = 8; // rows staged per barrier
 
-template <int kGroup>
+// The chunked prompt kernel reads the paged cache directly. A quantized cache stores codes plus
+// per-row (fp8) or per-group (int8) scales, so the same tiling needs a load that dequantizes; the
+// mode selects it at compile time and leaves the bf16 path byte-identical.
+enum class ChunkKvMode : int { Bf16 = 0, Fp8 = 1, Int8 = 2 };
+constexpr std::int32_t kChunkScaleGroup = 64;
+
+__device__ __forceinline__ float chunk_kv_code(ChunkKvMode mode, std::uint8_t code, __half scale) {
+    if (mode == ChunkKvMode::Fp8) {
+        __nv_fp8_e4m3 value;
+        value.__x = code;
+        return static_cast<float>(value) * __half2float(scale);
+    }
+    return static_cast<float>(static_cast<std::int8_t>(code)) * __half2float(scale);
+}
+
+template <int kGroup, ChunkKvMode kMode = ChunkKvMode::Bf16>
 __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* new_k, const __nv_bfloat16* new_v,
-    const std::int32_t* selection, const std::int32_t* positions, const __nv_bfloat16* cache_k,
-    const __half* cache_v, const std::int32_t* tables, std::int32_t table_stride,
+    const std::int32_t* selection, const std::int32_t* positions, const void* cache_k,
+    const void* cache_v, const void* cache_k_scale, const void* cache_v_scale,
+    const std::int32_t* tables, std::int32_t table_stride,
     const std::int32_t* table_rows, std::int32_t row_stride, std::int32_t rows, std::int32_t tokens, std::int32_t heads,
     std::int32_t kv_heads, std::int32_t chunks, float scale, float* part_m, float* part_l,
     float* part_acc) {
+    const auto* cache_k_bf16 = static_cast<const __nv_bfloat16*>(cache_k);
+    const auto* cache_v_half = static_cast<const __half*>(cache_v);
+    const auto* cache_k_code = static_cast<const std::uint8_t*>(cache_k);
+    const auto* cache_v_code = static_cast<const std::uint8_t*>(cache_v);
+    const auto* cache_k_scale_half = static_cast<const __half*>(cache_k_scale);
+    const auto* cache_v_scale_half = static_cast<const __half*>(cache_v_scale);
     __shared__ float sq[kChunkMaxGroup][kChunkHeadDim]; // the group's queries, read once
     __shared__ float scores[kChunkMaxGroup][kChunkCells]; // scores, then probabilities
     __shared__ std::int64_t srow[kChunkCells];
+    __shared__ std::int64_t sscale_k[kChunkCells];
+    __shared__ std::int64_t sscale_v[kChunkCells];
     __shared__ bool schunk[kChunkCells];
     const std::int32_t t     = blockIdx.x;
     const std::int32_t kv    = blockIdx.y;
@@ -199,12 +224,31 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
         const bool in_chunk  = usable && index >= first_position &&
                               index < first_position + tokens;
         schunk[tid] = in_chunk;
-        srow[tid]   = !usable ? -1
-                    : in_chunk
-                        ? static_cast<std::int64_t>(kChunkHeadDim) *
-                              (kv + static_cast<std::int64_t>(kv_heads) * (index - first_position))
-                        : sparse_cache_offset(block_table[index >> 6], kv, index & 63, 0,
-                                              kChunkHeadDim, kv_heads);
+        // A quantized cache already holds the chunk: the op appends before attending, so the codes
+        // are the authoritative copy and `new_k`/`new_v` (bf16) are not consulted.
+        srow[tid]   = !usable
+                          ? -1
+                          : (kMode != ChunkKvMode::Bf16 || !in_chunk)
+                                ? sparse_cache_offset(block_table[index >> 6], kv, index & 63, 0,
+                                                      kChunkHeadDim, kv_heads)
+                                : static_cast<std::int64_t>(kChunkHeadDim) *
+                                      (kv + static_cast<std::int64_t>(kv_heads) *
+                                                (index - first_position));
+        if (kMode != ChunkKvMode::Bf16) {
+            schunk[tid] = false;
+            if (usable) {
+                const std::int32_t page = block_table[index >> 6];
+                const std::int32_t off  = index & 63;
+                // One scale plane entry per row for fp8, four per row for int8's 64-wide groups.
+                const std::int32_t plane =
+                    kMode == ChunkKvMode::Fp8 ? 1 : (kChunkHeadDim / kChunkScaleGroup);
+                sscale_k[tid] = sparse_cache_offset(page, kv, off, 0, plane, kv_heads);
+                sscale_v[tid] = sscale_k[tid];
+            } else {
+                sscale_k[tid] = 0;
+                sscale_v[tid] = 0;
+            }
+        }
     }
     __syncthreads();
 
@@ -214,14 +258,28 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
             if (lane < group) { scores[lane][c] = -CUDART_INF_F; }
             continue;
         }
-        const __nv_bfloat16* k_row = schunk[c] ? new_k : cache_k;
-        const uint4 packed = *reinterpret_cast<const uint4*>(k_row + srow[c] + lane * 8);
-        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
         float k_local[8];
-        for (std::int32_t j = 0; j < 4; ++j) {
-            const float2 both  = __bfloat1622float2(pairs[j]);
-            k_local[2 * j]     = both.x;
-            k_local[2 * j + 1] = both.y;
+        if constexpr (kMode == ChunkKvMode::Bf16) {
+            const __nv_bfloat16* k_row = schunk[c] ? new_k : cache_k_bf16;
+            const uint4 packed = *reinterpret_cast<const uint4*>(k_row + srow[c] + lane * 8);
+            const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+            for (std::int32_t j = 0; j < 4; ++j) {
+                const float2 both  = __bfloat1622float2(pairs[j]);
+                k_local[2 * j]     = both.x;
+                k_local[2 * j + 1] = both.y;
+            }
+        } else {
+            // Eight code bytes per lane cover the same eight dimensions the bf16 path reads.
+            const std::uint64_t codes =
+                *reinterpret_cast<const std::uint64_t*>(cache_k_code + srow[c] + lane * 8);
+            // One row scale for fp8; one 64-wide group scale for int8.
+            const std::int32_t scale_index =
+                sscale_k[c] + (kMode == ChunkKvMode::Int8 ? (lane * 8) / kChunkScaleGroup : 0);
+            const __half scale = cache_k_scale_half[scale_index];
+            for (std::int32_t j = 0; j < 8; ++j) {
+                k_local[j] = chunk_kv_code(
+                    kMode, static_cast<std::uint8_t>((codes >> (8 * j)) & 0xFF), scale);
+            }
         }
         for (std::int32_t h = 0; h < group; ++h) {
             // Two 16-byte shared loads per head; scalar reads of a lane-strided row would bank
@@ -269,8 +327,15 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     for (std::int32_t h = 0; h < group; ++h) { acc[h] = 0.0F; }
     for (std::int32_t c = 0; c < chunk_size; ++c) {
         if (srow[c] < 0) { continue; }
-        const float v = schunk[c] ? __bfloat162float(new_v[srow[c] + tid])
-                                  : __half2float(cache_v[srow[c] + tid]);
+        float v = 0.0F;
+        if constexpr (kMode == ChunkKvMode::Bf16) {
+            v = schunk[c] ? __bfloat162float(new_v[srow[c] + tid])
+                          : __half2float(cache_v_half[srow[c] + tid]);
+        } else {
+            const std::int32_t scale_index =
+                sscale_v[c] + (kMode == ChunkKvMode::Int8 ? tid / kChunkScaleGroup : 0);
+            v = chunk_kv_code(kMode, cache_v_code[srow[c] + tid], cache_v_scale_half[scale_index]);
+        }
         for (std::int32_t h = 0; h < group; ++h) { acc[h] = fmaf(scores[h][c], v, acc[h]); }
     }
     for (std::int32_t h = 0; h < group; ++h) {

@@ -37,7 +37,11 @@ ninfer::EngineOptions engine_options(const char* artifact) {
 
 ninfer::RequestOptions greedy_request() {
     ninfer::RequestOptions request;
-    request.execution.requested_output_tokens = 16;
+    // How many tokens to ask for; fewer steps makes "where does it start" cheap to answer.
+    const char* tokens_env                     = std::getenv("NINFER_BATCH_INVARIANCE_TOKENS");
+    request.execution.requested_output_tokens  = tokens_env != nullptr
+                                                     ? static_cast<std::uint32_t>(std::atoi(tokens_env))
+                                                     : 16U;
     request.execution.sampling.temperature    = 0.0F;
     // NINFER_BATCH_INVARIANCE_NO_REUSE reproduces the §21b experiment in this harness: with prefix
     // reuse off there is no cache entry for the second request to share, and the pair should match the

@@ -56,6 +56,36 @@ a single run - the correct statement is "the shared-prefix lane is the wrong one
 Practical consequence for the next measurement: **attribute by resume path, not by lane index**, and run
 the pair several times before concluding anything.
 
+### It starts on the round where the second request joins (measured 2026-12-11)
+
+Sweeping the requested output length in the in-process harness, everything up to twelve tokens agrees
+and the first difference appears at **thirteen**:
+
+```
+tokens=1..12   lane a == lane b: yes | solo == lane a: yes | solo == lane b: yes
+tokens=13      lane a == lane b: NO  | solo == lane a: NO  | solo == lane b: yes
+tokens=14, 16  lane a == lane b: yes | solo == lane a: NO  | solo == lane b: NO
+```
+
+That shape is informative in itself. At thirteen the two lanes disagree **with each other**, and only
+from fourteen do they agree again while both differ from solo. The natural reading is that thirteen is
+the round in which the second request stops being alone and joins the first one's batch: before that
+they are two separate single-request runs (hence identical), and at that round one lane is mid-flight
+while the other is not.
+
+So the defect needs a **batched round whose lanes have different absolute positions**, which is exactly
+the case the round machinery has to handle through `CausalAttentionExecutionEnvelope` (built from
+`maximum_frontier + 1`) and `valid_columns` (per lane). That is where to look next, and it explains why
+every op-level test passed: they were fed lanes with distinct *data* but the same shape, not lanes at
+different positions in one round.
+
+### Next
+
+Instrument the batched ordinary decode in-process (safe here, no request to cancel): print each lane's
+`cache_positions`, its `valid_columns`, and the envelope the round was built with, for the round where
+two lanes have different frontiers. Compare the logits of the late-joining lane against its own solo run
+at the same step.
+
 ### The prefix cache is not the cause - the batch shape is (measured 2026-12-11)
 
 Running the in-process harness with prefix reuse turned off reproduces the divergence **unchanged**:

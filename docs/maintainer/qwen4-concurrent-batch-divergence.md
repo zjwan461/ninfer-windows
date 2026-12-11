@@ -85,6 +85,39 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### Reading the ksplit kernel does not show a T-dependent reduction
+
+`q8_ksplit_mma_kernel` uses the live column count in three places, and none of them changes a column's
+arithmetic:
+
+```cpp
+const int live_columns    = TiledColumns ? min(ActiveCols, columns - column_offset) : ActiveCols;
+const int stage_columns   = kRuntimeActive ? live_columns : kStageCols;
+const int items_per_split = stage_columns * (kTileK / 8);      // loop bound for staging
+...
+if (col >= live_columns) return;                                // masks inactive tile columns
+```
+
+Those change *how many* columns are staged and which tile columns are masked off; the staged layout is
+`b_shared[warp][col * kTileK + ...]`, addressed by `col`, so a live column lands in the same place
+either way. Reading code has produced four wrong hypotheses in this investigation, so this is recorded
+as a *negative reading*, not a conclusion: nothing here is obviously T-dependent, which means either the
+difference is deeper in the epilogue or the guess about where it happens is wrong again.
+
+### The measurement that ends this
+
+Do not read further. Run the op directly:
+
+> call `ops::linear` with `t = 2` on two **identical** columns, and compare each column bitwise against a
+> separate call with `t = 1` on the same data, for `n = 2048, k = 4096, Q8_G32_FP16`.
+
+If the two columns match their single-column runs, this kernel is exonerated and the difference is
+somewhere in the engine's orchestration after all. If they do not, the exact column and the exact bit
+pattern localise it inside the kernel, and there is nothing left to guess about.
+
+That is a small test with an existing weight from the artifact, and it is the same column-by-column form
+this note has now asked for on three different ops.
+
 ### The path is ops::linear, Q8_G32_FP16, and one kernel instance takes both column counts
 
 Withdrawing the above also required finding what the batched path really runs. A print inside

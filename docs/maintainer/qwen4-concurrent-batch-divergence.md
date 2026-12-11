@@ -253,6 +253,37 @@ assumption that cost sixteen candidates earlier, so it deserves a check rather t
 Everything else in this note stands: the nine other fixes are unconditional wins, and the second cause (a
 residual difference appearing after seventeen steps) is unrelated to this trade.
 
+### The boundary is not structural - it follows the trajectory
+
+The window argument predicted that a one-token-longer prompt would move the disagreement one step earlier (window
+57 at 33 output tokens instead of 34). It does not behave that way:
+
+```
+prompt 23 tokens   33 output tokens (window 56)   lanes agree
+                   34 output tokens (window 57)   lanes disagree
+prompt 24 tokens   32 output tokens (window 56)   lanes DISAGREE
+                   33 output tokens (window 57)   lanes disagree
+```
+
+So the disagreement is not tied to the window size, the tile boundary or the step count. It moved **earlier** when
+the prompt changed, which is what a small numeric difference does when a different trajectory happens to reach an
+argmax tie sooner.
+
+That also means the experiment was not a controlled comparison - adding a token changes the prompt's content, not
+just the geometry - and the same is true of the whole 16/17 and 33/34 framing. **There is no threshold event to
+find; there is a small difference present from early in the run whose visible effect depends on the trajectory.**
+
+Which is exactly why the missing observable matters: the difference is below the token level, so only a per-step
+numeric comparison of the two distributions can localise it. Every boundary hunt in this note - 13, 16, 17, 33,
+34 - has been an attempt to infer a sub-token difference from where an argmax happened to flip.
+
+### Next
+
+Stop looking for thresholds. The one measurement that would find it is the logprob (or top-k logit) on the
+generated delta, comparing a solo round and a batched round step by step. Until that exists, the honest state is:
+one root cause found and fixed (the MoE dispatch), a second sub-token difference present from early in a batched
+run, and no instrument in the tree that can see it.
+
 ### The lanes' inputs are consistent, so it is not binding
 
 `NINFER_PROBE_INPUTS=1` at 34 tokens captures 67 rounds, and in **every one of them** `lane0.position -

@@ -86,7 +86,13 @@ int main() {
     const std::string prompt_text =
         "The user is asking a simple factual question: what is the capital of Japan?\n"
         "Answer in one short sentence.";
-    const std::vector<ninfer::TokenId> prompt = engine.tokenize_text(prompt_text);
+    std::vector<ninfer::TokenId> prompt = engine.tokenize_text(prompt_text);
+    // NINFER_BATCH_INVARIANCE_PROMPT_EXTRA=N lengthens the prompt by N tokens, which shifts the attention
+    // window at a given output length and separates "the boundary is a window size" from "it is a step count".
+    if (const char* extra = std::getenv("NINFER_BATCH_INVARIANCE_PROMPT_EXTRA"); extra != nullptr) {
+        const int count = std::atoi(extra);
+        for (int i = 0; i < count; ++i) { prompt.push_back(prompt.back()); }
+    }
 
     const std::vector<ninfer::TokenId> solo =
         engine.generate(engine.prepare_tokens(prompt), greedy_request()).generated_token_ids;

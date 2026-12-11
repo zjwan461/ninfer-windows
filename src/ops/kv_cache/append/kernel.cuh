@@ -87,9 +87,11 @@ __global__ void kv_cache_append_full_bf16_kernel(const __nv_bfloat16* __restrict
     const int kv_head  = tmp % Geometry::KVHeads;
     const int token    = tmp / Geometry::KVHeads;
     const int d        = vec * VecElems;
-    const int position = positions[0] + token;
+    // Each column has its own position and its own lane when a round carries several sequences;
+    // positions[0] + token assumed both were contiguous.
+    const int position = positions[token];
     const int lane     = static_cast<int>(threadIdx.x) & 31;
-    const std::int32_t* block_table = metadata.block_table();
+    const std::int32_t* block_table = metadata.block_table(token);
     int physical_page               = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
     const std::int64_t src_off =
         static_cast<std::int64_t>(d) + static_cast<std::int64_t>(kKVCacheAppendFullHeadDim) *

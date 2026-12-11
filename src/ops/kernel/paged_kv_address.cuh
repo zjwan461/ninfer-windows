@@ -17,6 +17,11 @@ struct PagedKVDirectMetadata {
     __device__ __forceinline__ std::int32_t valid_tokens(std::int32_t width) const { return width; }
 
     __device__ __forceinline__ const std::int32_t* block_table() const { return table; }
+
+    // Already specialised to one sequence, so a column makes no difference.
+    __device__ __forceinline__ const std::int32_t* block_table(std::int32_t) const {
+        return table;
+    }
 };
 
 template <bool Masked>
@@ -25,6 +30,10 @@ struct PagedKVBatchMetadata {
     const std::int32_t* valid_columns;
     const std::int32_t* table_rows;
     std::int32_t table_stride;
+    // 0 when every column of the launch belongs to the sequence in row 0 (prefill, verify, a single
+    // decode); 1 when each column is its own lane. A batched round needs 1 or every lane writes and
+    // reads through lane 0's block table.
+    std::int32_t row_stride = 0;
 
     __device__ __forceinline__ std::int32_t valid_tokens(std::int32_t width) const {
         if constexpr (Masked) {
@@ -36,6 +45,12 @@ struct PagedKVBatchMetadata {
 
     __device__ __forceinline__ const std::int32_t* block_table() const {
         return tables + static_cast<std::int64_t>(table_rows[0]) * table_stride;
+    }
+
+    // The block table of the lane owning `column`.
+    __device__ __forceinline__ const std::int32_t* block_table(std::int32_t column) const {
+        return tables +
+               static_cast<std::int64_t>(table_rows[column * row_stride]) * table_stride;
     }
 };
 

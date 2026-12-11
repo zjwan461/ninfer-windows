@@ -85,6 +85,51 @@ So the defect is the textbook batch-invariance problem after all - **a batch of 
 different arithmetic from a batch of one, from the first block onwards** - and the earlier hunt for a
 structural discontinuity at a particular round was chasing the symptom.
 
+### The append fix is in: two real bugs there, and neither is this one
+
+Both assumptions in `kv_cache/append/kernel.cuh` are fixed:
+
+```cpp
+// before
+const int position = positions[0] + token;             // contiguous positions
+const std::int32_t* block_table = metadata.block_table();   // lane 0's table
+// after
+const int position = positions[token];
+const std::int32_t* block_table = metadata.block_table(token);
+```
+
+with `row_stride` on `PagedKVBatchMetadata` (0 for one sequence, 1 when every column is its own lane) and the
+three launch sites deriving it as `(table_rows.ne[0] > 1 && table_rows.ne[0] == positions.ne[0]) ? 1 : 0`.
+
+The divergence is unchanged: `lane a == lane b: yes | solo == lane a: NO | solo == lane b: NO`. Both fixes are
+kept - a batched append that writes into another lane's pages and computes positions as `positions[0] + token`
+is wrong regardless of what the outputs look like.
+
+That is the ninth and tenth confirmed defect of this investigation, and the thirteenth and fourteenth
+candidate to be shown not to be the cause of the divergence.
+
+### The pattern that is now undeniable
+
+Nine defects fixed, fourteen candidates excluded, and the divergence has survived every one. Each fix removed
+a real wrongness and each was found by reading for the **same assumption**: *"all columns of a round belong
+to one sequence"*. That assumption is falsified in the append, in the sparse attention row index, in the
+sparse in-round classification, and in the envelope.
+
+The divergence itself has resisted all of them, and the input comparison says why it must: for the lane that
+moves, `positions`, the block-table row and the envelope **all match the solo run**. So what is left is
+inside the attention computation for a two-column tile, with every decomposition hypothesis excluded.
+
+### Next session, in order
+
+1. Read `causal_attention_small_t_launch_for` end to end for `involvement.tokens == 2` against `== 1`,
+   looking for anything keyed on the **tile** rather than the column - not the split count (excluded), not the
+   window (excluded), but the mask construction and the `m`/`l` denominators.
+2. If that reads clean, write the op-level test: one column against two identical columns, compared bitwise,
+   for this op - the test that would have caught the append bug and the row-index bug as well.
+3. Only then consider whether the objective is reachable: with nine real defects behind it, the honest
+   question is whether "batch of one and batch of two agree bitwise" is a property this engine was built to
+   have at all.
+
 ### A second confirmed write bug: the batched KV append uses lane 0's block table
 
 Chasing what writes to the cache rather than what reads it turned up this, in the shared metadata:

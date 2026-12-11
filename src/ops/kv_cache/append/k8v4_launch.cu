@@ -68,6 +68,8 @@ void kv_cache_append_k8v4_batch_launch(const Tensor& k, const Tensor& v, const T
                 Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
             .table_rows   = static_cast<const std::int32_t*>(table_rows.data),
             .table_stride = cache.block_tables.ne[0],
+            // One row per column means each column is its own lane.
+            .row_stride   = (table_rows.ne[0] > 1 && table_rows.ne[0] == positions.ne[0]) ? 1 : 0,
         };
         dispatch_k8v4(k, v, positions, cache, metadata, stream);
     };

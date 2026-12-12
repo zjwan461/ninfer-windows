@@ -1569,7 +1569,21 @@ decode, while the one-column gate on the same request gives 41/159 and 125 tok/s
 is unaffected in both (3897-4015 tok/s). The failure needs three things together (262 144 context,
 `--ngram chain`'s wide window, CUDA graphs); with graphs off in the CLI it does not happen.
 
-So the 2-7 column window keeps the dense route for now. The next step is the capture path rather
+That read was wrong, and the instrument that settled it is worth recording. Two things were confused.
+First, the serving path's verify calls are sixteen columns wide (`--ngram chain`), not four, so the
+`tokens < 8` filter used to look for them matched nothing and "no output" was read as "not routed
+there". Second, hashing the attention output of the same steps - 256 floats, FNV-1a, printed per call
+- shows the tiled and dense routes producing **bit-identical** verify output on the serving path
+(`aef0bff7d12c6484`, `cceeb01523903195`, `309b0157ec2cb555`, ... the same six hashes on both routes).
+The route changes cost, not values.
+
+What the serving acceptance rate does is vary run to run with everything else fixed: 48/64, 34/96,
+41/159, 31/94, 4/27 and 0/279 across runs of the same build, weights, prompt and flags. That
+variation is the open question, and it belongs to the batch-divergence line rather than to this
+kernel. The 0/279 sample that started this investigation was one draw from it, not an effect of the
+route.
+
+The window therefore uses the tiled route like every other column count. The next step is the capture path rather
 than the kernel: compare the arena layout a capture bakes against the eager one, since this branch
 allocates its split-K partials per call (`part_acc` is `tiles x kv_heads x chunks x 16` floats, 16 MB
 at the wide window) and the retry loop that avoids overlapping them only inspects q, selection,

@@ -325,9 +325,12 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
          cache.storage == KvCacheStorage::RK4V4E8 ||
          cache.storage == KvCacheStorage::RK2V4E8) &&
         width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup &&
-        // A single column is the plain decode shape. A wider verify window stays on the dense
-        // route: measured through the serving path (CUDA graphs, MTP) the tiled form was slower
-        // there than the dense one, so that case needs its own investigation before it moves.
+        // A single column is the plain decode shape and a prefill chunk is many; a 2-7 column verify
+        // window stays on the dense route. Admitting it measured 2.5x faster in the CLI with CUDA
+        // graphs off (87 vs 35 tok/s, identical output) and equal with them on (143.6 vs 143.4, same
+        // 48 accepted), but the serving path - 262k context, --ngram chain's wide window, graphs -
+        // reproducibly accepts no drafts at all (0/279, 71 tok/s). Until that path is understood the
+        // window keeps the route it already had.
         (tokens == 1 || tokens >= 8) &&
         ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
         constexpr std::int32_t kTile = 32;

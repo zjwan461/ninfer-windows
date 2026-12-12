@@ -1547,3 +1547,31 @@ selection* but ran 12x slower: an exact rank merge over `splits x k` candidates 
 With the dtype fix in, the budget is again the one in §19 minus that defect: the projections hold
 74% of the step at 357-510 GB/s of the card's ~700 GB/s, so what remains is GEMV efficiency worth
 perhaps 25-35% in total rather than a structural 2x, and no single stage owns it.
+### 19.2 The verify window: 2.5x in the CLI, nothing accepted through serving (2026-12-12)
+
+Admitting the 2-7 column verify window (MTP drafts) to the tiled path was measured four ways, 10 223
+token prompt, rk4v4-e8, `--spec mtp --draft-tokens 3 --lm-head-draft`:
+
+| CUDA graphs | verify route | decode | drafts accepted |
+|---|---|---|---|
+| off | dense | 35.5 tok/s | 25 |
+| off | tiled | **87.0** | 34 |
+| on | dense | 141.8 / 143.4 | 48 |
+| on | tiled | 143.6 / 143.6 | 48 |
+
+With graphs off the tiled route is 2.5x faster and the generated text is byte-identical to the dense
+route; with graphs on the two are equal and accept the same drafts. So the window itself is correct
+and worth the change in the eager path.
+
+Through the serving path it is not. The same build - one-column gate replaced by an all-columns gate,
+nothing else changed - reproducibly accepts **no drafts at all**: 279 drafted, 0 accepted, 71 tok/s
+decode, while the one-column gate on the same request gives 41/159 and 125 tok/s. Prompt processing
+is unaffected in both (3897-4015 tok/s). The failure needs three things together (262 144 context,
+`--ngram chain`'s wide window, CUDA graphs); with graphs off in the CLI it does not happen.
+
+So the 2-7 column window keeps the dense route for now. The next step is the capture path rather
+than the kernel: compare the arena layout a capture bakes against the eager one, since this branch
+allocates its split-K partials per call (`part_acc` is `tiles x kv_heads x chunks x 16` floats, 16 MB
+at the wide window) and the retry loop that avoids overlapping them only inspects q, selection,
+positions and out. An overlap that is harmless when the arena is rewound per layer would be a live
+aliasing bug inside a captured step.

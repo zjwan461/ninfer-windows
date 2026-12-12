@@ -1549,6 +1549,9 @@ With the dtype fix in, the budget is again the one in §19 minus that defect: th
 perhaps 25-35% in total rather than a structural 2x, and no single stage owns it.
 ### 19.2 The verify window: 2.5x in the CLI, nothing accepted through serving (2026-12-12)
 
+> Superseded by §22: the route was not writing its output at all. The measurements below are correct;
+> the attribution to the verify window itself is not.
+
 Admitting the 2-7 column verify window (MTP drafts) to the tiled path was measured four ways, 10 223
 token prompt, rk4v4-e8, `--spec mtp --draft-tokens 3 --lm-head-draft`:
 
@@ -1628,6 +1631,9 @@ half is q8_g32_fp16 while the experts are q4_g64_fp16, and the hyper-connection 
 converter decision (Q4 or lower for the dense tensors), not another kernel.
 ## 21. The tiled verify window silently killed MTP (2026-12-12)
 
+> Superseded by §22: the launcher never started the merge kernel, so the window computed nothing.
+> Drafts died because the output tensor was never written, not because of the window.
+
 `3e1ecac6` admitted the 2-7 column verify window to the tiled kernel because a CLI run measured
 87.0 tok/s against the dense route's 35.5 with CUDA graphs off. On the serving path it broke the
 speculative loop without changing the visible answer, which is why two earlier checks missed it.
@@ -1663,6 +1669,8 @@ What to test next, in order:
    wrong rows for the columns it is verifying - enough to lose every draft while leaving the argmax
    intact. A warm request (prefix reused, `cache_n > 0`) accepts normally, which fits.
 ## 22. The tiled quantized route never wrote its output (2026-12-13)
+
+Resolves §19.2 and §21. The gate now admits every column count.
 
 The tiled kernel grew a quantized load this session, and its launcher - `sparse_attention_chunk_quant_launch` - started the chunk kernel and then returned. The chunk kernel only writes the split-K partials; the merge kernel that turns them into the caller's output tensor was never launched. Everything that ran through that route therefore read whatever the output buffer happened to hold.
 

@@ -325,11 +325,13 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
          cache.storage == KvCacheStorage::RK4V4E8 ||
          cache.storage == KvCacheStorage::RK2V4E8) &&
         width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup &&
-        // Every column count: a decode round is one column, a verify window is a handful, a prefill
-        // chunk is many, and the tiled kernel takes them all. The verify window was checked on the
-        // serving path (262k context, --ngram chain's wide window, CUDA graphs) by hashing the
-        // attention output of the same steps: identical to the dense route, so the route only changes
-        // cost. It measures 2.5x faster with graphs off (87.0 vs 35.5 tok/s) and equal with them on.
+        // A decode round (one column) and a prefill chunk (many) take the tiled route; a 2-7 column
+        // verify window keeps the dense one. Admitting the window measured 2.5x faster with CUDA
+        // graphs off, but on the serving path it silently kills MTP: the same 3423-token cold prompt
+        // drafted 87 and accepted 0 through the tiled window, and 17 of 40 through the dense one, with
+        // the final text unchanged - the drafts are sensitive to logits the greedy output does not
+        // see. Correctness of the speculative loop wins over the eager-path speed.
+        (tokens == 1 || tokens >= 8) &&
         ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
         constexpr std::int32_t kTile = 32;
         const std::int32_t chunks    = (rows + kCells - 1) / kCells;

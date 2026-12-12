@@ -1514,7 +1514,8 @@ It only looked acceptable at the short prompts the earlier checks used: a 38-tok
 ten pools, so the serial walk is short, and it degrades linearly with context - which is the regime
 a real request is in.
 
-The tiled kernel takes any column count, so the gate now admits one column:
+The tiled kernel takes any column count, and the gate now admits a single column - the plain decode
+shape - while a wider verify window (2-7 columns) stays on the dense route:
 
 | KV | decode before | decode after | text vs dense route |
 |---|---|---|---|
@@ -1524,8 +1525,17 @@ The tiled kernel takes any column count, so the gate now admits one column:
 
 Measured at a 10 223-token prompt, 32768 context, `--max-new 16 --greedy --no-cuda-graph`. All
 storages now land within 1.5% of each other (bf16 77.2, fp8 77.7, int8 76.7), so the KV dtype no
-longer changes decode speed. With `--spec mtp --draft-tokens 3 --lm-head-draft` the same run reports
-85.2 tok/s.
+longer changes decode speed. Prefill is unaffected (2.90k tok/s at 10k, 3.30k at 20k) and through the
+serving path with `--spec mtp --draft-tokens 3 --lm-head-draft --ngram chain` the same 10k request
+reports 3894 tok/s prompt and 144 tok/s decode, against 142 before the change.
+
+The wider verify window is deliberately left on the dense route. Admitting it there measured
+86.8 tok/s against the dense route's 34.2 in the CLI with identical output, but through the serving
+path - CUDA graphs, MTP - the same build reported 73 tok/s decode against 143 with the window on the
+dense route, and no drafts were accepted. The two measurements disagree on the same kernel, so that
+case gets its own investigation rather than a gate widened on CLI evidence; a first attempt that
+gated on `tokens <= 1` also silently dropped prefill back to the dense path (3894 -> 370 tok/s
+prompt), which is why the gate is now `tokens == 1 || tokens >= 8`.
 
 One optimization was tried and rejected, recorded so it is not repeated. The decode pool top-k
 looked like the biggest latency item because a single column means one block scanning the whole

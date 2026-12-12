@@ -1626,3 +1626,39 @@ perhaps a quarter to a third and no single large item. The larger lever is the a
 half is q8_g32_fp16 while the experts are q4_g64_fp16, and the hyper-connection block alone reads
 2.1 GB per step, more than an IQ2-class artifact would read in total. A faster decode here is a
 converter decision (Q4 or lower for the dense tensors), not another kernel.
+## 21. The tiled verify window silently killed MTP (2026-12-12)
+
+`3e1ecac6` admitted the 2-7 column verify window to the tiled kernel because a CLI run measured
+87.0 tok/s against the dense route's 35.5 with CUDA graphs off. On the serving path it broke the
+speculative loop without changing the visible answer, which is why two earlier checks missed it.
+
+The measurement that shows it, same 3 423-token cold prompt, same build, one flag apart:
+
+| verify route | drafts | accepted | decode | prefill |
+|---|---|---|---|---|
+| tiled window | 87 | **0** | 56.2 tok/s | 778 ms |
+| dense window (`NINFER_SPARSE_PREFILL_DENSE=1`) | 40 | **17** | 37.5 tok/s | 5 078 ms |
+
+Both routes produce the same final text, so "identical continuation" and "hashes of the attention
+output match" were both the wrong checks: drafts are decided by logits at positions the greedy
+argmax never exposes. The earlier hash comparison was inconclusive for a second reason too - its
+`tokens != 1024` filter matched the partial prefill chunk (a chunk shorter than the cap), not the
+verify calls, so it compared the wrong launches.
+
+`8efe84ad` reverts the gate to `tokens == 1 || tokens >= 8`; the same request then accepts 15 of 46
+again. The eager-path gain is given up until the mismatch is understood, which is the right trade for
+a working speculative decoder.
+
+What to test next, in order:
+
+1. An op-level A/B for the rotated storages at 1, 2, 4, 6 and 16 columns, comparing the tiled kernel
+   against the dense one on one quantized cache. No such test exists - both `test_sparse_attention`
+   and `test_sparse_attention_wide` fix `KvCacheStorage::BFloat16` and four columns, which is exactly
+   how this reached serving. `tests/ops/softmax_attention/causal_cache.cpp` already has the
+   per-storage layout table to build the cache from.
+2. The prime suspect is the in-chunk rows. The dense kernel reads them from `new_k`/`new_v` (bf16) and
+   applies the H64 rotation per row; the tiled quantized kernel was written to ignore that bypass and
+   read the paged cache for every row, on the assumption that the op appends the chunk before
+   attending. If that ordering holds for prefill but not for a verify round, the tiled route sees the
+   wrong rows for the columns it is verifying - enough to lose every draft while leaving the argmax
+   intact. A warm request (prefix reused, `cache_n > 0`) accepts normally, which fits.

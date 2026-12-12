@@ -331,7 +331,7 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
         // drafted 87 and accepted 0 through the tiled window, and 17 of 40 through the dense one, with
         // the final text unchanged - the drafts are sensitive to logits the greedy output does not
         // see. Correctness of the speculative loop wins over the eager-path speed.
-        (tokens == 1 || tokens >= 8) &&
+        (tokens == 1 || tokens >= 8 || ::getenv("NINFER_SPARSE_TILED_VERIFY") != nullptr) &&
         ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
         constexpr std::int32_t kTile = 32;
         const std::int32_t chunks    = (rows + kCells - 1) / kCells;

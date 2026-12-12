@@ -101,6 +101,15 @@ void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selectio
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
                     static_cast<unsigned>(chunks));
     const std::int32_t group = heads / kv_heads;
+    // The chunk kernel only writes the split-K partials; without this the caller's output tensor is
+    // never written at all.
+    const auto finish = [&] {
+        const dim3 merge_grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
+        sparse_attention_merge_kernel<<<merge_grid, kThreads, 0, stream>>>(
+            static_cast<const float*>(part_m.data), static_cast<const float*>(part_l.data),
+            static_cast<const float*>(part_acc.data), heads, chunks, kv_heads, tokens,
+            static_cast<__nv_bfloat16*>(out.data));
+    };
     const auto launch = [&]<int kGroup, ChunkKvMode kMode>() {
         sparse_attention_chunk_kernel<kGroup, kMode><<<grid, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data), nullptr, nullptr,
@@ -160,6 +169,7 @@ void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selectio
             default: throw std::invalid_argument("sparse_attention: unsupported group");
             }
         }
+        finish();
         return;
     }
     if (fp8) {
@@ -181,6 +191,7 @@ void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selectio
         default: throw std::invalid_argument("sparse_attention: unsupported group for int8 chunk");
         }
     }
+    finish();
 }
 void sparse_attention_launch(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
                              const Tensor& selection, const Tensor& positions,

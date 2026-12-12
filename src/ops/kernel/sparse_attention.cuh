@@ -292,6 +292,7 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     }
     __syncthreads();
 
+
     // One warp per cell: one 16-byte key load per lane serves every head of the group.
     for (std::int32_t c = warp; c < chunk_size; c += kChunkWarps) {
         if (srow[c] < 0) {

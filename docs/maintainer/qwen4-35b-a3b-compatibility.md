@@ -1662,3 +1662,33 @@ What to test next, in order:
    attending. If that ordering holds for prefill but not for a verify round, the tiled route sees the
    wrong rows for the columns it is verifying - enough to lose every draft while leaving the argmax
    intact. A warm request (prefix reused, `cache_n > 0`) accepts normally, which fits.
+## 22. The tiled quantized route never wrote its output (2026-12-13)
+
+The tiled kernel grew a quantized load this session, and its launcher - `sparse_attention_chunk_quant_launch` - started the chunk kernel and then returned. The chunk kernel only writes the split-K partials; the merge kernel that turns them into the caller's output tensor was never launched. Everything that ran through that route therefore read whatever the output buffer happened to hold.
+
+That single omission explains the two symptoms that this session spent hours attributing elsewhere:
+
+* a two-column verify window through the tiled route accepted **none** of 87 drafts on the serving path, while the dense route accepted 17 of 40 with the *same* final text - the drafts were reading garbage logits, and greedy text can survive a lot of garbage;
+* the reported fp8 KV degeneration to a repeated character, which an unvalidated route change could hide.
+
+The fix is one `finish()` lambda that launches `sparse_attention_merge_kernel` on every dispatch path, the rotated one included (it returns early).
+
+The op-level A/B test that now guards this (`tests/ops/test_sparse_attention_quant_ab_test`) compares both routes on one quantized cache at 1, 2, 4, 6 and 16 columns. Against the dense route the tiled route is exact to the bf16 output for the integer codecs:
+
+| storage | max_abs at 16 columns |
+|---|---|
+| int8 | 4.9e-4 |
+| rk8v4 | 3.8e-6 |
+| rk4v4 / rk4v4-e8 | 3.1e-5 |
+| rk2v4-e8 | 1.2e-4 |
+| fp8 | 7.0e-2, i.e. one e4m3 quantum (2^-3) at an output of 1.2 |
+
+With the merge in place the default gate admits every column count, and the serving path measures, rk4v4-e8 at a 10 223-token prompt with MTP:
+
+| | before the fix | after |
+|---|---|---|
+| first (cold) request decode | 56 tok/s, 0 drafts of 87 | **164 tok/s, 53 of 122** |
+| prefix-cached request decode | 126-143 tok/s | **184 tok/s, 61 of 122** |
+| prefill | 3.9-4.0k tok/s | 4.0k tok/s |
+
+Two lessons worth keeping: an op that returns early on one dispatch path needs the same completion step on every path, and a text comparison is not a correctness check when the same answer can come from a stale buffer.

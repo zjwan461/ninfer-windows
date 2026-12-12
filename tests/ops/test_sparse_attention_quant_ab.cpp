@@ -68,7 +68,7 @@ struct Case {
     std::string error;
 };
 
-Case run_route(KvCacheStorage storage, std::int32_t tokens, bool tiled) {
+Case run_route(KvCacheStorage storage, std::int32_t tokens, bool tiled, bool include_chunk) {
     const PagedKVStorageLayout layout = paged_kv_storage_layout(storage, kWidth);
     const std::size_t rows = static_cast<std::size_t>(kCells) * kKv * kPages;
     const std::size_t k_code_bytes =
@@ -124,11 +124,17 @@ Case run_route(KvCacheStorage storage, std::int32_t tokens, bool tiled) {
     round_to_bf16(new_k);
     round_to_bf16(new_v);
 
-    // The selection never leaves the cache: both routes must read the same codes.
+    // Two shapes of selection. The plain one never leaves the cache, so both routes must read the
+    // same codes. The in-chunk one ends with the round's own rows, which only the fp8 and int8 dense
+    // kernels also read from the cache (the rotated ones take those rows from new_k/new_v by design,
+    // which is a codec difference rather than a tiling one and is covered by the model-level check).
     std::vector<std::int32_t> selection(static_cast<std::size_t>(kRows) * tokens, -1);
+    const std::int32_t cached = include_chunk ? kRows - tokens : kRows;
     for (std::int32_t t = 0; t < tokens; ++t) {
         for (std::int32_t r = 0; r < kRows; ++r) {
-            selection[static_cast<std::size_t>(r) + static_cast<std::size_t>(kRows) * t] = r;
+            const std::int32_t index =
+                r < cached ? r : kPos + (r - cached);
+            selection[static_cast<std::size_t>(r) + static_cast<std::size_t>(kRows) * t] = index;
         }
     }
     std::vector<std::int32_t> positions(tokens);
@@ -207,8 +213,8 @@ int run_ab() {
             continue;
         }
         for (const std::int32_t tokens : kColumns) {
-            const Case dense = run_route(storage, tokens, false);
-            const Case tiled = run_route(storage, tokens, true);
+            const Case dense = run_route(storage, tokens, false, false);
+            const Case tiled = run_route(storage, tokens, true, false);
             if (!dense.ran || !tiled.ran) {
                 ++failures;
                 std::cout << "  FAIL " << storage_name(storage) << " columns=" << tokens
@@ -245,10 +251,47 @@ int run_ab() {
     return failures;
 }
 
+int run_in_chunk() {
+    int failures = 0;
+    // int8 only: its dense split kernel takes the chunk's own rows from the cache, exactly like the
+    // tiled path, so the two are comparing the same bytes. The fp8 split kernel takes them from the
+    // raw bf16 new_k/new_v instead, which makes that comparison a codec difference (up to half the
+    // value at e4m3's resolution) rather than a tiling one; the model-level check covers it.
+    for (const KvCacheStorage storage : {KvCacheStorage::Int8Group64}) {
+        for (const std::int32_t tokens : kColumns) {
+            const Case dense = run_route(storage, tokens, false, true);
+            const Case tiled = run_route(storage, tokens, true, true);
+            if (!dense.ran || !tiled.ran) {
+                ++failures;
+                std::cout << "  FAIL " << storage_name(storage) << " in-chunk columns=" << tokens
+                          << " did not run\n";
+                continue;
+            }
+            double max_abs = 0.0;
+            double max_rel = 0.0;
+            for (std::size_t i = 0; i < dense.out.size(); ++i) {
+                const double a    = dense.out[i];
+                const double b    = tiled.out[i];
+                const double diff = std::abs(a - b);
+                max_abs           = std::max(max_abs, diff);
+                if (std::abs(b) > 1.0e-3) { max_rel = std::max(max_rel, diff / std::abs(b)); }
+            }
+            const double rel_limit = storage == KvCacheStorage::Fp8E4M3Row256 ? 7.0e-2 : 5.0e-2;
+            const double abs_limit = storage == KvCacheStorage::Fp8E4M3Row256 ? 1.0e-1 : 5.0e-2;
+            const bool ok = max_abs <= abs_limit && max_rel <= rel_limit;
+            if (!ok) { ++failures; }
+            std::cout << "  " << (ok ? "ok  " : "FAIL") << " " << storage_name(storage)
+                      << " in-chunk columns=" << tokens << " max_abs=" << max_abs
+                      << " max_rel=" << max_rel << "\n";
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    const int failures = run_ab();
+    const int failures = run_ab() + run_in_chunk();
     if (failures == 0) { std::cout << "OK sparse_attention_quant_ab\n"; }
     return failures == 0 ? 0 : 1;
 }

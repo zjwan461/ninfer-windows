@@ -1457,3 +1457,48 @@ Measured on this artifact (same method as §18: 10 223-token prompt, 16384 conte
 
 `rk8v4` and `rk2v4-e8` produce byte-identical continuations at 20.4k tokens as well. `sparse_attention`
 and the op suite stay green.
+## 19. Decode stage budget: bandwidth where it should be, latency in the selection (2026-12-12)
+
+Decoder speed is 74-77 tok/s single request on this artifact (13.1-13.5 ms/step) at a 10k-token
+context, bf16 KV, `--greedy --no-cuda-graph --max-new 32`. The per-kernel table in §17.9 is from
+2026-12-09 and no longer describes the build, so the stages are now measured directly.
+
+`NINFER_PROFILE_DECODE=1` records one CUDA event per stage boundary and resolves them once at the end
+of the step, so the instrument costs one synchronisation per step instead of one per stage:
+
+```
+build-4080s\apps\ninfer.exe out\qwen4_35b_a3b_q4e_q8.ninfer --messages out\mid_msgs.json \
+  --max-context 16384 --kv-capacity auto --kv-dtype bf16 --prefill-chunk 1024 \
+  --max-new 32 --greedy --no-cuda-graph
+```
+
+| stage | ms/step | share | calls | bytes/step (est.) | effective |
+|---|---|---|---|---|---|
+| hyper (4-stream in_down/in_up/inject) | 4.20 | 31.6% | 80 | ~2.1 GB | 510 GB/s |
+| gdn (a/b/output projection, conv, recurrence) | 2.52 | 19.2% | 30 | ~0.9 GB | 357 GB/s |
+| mlp (MoE: 8 experts) | 2.48 | 18.9% | 40 | ~1.1 GB | 443 GB/s |
+| indexer (score + top-k of the QSA pools) | 1.78 | 13.5% | 10 | ~10 MB | **5.6 GB/s** |
+| dense sparse attention (the gather) | 1.04 | 7.9% | 10 | ~40 MB | **38 GB/s** |
+| head (collapse + lm_head) | 0.81 | 6.2% | 1 | ~0.32 GB | 395 GB/s |
+| hyper_apply | 0.31 | 2.4% | 80 | - | - |
+
+Two conclusions follow.
+
+The projections are within reach of the memory system: 357-510 GB/s against the 4080 SUPER's
+~700 GB/s, and every one of them must read those bytes per token. Whatever is left there is GEMV
+efficiency of 1.3-2x at best, not a structural mistake.
+
+The selection and the gather are not. They move 50 MB in 2.82 ms, i.e. 1-5% of bandwidth, because
+both are latency-bound and the decode round gives them almost nothing to work with: the pool top-k
+launches one block per column and a decode round has one column, so a single block scans the whole
+pool (2051 selected rows / ~4100 pools at a 10k context, 16x more at 262k) with eight radix passes
+and a barrier per pass; the gather is one block per (column, kv head, 64-cell chunk), 66 blocks in
+total on 76 SMs, each running a serial chain over its cells.
+
+That is 21% of the step, and it is the part that grows with the context: it is the same selection
+structure the prefill work in §18 just bypassed by slicing, and the decode side needs the parallel
+form. Strata's `qsa_select.cu` is the reference here - scores per pool block in parallel warps, a
+top-k over the block scores, then a refinement inside the selected blocks - rather than one block
+over the whole pool.
+
+Nothing in this section changed the default path; the instrument is opt-in.

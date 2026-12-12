@@ -87,6 +87,65 @@ namespace {
 } // namespace
 namespace {
 
+// Decode-stage budget: one cudaEvent per stage boundary, resolved once at the end of the step, so the
+// measurement costs a single synchronisation per step instead of one per stage. Enabled by
+// NINFER_PROFILE_DECODE; prints the ms/step split every few steps.
+enum class DecodeStage : int { Embed = 0, HyperMixer, Indexer, Attn, Gdn, Apply, HyperMlp, Mlp, Head, Sample, Count };
+
+struct DecodeProfile {
+    bool on = ::getenv("NINFER_PROFILE_DECODE") != nullptr;
+    cudaStream_t stream = nullptr;
+    std::vector<cudaEvent_t> events;
+    std::vector<DecodeStage> stages;
+    std::size_t used  = 0;
+    long long steps   = 0;
+    double acc[static_cast<int>(DecodeStage::Count)] = {};
+
+    void begin_step(cudaStream_t s) {
+        if (!on) { return; }
+        stream = s;
+        used   = 0;
+    }
+    void tick(DecodeStage stage) {
+        if (!on) { return; }
+        if (events.size() <= used) {
+            cudaEvent_t created{};
+            cudaEventCreate(&created);
+            events.push_back(created);
+            stages.push_back(stage);
+        }
+        stages[used] = stage;
+        cudaEventRecord(events[used], stream);
+        ++used;
+    }
+    void end_step() {
+        if (!on || used < 2) { return; }
+        cudaEventSynchronize(events[used - 1]);
+        for (std::size_t i = 1; i < used; ++i) {
+            float ms = 0.0F;
+            cudaEventElapsedTime(&ms, events[i - 1], events[i]);
+            acc[static_cast<int>(stages[i])] += static_cast<double>(ms);
+        }
+        ++steps;
+        if (steps % 8 != 0) { return; }
+        const double per_step = 1.0 / static_cast<double>(steps);
+        double total = 0.0;
+        for (int i = 0; i < static_cast<int>(DecodeStage::Count); ++i) { total += acc[i]; }
+        const char* names[] = {"embed",  "hyperMx", "indexer", "attn", "gdn",
+                              "apply",  "hyperMl", "mlp",     "head", "sample"};
+        std::fprintf(stderr, "[dec] %.3f ms/step (%lld steps)\n", total * per_step, steps);
+        for (int i = 0; i < static_cast<int>(DecodeStage::Count); ++i) {
+            std::fprintf(stderr, "[dec]   %-7s %7.3f ms/step  %5.1f%%\n", names[i],
+                         acc[i] * per_step, total > 0.0 ? 100.0 * acc[i] / total : 0.0);
+        }
+    }
+};
+
+DecodeProfile& decode_profile() {
+    static DecodeProfile profiler;
+    return profiler;
+}
+
 // Qwen4 collapses the wide residual through its final hyper mixer inside run_layers, so the
 // checkpoint carries no separate final norm; the mixed 2048-wide hidden is already in x.
 void collapse_hidden(const TextConfig& config, const Tensor* final_norm, const Tensor& x,
@@ -1006,11 +1065,15 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, 1);
 
         Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
+        decode_profile().begin_step(stream);
         ops::embedding(ids, *embed_, x, stream);
+        decode_profile().tick(DecodeStage::Embed);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
         collapse_hidden(config_, final_norm_, x, hidden, stream);
         project(hidden, *lm_head_, logits, work_, stream);
+        decode_profile().tick(DecodeStage::Head);
+        decode_profile().end_step();
     }
     work_.reset();
 }
@@ -1838,6 +1901,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 probe_cols("inp", *current);
                 hyper_input(block.attn_hyper, *current, scratch.normed, scratch.weight_logits,
                             scratch.low, scratch.mixed, scratch.inject, ph);
+                if (!prefill) { decode_profile().tick(DecodeStage::HyperMixer); }
 
                 if (full && config_.qsa.has_value() && indexer_sequence_ != nullptr &&
                     indexer_sequence_->sparse_allowed) {
@@ -1864,6 +1928,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                             static_cast<const std::int32_t*>(indexer_sequence_->step.p),
                             indexer_sequence_->step_host);
                         if (prof.on) { prof.mark(ctx_.stream); }
+                        if (!prefill) { decode_profile().tick(DecodeStage::Indexer); }
                         const auto& indexer_layer =
                             indexer_sequence_->layers[static_cast<std::size_t>(full_ordinal)];
                         if (indexer_layer.groups > static_cast<std::int32_t>(config_.qsa->budget) /
@@ -1883,8 +1948,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 probe_cols("mixin", scratch.mixed);
                     gdn_mix(block, scratch.mixed, compact, ph, &sublayer);
                 }
+                if (!prefill) {
+                    decode_profile().tick(full ? DecodeStage::Attn : DecodeStage::Gdn);
+                }
                 probe_cols("sub", sublayer);
                 hyper_apply(*current, *next, sublayer, scratch.inject, hyper.count);
+                if (!prefill) { decode_profile().tick(DecodeStage::Apply); }
             }
             std::swap(current, next);
             {
@@ -1894,9 +1963,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 auto scope = work_.scope();
                 hyper_input(block.mlp_hyper, *current, scratch.normed, scratch.weight_logits,
                             scratch.low, scratch.mixed, scratch.inject, ph);
+                if (!prefill) { decode_profile().tick(DecodeStage::HyperMlp); }
                 mlp_tail(block, scratch.mixed, ph, next_projection_hints(static_cast<int>(layer)),
                          &sublayer);
+                if (!prefill) { decode_profile().tick(DecodeStage::Mlp); }
                 hyper_apply(*current, *next, sublayer, scratch.inject, hyper.count);
+                if (!prefill) { decode_profile().tick(DecodeStage::Apply); }
             }
             std::swap(current, next);
             if constexpr (Tap::enabled) {

@@ -2,6 +2,8 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "ops/kv_cache/int8_g64_codec.cuh"
+#include "ops/kernel/e8_root_codec.cuh"
 
 #include <cstdio>
 #include <math_constants.h>
@@ -150,8 +152,41 @@ constexpr int kChunkBatch     = 8; // rows staged per barrier
 // The chunked prompt kernel reads the paged cache directly. A quantized cache stores codes plus
 // per-row (fp8) or per-group (int8) scales, so the same tiling needs a load that dequantizes; the
 // mode selects it at compile time and leaves the bf16 path byte-identical.
-enum class ChunkKvMode : int { Bf16 = 0, Fp8 = 1, Int8 = 2 };
+enum class ChunkKvMode : int { Bf16 = 0, Fp8 = 1, Int8 = 2, Rk8v4 = 3, Rk4v4 = 4, Rk4v4E8 = 5, Rk2v4E8 = 6 };
 constexpr std::int32_t kChunkScaleGroup = 64;
+
+// The rotated storages put K and V through an in-group H64: keys are decoded and un-rotated for the
+// dot product with a natural query, values stay in the H64 domain while they accumulate and the sum is
+// rotated once. Both transforms are the same self-inverse butterfly, so one helper serves both.
+__device__ constexpr bool chunk_kv_rotated(ChunkKvMode mode) {
+    return mode == ChunkKvMode::Rk8v4 || mode == ChunkKvMode::Rk4v4 ||
+           mode == ChunkKvMode::Rk4v4E8 || mode == ChunkKvMode::Rk2v4E8;
+}
+
+// Un-rotates (and rotates, being its own inverse) the 64-wide group this lane's eight dimensions
+// belong to. Strides 1, 2 and 4 stay inside the lane's eight values; 8, 16 and 32 pair the eight lanes
+// that share the group, which is what the width-8 shuffle gives. The order matches
+// sparse64_rotate_groups in the dense kernel.
+__device__ __forceinline__ void chunk_kv_rotate8(float value[8], std::int32_t lane) {
+    for (std::int32_t stride = 1; stride < 8; stride <<= 1) {
+        for (std::int32_t i = 0; i < 8; ++i) {
+            if ((i & stride) == 0) {
+                const float low      = value[i];
+                const float high     = value[i | stride];
+                value[i]             = __fadd_rn(low, high);
+                value[i | stride]    = __fsub_rn(low, high);
+            }
+        }
+    }
+    for (std::int32_t lane_stride = 1; lane_stride <= 4; lane_stride <<= 1) {
+        for (std::int32_t i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, value[i], lane_stride, 8);
+            value[i]          = (lane & lane_stride) == 0 ? __fadd_rn(value[i], other)
+                                                          : __fsub_rn(other, value[i]);
+        }
+    }
+    for (std::int32_t i = 0; i < 8; ++i) { value[i] = __fmul_rn(value[i], 0x1p-3f); }
+}
 
 __device__ __forceinline__ float chunk_kv_code(ChunkKvMode mode, std::uint8_t code, __half scale) {
     if (mode == ChunkKvMode::Fp8) {
@@ -180,6 +215,9 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
     __shared__ float sq[kChunkMaxGroup][kChunkHeadDim]; // the group's queries, read once
     __shared__ float scores[kChunkMaxGroup][kChunkCells]; // scores, then probabilities
     __shared__ std::int64_t srow[kChunkCells];
+    __shared__ std::int32_t spage[kChunkCells];
+    __shared__ std::int32_t soff[kChunkCells];
+    __shared__ float vrow[kChunkHeadDim];
     __shared__ std::int64_t sscale_k[kChunkCells];
     __shared__ std::int64_t sscale_v[kChunkCells];
     __shared__ bool schunk[kChunkCells];
@@ -234,6 +272,8 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
                                 : static_cast<std::int64_t>(kChunkHeadDim) *
                                       (kv + static_cast<std::int64_t>(kv_heads) *
                                                 (index - first_position));
+        spage[tid] = usable ? block_table[index >> 6] : 0;
+        soff[tid]  = usable ? (index & 63) : 0;
         if (kMode != ChunkKvMode::Bf16) {
             schunk[tid] = false;
             if (usable) {
@@ -280,6 +320,40 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
                 k_local[j] = chunk_kv_code(
                     kMode, static_cast<std::uint8_t>((codes >> (8 * j)) & 0xFF), scale);
             }
+        }
+        if constexpr (chunk_kv_rotated(kMode)) {
+            // The rotated storages keep one scale per 64-wide group, and this lane's eight dimensions
+            // sit inside group `lane / 8`. The row is decoded here and then un-rotated in place.
+            const __half group_scale = cache_k_scale_half[sscale_k[c] + (lane / 8)];
+            if constexpr (kMode == ChunkKvMode::Rk8v4) {
+                const std::int64_t base =
+                    sparse_cache_offset(spage[c], kv, soff[c], lane * 8, kChunkHeadDim, kv_heads);
+                for (std::int32_t j = 0; j < 8; ++j) {
+                    k_local[j] = static_cast<float>(static_cast<std::int8_t>(cache_k_code[base + j])) *
+                                 __half2float(group_scale);
+                }
+            } else if constexpr (kMode == ChunkKvMode::Rk2v4E8) {
+                // rk2v4-e8 keys are one (root, log-radius/axis) byte pair per eight dimensions.
+                const std::int64_t base =
+                    sparse_cache_offset(spage[c], kv, soff[c], lane * 2, 64, kv_heads);
+                std::int8_t decoded[8];
+                e8_root_decode_8d_fast(static_cast<std::uint8_t>(cache_k_code[base]),
+                                       static_cast<std::uint8_t>(cache_k_code[base + 1]), decoded);
+                for (std::int32_t j = 0; j < 8; ++j) {
+                    k_local[j] = static_cast<float>(decoded[j]) * __half2float(group_scale);
+                }
+            } else {
+                // rk4v4 and rk4v4-e8 pack two signed 4-bit codes per byte.
+                const std::int64_t base =
+                    sparse_cache_offset(spage[c], kv, soff[c], lane * 4, 128, kv_heads);
+                const float s = __half2float(group_scale);
+                for (std::int32_t j = 0; j < 4; ++j) {
+                    const std::uint8_t packed = cache_k_code[base + j];
+                    k_local[2 * j]     = static_cast<float>(kv_cache_unpack_i4(packed, 0)) * s;
+                    k_local[2 * j + 1] = static_cast<float>(kv_cache_unpack_i4(packed, 1)) * s;
+                }
+            }
+            chunk_kv_rotate8(k_local, lane);
         }
         for (std::int32_t h = 0; h < group; ++h) {
             // Two 16-byte shared loads per head; scalar reads of a lane-strided row would bank
@@ -331,6 +405,13 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
         if constexpr (kMode == ChunkKvMode::Bf16) {
             v = schunk[c] ? __bfloat162float(new_v[srow[c] + tid])
                           : __half2float(cache_v_half[srow[c] + tid]);
+        } else if constexpr (chunk_kv_rotated(kMode)) {
+            // V stays in the H64 domain: decode it, accumulate, and rotate the sum at the end.
+            const __half s = cache_v_scale_half[sscale_v[c] + (tid / kChunkScaleGroup)];
+            const std::int64_t base =
+                sparse_cache_offset(spage[c], kv, soff[c], tid >> 1, 128, kv_heads);
+            v = static_cast<float>(kv_cache_unpack_i4(cache_v_code[base], tid & 1)) *
+                __half2float(s);
         } else {
             const std::int32_t scale_index =
                 sscale_v[c] + (kMode == ChunkKvMode::Int8 ? tid / kChunkScaleGroup : 0);
@@ -338,8 +419,32 @@ __global__ void __launch_bounds__(kChunkThreads) sparse_attention_chunk_kernel(
         }
         for (std::int32_t h = 0; h < group; ++h) { acc[h] = fmaf(scores[h][c], v, acc[h]); }
     }
-    for (std::int32_t h = 0; h < group; ++h) {
-        part_acc[(slot + h) * kChunkHeadDim + tid] = acc[h];
+    if constexpr (chunk_kv_rotated(kMode)) {
+        // The values were accumulated in the H64 domain, so the sum takes the same in-group
+        // transform once - the dense kernel does it on the total, and the merge is linear in it.
+        const std::int32_t local = tid & (kChunkScaleGroup - 1);
+        for (std::int32_t h = 0; h < group; ++h) {
+            vrow[tid] = acc[h];
+            __syncthreads();
+            for (std::int32_t stride = 1; stride < kChunkScaleGroup; stride <<= 1) {
+                const std::int32_t partner = (tid & ~(kChunkScaleGroup - 1)) | (local ^ stride);
+                if ((local & stride) == 0) {
+                    const float lo = vrow[tid];
+                    const float hi = vrow[partner];
+                    vrow[tid]      = __fadd_rn(lo, hi);
+                    vrow[partner]  = __fsub_rn(lo, hi);
+                }
+                __syncthreads();
+            }
+            vrow[tid] = __fmul_rn(vrow[tid], 0x1p-3f);
+            __syncthreads();
+            part_acc[(static_cast<std::int64_t>(slot) + h) * kChunkHeadDim + tid] = vrow[tid];
+            __syncthreads();
+        }
+    } else {
+        for (std::int32_t h = 0; h < group; ++h) {
+            part_acc[(slot + h) * kChunkHeadDim + tid] = acc[h];
+        }
     }
 }
 

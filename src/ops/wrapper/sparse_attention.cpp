@@ -319,7 +319,11 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
     // it measured 118 ms/layer against bf16's 6 ms. NINFER_SPARSE_PREFILL_DENSE keeps the old route
     // for A/B.
     if ((cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
-         cache.storage == KvCacheStorage::Int8Group64) &&
+         cache.storage == KvCacheStorage::Int8Group64 ||
+         cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+         cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+         cache.storage == KvCacheStorage::RK4V4E8 ||
+         cache.storage == KvCacheStorage::RK2V4E8) &&
         width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup && tokens >= 8 &&
         ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
         constexpr std::int32_t kTile = 32;

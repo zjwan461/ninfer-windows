@@ -112,7 +112,56 @@ void sparse_attention_chunk_quant_launch(const Tensor& q, const Tensor& selectio
             kv_heads, chunks, scale, static_cast<float*>(part_m.data),
             static_cast<float*>(part_l.data), static_cast<float*>(part_acc.data));
     };
-    const bool fp8 = cache.storage == KvCacheStorage::Fp8E4M3Row256;
+    const bool fp8      = cache.storage == KvCacheStorage::Fp8E4M3Row256;
+    const bool rotated  = cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+                         cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+                         cache.storage == KvCacheStorage::RK4V4E8 ||
+                         cache.storage == KvCacheStorage::RK2V4E8;
+    if (rotated) {
+        const bool rk8v4    = cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
+        const bool rk2v4e8  = cache.storage == KvCacheStorage::RK2V4E8;
+        const auto launch_rotated = [&]<int kGroup, ChunkKvMode kMode>() {
+            sparse_attention_chunk_kernel<kGroup, kMode><<<grid, kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data), nullptr, nullptr,
+                static_cast<const std::int32_t*>(selection.data),
+                static_cast<const std::int32_t*>(positions.data), cache.k_pages.data,
+                cache.v_pages.data, cache.k_scale_pages.data, cache.v_scale_pages.data,
+                static_cast<const std::int32_t*>(cache.block_tables.data),
+                cache.block_tables.ne[0], static_cast<const std::int32_t*>(table_rows.data),
+                row_stride, rows, tokens, heads, kv_heads, chunks, scale,
+                static_cast<float*>(part_m.data), static_cast<float*>(part_l.data),
+                static_cast<float*>(part_acc.data));
+        };
+        if (rk2v4e8) {
+            switch (group) {
+            case 1: launch_rotated.template operator()<1, ChunkKvMode::Rk2v4E8>(); break;
+            case 2: launch_rotated.template operator()<2, ChunkKvMode::Rk2v4E8>(); break;
+            case 4: launch_rotated.template operator()<4, ChunkKvMode::Rk2v4E8>(); break;
+            case 8: launch_rotated.template operator()<8, ChunkKvMode::Rk2v4E8>(); break;
+            case 16: launch_rotated.template operator()<16, ChunkKvMode::Rk2v4E8>(); break;
+            default: throw std::invalid_argument("sparse_attention: unsupported group");
+            }
+        } else if (rk8v4) {
+            switch (group) {
+            case 1: launch_rotated.template operator()<1, ChunkKvMode::Rk8v4>(); break;
+            case 2: launch_rotated.template operator()<2, ChunkKvMode::Rk8v4>(); break;
+            case 4: launch_rotated.template operator()<4, ChunkKvMode::Rk8v4>(); break;
+            case 8: launch_rotated.template operator()<8, ChunkKvMode::Rk8v4>(); break;
+            case 16: launch_rotated.template operator()<16, ChunkKvMode::Rk8v4>(); break;
+            default: throw std::invalid_argument("sparse_attention: unsupported group");
+            }
+        } else {
+            switch (group) {
+            case 1: launch_rotated.template operator()<1, ChunkKvMode::Rk4v4>(); break;
+            case 2: launch_rotated.template operator()<2, ChunkKvMode::Rk4v4>(); break;
+            case 4: launch_rotated.template operator()<4, ChunkKvMode::Rk4v4>(); break;
+            case 8: launch_rotated.template operator()<8, ChunkKvMode::Rk4v4>(); break;
+            case 16: launch_rotated.template operator()<16, ChunkKvMode::Rk4v4>(); break;
+            default: throw std::invalid_argument("sparse_attention: unsupported group");
+            }
+        }
+        return;
+    }
     if (fp8) {
         switch (group) {
         case 1: launch.template operator()<1, ChunkKvMode::Fp8>(); break;

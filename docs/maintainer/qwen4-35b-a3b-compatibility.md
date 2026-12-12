@@ -1427,5 +1427,33 @@ Quality: at 20.4k tokens fp8 and bf16 produce byte-identical greedy continuation
 matches the old dense route byte for byte at 10k. `NINFER_SPARSE_PREFILL_DENSE` restores the dense route
 for A/B.
 
-The rotated int4 storages (rk8v4, rk4v4, rk4v4-e8, rk2v4-e8) still take the dense route: the H256
-rotation has to be applied to the keys on load and that mode is not implemented yet.
+### 18.1 The rotated int4 storages join the same path (2026-12-12)
+
+rk8v4, rk4v4, rk4v4-e8 and rk2v4-e8 rotate K and V through an in-group H64, so the tiled kernel needs
+the transform, not just a dequant. The pieces that made it cheap:
+
+- the H64 is six butterflies inside each 64-wide group, and one warp lane already owns eight consecutive
+  dimensions: strides 1, 2 and 4 stay inside the lane's registers and 8, 16 and 32 pair the eight lanes
+  that share the group, which is a width-8 shuffle. So the key row is decoded, rotated and dotted with a
+  natural query without any shared-memory row;
+- the four storages differ only in the key plane: rk8v4 one signed byte per dimension, rk4v4 and
+  rk4v4-e8 two signed nibbles per byte, rk2v4-e8 one (root, log-radius/axis) pair per eight dimensions
+  through the E8 table. V is packed int4 in all four, one scale per 64-wide group, so its decode is
+  shared;
+- values accumulate in the H64 domain exactly as the dense kernel does, and the per-chunk partial takes
+  the same in-group transform once before it is stored. The merge is linear, so rotating the partial
+  equals rotating the total.
+
+Measured on this artifact (same method as §18: 10 223-token prompt, 16384 context unless noted):
+
+| KV | prefill before | prefill after | text vs dense route |
+|---|---|---|---|
+| rk8v4 | 358 tok/s | 2900 tok/s | identical |
+| rk4v4 | 355 tok/s | 2890 tok/s | identical |
+| rk4v4-e8 | 354 tok/s | 2810 tok/s | identical |
+| rk2v4-e8 | 313 tok/s | 2840 tok/s | identical |
+| rk8v4 @20 423 | - | 3260 tok/s | - |
+| rk2v4-e8 @20 423 | - | 3250 tok/s | - |
+
+`rk8v4` and `rk2v4-e8` produce byte-identical continuations at 20.4k tokens as well. `sparse_attention`
+and the op suite stay green.

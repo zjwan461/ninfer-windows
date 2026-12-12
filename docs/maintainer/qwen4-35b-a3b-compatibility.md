@@ -1577,11 +1577,18 @@ there". Second, hashing the attention output of the same steps - 256 floats, FNV
 (`aef0bff7d12c6484`, `cceeb01523903195`, `309b0157ec2cb555`, ... the same six hashes on both routes).
 The route changes cost, not values.
 
-What the serving acceptance rate does is vary run to run with everything else fixed: 48/64, 34/96,
-41/159, 31/94, 4/27 and 0/279 across runs of the same build, weights, prompt and flags. That
-variation is the open question, and it belongs to the batch-divergence line rather than to this
-kernel. The 0/279 sample that started this investigation was one draw from it, not an effect of the
-route.
+The serving acceptance rate also varies run to run, 48/64, 34/96, 41/159, 31/94, 4/27 and 0/279
+across runs of the same build, weights, prompt and flags - and that is the sampling defaults, not a
+defect in the route. `default_sampling()` in the frontend sets temperature 1.0 / top_k 20 / top_p
+0.95 for thinking and 0.7 / 20 / 0.80 for non-thinking, with presence_penalty 1.5 on the MoE
+architecture, and a request that omits temperature gets them. With temperature above zero the
+acceptance op is `speculative_accept_sparse_drafts`, a probabilistic rejection test against the draft
+distribution, and the drafts themselves are sampled: every run picks different tokens, so its
+acceptance count is an observation rather than a property. The CLI runs that looked stable used
+`--greedy`, where `speculative_accept_greedy_drafts` compares argmax drafts under argmax targets and
+reproduces exactly (48/64 twice, 32/87 three times). Any cross-engine or regression comparison has to
+pin temperature to zero first; the 0/279 sample that started this investigation was one draw from the
+sampling distribution.
 
 The window therefore uses the tiled route like every other column count. The next step is the capture path rather
 than the kernel: compare the arena layout a capture bakes against the eager one, since this branch
@@ -1589,3 +1596,33 @@ allocates its split-K partials per call (`part_acc` is `tiles x kv_heads x chunk
 at the wide window) and the retry loop that avoids overlapping them only inspects q, selection,
 positions and out. An overlap that is harmless when the arena is rewound per layer would be a live
 aliasing bug inside a captured step.
+## 20. The last question: is 220 tok/s reachable here (2026-12-12)
+
+The 220 figure is not a decode rate. It comes from a strata community report
+(`bench-results/2026-10-03-community-r9700-windows`) whose table columns are prompt tok/s, decode
+tok/s, TTFT seconds and total seconds; the `219.84` on the 248k row is TTFT in seconds, and that
+report's decode is **87.5 tok/s at 248k and 99.8 at 4k**, on a Radeon R9700 (gfx1201), with the
+original Flash-Next model and IQ2_XS weights. Its own text asks for the medians to be read with a
+10-15% band. So the comparison was never like for like: different GPU, different model, and about
+half the bits per weight.
+
+What the arithmetic says about this artifact. A decode step must read the weights it touches; from
+the stage table in §19 the sum is about 4.4 GB per step (hyper 2.1, gdn 0.9, MoE 1.1, lm_head 0.32,
+selection and gather negligible in bytes).
+
+| step time | decode | effective bandwidth needed |
+| --- | --- | --- |
+| 13.1 ms (measured) | 76.3 tok/s | 336 GB/s |
+| 6.3 ms | 158.7 tok/s | 698 GB/s - the card's peak, so this is the ceiling |
+| 4.5 ms | 222.2 tok/s | 978 GB/s - above the card |
+
+220 tok/s therefore needs more bandwidth than the 4080 SUPER has, whatever the kernels do. It is
+reachable only by reading fewer bytes: at IQ2_XS's ~2.4 bits per weight the same step would move
+~2.2 GB and 220 tok/s would need 490 GB/s, which the card can do.
+
+Where that leaves the engine: the measured 336 GB/s against a 698 GB/s practical ceiling means the
+remaining work is GEMV efficiency spread over several kernels (357-510 GB/s each in §19), worth
+perhaps a quarter to a third and no single large item. The larger lever is the artifact - the dense
+half is q8_g32_fp16 while the experts are q4_g64_fp16, and the hyper-connection block alone reads
+2.1 GB per step, more than an IQ2-class artifact would read in total. A faster decode here is a
+converter decision (Q4 or lower for the dense tensors), not another kernel.

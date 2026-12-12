@@ -1502,3 +1502,38 @@ top-k over the block scores, then a refinement inside the selected blocks - rath
 over the whole pool.
 
 Nothing in this section changed the default path; the instrument is opt-in.
+
+### 19.1 The rotated int4 storages were the decode problem (2026-12-12)
+
+The stage table hid a much larger defect than the latency split suggested. Measuring decode per
+KV dtype showed rk4v4-e8, rk8v4 and rk2v4-e8 at **17.4 tok/s** against bf16's 77.6 - a factor of
+4.3 - because the §18 tiled kernel was gated on `tokens >= 8` and only covered prefill. A decode
+round therefore still ran the dense `sparse_attention_rot64_kernel`, which walks the whole 2051-row
+selection inside one block per (column, head) with a 256-thread reduction and eight barriers per row.
+It only looked acceptable at the short prompts the earlier checks used: a 38-token context selects
+ten pools, so the serial walk is short, and it degrades linearly with context - which is the regime
+a real request is in.
+
+The tiled kernel takes any column count, so the gate now admits one column:
+
+| KV | decode before | decode after | text vs dense route |
+|---|---|---|---|
+| rk4v4-e8 | 17.4 tok/s | **76.7 tok/s** | identical |
+| rk8v4 | 17.4 | 76.5 | identical |
+| rk2v4-e8 | 17.4 | 77.4 | identical |
+
+Measured at a 10 223-token prompt, 32768 context, `--max-new 16 --greedy --no-cuda-graph`. All
+storages now land within 1.5% of each other (bf16 77.2, fp8 77.7, int8 76.7), so the KV dtype no
+longer changes decode speed. With `--spec mtp --draft-tokens 3 --lm-head-draft` the same run reports
+85.2 tok/s.
+
+One optimization was tried and rejected, recorded so it is not repeated. The decode pool top-k
+looked like the biggest latency item because a single column means one block scanning the whole
+pool. Splitting the pool into 8 ranges (one block each) and ranking the union produced *identical
+selection* but ran 12x slower: an exact rank merge over `splits x k` candidates is O((splits*k)^2),
+4096 candidates at k=512, which costs more than the scan it removes. Widening the single block to
+1024 threads instead is free and worth 1.6% (indexer 1.83 -> 1.71 ms/step), so that stayed.
+
+With the dtype fix in, the budget is again the one in §19 minus that defect: the projections hold
+74% of the step at 357-510 GB/s of the card's ~700 GB/s, so what remains is GEMV efficiency worth
+perhaps 25-35% in total rather than a structural 2x, and no single stage owns it.

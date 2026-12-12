@@ -144,7 +144,11 @@ void indexer_topk_masked_launch(const Tensor& scores, const Tensor& positions, s
                                 const std::int32_t* groups_step, std::int32_t group_offset,
                                 std::int32_t column_stride) {
     const std::int32_t tokens = scores.ne[1];
-    indexer_topk_masked_radix_kernel<<<tokens, kBlock, 0, stream>>>(
+    // The selection scans the whole pool inside one block per column, and a decode round has one
+    // column: the block's thread count, not its grid, is what bounds that scan. A wide round has one
+    // block per column already, so it keeps the narrow block.
+    const std::int32_t threads = tokens <= 4 ? std::int32_t{1024} : kBlock;
+    indexer_topk_masked_radix_kernel<<<tokens, threads, 0, stream>>>(
         static_cast<const float*>(scores.data), static_cast<const std::int32_t*>(positions.data),
         ratio, scores.ne[0], tokens, k, static_cast<std::int32_t*>(selection.data), groups_step,
         group_offset, column_stride > 0 ? column_stride : scores.ne[0]);

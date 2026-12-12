@@ -324,7 +324,7 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
          cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
          cache.storage == KvCacheStorage::RK4V4E8 ||
          cache.storage == KvCacheStorage::RK2V4E8) &&
-        width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup && tokens >= 8 &&
+        width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup && tokens >= 1 &&
         ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
         constexpr std::int32_t kTile = 32;
         const std::int32_t chunks    = (rows + kCells - 1) / kCells;

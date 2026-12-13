@@ -249,3 +249,60 @@ capacity | KV 32,768 tokens, int8 | runtime 1.47 GiB | free 97.6 MiB
 - 第二版（Q4）转换完成后用 `--expert-residency device` 起服务，量 decode tok/s；
 - 跑 `--max-concurrency 2` 顺序两条 6k prompt 的验收（本仓库实现的失败点）；
 - 把实测数据补进本文档。
+## 实测：上游引擎在本机（RTX 4080 SUPER，sm_89）跑通并达标（2026-12-13）
+
+用 Q4 版 artifact（`D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer`，40.1 GB，`qwen3_8_flash_next`
+recipe：gate/up Q4、down Q5、共享专家 Q8）与环境：
+
+```
+expert-residency = device      # 20.7 GiB 权重全在显存，余量 8.47 GiB
+kv-dtype         = int8        # KV 32,768 tokens，runtime 1.10 GiB
+ngram-residency  = ram         # 关键：默认 disk 会读表，见下
+spec             = mtp, draft-tokens = 3
+max-concurrency  = 2
+```
+
+### 一个必须知道的坑：n-gram 表默认从磁盘读
+
+同一份 artifact、同一台机器，只改 `--ngram-residency`：
+
+| `--ngram-residency` | decode | TTFT（26 token prompt） |
+|---|---|---|
+| `disk`（默认） | **23.1 tok/s** | 474 ms |
+| `ram` | **137.7 tok/s** | 134 ms |
+
+默认每 token 从 20.5 GB 的表文件里读 16 行，磁盘随机读直接压死解码。表 20.5 GB、机器 64 GB 内存，
+`ram` 完全放得下。**这条不设，任何 qwen4 速度结论都是错的。**
+
+### 速度（单请求，int8 KV，MTP 3 drafts，接受率约 41%）
+
+| 场景 | prefill | decode | TTFT | total |
+|---|---|---|---|---|
+| 26 token prompt，128 输出 | 195.5 tok/s | **137.7 tok/s** | 134 ms | 1.1 s |
+| 6,045 token prompt，48 输出（冷） | 3.35k tok/s | **170.x tok/s** | 1.8 s | 2.1 s |
+| 2,165 token prompt，256 输出 | 3.84k tok/s | **154.0 tok/s** | 565 ms | 2.2 s |
+
+对照本仓库自己的实现（`121–164 tok/s`）：**同一量级，略高**。上游 4090 实测 228–346 是 IQ4_XS 级
+量化 + 更成熟的路由/专家内核；我们这个 Q4/Q5 artifact 还没到那个档位。
+
+### 并发验收（本仓库实现的失败点）
+
+`--max-concurrency 2`，同一系统提示（6k token）+ 不同暗号，**顺序发三条**：
+
+```
+req#2 A  prompt 6,045  cold            TTFT 1.8s   total 2.1s   prefill 3.35k   decode 170
+req#3 B  prompt 6,046  cache 99.5%     TTFT 86.6ms total 336ms
+req#4 A2 prompt 6,039  cache 99.6%     TTFT 157ms  total 462ms
+```
+
+三条全部正常返回，**没有 cancelled、没有串话**（A 答 ALPHA-7731、B 答 BETA-2210、A2 正确指出没给过暗号）。
+同时并发两条也正常（各 0.9 s，cache 99.9%）。这正是本仓库实现里 `pending transaction / lane 重新接纳`
+那条路径失败的地方，上游没有这个问题。
+
+### 结论
+
+- **上游路线在本机可行且已跑通**：Windows + sm_89 + CUDA 13.4 构建，Q4 artifact 20.7 GiB 全显存，
+  decode 137–170 tok/s，2 并发顺序/同时都正常；
+- 与本仓库实现相比：**并发正确性彻底解决**，速度同量级略优；
+- 若要冲 200+，下一步是 IQ4_XS 级 artifact（上游 IQ4_XS 在 3090 上 240 tok/s）与 `--draft-tokens` 调参，
+  不是代码问题。

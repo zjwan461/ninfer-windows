@@ -4916,3 +4916,27 @@ That splits the work cleanly:
 Until that lands, the combination stays refused at startup and the two working configurations are
 unchanged: `--max-concurrency 2` without `--spec mtp` (parallel) and
 `--spec mtp --max-concurrency 1` (speculative).
+### Correction: the failure is on the prefill side, not the decode round (2026-12-13)
+
+The shape mismatch does not come from the batched decode round. The decode AR scratch is already
+per-lane - `mtp_decode_batch_body` slices `frame.ar_hidden`, `frame.next_hidden` and the AR position
+vectors with `slice(1, 0, batch_size)` - so a two-lane decode has its slices.
+
+What fails is two lanes prefilling together. The prefill-side MTP bridge,
+`mtp_bridge_and_propose(PrefillContext&, next_token, previous_hidden, position, rope_position, ...)`
+in `program/speculative/mtp.cpp:13`, takes one position and one three-axis rope position, writes the
+single `io.mtp->ar_hidden` / `draft_tokens` / `position`, and calls `mtp_forward_batch`, which
+requires `mtp_hidden` of exactly `{hidden, T}` for its own `T`. With two lanes in one prefill that
+`T` no longer matches.
+
+So the remaining work is smaller than "add a lane dimension everywhere", and it has a cheap option:
+
+* **serialize the prefill** when more than one lane enters it with MTP drafting enabled (the bridge
+  then always sees one lane), leaving the batched decode round untouched; prefill is the phase where
+  two requests almost never need to be in lockstep, and 10k tokens cost about 2.6 s either way;
+* or give the prefill bridge per-lane IO (its own `ar_hidden`/`draft_tokens`/`position` slices and a
+  per-lane loop), which is the same shape of change the decode round already has.
+
+The first option is what the next step should try: it is local to the prefill path, it cannot
+regress the single-lane path, and it decides quickly whether the batched decode round is already
+correct once the prefill stops handing it two lanes through a single-lane bridge.

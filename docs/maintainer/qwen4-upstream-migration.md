@@ -306,3 +306,46 @@ req#4 A2 prompt 6,039  cache 99.6%     TTFT 157ms  total 462ms
 - 与本仓库实现相比：**并发正确性彻底解决**，速度同量级略优；
 - 若要冲 200+，下一步是 IQ4_XS 级 artifact（上游 IQ4_XS 在 3090 上 240 tok/s）与 `--draft-tokens` 调参，
   不是代码问题。
+## 调参后的最终数字（2026-12-13）
+
+在同一份 Q4 artifact、`--expert-residency device`、`--ngram-residency ram`、int8 KV 下，
+只改 MTP 的草稿宽度与概率下限（都加 `--adaptive-mtp`）：
+
+| 配置 | 26 token prompt, 128 输出 | 2,165 token prompt, 256 输出 |
+|---|---|---|
+| `--draft-tokens 3`（默认） | 137.7 tok/s | 154.0 tok/s |
+| `--draft-tokens 5 --draft-min-p 0.5` | **189.8 tok/s**（TTFT 51.9 ms） | 179.2 tok/s |
+| `--draft-tokens 7 --draft-min-p 0.6` | 173.5 tok/s | **188.0 tok/s** |
+
+短 prompt 用 5/0.5 更好，长 prompt 用 7/0.6 更好；agent 场景（6k 以上 prompt）推荐后者。
+两者都远高于本仓库实现的 121–164 tok/s，且在这个配置下并发复验仍然通过（A/B/A2 三条顺序请求全部正常）。
+
+### 推荐启动配置（本机 32 GB Ada 卡）
+
+```ini
+model = D:/models/qwen4-35b-a3b-q4-ninfer-v3.ninfer
+host = 127.0.0.1
+port = 8083
+model-id = qwen4-35b-a3b
+max-context = 16384
+max-concurrency = 2
+kv-dtype = int8
+kv-capacity = auto
+expert-residency = device
+ngram-residency = ram
+spec = mtp
+draft-tokens = 7
+draft-min-p = 0.6
+default-max-tokens = 2048
+```
+
+启动：`ninfer-serve <artifact> --config <上面这个文件> --adaptive-mtp`
+（`--adaptive-mtp` 是开关，INI 里写成 `key = on` 会被当成多余参数。）
+
+### 小坑清单（本机复现过）
+
+1. `--ngram-residency` 默认 `disk` → 23 tok/s；必须设 `ram`（表 20.5 GB，64 GB 内存放得下）。
+2. `qwen3_8_flash_next_q8`（Q8 专家 35.8 GiB）放不进 32 GB 卡，host 驻留只有 1.8–4.2 tok/s；
+   必须用 `qwen3_8_flash_next`（Q4/Q5 专家，20.7 GiB 全显存）。
+3. 构建要额外装 `zstd`（上游依赖，本仓库 vcpkg 树里没有），并用 `-DPython3_EXECUTABLE` 指到 Python3。
+4. INI 里的布尔开关要单独走命令行。

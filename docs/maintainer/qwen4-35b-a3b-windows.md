@@ -1,0 +1,99 @@
+# Qwen4-35B-A3B 在本机（RTX 4080 SUPER，sm_89）的构建与运行
+
+这份文档记录这条分支的适配内容：引擎代码来自上游 `iamwavecut/ninfer-all`（master，2026-12-09），
+本仓库只做 Windows / sm_89 / 本机权重的适配，没有改动 qwen4 的数学实现。
+
+## 1. 构建
+
+前置：VS2022（MSVC 14.44）、CUDA 13.4、Ninja、Python 3.11（`Python3_EXECUTABLE` 供生成步骤使用），
+以及一个带 FFmpeg 的 vcpkg 树；上游还依赖 **zstd**，本仓库原有的 vcpkg 树里没有，需要单独装。
+
+```bat
+:: 在任意没有 vcpkg.json 的目录里（manifest 模式会拒绝单独装包）
+D:\workspaces\c\vcpkg\vcpkg.exe install zstd --triplet=x64-windows
+```
+
+```bat
+cmake -DNINFER_MEDIA_SOURCES_DIR=<repo>\third_party\media-sources -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake\FetchMediaSources.cmake
+
+cmake -S . -B build-upstream -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_CUDA_ARCHITECTURES=89 ^
+  -DNINFER_VCPKG_TREE=<带 FFmpeg 的 vcpkg 树> ^
+  -DCMAKE_PREFIX_PATH=D:/workspaces/c/vcpkg/installed/x64-windows ^
+  -DPython3_EXECUTABLE=D:\conda\envs\dc\python.exe ^
+  -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON ^
+  -DCMAKE_CUDA_COMPILER=<CUDA v13.4>\bin\nvcc.exe
+
+cmake --build build-upstream -j 16 --target ninfer-serve ninfer
+```
+
+## 2. 转换权重
+
+`D:\models\Qwen4-35B-A3B`（48 文件、105.9 GB、33 个 bf16 分片）用上游转换器；需要 torch 的 Python 3.11：
+
+```bat
+D:\ComfyUI\.venv\Scripts\python.exe -m tools.convert --model D:\models\Qwen4-35B-A3B ^
+  --recipe qwen3_8_flash_next --components text,mtp,ngram ^
+  --source ngram=D:\models\Qwen4-35B-A3B ^
+  --out D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer --rows-per-chunk 65536
+```
+
+- 产物约 **40.1 GB**（text+mtp+ngram），约 80 分钟；架构写成 `Qwen4ExpForCausalLM` /
+  `Qwen4ExpMTP` / `Qwen4ExpNgramTable`，正是引擎要求的命名；
+- `qwen3_8_flash_next_q8`（Q8 专家 35.8 GiB）**不要用**：32 GB 卡放不下，host 驻留只有 1.8–4.2 tok/s。
+
+## 3. 运行
+
+```bat
+build-upstream\apps\ninfer-serve.exe D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer ^
+  --config configs\qwen4-35b-a3b-4080s.ini --adaptive-mtp
+```
+
+`configs/qwen4-35b-a3b-4080s.ini` 的关键项：`expert-residency device`、`ngram-residency ram`、
+`kv-dtype int8`、`max-concurrency 2`、`spec mtp`、`draft-tokens 7`、`draft-min-p 0.6`。
+
+**`--ngram-residency` 必须显式设成 `ram`**：默认 `disk` 每 token 从 20.5 GB 的表文件读 16 行，
+同一份 artifact 只有 23.1 tok/s，改 RAM 后 137.7 tok/s。表 20.5 GB，64 GB 内存放得下。
+
+## 4. 实测（本机，int8 KV，Q4/Q5 专家全显存）
+
+| 配置 | 26 token prompt, 128 输出 | 2,165 token prompt, 256 输出 |
+|---|---|---|
+| `draft-tokens 3` | 137.7 tok/s | 154.0 tok/s |
+| `draft-tokens 5`, floor 0.5 | **189.8 tok/s**（TTFT 51.9 ms） | 179.2 tok/s |
+| `draft-tokens 7`, floor 0.6 | 173.5 tok/s | **188.0 tok/s** |
+
+并发（`--max-concurrency 2`，同一 6k token 系统提示、不同暗号，顺序三条）：
+
+```
+A  6,045 tokens  冷启动     TTFT 1.8 s    total 2.1 s
+B  6,046 tokens  cache 99.5% TTFT 86.6 ms  total 336 ms
+A2 6,039 tokens  cache 99.6% TTFT 157 ms   total 462 ms
+```
+
+三条全部正确返回，没有 cancelled、没有串话；同时并发两条同样正常。
+
+## 5. 已知限制
+
+- 本分支的 `qwen4_moe` 实现（`analysis/qwen4-35b-a3b` 分支）不在这棵树上；它和新引擎是两套东西；
+- `qwen3_8_flash_next_q8` 与 host/disk 专家放置在本机不可用（32 GB 卡）；
+- 上游 `configs/` 里的其它家族配置与本机无关，未验证。
+## 6. 仓库内构建的验证记录（2026-12-13，本机）
+
+`feat/qwen4-upstream-engine` 分支（从 main 拉出、覆盖上游代码）在本机构建并运行：
+
+```
+build-upstream\apps\ninfer-serve.exe  241 MB
+build-upstream\apps\ninfer.exe        239 MB
+weights ready | 20.7 GiB | 3m 8.4s
+engine | experts in device memory, n-gram table in RAM (19836 MiB)
+capacity | KV 32,768 tokens, int8 | runtime 1.10 GiB | free 8.44 GiB
+```
+
+| 场景 | 结果 |
+|---|---|
+| 6,045 token prompt，48 输出（冷） | prefill **4.01k tok/s**，decode **195.1 tok/s**，TTFT 1.5 s |
+| 2,165 token prompt，256 输出 | decode **177.8 tok/s**，wall 2.04 s |
+| 2 并发顺序三条（A/B/A2） | 全部正常返回，无 cancelled；B/A2 命中 shared prefix 99.5%/99.6%，TTFT 94.6/86.7 ms |
+
+对照：本仓库原来的 `qwen4_moe` 实现在同样场景是 121–164 tok/s，且第二条请求会被静默 cancelled。

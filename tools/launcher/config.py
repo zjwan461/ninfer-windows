@@ -1582,6 +1582,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 kv_dtype="bf16",
                 spec="mtp",
                 draft_tokens=3,
+                lm_head_draft=True,
                 vision=True,
                 **card_overrides,
             )

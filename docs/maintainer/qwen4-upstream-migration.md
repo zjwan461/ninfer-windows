@@ -141,3 +141,54 @@
 
 从"能尽快跑起来并验证 2 并发不 cancelled、decode 达标"的目标看，第 1 条仍是更短的路；
 第 2 条适合"必须留在本仓库主线"的约束下再评估。
+## 结论补充：现有 artifact 不能直接用，必须重转（2026-12-13）
+
+实测了我们自己的 artifact 头与上游的解析器，结论是"沿用现有 41.5 GB 文件"这条路**不成立**：
+
+| | 我们的 artifact（`out/qwen4_35b_a3b_q4e_q8.ninfer`） | 上游 qwen4_exp 解析器要求的 |
+|---|---|---|
+| 容器 | `NINFER\0` + version 3 | 同（v3） |
+| text 架构 | **`Qwen4MoeForConditionalGeneration`** | **`Qwen4ExpForCausalLM`**（MoE）或 `Qwen4ForCausalLM`（dense，`model_type=qwen4_text`） |
+| MTP 组件架构 | **`Qwen4MoeMTP`** | **`Qwen4ExpMTP`**（MoE）或 `Qwen4MTP`（dense） |
+| 组件 | `text`、`vision`、`mtp` | `text`、`mtp`、`ngram`（可独立）、`vision`、`proposal` |
+
+`src/models/qwen4_exp/config.cpp:55-58, 506` 直接按架构名与 `model_type`（`qwen4_exp_text`）判定，
+不匹配就抛 `ArtifactError`。所以两条实现是**独立命名体系**，不能混用 artifact。
+
+### 必须做的转换（上游文档给出的命令）
+
+```bash
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
+  --components text,mtp,ngram --source ngram=models/Qwen4-35B-A3B \
+  --out models/qwen4-35b-a3b-q8-ninfer-v3.ninfer
+```
+
+- 加 `vision` 得自包含版：`--components text,mtp,ngram,vision`；
+- 规模：`text,mtp,ngram` 约 **59.2 GB**（842 个对象），加 vision 约 60.1 GB（1177 个对象）；
+  上游记录在 20 核 CPU 上约 **8.5 分钟**（`torch 2.15.0+cpu`、`--rows-per-chunk 65536`）；
+- n-gram 表占其中 **20.5 GB**（对应我们说的 PLE 表）；
+- 另一条 recipe `qwen3_8_flash_next` 的专家是 Q4/Q5（约 18.5 GB），只支持 device / pinned host 放置，
+  不支持 disk 放置与张量并行。
+
+### 本机前置条件（已核实）
+
+| 条件 | 状态 |
+|---|---|
+| 源权重 | `D:\models\Qwen4-35B-A3B`，48 文件 / 105.9 GB / 33 个 bf16 分片 ✓ |
+| 磁盘 | D: 753 GB 可用、E: 655 GB 可用 ✓（60 GB 产物足够） |
+| Python + torch | `D:\ComfyUI\.venv\Scripts\python.exe`：Python 3.11.17、**torch 2.11.0+cu130** ✓（上游用 2.15.0+cpu，需实测兼容性） |
+| CUDA | 本机 13.4，上游 CI 覆盖 12.9.2 / 13.4.3 ✓ |
+| 架构 | 上游 `CMakeLists.txt` 明确支持 89（early Ada）✓ |
+
+### 最终判定
+
+**可行**，并且**不需要改 qwen4 的 C++ 代码**。全部工作收敛为四步：
+
+1. 克隆上游到独立目录，`-DCMAKE_CUDA_ARCHITECTURES=89` 在 Windows 上构建（上游有 windows CI 兜底）；
+2. 用 `D:\ComfyUI\.venv` 的 python + torch 跑上面那条转换命令，产出约 60 GB 的 v3 artifact；
+3. 起上游 `apps/serve`，加载新 artifact；
+4. 验收：单请求 decode 明显高于当前的 121–164 tok/s（上游 4090 实测 228–346）；`--max-concurrency 2`
+   顺序发两条长 prompt 都要正常返回（这是我们这支的失败点）；vision 与 thinking 模板正常。
+
+风险集中在两处：上游转换器在 torch 2.11 上是否照常工作，以及上游 serve 的参数面与我们的预设不同
+（launcher 预设需要按它的 `--help` 重写）。

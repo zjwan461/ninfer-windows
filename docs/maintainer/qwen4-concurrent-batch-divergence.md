@@ -4872,3 +4872,28 @@ with `ordinary batch execution requires the ordinary backend`, and switching onl
 interval`, because the accept workspace and the MTP allocations are sized from the unmodified
 options. Making concurrency and speculation coexist therefore requires implementing the batched
 staging (per-lane replay), not a flag flip.
+### Why the 27B shape does not transfer, and where the refactor has to happen (2026-12-13)
+
+`qwen3_5` (27B family) verifies a batch natively: `text.cpp`'s `target_verify_batch_impl` runs one
+forward over `lanes.size()` columns with per-row `kv_table_rows` and `valid_columns`, and its MTP
+side carries no per-lane state, so nothing has to be staged lane by lane. qwen4 shares that attention
+machinery - the batch view, the envelope, `batch_layer_view` - and differs only in two places that
+are per-round rather than per-lane:
+
+1. **PLE staging**: one `PlePlan` per round. The plan itself is already lane-aware
+   (`embedding/state/snapshot/record/runtime/start_positions` are per-lane arrays), so
+   `stage_ple_lane` stages each lane into its own slice - done in `c5258f0a`, together with per-lane
+   indexer rewind, PLE history advance and a per-lane `counts` row for the commit op.
+2. **The MTP head and the round transaction**: `mtp_forward_hyper/tail` build one hidden state per
+   round and reject the widened shape ("MTP output hidden shape mismatch"), and the round opens one
+   pending transaction for all its lanes.
+
+Replaying the whole `decode_mtp_batch` once per lane was tried twice and is the wrong layer. A
+recursive call per lane trips the transaction bookkeeping ("pending transaction decision is invalid")
+because the round's commit expects one decision for the batch. The replay has to live *inside* the
+round, after the transaction is opened: stage and run the MTP head per lane, then accept and commit
+once for all lanes.
+
+State as shipped: `--max-concurrency 2` without `--spec mtp` serves two requests in parallel
+(verified), and `--spec mtp --max-concurrency 1` keeps speculation; the combination is refused at
+startup. Making it work is the refactor described in (2), not a wiring change.

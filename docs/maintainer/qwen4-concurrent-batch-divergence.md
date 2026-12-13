@@ -4940,3 +4940,34 @@ So the remaining work is smaller than "add a lane dimension everywhere", and it 
 The first option is what the next step should try: it is local to the prefill path, it cannot
 regress the single-lane path, and it decides quickly whether the batched decode round is already
 correct once the prefill stops handing it two lanes through a single-lane bridge.
+### Concurrency with speculation now works (2026-12-13)
+
+Two fixes, both required, both small once the diagnosis was right:
+
+1. **The bridge token was not sliced.** `mtp_bridge_and_propose` passed `io.token` whole, which is
+   sized for the configured concurrency, so `mtp_forward_batch` read `T = max_concurrency` and
+   rejected the one-slot AR hidden. It now slices the token to one column.
+2. **The decode-side MTP head ran the whole batch as one sequence.** `mtp_forward_decode_batch`
+   called `mtp_forward_core` once with `{hidden, width, batch}` tensors while the head takes
+   `T = hidden.ne[1]`, i.e. one sequence's width; the trailing batch dimension then failed the shape
+   assertion. It now runs the head once per lane with that lane's slices of ids/hidden/positions and
+   its own output slice.
+
+The startup refusal is gone, so `--spec mtp` and `--max-concurrency > 1` coexist:
+
+| configuration | behaviour |
+|---|---|
+| `--max-concurrency 2 --spec mtp` | two requests served concurrently, each speculative |
+| `--max-concurrency 2` (no spec) | two requests served concurrently, no speculation |
+| `--max-concurrency 1 --spec mtp` | one request at a time, speculative |
+
+Measured on this artifact, bf16 KV, `hi` and `你是谁` fired together through the HTTP endpoint:
+
+```
+req#1 TTFT 222 ms | total 909 ms | output 59 | queue 102 ms
+req#2 TTFT  84 ms | total 618 ms | output 47
+```
+
+and the sequential comparison on the same server (prefix cached, 82.6% hit) is TTFT 32/42 ms with
+totals 390/533 ms. The two requests no longer collide; the second lane's queue time in the concurrent
+pair is the round it waited for, not a failure.

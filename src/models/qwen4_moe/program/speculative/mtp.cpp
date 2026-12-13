@@ -30,6 +30,9 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
     configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
                         state.state_destination_slot, state.mtp_proposal_extent);
 
+    // The bridge handles one token: io.token is sized for the configured concurrency, so passing it
+    // whole makes mtp_forward_batch read T = max_concurrency and reject the one-slot AR hidden.
+    Tensor bridge_token  = next_token.ne[0] > 1 ? next_token.slice(0, 0, 1) : next_token;
     Tensor position_view = state.execution.io.mtp->target_positions.slice(0, 0, 1);
     ops::set_i32_scalar(position_view, position, state.execution.device.stream);
     Tensor mtp_hidden         = state.execution.io.mtp->ar_hidden;
@@ -41,7 +44,7 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
                                state.execution.device.stream));
     const auto bridge_visible = static_cast<std::uint32_t>(position + 1);
     const ops::CausalAttentionExecutionEnvelope bridge_envelope{bridge_visible, bridge_visible};
-    card.mtp_forward_batch(next_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
+    card.mtp_forward_batch(bridge_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
                            build_proposal ? 0 : -1, build_proposal ? &logits : nullptr,
                            build_proposal ? &draft0 : nullptr, &rope_position_view, next_embedding);
     if (!build_proposal) { return; }

@@ -178,7 +178,15 @@ void require_tensor_shape(const Tensor& t, DType dtype, std::initializer_list<st
     if (t.dtype != dtype) { throw std::invalid_argument(std::string(label) + " dtype mismatch"); }
     int i = 0;
     for (const std::int32_t dim : shape) {
-        if (t.ne[i] != dim) { throw std::invalid_argument(std::string(label) + " shape mismatch"); }
+        if (t.ne[i] != dim) {
+            // Name both shapes: a mismatch during a batch is otherwise indistinguishable from a
+            // layout mistake three frames away.
+            throw std::invalid_argument(std::string(label) + " shape mismatch: expected [" +
+                                        std::to_string(t.ne[0]) + "," + std::to_string(t.ne[1]) +
+                                        "," + std::to_string(t.ne[2]) + "," +
+                                        std::to_string(t.ne[3]) + "] at dim " +
+                                        std::to_string(i) + " to be " + std::to_string(dim));
+        }
         ++i;
     }
     for (; i < 4; ++i) {
@@ -964,6 +972,11 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
     if (T <= 0 || static_cast<std::uint32_t>(T) > prefill_chunk_) {
         throw std::invalid_argument("MTP batch T must be in [1,prefill_chunk]");
     }
+    if (mtp_hidden.ne[1] != T || ids.numel() != static_cast<std::size_t>(T)) {
+        std::fprintf(stderr, "[diag] mtp_forward_batch ids={%d,%d} hidden={%d,%d} mtp_hidden={%d,%d} T=%d\n",
+                     ids.ne[0], ids.ne[1], hidden.ne[0], hidden.ne[1], mtp_hidden.ne[0],
+                     mtp_hidden.ne[1], static_cast<int>(T));
+    }
     require_tensor_shape(ids, DType::I32, {T}, "MTP ids");
     require_tensor_shape(positions, DType::I32, {T}, "MTP positions");
     require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), T}, "MTP hidden");
@@ -1219,10 +1232,25 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
 
     ScopedValue<const Tensor*> backend_binding(active_backend_kv_table_rows_, &kv_table_rows);
     ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
-    ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
     ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
     mtp_from_trunk_ = true;
-    mtp_forward_core(ids, hidden, cache_positions, rope_positions, envelope, mtp_hidden, nullptr);
+    // The MTP head builds one hidden state per call: T is a single sequence's width, so a batch runs
+    // the head once per lane with that lane's slices of ids/hidden/positions and its own output.
+    const std::int32_t H = dimension(config_.hidden_size);
+    for (std::int32_t lane = 0; lane < batch; ++lane) {
+        Tensor lane_ids       = ids.slice(1, lane, 1).view({width});
+        Tensor lane_hidden    = hidden.slice(2, lane, 1).view({H, width});
+        Tensor lane_positions = cache_positions.slice(1, lane, 1).view({width});
+        Tensor lane_rope      = rope_positions.slice(1, lane, 1).view({width});
+        Tensor lane_out       = mtp_hidden.slice(2, lane, 1).view({H, width});
+        Tensor lane_valid     = valid_columns.slice(0, lane, 1);
+        Tensor lane_rows      = kv_table_rows.slice(0, lane, 1);
+        ScopedValue<const Tensor*> lane_backend_binding(active_backend_kv_table_rows_, &lane_rows);
+        ScopedValue<const Tensor*> lane_valid_binding(active_valid_columns_, &lane_valid);
+        ScopedValue<std::int32_t> lane_batch_binding(active_sequence_batch_, 1);
+        mtp_forward_core(lane_ids, lane_hidden, lane_positions, lane_rope, envelope, lane_out,
+                         nullptr);
+    }
 }
 
 void TextContext::mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor& draft_tokens) {

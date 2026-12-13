@@ -10,6 +10,8 @@
 
 #include "ninfer/ops/sparse_attention.h"
 
+#include "ops/launcher/sparse_attention.h"
+
 #include "ops/op_tester.h"
 
 #include <cuda_fp16.h>
@@ -22,6 +24,7 @@
 #include <vector>
 
 using namespace ninfer;
+using namespace ninfer::ops;
 using namespace ninfer::test;
 
 namespace {
@@ -34,6 +37,16 @@ constexpr std::int32_t kPages = 3;
 constexpr std::int32_t kRows  = 130; // cached rows, not a whole number of chunks
 constexpr std::int32_t kPos   = kRows; // column t sits at kPos + t
 constexpr std::int32_t kColumns[] = {1, 2, 4, 6, 16};
+// Both routes size their split-K scratch the same way the wrapper does: one partial per
+// (column, KV head, chunk, group slot) and 256 floats of accumulator per partial.
+constexpr std::int32_t kTileColumns       = 32;
+constexpr std::int32_t kChunkInt8Columns  = 4;
+constexpr std::int32_t kPartialGroupSlots = 16;
+
+std::int32_t kPartials(std::int32_t columns, std::int32_t chunks) {
+    return static_cast<std::int32_t>(static_cast<std::size_t>(columns) * kKv * chunks *
+                                     kPartialGroupSlots);
+}
 
 constexpr KvCacheStorage kStorages[] = {
     KvCacheStorage::Fp8E4M3Row256,
@@ -189,18 +202,49 @@ Case run_route(KvCacheStorage storage, std::int32_t tokens, bool tiled, bool inc
 
     WorkspaceArena workspace(std::size_t{64} << 20);
     Case result;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kWidth));
     try {
-        ops::sparse_attention(q_t, k_t, v_t, sel_t, pos_t, {kWidth, kHeads, kKv},
-                              1.0F / std::sqrt(static_cast<float>(kWidth)), cache, rows_t, workspace,
-                              out_t, nullptr);
+        if (!tiled) {
+            // Reference route: the original dense kernel, one block per (column, head) walking every
+            // selected row. The wrapper no longer reaches it for these storages, so the comparison
+            // calls the launcher directly instead of flipping a switch the product does not have.
+            detail::sparse_attention_launch(q_t, k_t, v_t, sel_t, pos_t, cache, rows_t, kWidth,
+                                            kHeads, kKv, tokens, scale, out_t, nullptr);
+        } else if (include_chunk && storage == KvCacheStorage::Int8Group64 && tokens <= kChunkInt8Columns) {
+            // Production keeps this shape on the int8 chunk route; it reads the round's own rows from
+            // the cache, exactly like the tiled one, so the in-chunk comparison is comparable.
+            const std::int32_t chunks = (kRows + kCells - 1) / kCells;
+            Tensor part_m   = workspace.alloc(DType::FP32, {kPartials(tokens, chunks)});
+            Tensor part_l   = workspace.alloc(DType::FP32, {kPartials(tokens, chunks)});
+            Tensor part_acc = workspace.alloc(DType::FP32, {kPartials(tokens, chunks) * 256});
+            detail::sparse_attention_chunk_int8_launch(q_t, cache, sel_t, pos_t, rows_t, tokens,
+                                                       kHeads, kKv, chunks, scale, part_m, part_l,
+                                                       part_acc, out_t, nullptr);
+        } else {
+            // Production tiled route: 32-column tiles, split-K partials in the round workspace.
+            const std::int32_t chunks = (kRows + kCells - 1) / kCells;
+            const std::int32_t tile   = std::min(tokens, kTileColumns);
+            Tensor part_m   = workspace.alloc(DType::FP32, {kPartials(tile, chunks)});
+            Tensor part_l   = workspace.alloc(DType::FP32, {kPartials(tile, chunks)});
+            Tensor part_acc = workspace.alloc(DType::FP32, {kPartials(tile, chunks) * 256});
+            for (std::int32_t first = 0; first < tokens; first += tile) {
+                const std::int32_t count = std::min(tile, tokens - first);
+                Tensor q_slice   = q_t.slice(2, first, count);
+                Tensor sel_slice = sel_t.slice(1, first, count);
+                Tensor pos_slice = pos_t.slice(0, first, count);
+                Tensor out_slice = out_t.slice(2, first, count);
+                detail::sparse_attention_chunk_quant_launch(q_slice, sel_slice, pos_slice, cache,
+                                                            rows_t, count, kHeads, kKv, chunks,
+                                                            scale, part_m, part_l, part_acc,
+                                                            out_slice, nullptr);
+            }
+        }
         cuda_synchronize();
         result.out = from_device_bf16(out_d, static_cast<std::size_t>(kWidth) * kHeads * tokens);
         result.ran = true;
     } catch (const std::exception& error) {
         result.error = error.what();
     }
-    _putenv_s("NINFER_SPARSE_TILED_ALL", "");
-    _putenv_s("NINFER_SPARSE_PREFILL_DENSE", "");
     return result;
 }
 

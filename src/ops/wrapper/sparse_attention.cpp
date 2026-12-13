@@ -313,26 +313,19 @@ void sparse_attention(const Tensor& q, const Tensor& new_k, const Tensor& new_v,
         }
         return;
     }
-    // Quantized KV in a prefill chunk goes through the same tiled split-K shape as bf16, with the
-    // load dequantizing the codes. The dense route walks every selection row inside one block with a
-    // 256-thread reduction and eight barriers per row, which is latency-bound: at a 10k-token prompt
-    // it measured 118 ms/layer against bf16's 6 ms. NINFER_SPARSE_PREFILL_DENSE keeps the old route
-    // for A/B.
+    // Quantized KV takes the tiled split-K shape, with the load dequantizing the codes. The dense
+    // route walks every selection row inside one block with a 256-thread reduction and eight
+    // barriers per row, which is latency-bound: at a 10k-token prompt it measured 118 ms/layer
+    // against bf16's 6 ms. Every column count uses the tiled route; the earlier note that kept a
+    // verify window on the dense one was measured while this route still lacked its split-K merge,
+    // so the 0-of-87 draft acceptance it reported came from a broken output, not from the tiling.
     if ((cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
          cache.storage == KvCacheStorage::Int8Group64 ||
          cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
          cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
          cache.storage == KvCacheStorage::RK4V4E8 ||
          cache.storage == KvCacheStorage::RK2V4E8) &&
-        width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup &&
-        // A decode round (one column) and a prefill chunk (many) take the tiled route; a 2-7 column
-        // verify window keeps the dense one. Admitting the window measured 2.5x faster with CUDA
-        // graphs off, but on the serving path it silently kills MTP: the same 3423-token cold prompt
-        // drafted 87 and accepted 0 through the tiled window, and 17 of 40 through the dense one, with
-        // the final text unchanged - the drafts are sensitive to logits the greedy output does not
-        // see. Correctness of the speculative loop wins over the eager-path speed.
-
-        ::getenv("NINFER_SPARSE_PREFILL_DENSE") == nullptr) {
+        width == 256 && rows >= 2 * kCells && group > 0 && group <= kMaxGroup) {
         constexpr std::int32_t kTile = 32;
         const std::int32_t chunks    = (rows + kCells - 1) / kCells;
         const std::int32_t tile      = std::min(tokens, kTile);

@@ -422,13 +422,7 @@ void indexer_prefill(const IndexerParameters& parameters, const QsaConfig& qsa, 
     // single-shot shape, which is the one a captured graph replays.
     constexpr std::size_t kScorePlaneBudgetBytes = std::size_t{32} << 20;
     constexpr std::int32_t kMinSliceGroups       = 1024;
-    // Diagnostic/test hook: force the slice budget so the sliced and single-shot routes can be
-    // compared on the same input. Unset means the production budget above.
-    std::size_t score_budget_bytes = kScorePlaneBudgetBytes;
-    if (const char* override_bytes = ::getenv("NINFER_INDEXER_SLICE_BYTES")) {
-        const long long parsed = std::atoll(override_bytes);
-        if (parsed > 0) { score_budget_bytes = static_cast<std::size_t>(parsed); }
-    }
+    const std::size_t score_budget_bytes = kScorePlaneBudgetBytes;
     const std::int32_t per_column_bytes = static_cast<std::int32_t>(sizeof(float)) * tokens;
     const std::int32_t slice_budget_groups =
         per_column_bytes > 0

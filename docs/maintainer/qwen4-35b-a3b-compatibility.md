@@ -1424,8 +1424,8 @@ Measured on this artifact (RTX 4080 SUPER, one CLI thread, `--prefill-chunk 1024
 | bf16 | 20 423 | 3500 tok/s | - |
 
 Quality: at 20.4k tokens fp8 and bf16 produce byte-identical greedy continuations, and the tiled route
-matches the old dense route byte for byte at 10k. `NINFER_SPARSE_PREFILL_DENSE` restores the dense route
-for A/B.
+matches the old dense route byte for byte at 10k. The op-level A/B test drives both routes by
+calling their launchers directly, so no runtime switch is involved (§23).
 
 ### 18.1 The rotated int4 storages join the same path (2026-12-12)
 
@@ -1461,11 +1461,11 @@ and the op suite stay green.
 
 Decoder speed is 74-77 tok/s single request on this artifact (13.1-13.5 ms/step) at a 10k-token
 context, bf16 KV, `--greedy --no-cuda-graph --max-new 32`. The per-kernel table in §17.9 is from
-2026-12-09 and no longer describes the build, so the stages are now measured directly.
-
-`NINFER_PROFILE_DECODE=1` records one CUDA event per stage boundary and resolves them once at the end
-of the step, so the instrument costs one synchronisation per step instead of one per stage:
-
+2026-12-09 and no longer describes the build, so the stages were measured directly with a temporary
+per-stage CUDA-event instrument: one event per stage boundary, resolved once per step, so the
+instrument cost one synchronisation per step instead of one per stage. That instrument has since
+been removed - it was reached through an environment variable, and runtime configuration comes only
+from startup flags (§23). The table below stands as the record of that measurement.
 ```
 build-4080s\apps\ninfer.exe out\qwen4_35b_a3b_q4e_q8.ninfer --messages out\mid_msgs.json \
   --max-context 16384 --kv-capacity auto --kv-dtype bf16 --prefill-chunk 1024 \
@@ -1643,7 +1643,7 @@ The measurement that shows it, same 3 423-token cold prompt, same build, one fla
 | verify route | drafts | accepted | decode | prefill |
 |---|---|---|---|---|
 | tiled window | 87 | **0** | 56.2 tok/s | 778 ms |
-| dense window (`NINFER_SPARSE_PREFILL_DENSE=1`) | 40 | **17** | 37.5 tok/s | 5 078 ms |
+| dense window (the A/B switch since removed, §23) | 40 | **17** | 37.5 tok/s | 5 078 ms |
 
 Both routes produce the same final text, so "identical continuation" and "hashes of the attention
 output match" were both the wrong checks: drafts are decided by logits at positions the greedy
@@ -1701,3 +1701,28 @@ With the merge in place the default gate admits every column count, and the serv
 
 Two lessons worth keeping: an op that returns early on one dispatch path needs the same completion step on every path, and a text comparison is not a correctness check when the same answer can come from a stale buffer.
 The A/B test also covers a selection whose tail is the round's own rows, which is where the two routes can legitimately differ. For int8 they agree exactly (max_abs 1.2e-4 at 16 columns) because its dense split kernel reads those rows from the cache just as the tiled path does. For fp8 they do not, and the difference is a source choice rather than a tiling defect: the fp8 split kernel takes the chunk's own rows from the raw bf16 `new_k`/`new_v`, while the tiled path takes them from the quantized cache. At e4m3's resolution that reaches half the value, so the case is asserted for int8 only and the fp8 precision nuance is recorded here: the tiled route is slightly coarser on the current chunk's rows than the fp8 dense route was, which is the same choice prefill has always made.
+
+## 23. Runtime configuration comes only from startup flags (2026-12-13)
+
+Five switches reached the engine through the environment instead of the command line. They were
+diagnostic scaffolding: invisible to `--help`, untestable without shell state, and able to change a
+shipped binary's behaviour from outside the configuration the operator passed at startup. All five
+are gone, and nothing in `src/` reads them again.
+
+| switch | what it did | where the capability lives now |
+|---|---|---|
+| `NINFER_SPARSE_PREFILL_DENSE` | sent quantized KV back to the dense sparse-attention route | deleted; the tiled route is the only one the op takes |
+| `NINFER_SPARSE_TILED_ALL` | forced every column count into the tiled route | deleted; the gate admits every column count |
+| `NINFER_SPARSE_TILED_DECODE` | admitted a decode round to the tiled route | deleted, same reason |
+| `NINFER_PROFILE_DECODE` | per-decode-stage CUDA-event split | deleted; §19 keeps the measurement it produced |
+| `NINFER_INDEXER_SLICE_BYTES` | overrode the indexer score-plane slice budget | deleted; the budget is the `kScorePlaneBudgetBytes` constant |
+
+The A/B the first three existed for is now expressed where it belongs, in the op test:
+`tests/ops/test_sparse_attention_quant_ab.cpp` calls `detail::sparse_attention_launch` for the dense
+reference and `detail::sparse_attention_chunk_quant_launch` (or the int8 chunk launcher) for the
+tiled route, on the same cache contents, and compares the two outputs. That is a stronger contract
+than the switch was: it states which kernels are being compared instead of which environment the
+process happened to inherit.
+
+The pattern to avoid, in one sentence: an environment variable that only means something to the
+person who set it is configuration debt, and it hides a capability the CLI never advertises.

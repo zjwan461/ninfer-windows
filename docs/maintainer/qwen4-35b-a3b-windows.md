@@ -137,3 +137,60 @@ E:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngra
 我们新增的 `configs/qwen4-35b-a3b-4080s*.ini` 是针对**本地转换的 artifact**（表内嵌）的变体。
 若要追上游 3090 上 240 tok/s 的量级，正确的下一步是下载他们发布的 UD-IQ4_XS + 表 artifact 并直接用
 `configs/qwen4-35b-a3b.ini`，而不是继续调本地这份转换。
+## 8. 大上下文 + host 专家的启动卡死（2026-12-14）
+
+现象（可稳定复现）：`--expert-residency host` 配 `--max-context 262144`（或 65536／32768）+ `--kv-capacity auto`
+时，服务打完 `weights ready` 后不再前进，日志出现：
+
+```
+wait: thread <id>, 120 s for CUDA device 0 (a stream)
+host service of CUDA device 0, last answered 120 s ago: Qwen3.8-Flash-Next host experts:
+  requested 328 (tag 40, width 1), prepared 327, completed 327, retired 327, released 327;
+  preparing the request for 120 s
+```
+
+原因：`--kv-capacity auto` 在没有余量要求时把显存吃满，host 专家的设备端 staging/缓存拿不到显存，
+host 专家服务里的那个请求就永远“preparing”。
+
+**可用配方**（本机 32 GB，实测启动 28 秒、KV 262,144 tokens）：
+
+```ini
+max-context     = 262144
+kv-capacity     = auto
+kv-headroom-mib = 4096      ; 关键：给 host 专家的 staging 留出显存
+expert-residency = host
+ngram-residency  = ram
+```
+
+对照：
+
+| 配置 | 结果 |
+|---|---|
+| host + `kv-capacity auto`，无 headroom，ctx 32k/64k/256k | 卡死（120 s CUDA 等待） |
+| host + `kv-capacity auto` + `kv-headroom-mib 4096`，ctx 262144 | **28 秒启动正常**，KV 262,144 int8 |
+| host + `--kv-capacity 32768` 且 `--max-context 262144` | 立即报错 `--kv-capacity must be at least --max-context` |
+| host + `kv-capacity 8192`（`configs/qwen4-35b-a3b-16gb.ini`） | 28 秒正常启动 |
+| device 专家 + `kv-capacity auto` | 正常（默认就有余量） |
+
+`configs/qwen4-35b-a3b-16gb.ini` 用的是最后那种显式小容量写法；要跑长上下文就换上面的 auto + headroom。
+
+## 9. launcher 首页监控（2026-12-14）
+
+两处都坏了，都已修：
+
+1. `/api/monitor` 原来转发旧引擎的 `/monitor/stats`，而上游 serve 只有 `/health`、`/metrics`、
+   `/stats`、`/slots`、`/props` —— 那条路由不存在，面板永远是空的。现在改成拉 `/stats` + `/slots`
+   并逐项映射成面板认识的形状（prefill/decode 速率用 `throughput_tokens_per_second` 反推累计秒数，
+   KV 用 `capacity`/`occupancy`，槽位用 `/slots`）；上游不给草稿计数，那两项显示 “—”。
+2. launcher 只探自己记住的端口（默认 8080），而配置里是 8083，于是 `state` 一直是 `stopped`、
+   面板显示“未运行”。现在启动时按 `last_values` 恢复 host/port。
+
+实测：用 launcher 的 `/api/start` 起 vision 预设，14 秒进入 ready，`/api/status` 报 pid/端口，
+`/api/monitor` 返回 `model=qwen4-35b-a3b, lanes=2, prefill 49 tok, decode 132 tok, KV 32768, slots[…]`。
+
+## 10. 权重发布（2026-12-14）
+
+`E:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer`（40.9 GiB，text+mtp+ngram+vision）已上传到
+<https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer>，同目录带 `.conversion.json`；
+该仓库里原来的 `qwen4_35b_a3b_q4e_q8.ninfer`（44.58 GB，我们旧引擎的产物）与失效的 `SHA256SUMS`
+已删除。上传经 `http://localhost:11081` 代理完成。

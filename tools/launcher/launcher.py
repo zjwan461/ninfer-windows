@@ -82,6 +82,17 @@ class KillExternalBody(BaseModel):
 def build_app(store: config.Store, ui_port: int) -> FastAPI:
     logbus = LogBus()
     manager = ServeManager(logbus, log_dir=store.home / "logs")
+    # 记住上次用的端口：否则重启 launcher 后 status/monitor 还去探 8080，
+    # 而服务在别的端口上（configs/*.ini 里写的是 8083），面板就会一直显示“未运行”。
+    saved_values = store.settings.get("last_values") or {}
+    if isinstance(saved_values, dict) and (saved_values.get("host") or saved_values.get("port")):
+        try:
+            manager.bind(
+                str(saved_values.get("host") or "127.0.0.1"),
+                int(saved_values.get("port") or 8080),
+            )
+        except (TypeError, ValueError):
+            pass
     gpu = GpuMonitor()
     downloads = DownloadManager(state_path=store.home / "downloads.json")
 
@@ -362,7 +373,101 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     # ------------------------------------------------------------- 观测代理
     @app.get("/api/monitor")
     async def monitor() -> JSONResponse:
-        return await _serve_json(manager, "/monitor/stats")
+        """把上游的 /stats + /slots 翻译成首页监控面板用的形状。
+
+        面板最初对着旧引擎的 /monitor/stats，上游没有那条路由；这里逐项映射，
+        前端不需要改动。速率用上游的 throughput_tokens_per_second 反推累计秒数。
+        """
+
+        import httpx
+
+        if manager.state not in ("ready", "starting", "external"):
+            return JSONResponse({"ok": False, "error": "serve 未运行"})
+        base = f"http://{manager.host}:{manager.port}"
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                stats = (await client.get(base + "/stats")).json()
+                try:
+                    slots = (await client.get(base + "/slots")).json()
+                except Exception:  # noqa: BLE001 - 槽位信息是可选装饰
+                    slots = []
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(exc)})
+
+        capacity = stats.get("capacity") or {}
+        counters = stats.get("counters") or {}
+        throughput = stats.get("throughput_tokens_per_second") or {}
+        scheduler = stats.get("scheduler") or {}
+        occupancy = stats.get("occupancy") or {}
+        context_occupancy = (stats.get("context_cache") or {}).get("occupancy") or {}
+
+        def seconds_for(total: float, rate: float) -> float:
+            return total / rate if rate else 0.0
+
+        prefill_tokens = float(counters.get("computed_prefill_tokens") or 0)
+        decode_tokens = float(counters.get("committed_decode_tokens") or 0)
+        prefill_rate = float(throughput.get("prefill") or 0)
+        decode_rate = float(throughput.get("decode") or 0)
+
+        slot_list = slots if isinstance(slots, list) else []
+        # 上游的 /slots 用布尔表示该槽位是否处于投机状态，不提供草稿计数；
+        # /stats 也没有投机计数，所以这两项留 0，面板会显示 “—”。
+        drafted = accepted = 0
+        for slot in slot_list:
+            speculative = (slot or {}).get("speculative")
+            if isinstance(speculative, dict):
+                drafted += int(speculative.get("drafted") or 0)
+                accepted += int(speculative.get("accepted") or 0)
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "object": stats.get("object") or "ninfer.stats",
+                "model": stats.get("model") or "",
+                "lanes": capacity.get("max_concurrency") or 0,
+                "max_context": capacity.get("max_context") or 0,
+                "draft_window": None,
+                "totals": {
+                    "prefill_tokens": prefill_tokens,
+                    "prefill_seconds": seconds_for(prefill_tokens, prefill_rate),
+                    "decode_tokens": decode_tokens,
+                    "decode_seconds": seconds_for(decode_tokens, decode_rate),
+                    "requests": int(scheduler.get("terminal_pending") or 0),
+                    "prompt_tokens": prefill_tokens,
+                    "cached_prompt_tokens": float(counters.get("reused_prompt_tokens") or 0),
+                    "drafted": drafted,
+                    "accepted": accepted,
+                    "ngram_drafted": 0,
+                    "ngram_accepted": 0,
+                },
+                "kv": {
+                    "pages": int(capacity.get("kv_capacity_pages") or 0),
+                    "occupied_pages": int(occupancy.get("device_main_kv_pages") or 0),
+                    "capacity_tokens": int(capacity.get("kv_capacity_tokens") or 0),
+                    "host_occupied_bytes": int(
+                        context_occupancy.get("host_kv_bytes")
+                        or occupancy.get("host_kv_bytes")
+                        or 0
+                    ),
+                },
+                "scheduler": {
+                    "in_flight": int(scheduler.get("running") or 0),
+                    "running": int(scheduler.get("running") or 0),
+                    "prefilling": int(scheduler.get("prefilling") or 0),
+                    "waiting": int(scheduler.get("waiting") or 0),
+                },
+                "slots": [
+                    {
+                        "processing": bool(slot.get("is_processing")),
+                        "n_ctx": slot.get("n_ctx"),
+                        "prompt_tokens": slot.get("n_prompt_tokens"),
+                        "cached_tokens": slot.get("n_prompt_tokens_cache"),
+                        "session": slot.get("session_digest"),
+                    }
+                    for slot in slot_list
+                ],
+            }
+        )
 
     @app.get("/api/proxy/health")
     async def proxy_health() -> JSONResponse:

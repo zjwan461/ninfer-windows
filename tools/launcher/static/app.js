@@ -789,7 +789,7 @@
     $("#ov-endpoint").textContent = base;
     for (const link of $$("#ov-links a")) {
       const kind = link.dataset.link;
-      link.href = kind === "base" ? base + "/v1" : base + (kind === "monitor" ? "/monitor" : kind === "metrics" ? "/metrics" : "/health");
+      link.href = kind === "base" ? base + "/v1" : base + (kind === "monitor" ? "/stats" : kind === "metrics" ? "/metrics" : "/health");
     }
 
     $("#ov-cmd").textContent = argv.length ? status.argv.join(" ") : "（尚未启动）";

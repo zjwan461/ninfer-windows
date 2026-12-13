@@ -146,8 +146,9 @@ GROUPS: tuple[tuple[str, str], ...] = (
     ("network", "网络、日志与媒体"),
 )
 
-KV_DTYPES = ("bf16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8")
-SPECS = ("mtp", "dflash", "dflash2", "dspine")
+KV_DTYPES = ("bf16", "bf16p", "fp16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4",
+             "rk4v4-e8", "rk2v4-e8")
+SPECS = ("mtp", "dflash", "dflash2", "dspark", "dspine")
 LOG_LEVELS = ("trace", "debug", "info", "warning", "error", "critical", "off")
 
 
@@ -216,11 +217,6 @@ FIELDS: tuple[Field, ...] = (
         "vision", "model", "启用视觉（--vision）", kind="bool", cli="--vision",
         help="启动期固定；artifact 需含 Vision 组件，之后无法再开启",
     ),
-    Field(
-        "vision_max_tokens", "model", "视觉 token 上限（--vision-max-tokens）", kind="int",
-        cli="--vision-max-tokens", minimum=1, advanced=True, placeholder="serve 默认 8192",
-        show_if={"key": "vision", "values": [True]},
-    ),
     # ---------------------------------------------------------------- 容量
     Field(
         "max_context", "capacity", "最大上下文（--max-context）", kind="int", cli="--max-context",
@@ -237,7 +233,7 @@ FIELDS: tuple[Field, ...] = (
     ),
     Field(
         "max_concurrency", "capacity", "最大并发（--max-concurrency）", kind="int",
-        cli="--max-concurrency", default=2, minimum=1, maximum=8,
+        cli="--max-concurrency", default=2, minimum=1, maximum=64,
         help="产品上限 1–8；与 --max-context 共同决定 KV 池占用",
     ),
     Field(
@@ -290,26 +286,6 @@ FIELDS: tuple[Field, ...] = (
     Field(
         "lm_head_draft", "perf", "优化提案头（--lm-head-draft）", kind="bool",
         cli="--lm-head-draft", show_if={"key": "spec", "nonempty": True},
-    ),
-    Field(
-        "ngram", "perf", "n-gram 投机（--ngram）", kind="enum", cli="--ngram", choices=("chain",),
-    ),
-    Field(
-        "ngram_max", "perf", "n-gram 上限（--ngram-max）", kind="int", cli="--ngram-max",
-        minimum=1, advanced=True, show_if={"key": "ngram", "values": ["chain"]},
-    ),
-    Field(
-        "ngram_n", "perf", "n-gram 长度（--ngram-n）", kind="int", cli="--ngram-n",
-        minimum=1, advanced=True, show_if={"key": "ngram", "values": ["chain"]},
-    ),
-    Field(
-        "ngram_min", "perf", "n-gram 最小匹配（--ngram-min）", kind="int", cli="--ngram-min",
-        minimum=1, advanced=True, show_if={"key": "ngram", "values": ["chain"]},
-    ),
-    Field(
-        "ngram_pool_mib", "perf", "n-gram 池 MiB（--ngram-pool-mib）", kind="int",
-        cli="--ngram-pool-mib", minimum=0, advanced=True,
-        show_if={"key": "ngram", "values": ["chain"]},
     ),
     Field(
         "no_cuda_graph", "perf", "禁用 CUDA Graph（--no-cuda-graph）", kind="bool",
@@ -472,6 +448,91 @@ FIELDS: tuple[Field, ...] = (
         "media_preprocess_threads", "network", "媒体预处理线程（--media-preprocess-threads）",
         kind="int", cli="--media-preprocess-threads", minimum=0, advanced=True,
         placeholder="默认 0 = 自动",
+    ),
+    Field(
+        "config", "model", "启动配置文件（--config）", kind="path", cli="--config",
+        help="INI/JSON；后出现的文件与命令行覆盖先前的，文件里的 model 可指定 artifact",
+    ),
+    Field(
+        "kv_resident", "capacity", "稀疏注意力常驻 KV（--kv-resident）", kind="text",
+        cli="--kv-resident", placeholder="N / all / auto",
+        help="Qwen4/Flash-Next：每层稀疏注意力在 GPU 上保留多少位置的 KV，超出部分留 pinned RAM 给专家腾显存",
+    ),
+    Field(
+        "kv_headroom_mib", "capacity", "KV 预留给显存（--kv-headroom-mib）", kind="int",
+        cli="--kv-headroom-mib", minimum=0, advanced=True,
+    ),
+    Field(
+        "expert_residency", "perf", "专家放置（--expert-residency）", kind="enum",
+        cli="--expert-residency", choices=("device", "host", "disk"),
+        help="device 全进显存；host 放 pinned 内存并保留设备缓存；disk 从 artifact 文件按层读入",
+    ),
+    Field(
+        "expert_cache_mib", "perf", "设备专家缓存（--expert-cache-mib）", kind="text",
+        cli="--expert-cache-mib", placeholder="auto 或 MiB",
+    ),
+    Field(
+        "expert_dma_share", "perf", "GPU 分摊比例（--expert-dma-share）", kind="text",
+        cli="--expert-dma-share", placeholder="auto 或 0..1",
+        help="一次 decode 的缺失专家里 GPU 拷多少，其余由 CPU 线程算",
+    ),
+    Field(
+        "expert_cpu_threads", "perf", "CPU 专家线程（--expert-cpu-threads）", kind="int",
+        cli="--expert-cpu-threads", minimum=1, maximum=256, advanced=True,
+    ),
+    Field(
+        "expert_host_mib", "perf", "pinned 专家上限（--expert-host-mib）", kind="int",
+        cli="--expert-host-mib", minimum=0, advanced=True,
+    ),
+    Field(
+        "expert_mirror", "perf", "专家磁盘镜像目录（--expert-mirror）", kind="path",
+        cli="--expert-mirror", advanced=True,
+    ),
+    Field(
+        "ngram_table", "cache", "外置 n-gram 表（--ngram-table）", kind="path",
+        cli="--ngram-table", help="表不内嵌时指定独立的表 artifact",
+    ),
+    Field(
+        "ngram_residency", "cache", "n-gram 表驻留（--ngram-residency）", kind="enum",
+        cli="--ngram-residency", choices=("disk", "ram", "ram-hot"),
+        help="默认 disk 每 token 从表文件读 16 行；表大时必须改 ram，否则解码被磁盘压死",
+    ),
+    Field(
+        "ngram_io", "cache", "n-gram 读取方式（--ngram-io）", kind="enum",
+        cli="--ngram-io", choices=("buffered", "direct", "mmap"), advanced=True,
+    ),
+    Field(
+        "ngram_io_depth", "cache", "n-gram 并发读（--ngram-io-depth）", kind="int",
+        cli="--ngram-io-depth", minimum=1, maximum=1024, advanced=True,
+    ),
+    Field(
+        "ngram_ram_mib", "cache", "ram-hot 内存（--ngram-ram-mib）", kind="int",
+        cli="--ngram-ram-mib", minimum=0, advanced=True,
+    ),
+    Field(
+        "fast_prefill_kernel", "perf", "快速预填内核（--fast-prefill-kernel）", kind="bool",
+        cli="--fast-prefill-kernel", advanced=True,
+    ),
+    Field(
+        "adaptive_mtp", "perf", "自适应 MTP（--adaptive-mtp）", kind="bool", cli="--adaptive-mtp",
+        help="每轮按草稿存活率与轮次成本在 3..--draft-tokens 之间取宽度",
+    ),
+    Field(
+        "draft_min_p", "perf", "草稿概率下限（--draft-min-p）", kind="float",
+        cli="--draft-min-p", minimum=0.0, maximum=1.0,
+        help="验证到首个概率不高于此值的草稿为止；--spec 下默认 0",
+    ),
+    Field(
+        "ngram_draft_tokens", "perf", "n-gram 抄写草稿（--ngram-draft-tokens）", kind="int",
+        cli="--ngram-draft-tokens", minimum=0, maximum=63,
+    ),
+    Field(
+        "lookup_draft_tokens", "perf", "上下文查表草稿（--lookup-draft-tokens）", kind="int",
+        cli="--lookup-draft-tokens", minimum=1, maximum=63, advanced=True,
+    ),
+    Field(
+        "mtp_attention_window", "perf", "MTP 注意力窗口（--mtp-attention-window）", kind="text",
+        cli="--mtp-attention-window", placeholder="auto 或 N", advanced=True,
     ),
     Field(
         "extra_args", "network", "额外参数（原样追加）", kind="raw", advanced=True,
@@ -1059,14 +1120,6 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
     if values.get("lm_head_draft") and not spec:
         warnings.append("--lm-head-draft 需要配合 --spec 使用")
 
-    ngram = values.get("ngram") or ""
-    ngram_children = ("ngram_max", "ngram_n", "ngram_min", "ngram_pool_mib")
-    if any(is_set(values.get(key)) for key in ngram_children) and ngram != "chain":
-        warnings.append("n-gram 子参数只在 --ngram chain 时生效")
-
-    if is_set(values.get("vision_max_tokens")) and not values.get("vision"):
-        warnings.append("--vision-max-tokens 只在启用 --vision 时生效")
-
     if values.get("auto_save_evicted") and not is_set(values.get("slot_save_path")):
         errors.append("--auto-save-evicted 需要先设置 --slot-save-path")
 
@@ -1384,7 +1437,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             spec="mtp",
             draft_tokens=3,
             lm_head_draft=True,
-            ngram="chain",
+            ngram_draft_tokens=15,
             preserve_thinking=True,
             device_state_slots=3,
             host_state_slots=4,
@@ -1401,7 +1454,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             spec="mtp",
             draft_tokens=3,
             lm_head_draft=True,
-            ngram="chain",
+            ngram_draft_tokens=15,
             preserve_thinking=True,
             device_state_slots=3,
             host_state_slots=4,
@@ -1418,7 +1471,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             spec="mtp",
             draft_tokens=2,
             lm_head_draft=True,
-            ngram="chain",
+            ngram_draft_tokens=15,
             vision=True,
         ),
         profile(
@@ -1432,7 +1485,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             spec="mtp",
             draft_tokens=2,
             lm_head_draft=True,
-            ngram="chain",
+            ngram_draft_tokens=15,
             vision=True,
         ),
         profile(
@@ -1447,7 +1500,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             spec="mtp",
             draft_tokens=2,
             lm_head_draft=True,
-            ngram="chain",
+            ngram_draft_tokens=15,
             vision=True,
         ),
     ]
@@ -1469,7 +1522,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 spec="mtp",
                 draft_tokens=2,
                 lm_head_draft=True,
-                ngram="chain",
+                ngram_draft_tokens=15,
                 vision=True,
                 **card_overrides,
             )
@@ -1546,6 +1599,74 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 host_kv_mib=4096,
             )
         )
+    # -- Qwen4-35B-A3B：走本仓库现用的上游引擎（build-upstream），配置见 configs/qwen4-*.ini --
+    upstream_engine = str(REPO_ROOT / "build-upstream" / "apps" / "ninfer-serve.exe")
+
+    def qwen4_artifact(filename: str) -> str:
+        """模型目录里找，其次 D:/models，最后落到首个配置目录（下载后会出现在那里）。"""
+        candidates = [Path(root) / filename for root in roots]
+        candidates.append(Path("D:/models") / filename)
+        candidates.append(REPO_ROOT / "models" / filename)
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+        return str(Path(roots[0]) / filename)
+
+    qwen4_artifacts = {
+        "q4": qwen4_artifact("qwen4-35b-a3b-q4-ninfer-v3.ninfer"),
+        "q4v": qwen4_artifact("qwen4-35b-a3b-q4v-ninfer-v3.ninfer"),
+    }
+    qwen4_common = dict(
+        model_id="qwen4-35b-a3b",
+        kv_dtype="int8",
+        spec="mtp",
+        adaptive_mtp=True,
+        default_max_tokens=2048,
+    )
+    presets.extend(
+        [
+            profile(
+                "Qwen4-35B-A3B Q4/Q5 · 32 GB 卡（专家全进显存）",
+                upstream_engine,
+                qwen4_artifacts["q4"],
+                config="configs/qwen4-35b-a3b-4080s.ini",
+                max_context=16384,
+                max_concurrency=2,
+                expert_residency="device",
+                ngram_residency="ram",
+                draft_tokens=7,
+                draft_min_p=0.6,
+                **qwen4_common,
+            ),
+            profile(
+                "Qwen4-35B-A3B Q4/Q5 + Vision · 32 GB 卡",
+                upstream_engine,
+                qwen4_artifacts["q4v"],
+                config="configs/qwen4-35b-a3b-4080s.ini",
+                max_context=16384,
+                max_concurrency=2,
+                vision=True,
+                expert_residency="device",
+                ngram_residency="ram",
+                draft_tokens=7,
+                draft_min_p=0.6,
+                **qwen4_common,
+            ),
+            profile(
+                "Qwen4-35B-A3B Q4/Q5 · 16 GB 卡（专家放内存）",
+                upstream_engine,
+                qwen4_artifacts["q4"],
+                config="configs/qwen4-35b-a3b-16gb.ini",
+                max_context=8192,
+                max_concurrency=1,
+                expert_residency="host",
+                ngram_residency="ram",
+                draft_tokens=3,
+                draft_min_p=0.5,
+                **qwen4_common,
+            ),
+        ]
+    )
     return presets
 
 

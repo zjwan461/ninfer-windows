@@ -97,3 +97,43 @@ capacity | KV 32,768 tokens, int8 | runtime 1.10 GiB | free 8.44 GiB
 | 2 并发顺序三条（A/B/A2） | 全部正常返回，无 cancelled；B/A2 命中 shared prefix 99.5%/99.6%，TTFT 94.6/86.7 ms |
 
 对照：本仓库原来的 `qwen4_moe` 实现在同样场景是 121–164 tok/s，且第二条请求会被静默 cancelled。
+## 7. Vision 与 launcher（2026-12-14）
+
+### Vision
+
+带视觉塔的 artifact 用 `--components text,mtp,ngram,vision` 重新转换：
+
+```
+D:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngram/vision）
+```
+
+代价与实测：权重从 20.7 GiB 涨到 **21.5 GiB**，显存余量 8.44 → **6.08 GiB**；文本速度不受影响
+（同一台机器 decode **181–198 tok/s**，2 并发顺序三条仍全部正常，shared prefix 99.5%/99.6%）。
+视觉验收：脚本 `out/vision_accept.py` 现场渲染一张写着 `QWEN 42` 的 PNG，用 base64 data URI 发过去，
+模型回答 **"QWEN 42"** —— 视觉通路正常。
+
+对应配置：`configs/qwen4-35b-a3b-4080s-vision.ini`（`vision = true`，模型指向 q4v artifact）。
+
+### Launcher
+
+`tools/launcher` 已对齐上游 CLI：
+
+- 对照 `ninfer-serve --help` 实测：我们原有 48 个开关上游都认，**6 个不认**（`--ngram`、
+  `--ngram-max/min/n`、`--ngram-pool-mib`、`--vision-max-tokens`）→ 删除并去掉相关校验；
+- 新增上游独有 **20 个**：`--config`、`--expert-residency/cache-mib/dma-share/cpu-threads/host-mib/mirror`、
+  `--ngram-table/residency/io/io-depth/ram-mib`、`--no-ngram-table`、`--kv-resident`、`--kv-headroom-mib`、
+  `--fast-prefill-kernel`、`--adaptive-mtp`、`--draft-min-p`、`--ngram-draft-tokens`、
+  `--lookup-draft-tokens`、`--mtp-attention-window`；
+- KV 类型补 `bf16p`/`fp16`，投机后端补 `dspark`/`dspine`，并发上限 8 → 上游的 **64**；
+- 三个 Qwen4 预设：32 GB 卡（专家进显存）、32 GB + Vision、16 GB 卡（专家放内存，配
+  `configs/qwen4-35b-a3b-16gb.ini`）；artifact 会在模型目录与 `D:/models` 之间自动找到。
+
+自检：预设产出的每个开关都能在 `build-upstream\apps\ninfer-serve.exe --help` 里找到，`py_compile` 通过。
+
+### 注意：上游自带 qwen4 配置用的是他们发布的 artifact
+
+覆盖时上游带来了 `configs/qwen4-35b-a3b.ini`（UD-IQ4_XS，24 GB 卡，262,144 token int8 KV，
+**独立 BF16 n-gram 表 artifact**）和 `configs/qwen4-35b-a3b-host.ini`（Q8_0，专家在 34 GB 主机内存）。
+我们新增的 `configs/qwen4-35b-a3b-4080s*.ini` 是针对**本地转换的 artifact**（表内嵌）的变体。
+若要追上游 3090 上 240 tok/s 的量级，正确的下一步是下载他们发布的 UD-IQ4_XS + 表 artifact 并直接用
+`configs/qwen4-35b-a3b.ini`，而不是继续调本地这份转换。

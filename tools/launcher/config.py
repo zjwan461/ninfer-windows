@@ -951,6 +951,22 @@ def normalize_custom_args(raw: Any) -> tuple[list[dict[str, str]], list[str]]:
     return rows, errors
 
 
+def resolve_config_path(path: str) -> str:
+    """``--config`` 一律给绝对路径。
+
+    launcher 用引擎二进制所在目录当工作目录起服务进程，相对路径在那边解析不到；
+    相对仓库根的写法（configs/*.ini）按仓库根解析，其余原样返回。
+    """
+
+    if not path:
+        return path
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return str(candidate)
+    rooted = REPO_ROOT / candidate
+    return str(rooted) if rooted.exists() else str(candidate)
+
+
 def build_argv(values: dict[str, Any], engine_binary: str | None = None) -> list[str]:
     """参数字典 → 完整 argv（不含 shell 引号）。"""
 
@@ -975,7 +991,10 @@ def build_argv(values: dict[str, Any], engine_binary: str | None = None) -> list
                 continue
             argv.extend([fld.cli or "", format_number(number)])
         else:
-            argv.extend([fld.cli or "", str(value).strip()])
+            text = str(value).strip()
+            if fld.cli == "--config":
+                text = resolve_config_path(text)
+            argv.extend([fld.cli or "", text])
     # 自定义参数行：原样追加，顺序与界面一致。
     rows, _ = normalize_custom_args(values.get("custom_args"))
     for row in rows:
@@ -1654,6 +1673,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     }
     qwen4_common = dict(
         model_id="qwen4-35b-a3b",
+        port=8083,
         kv_dtype="int8",
         spec="mtp",
         adaptive_mtp=True,

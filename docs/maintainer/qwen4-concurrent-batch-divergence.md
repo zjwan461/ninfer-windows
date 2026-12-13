@@ -4897,3 +4897,22 @@ once for all lanes.
 State as shipped: `--max-concurrency 2` without `--spec mtp` serves two requests in parallel
 (verified), and `--spec mtp --max-concurrency 1` keeps speculation; the combination is refused at
 startup. Making it work is the refactor described in (2), not a wiring change.
+### Pinpoint: the MTP AR bridge carries one hidden state, not one per lane (2026-12-13)
+
+Chasing "MTP output hidden shape mismatch" with two lanes lands on `mtp_forward_batch`
+(`text.cpp:962`), whose `mtp_hidden` argument comes from `state.execution.io.mtp->ar_hidden` -
+one tensor, one slot. The autoregressive bridge in
+`src/models/qwen4_moe/program/speculative/mtp.cpp:35-46` writes `ar_hidden`, `draft_tokens` and
+`position` for a single lane every step, so a second lane has nowhere to land.
+
+That splits the work cleanly:
+
+* the target verify (`target_verify_batch_impl`) already runs one forward over `width * batch`
+  columns and needs nothing;
+* the MTP AR scratch (`io.mtp->ar_hidden`, `draft_tokens`, `position`, `ar_positions`,
+  `ar_rope_positions`, `ar_valid_columns`) needs a lane dimension, and the bridge then runs once
+  per lane writing that lane's slice.
+
+Until that lands, the combination stays refused at startup and the two working configurations are
+unchanged: `--max-concurrency 2` without `--spec mtp` (parallel) and
+`--spec mtp --max-concurrency 1` (speculative).

@@ -837,6 +837,16 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
     }
 
+    // A round runs one lane's MTP target verification; the batched form stops at the MTP head's
+    // single hidden state, so two overlapping requests would fail inside the round. Refuse the
+    // combination at startup with something actionable instead of failing the requests later.
+    if (options.speculative.backend == SpeculativeBackend::Mtp && options.max_concurrency > 1 &&
+        parameters.model.config().text.ple.has_value()) {
+        throw std::invalid_argument(
+            "qwen4 PLE runs one lane's MTP verification per round, so --spec mtp does not support "
+            "--max-concurrency above 1; run with --max-concurrency 1 (requests queue) or without "
+            "--spec mtp");
+    }
     if (options.prefill_chunk > kPrefillChunkMaximum) {
         throw std::invalid_argument(
             "prefill_chunk must be <= 4096; 1024 is the measured optimum on sm_89 "

@@ -5,10 +5,12 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sliding_window_attention.h"
-#include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/softmax_attention_envelope.h"
 #include "models/qwen3_5/program/storage/draft_context.h"
+#include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
@@ -38,7 +40,37 @@ struct ExecutionCore {
     Tensor& prefill_hidden;
     std::uint32_t prefill_chunk;
     ProposalHead proposal_head;
+    // Null on one device; see StageRuntime.
+    StageRuntime* stages = nullptr;
+    ops::RopeYarn rope_yarn;
+    bool fast_prefill_kernel = false;
+    MtpAttentionWindow mtp_attention_window;
+    NativeExpertRuntime* experts = nullptr;
+    // Null without LoRA adapters or control vectors.
+    const SteeringView* steering = nullptr;
+    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
+    ExpertReadAhead* read_ahead = nullptr;
+    // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
+    WeightReadAhead* weight_ahead = nullptr;
 };
+
+// The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
+// width, batch] and FP32 [width, batch], with the flag that enables the gather.
+struct LogprobGather {
+    Tensor ids;
+    Tensor values;
+    Tensor lse;
+    Tensor active;
+};
+
+[[nodiscard]] LogprobGather logprob_gather(const qwen3_5::RoundState& io, std::int32_t width,
+                                           std::int32_t batch);
+
+// Gathers the sampler's distribution of logits [physical_rows, width, batch] (verification column
+// c reads the penalty overlay drafts[0..c), so drafts is [width-1, batch] when width > 1). A
+// device no-op unless a request in the round asked for logprobs.
+void gather_logprobs(ExecutionCore& execution, const Tensor& logits,
+                     const ops::SamplingConfig* sampling, const Tensor* drafts);
 
 struct PrefillContext {
     ExecutionCore execution;
@@ -53,7 +85,33 @@ struct PrefillContext {
     std::int32_t state_source_slot                          = 0;
     std::int32_t state_destination_slot                     = 0;
     std::uint32_t mtp_proposal_extent                       = 0;
-    const qwen3_5::DFlashDecodeIngress* dflash_host_ingress = nullptr;
+    // The masked draft's KV execution row for this chunk. The DFlash feature sink binds it with
+    // state_destination_slot at every chunk, because a checkpoint may fork the destination slot
+    // between chunks of one step and decode rounds rewrite the shared frame controls.
+    std::int32_t dflash_kv_table_row = 0;
+    // Takes the per-model-layer events of a Host restore still landing, which the chunk's first
+    // pass over the layer stack waits on; empty once taken or landed. The events are a view into
+    // the landing batch, which the cache's next poll() frees, so each chunk function calls this
+    // immediately before its pass and nothing outside the chunk call can hold the view.
+    std::function<std::span<const cudaEvent_t>()> take_layer_ready;
+    // The typed readout's token count: the first generated token's logits are read at
+    // io.readout_ids[0..readout_count) into io.readout_values; zero reads nothing.
+    std::int32_t readout_count = 0;
+    // False runs the chunk without the drafter's prompt work (MTP KV, DFlash features), past a
+    // request's drafter frontier.
+    bool drafter = true;
+    // Enqueues the first token's copies to the host as soon as a text chunk samples it; the chunk
+    // then returns without waiting for the drafter's work behind them. Empty waits for everything.
+    std::function<void()> first_token;
+    // Exact prefix-cache taps inside a text chunk (TextContext::set_gdn_taps).
+    std::span<const GdnTap> gdn_taps;
+    // The caller reads no prefill_hidden column of a chunk that ends before the prompt and samples
+    // nothing, so such a chunk may run its last layer as K/V only
+    // (TextContext::set_last_layer_kv_only).
+    bool last_layer_kv_only = false;
+    // The lane's MTP proposal sampler (runtime::draft_sampling of `sampling`), or null for argmax
+    // proposals.
+    const ops::SamplingConfig* draft_sampling = nullptr;
 };
 
 struct OrdinaryBatchContext {
@@ -63,6 +121,8 @@ struct OrdinaryBatchContext {
     const qwen3_5::OrdinaryDecodeIngress& host_ingress;
     qwen3_5::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // Under MTP: its cache, where the MTP layer writes each row's KV at the round's position.
+    const qwen3_5::PagedKVCache* mtp_cache = nullptr;
 };
 
 struct MtpBatchContext {
@@ -73,6 +133,9 @@ struct MtpBatchContext {
     const qwen3_5::MtpDecodeIngress& host_ingress;
     qwen3_5::MtpDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // --gumbel-sampling: each row's proposals are draws under frame.draft_sampling at the keys of
+    // the verification columns they fill; otherwise every proposal is the drafter's argmax.
+    bool sampled_drafts = false;
 };
 
 struct DFlashBatchContext {
@@ -83,6 +146,8 @@ struct DFlashBatchContext {
     const qwen3_5::DFlashDecodeIngress& host_ingress;
     qwen3_5::DFlashDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    bool ngram                           = false;
+    std::uint32_t neural_proposal_drafts = 0;
 };
 
 struct DFlashAppendContext {
@@ -99,7 +164,6 @@ struct MtpCausalAttentionEnvelopes {
 struct DFlashEnvelopes {
     ops::SlidingWindowAttentionExecutionEnvelope local;
     ops::ContextAttentionExecutionEnvelope full;
-    ops::KVCacheAppendPrefixExecutionEnvelope append;
 };
 
 struct TargetVerifyFrameView {
@@ -128,8 +192,10 @@ struct TargetVerifyFrameView {
     DFlashFeatureSink* feature_sink        = nullptr;
 };
 
+// `draft_sampling` is the lane's proposal sampler (TextContext::set_proposal_sampling), or null.
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
-                         const ops::SamplingConfig* sampling, std::int32_t state_source_slot,
+                         const ops::SamplingConfig* sampling,
+                         const ops::SamplingConfig* draft_sampling, std::int32_t state_source_slot,
                          std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent);
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
@@ -172,14 +238,15 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
                            DecodeGraphExecutable* executable);
 
 // Executes one exact-B MTP verification/alignment/proposal transaction. Each row may carry a
-// different current and next proposal extent while the model traversal remains batched.
-// width is the round's verify width W (K+1 <= W <= V+1); k is the MTP proposal depth K.
+// different current and next proposal extent while the model traversal remains batched. The
+// round verifies up to verify_window drafts (the frame is shaped for that width) and proposes
+// draft_window for the next round.
 void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size,
-                              std::uint32_t width, std::uint32_t k,
+                              std::uint32_t verify_window, std::uint32_t draft_window,
                               MtpCausalAttentionEnvelopes envelopes,
                               DecodeGraphDefinition& definition);
-void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t width,
-                      std::uint32_t k, MtpCausalAttentionEnvelopes envelopes,
+void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t verify_window,
+                      std::uint32_t draft_window, MtpCausalAttentionEnvelopes envelopes,
                       DecodeGraphExecutable* executable);
 
 [[nodiscard]] DFlashFeatureSink

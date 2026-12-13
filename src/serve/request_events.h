@@ -10,15 +10,6 @@
 
 namespace ninfer::serve {
 
-// Fork-local: the host-exposed total this deployment reports on the request line. Shared
-// between the operational renderer and the JSONL record so the two cannot drift.
-[[nodiscard]] inline double
-request_host_exposed_seconds(const ninfer::GenerationEngineTiming& timing) noexcept {
-    return timing.engine_boundary_exposed_seconds + timing.program_submit_exposed_seconds +
-           timing.program_post_exposed_seconds + timing.engine_commit_output_exposed_seconds +
-           timing.engine_maintenance_exposed_seconds;
-}
-
 struct RequestLogContext {
     std::uint64_t id = 0;
     std::string protocol;
@@ -31,8 +22,11 @@ struct RequestLogContext {
     std::size_t tool_count                  = 0;
     ToolChoice tool_choice;
     bool has_tool_history = false;
+    // The distinct banned words (bad_words) the request carries.
+    std::size_t bad_word_count = 0;
     bool enable_thinking  = true;
     std::optional<std::uint32_t> thinking_budget;
+    std::optional<std::uint32_t> effective_thinking_budget;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;

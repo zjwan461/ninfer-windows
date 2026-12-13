@@ -1,10 +1,15 @@
 add_library(ninfer_text STATIC
   unicode.cpp
+  bad_words.cpp
+  banned_scripts.cpp
+  structured_output.cpp
+  schema_normalization.cpp
+  string_constraints.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c
 )
 ninfer_internal_includes(ninfer_text)
+target_link_libraries(ninfer_text PRIVATE ninfer_xgrammar ninfer::json)
 target_include_directories(ninfer_text PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
-# utf8proc is compiled into this archive; without this MSVC treats its API as dllimport.
 target_compile_definitions(ninfer_text PUBLIC UTF8PROC_STATIC)
 
 # Language evaluation reuses the engine's Unicode and JSON dependencies.

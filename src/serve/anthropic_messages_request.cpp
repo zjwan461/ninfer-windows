@@ -1,11 +1,12 @@
+#include "serve/structured_output.h"
 #include "serve/anthropic_messages.h"
 #include "serve/request_validation.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <iterator>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,7 +20,10 @@ namespace {
 
 using Json = RequestJson;
 
-constexpr std::size_t kMaxToolNameLength = 128;
+// Shares the protocol-wide limit (serve/request.h). Anthropic's own boundary is
+// narrower, but agent hosts send longer names — VS Code Copilot wraps MCP tools
+// as "activate_fallback_mcp_<server>_<tool>", past 64 bytes.
+constexpr std::size_t kMaxToolNameLength = kMaximumToolNameLength;
 
 enum class ParsePurpose {
     Messages,
@@ -316,9 +320,19 @@ ChatTurn parse_assistant_blocks(const Json& content) {
             }
             const std::string thinking =
                 require_string(block, "thinking", "messages", "thinking block");
-            // NInfer has no encrypted reasoning state to restore. The wire signature is therefore
-            // intentionally outside the lowered request; only visible Thinking reaches the model.
-            assistant.reasoning_content += thinking;
+            // Visible Thinking text is the prompt. A block returned under display:"omitted" has
+            // empty text and carries its reasoning in an NInfer signature; any other signature is
+            // transport metadata and stays outside the lowered request.
+            std::optional<std::string> hidden;
+            if (thinking.empty() && block.contains("signature") &&
+                block.at("signature").is_string()) {
+                try {
+                    hidden = decode_thinking_signature(block.at("signature").get<std::string>());
+                } catch (const std::invalid_argument& error) {
+                    bad_request(error.what(), "messages", "invalid_thinking_signature");
+                }
+            }
+            assistant.reasoning_content += hidden ? *hidden : thinking;
         } else if (type == "redacted_thinking") {
             if (cache_boundary(block, "messages")) {
                 bad_request("cache_control is not valid on redacted_thinking blocks", "messages",
@@ -506,9 +520,13 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
         paired_result_turn[index + 1U] = true;
     }
 
+    // A history whose opening turn was trimmed may start with the results of calls it no longer
+    // shows. Only System messages can precede that opening User turn.
+    std::size_t opening = 0;
+    while (opening < messages.size() && messages[opening].role == ChatRole::System) { ++opening; }
     for (std::size_t index = 0; index < messages.size(); ++index) {
         if (result_counts[index] == 0 || paired_result_turn[index]) { continue; }
-        if (index == 0 && messages[index].role == ChatRole::User) { continue; }
+        if (index == opening && messages[index].role == ChatRole::User) { continue; }
         const ParsedToolResult& result =
             std::get<ParsedToolResult>(messages[index].user_blocks.front());
         invalid_tool_history("tool_result id '" + result.tool_use_id +
@@ -577,21 +595,9 @@ void parse_messages(const Json& body, GenerationRequest& request) {
         }
     }
 
-    for (std::size_t index = 0; index < roles.size();) {
-        if (roles[index] != ChatRole::System) {
-            ++index;
-            continue;
-        }
-        const std::size_t begin = index;
-        while (index < roles.size() && roles[index] == ChatRole::System) { ++index; }
-        if (begin == 0 || roles[begin - 1U] != ChatRole::User ||
-            (index < roles.size() && roles[index] != ChatRole::Assistant)) {
-            bad_request("system messages must follow a user message and be final or precede an "
-                        "assistant message",
-                        "messages", "invalid_message_order");
-        }
-    }
-
+    // A System message may sit anywhere in the history and renders as its own turn at that
+    // position, so an appended one leaves the rendered prefix intact for reuse. The one position it
+    // cannot take is between a tool_use and its tool_result; normalize_tool_history() rejects that.
     std::vector<ParsedMessage> parsed;
     parsed.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -689,7 +695,6 @@ struct ParsedTool {
     ToolDefinition definition;
     ToolSource source = ToolSource::UserDefined;
     std::string source_type;
-    bool strict        = false;
     bool defer_loading = false;
     std::optional<std::vector<std::string>> allowed_callers;
 };
@@ -748,7 +753,7 @@ std::vector<ParsedTool> parse_tool_definitions(const Json& body) {
             if (!item.at("strict").is_boolean()) {
                 bad_request("tool strict must be a boolean", "tools");
             }
-            parsed.strict = item.at("strict").get<bool>();
+            parsed.definition.strict = item.at("strict").get<bool>();
         }
         if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {
             if (!item.at("defer_loading").is_boolean()) {
@@ -784,19 +789,12 @@ void lower_tools(const Json& body, GenerationRequest& request) {
         return tool.definition.name == selection.name;
     };
 
-    if (selection.kind == ToolSelectionKind::Named) {
-        if (std::none_of(definitions.begin(), definitions.end(), named)) {
-            bad_request("tool_choice references unknown tool: " + selection.name, "tool_choice");
-        }
-        bad_request("tool_choice.type='tool' requires that exact tool to be called, which NInfer "
-                    "cannot guarantee",
-                    "tool_choice", "tool_choice_not_supported");
+    if (selection.kind == ToolSelectionKind::Named &&
+        std::none_of(definitions.begin(), definitions.end(), named)) {
+        bad_request("tool_choice references unknown tool: " + selection.name, "tool_choice");
     }
-    if (selection.kind == ToolSelectionKind::Any) {
-        if (definitions.empty()) { bad_request("tool_choice requires tools", "tool_choice"); }
-        bad_request("tool_choice.type='any' requires at least one tool call, which NInfer cannot "
-                    "guarantee",
-                    "tool_choice", "tool_choice_not_supported");
+    if (selection.kind == ToolSelectionKind::Any && definitions.empty()) {
+        bad_request("tool_choice requires tools", "tool_choice");
     }
 
     request.tool_choice.mode =
@@ -821,11 +819,6 @@ void lower_tools(const Json& body, GenerationRequest& request) {
                             "NInfer does not provide",
                         "tools", "anthropic_tools_not_supported");
         }
-        if (tool.strict) {
-            bad_request("strict=true requires generated tool input to satisfy the declared JSON "
-                        "Schema, which NInfer cannot guarantee",
-                        "tools", "strict_tools_not_supported");
-        }
         if (tool.defer_loading) {
             bad_request("defer_loading=true requires a deferred tool loader that NInfer does not "
                         "provide",
@@ -840,22 +833,35 @@ void lower_tools(const Json& body, GenerationRequest& request) {
         }
         request.tools.push_back(std::move(tool.definition));
     }
-    if (selection.disable_parallel && !request.tools.empty()) {
-        bad_request("disable_parallel_tool_use=true requires at most one tool call, which NInfer "
-                    "cannot guarantee",
-                    "tool_choice", "parallel_tool_use_not_supported");
+
+    // A forced choice is executed by writing the call opener into the generation prompt, and that
+    // opener carries the tool name. `any` over several tools leaves the name to the model, which
+    // NInfer cannot constrain, so it is advisory: the tools stay offered under automatic selection.
+    // Qwen Code sends it for every JSON side query (permission classifier, session title,
+    // next-speaker check), which a 400 would break.
+    if (selection.kind == ToolSelectionKind::Named) {
+        request.tool_choice.forced_name = selection.name;
+    } else if (selection.kind == ToolSelectionKind::Any && request.tools.size() == 1) {
+        request.tool_choice.forced_name = request.tools.front().name;
     }
+
+    // Honoured as parallel_tool_calls=false is on the OpenAI endpoints: decoding is not
+    // constrained, so the response keeps the first call and drops the rest.
+    if (selection.disable_parallel) { request.parallel_tool_calls = false; }
 }
 
-void parse_thinking(const Json& body, GenerationRequest& request, ParsePurpose purpose,
-                    int effective_max_tokens) {
+void parse_thinking(const Json& body, GenerationRequest& request) {
     if (!body.contains("thinking") || body.at("thinking").is_null()) { return; }
     const Json& thinking = body.at("thinking");
     if (!thinking.is_object() || !thinking.contains("type") || !thinking.at("type").is_string()) {
         bad_request("thinking must be an object with a string type", "thinking");
     }
     const std::string type = thinking.at("type").get<std::string>();
-    if (type == "disabled") {
+    // `between_tools`, the lowest setting of models that refuse `disabled`, turns off up-front
+    // thinking and leaves only optional progress notes between tool calls, which a Qwen or Gemma
+    // template does not write: it runs as `disabled`.
+    const bool no_thinking = type == "disabled" || type == "between_tools";
+    if (no_thinking) {
         request.enable_thinking = false;
     } else if (type == "adaptive") {
         request.enable_thinking = true;
@@ -865,43 +871,56 @@ void parse_thinking(const Json& body, GenerationRequest& request, ParsePurpose p
         if (!budget || *budget < 1024) {
             bad_request("thinking.budget_tokens must be an integer of at least 1024", "thinking");
         }
-        if (purpose == ParsePurpose::Messages && *budget >= effective_max_tokens) {
-            bad_request("thinking.budget_tokens must be less than max_tokens", "thinking");
-        }
+        // Unlike the Anthropic API, a budget at or above max_tokens is accepted: the output limit
+        // is reached before the budget, so it never takes effect (effective_thinking_budget keeps
+        // it unchanged when capacity <= budget). Clients such as Qwen Code send a fixed budget
+        // while shrinking max_tokens to the context window left.
         request.thinking_budget = static_cast<std::uint32_t>(*budget);
     } else {
-        bad_request("thinking.type must be 'disabled', 'adaptive', or 'enabled'", "thinking");
+        bad_request("thinking.type must be 'disabled', 'between_tools', 'adaptive', or 'enabled'",
+                    "thinking");
     }
 
     if (thinking.contains("display") && !thinking.at("display").is_null()) {
         if (!thinking.at("display").is_string()) {
-            bad_request("thinking.display must be 'summarized' or 'omitted'", "thinking");
+            bad_request("thinking.display must be 'summarized', 'omitted', or 'updates'",
+                        "thinking");
         }
         const std::string display = thinking.at("display").get<std::string>();
-        if (display != "summarized" && display != "omitted") {
-            bad_request("thinking.display must be 'summarized' or 'omitted'", "thinking");
+        if (display != "summarized" && display != "omitted" && display != "updates") {
+            bad_request("thinking.display must be 'summarized', 'omitted', or 'updates'",
+                        "thinking");
         }
-        if (type == "disabled") {
+        if (no_thinking) {
             bad_request("thinking.display is valid only when thinking is adaptive or enabled",
                         "thinking");
         }
-        if (purpose == ParsePurpose::Messages && display == "omitted") {
-            bad_request("thinking.display='omitted' requires encrypted hidden-reasoning restore "
-                        "semantics that NInfer does not provide",
-                        "thinking", "thinking_display_not_supported");
-        }
     }
+}
+
+// `updates` hides the reasoning as `omitted` does and returns only the progress notes a Claude model
+// writes between tool calls. A Qwen or Gemma template writes no such notes, so the display is
+// `omitted`'s: empty Thinking text, the reasoning in the signature.
+bool thinking_display_omitted(const Json& body) {
+    if (!body.contains("thinking") || !body.at("thinking").is_object()) { return false; }
+    const Json& thinking = body.at("thinking");
+    return thinking.contains("display") &&
+           (thinking.at("display") == "omitted" || thinking.at("display") == "updates");
 }
 
 void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
     if (!body.contains("output_config") || body.at("output_config").is_null()) { return; }
     const Json& config = body.at("output_config");
     if (!config.is_object()) { bad_request("output_config must be an object", "output_config"); }
+    // count_tokens counts the prompt only; the output format does not change it.
     if (purpose == ParsePurpose::Messages && config.contains("format") &&
         !config.at("format").is_null()) {
-        bad_request("output_config.format requires constrained decoding, which NInfer does not "
-                    "provide",
-                    "output_config.format", "output_config_format_not_supported");
+        request.structured_output =
+            parse_structured_output(config.at("format"), false, "output_config.format");
+        request.structured_output_param = "output_config.format";
+        // The Messages API always follows a schema strictly (declared properties only).
+        request.structured_output.strict =
+            request.structured_output.kind == StructuredOutputKind::JsonSchema;
     }
     if (!config.contains("effort") || config.at("effort").is_null()) { return; }
     if (!config.at("effort").is_string()) {
@@ -913,6 +932,11 @@ void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose pur
         bad_request("output_config.effort is not a recognized effort value",
                     "output_config.effort");
     }
+    // Effort is independent of the thinking switch in the Messages API: with thinking disabled it
+    // still governs overall output spend, and clients such as Claude Code send both. A Qwen or
+    // Gemma template has no effort without thinking, so a validated effort is dropped there rather
+    // than turning thinking back on or conflicting with it.
+    if (request.enable_thinking == false) { return; }
     request.reasoning_effort = *effort;
 }
 
@@ -928,20 +952,25 @@ void parse_generation_fields(const Json& body, GenerationRequest& request) {
             request.stop_strings.push_back(value.get<std::string>());
         }
     }
+    request.bad_words      = parse_bad_words_field(body);
+    request.banned_scripts = parse_banned_scripts_field(body);
 
     request.sampling.temperature = optional_number(body, "temperature");
     request.sampling.top_p       = optional_number(body, "top_p");
     request.sampling.top_k       = optional_int(body, "top_k");
-    if (request.sampling.temperature &&
-        (*request.sampling.temperature < 0.0 || *request.sampling.temperature > 1.0)) {
-        bad_request("temperature must be in [0,1]", "temperature");
+    request.post_thinking        = parse_post_thinking(body);
+    if (request.sampling.temperature && *request.sampling.temperature < 0.0) {
+        bad_request("temperature must not be negative", "temperature");
     }
     if (request.sampling.top_p &&
         (*request.sampling.top_p < 0.0 || *request.sampling.top_p > 1.0)) {
         bad_request("top_p must be in [0,1]", "top_p");
     }
-    if (request.sampling.top_k && (*request.sampling.top_k < 0 || *request.sampling.top_k > 20)) {
-        bad_request("top_k must be in [0,20]", "top_k");
+    if (request.sampling.top_k && *request.sampling.top_k < 0) {
+        bad_request("top_k must not be negative", "top_k");
+    }
+    if (request.sampling.top_k) {
+        request.sampling.top_k = clamp_request_top_k(*request.sampling.top_k);
     }
 }
 
@@ -977,7 +1006,10 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
 
     const std::optional<CacheBoundary::Ttl> automatic_ttl = cache_boundary(body, "cache_control");
     if (!automatic_ttl) { return; }
-    request.allow_engine_automatic_shared_prefixes = false;
+    // The automatic cache_control boundary governs one marker at the end of the prompt; the
+    // Engine's discovery of repeated prefixes (published after their second sighting) stays on
+    // beside it, as on the OpenAI endpoints, so callers that send a fresh conversation per request
+    // still reuse a shared preamble.
 
     std::optional<CacheBoundary>* automatic_target = nullptr;
     for (auto turn = request.messages.rbegin(); turn != request.messages.rend(); ++turn) {
@@ -1015,12 +1047,11 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
                       .ttl      = *automatic_ttl};
 }
 
-void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurpose purpose,
-                         int effective_max_tokens) {
+void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
     lower_tools(body, request);
     parse_system(body, request);
     parse_messages(body, request);
-    parse_thinking(body, request, purpose, effective_max_tokens);
+    parse_thinking(body, request);
     parse_effort(body, request, purpose);
     apply_anthropic_prompt_cache_policy(body, request);
     if (body.contains("container") && !body.at("container").is_null()) {
@@ -1039,6 +1070,8 @@ void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurp
         }
         request.preserve_thinking = body.at("preserve_thinking").get<bool>();
     }
+    request.graft = parse_graft_field(body);
+    request.lora  = parse_lora_field(body);
 }
 
 } // namespace
@@ -1062,11 +1095,11 @@ AnthropicMessagesRequest parse_anthropic_messages_request(const Json& body,
         if (*max_tokens < 0) { bad_request("max_tokens must be positive", "max_tokens"); }
         result.generation.max_tokens = *max_tokens;
     } else {
-        result.generation.max_tokens = limits.default_max_tokens;
+        apply_default_output_limit(result.generation, limits);
     }
 
-    parse_common_prompt(body, result.generation, ParsePurpose::Messages,
-                        result.generation.max_tokens);
+    parse_common_prompt(body, result.generation, ParsePurpose::Messages);
+    result.hide_thinking = thinking_display_omitted(body);
     parse_generation_fields(body, result.generation);
     return result;
 }
@@ -1076,8 +1109,7 @@ AnthropicCountTokensRequest parse_anthropic_count_tokens_request(const Json& bod
     AnthropicCountTokensRequest result;
     result.model                           = parse_model(body);
     result.generation.tool_name_max_length = kMaxToolNameLength;
-    parse_common_prompt(body, result.generation, ParsePurpose::CountTokens,
-                        std::numeric_limits<int>::max());
+    parse_common_prompt(body, result.generation, ParsePurpose::CountTokens);
     return result;
 }
 

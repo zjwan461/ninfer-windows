@@ -1,5 +1,5 @@
 #pragma once
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/linear/fp8/fp8_launch.h"
 #include "ops/linear/fp8/fp8_gemv.cuh"
 #include "ops/linear/fp8/fp8_simt.cuh"
@@ -7,6 +7,7 @@
 #include "ops/linear/fp8/fp8_a8_schedule.cuh"
 #include "ops/linear/fp8/fp8_a8_plan.h"
 #include <algorithm>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 template <class Geometry, class Schedule>
@@ -48,6 +49,17 @@ void launch_fp8_a16_chunks(const Tensor& x, const Weight& weight, Tensor& out,
 template <class Geometry, class Schedule, bool FullTokens>
 void launch_fp8_a8_mma(const Weight& weight, Tensor& out, Fp8A8Workspace workspace,
                        std::int32_t tokens, cudaStream_t stream) {
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8)
+    // fp8_mma_kernel emits mma.sync...kind::f8f6f4, a Blackwell-only qualifier, so sm_8x must not
+    // instantiate it. A8 is never admitted there (prepare.cpp maps every stored policy to
+    // A16Only); see fp8_sm86_stubs.cpp.
+    (void)weight;
+    (void)out;
+    (void)workspace;
+    (void)tokens;
+    (void)stream;
+    throw std::runtime_error("FP8 A8 execution requires an sm_100a or sm_120a GPU");
+#else
     static_assert((Geometry::kOutputRows % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
     const int row_tiles   = Geometry::kOutputRows / Schedule::kBlockRows;
@@ -56,11 +68,9 @@ void launch_fp8_a8_mma(const Weight& weight, Tensor& out, Fp8A8Workspace workspa
     const Fp8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
 
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            fp8_mma_kernel<Geometry, Schedule, FullTokens, Fp8IdentityEpilogue,
-                           Fp8ContiguousOutput>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        raise_dynamic_shared_memory(fp8_mma_kernel<Geometry, Schedule, FullTokens,
+                                                   Fp8IdentityEpilogue, Fp8ContiguousOutput>,
+                                    Schedule::kSharedBytes);
     }
     fp8_mma_kernel<Geometry, Schedule, FullTokens>
         <<<blocks, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
@@ -68,6 +78,7 @@ void launch_fp8_a8_mma(const Weight& weight, Tensor& out, Fp8A8Workspace workspa
             static_cast<const __nv_bfloat16*>(weight.scales), tokens, Fp8IdentityEpilogue{},
             output);
     CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 template <class Geometry, class Schedule>

@@ -1,11 +1,13 @@
 #include "serve/operational_log.h"
 
+#include "product/log_colour/log_colour.h"
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
 
 #include <spdlog/logger.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -13,6 +15,11 @@
 
 namespace ninfer::serve {
 namespace {
+
+std::atomic<bool>& colours_enabled() {
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
 
 const char* phase_name(RequestFailurePhase phase) noexcept {
     switch (phase) {
@@ -68,6 +75,24 @@ OperationalSeverity failure_severity(RequestFailureClass classification) noexcep
     return OperationalSeverity::Error;
 }
 
+const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
+    switch (reason) {
+    case ninfer::FinishReason::None:
+        return "none";
+    case ninfer::FinishReason::OutputLimit:
+        return "output limit";
+    case ninfer::FinishReason::ContextCapacity:
+        return "context capacity";
+    case ninfer::FinishReason::StopToken:
+        return "stop token";
+    case ninfer::FinishReason::StopString:
+        return "stop string";
+    case ninfer::FinishReason::Cancelled:
+        return "cancelled";
+    }
+    return "unknown";
+}
+
 const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) noexcept {
     switch (path) {
     case ninfer::PrefixReusePath::Root:
@@ -94,6 +119,8 @@ std::string_view requested_effort_name(const RequestLogContext& context) noexcep
 
 const char* protocol_name(std::string_view protocol) noexcept {
     if (protocol == "openai_chat_completions") { return "openai-chat"; }
+    if (protocol == "openai_completions") { return "openai-completions"; }
+    if (protocol == "llamacpp_completion") { return "llama.cpp-completion"; }
     if (protocol == "openai_responses") { return "openai-responses"; }
     if (protocol == "anthropic_messages") { return "anthropic"; }
     if (protocol == "openai_responses_input_tokens") { return "openai-input-tokens"; }
@@ -105,14 +132,28 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
     switch (storage) {
     case ninfer::KvCacheStorage::BFloat16:
         return "bf16";
+    case ninfer::KvCacheStorage::Float16:
+        return "fp16";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     case ninfer::KvCacheStorage::Int8Group64:
         return "int8";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8";
+    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        return "rk8v4";
+    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        return "rk4v4";
+    case ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+        return "rk4v4-e8";
+    case ninfer::KvCacheStorage::RotatedE8RootKeyInt4Value:
+        return "rk2v4-e8";
     case ninfer::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::Bf16Packed:
+        return "bf16p";
     }
     return "unknown";
 }
@@ -160,23 +201,9 @@ void append_failure_fields(std::ostringstream& out, const RequestFailure& failur
 
 } // namespace
 
-const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
-    switch (reason) {
-    case ninfer::FinishReason::None:
-        return "none";
-    case ninfer::FinishReason::OutputLimit:
-        return "output limit";
-    case ninfer::FinishReason::ContextCapacity:
-        return "context capacity";
-    case ninfer::FinishReason::StopToken:
-        return "stop token";
-    case ninfer::FinishReason::StopString:
-        return "stop string";
-    case ninfer::FinishReason::Cancelled:
-        return "cancelled";
-    }
-    return "unknown";
-}
+void set_operational_log_colours(bool enabled) { colours_enabled().store(enabled); }
+
+bool operational_log_colours_enabled() { return colours_enabled().load(); }
 
 OperationalRecord render_request_start(const RequestLogContext& context) {
     std::ostringstream out;
@@ -191,6 +218,11 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
         out << requested_effort_name(context);
         if (context.thinking_budget) {
             out << ", budget " << product::format_pretty_count(*context.thinking_budget);
+            if (context.effective_thinking_budget &&
+                *context.effective_thinking_budget != *context.thinking_budget) {
+                out << " (effective "
+                    << product::format_pretty_count(*context.effective_thinking_budget) << ")";
+            }
         }
     } else {
         out << "off";
@@ -275,24 +307,63 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     if (metrics.speculative_draft_tokens != 0) {
         const double acceptance = static_cast<double>(metrics.speculative_accepted_tokens) /
                                   static_cast<double>(metrics.speculative_draft_tokens);
-        out << " | " << product::speculative_backend_name(metrics.speculative_backend)
+        out << " | "
+            << (metrics.ngram_rounds != 0
+                    ? "mixed speculation"
+                    : product::speculative_backend_name(metrics.speculative_backend))
             << " accepted " << product::format_pretty_count(metrics.speculative_accepted_tokens)
             << '/' << product::format_pretty_count(metrics.speculative_draft_tokens) << " ("
             << product::format_pretty_percent(acceptance) << ')';
     }
-    if (metrics.speculative_ngram_draft_tokens != 0) {
-        out << " | ngram accepted "
-            << product::format_pretty_count(metrics.speculative_ngram_accepted_tokens) << '/'
-            << product::format_pretty_count(metrics.speculative_ngram_draft_tokens) << ", wide "
-            << product::format_pretty_count(metrics.speculative_wide_rounds);
+    if (metrics.ngram_rounds != 0) {
+        out << " | ngram " << product::format_pretty_count(metrics.ngram_accepted_tokens) << '/'
+            << product::format_pretty_count(metrics.ngram_drafted_tokens) << " accepted, "
+            << product::format_pretty_count(metrics.ngram_rounds) << " rounds";
     }
-    if (outcome.thinking.configured_budget) {
+    if (metrics.ngram_archive.enabled) {
+        out << " | archive " << (metrics.ngram_archive.bound ? "bound" : "unbound");
+        if (metrics.ngram_archive.bound) {
+            out << " " << product::format_pretty_count(metrics.ngram_archive_accepted_tokens) << '/'
+                << product::format_pretty_count(metrics.ngram_archive_drafted_tokens)
+                << " accepted, gen " << metrics.ngram_archive.generation << ", "
+                << product::format_pretty_count(metrics.ngram_archive.sources) << " sources";
+        }
+    }
+    if (outcome.thinking.requested_budget) {
         out << " | thinking "
             << product::format_pretty_count(outcome.thinking.model_thinking_tokens) << '/'
-            << product::format_pretty_count(*outcome.thinking.configured_budget);
+            << product::format_pretty_count(
+                   outcome.thinking.effective_budget.value_or(*outcome.thinking.requested_budget));
+        if (outcome.thinking.effective_budget &&
+            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            out << " (requested "
+                << product::format_pretty_count(*outcome.thinking.requested_budget) << ")";
+        }
         if (outcome.thinking.injected_tokens != 0) {
             out << ", control " << product::format_pretty_count(outcome.thinking.injected_tokens);
         }
+    }
+    if (outcome.thinking.loop_detected) {
+        out << " | reasoning loop after "
+            << product::format_pretty_count(outcome.thinking.loop_thinking_tokens)
+            << " thinking tokens ("
+            << static_cast<int>(outcome.thinking.loop_coverage * 100.0F + 0.5F) << "% repeated), "
+            << (outcome.thinking.applied ? "concluded" : "stopped");
+    }
+    if (outcome.thinking.answer_now) {
+        out << " | answer now after "
+            << product::format_pretty_count(outcome.thinking.answer_now_thinking_tokens)
+            << " thinking tokens";
+    }
+    if (outcome.bad_words.rewinds != 0) {
+        out << " | bad_words " << product::format_pretty_count(outcome.bad_words.rewinds)
+            << (outcome.bad_words.rewinds == 1 ? " rewind, " : " rewinds, ")
+            << product::format_pretty_count(outcome.bad_words.dropped_tokens) << " dropped, "
+            << product::format_pretty_duration(outcome.bad_words.rewind_seconds);
+    }
+    if (outcome.kv_parks != 0) {
+        out << " | parked " << product::format_pretty_count(outcome.kv_parks)
+            << (outcome.kv_parks == 1 ? " time" : " times");
     }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
@@ -300,15 +371,32 @@ OperationalRecord render_request_done(const RequestLogContext& context,
 std::optional<OperationalRecord> render_tool_call_fallback(const RequestLogContext& context,
                                                            const GenerationOutcome& outcome) {
     const ninfer::ToolCallParseFallbackReason reason = outcome.tool_call_parse.fallback_reason;
+    if (outcome.tool_call_parse.recovered_from_reasoning) {
+        return OperationalRecord{
+            .severity = OperationalSeverity::Info,
+            .message  = "req#" + std::to_string(context.id) +
+                        " tool calls recovered from unclosed thinking | calls=" +
+                        std::to_string(outcome.tool_call_parse.structured_call_count),
+        };
+    }
     if (!outcome.tool_call_parse.marker_seen ||
         reason == ninfer::ToolCallParseFallbackReason::None) {
         return std::nullopt;
     }
-    return OperationalRecord{
-        .severity = OperationalSeverity::Warning,
-        .message  = "req#" + std::to_string(context.id) + " tool markup returned as text | " +
-                   pretty_code(ninfer::tool_call_parse_fallback_reason_name(reason)),
-    };
+    const ninfer::ToolCallParseDiagnostics& parse = outcome.tool_call_parse;
+    std::string message = "req#" + std::to_string(context.id);
+    if (parse.recovered) {
+        message += " tool markup recovered | " +
+                   pretty_code(ninfer::tool_call_parse_fallback_reason_name(reason)) + ", kept " +
+                   std::to_string(parse.recovered_call_count);
+        if (parse.malformed_call_reported) { message += ", malformed call reported"; }
+        if (parse.trailing_content_dropped) { message += ", trailing text dropped"; }
+    } else {
+        message += " tool markup returned as text | " +
+                   pretty_code(ninfer::tool_call_parse_fallback_reason_name(reason));
+    }
+    return OperationalRecord{.severity = OperationalSeverity::Warning,
+                             .message  = std::move(message)};
 }
 
 OperationalRecord render_request_failure(const RequestLogContext& context,
@@ -391,17 +479,70 @@ OperationalLog::OperationalLog(std::shared_ptr<spdlog::logger> logger)
     : logger_(std::move(logger)) {}
 
 void OperationalLog::write(OperationalRecord record) const {
+    // Colour the message's key=value tokens when the serve was started with
+    // --log-colours on; the [timestamp] [level] prefix from the sink pattern
+    // stays plain.
+    const std::string message =
+        ninfer::product::log_colour::colourise_stats_line(record.message,
+                                                          operational_log_colours_enabled());
     switch (record.severity) {
     case OperationalSeverity::Info:
-        logger_->info("{}", record.message);
+        logger_->info("{}", message);
         return;
     case OperationalSeverity::Warning:
-        logger_->warn("{}", record.message);
+        logger_->warn("{}", message);
         return;
     case OperationalSeverity::Error:
-        logger_->error("{}", record.message);
+        logger_->error("{}", message);
         return;
     }
+}
+
+void OperationalLog::slot_saved(std::uint32_t slot, std::string_view filename,
+                                const ninfer::SlotSaveResult& result) const {
+    std::ostringstream out;
+    out << "slot save | slot " << slot << " | " << product::format_pretty_text(filename) << " | "
+        << result.tokens << " tokens | " << product::format_pretty_bytes(result.bytes)
+        << " | session " << result.session_digest << " | " << std::fixed
+        << std::setprecision(2) << result.seconds << " s";
+    write({.severity = OperationalSeverity::Info, .message = out.str()});
+}
+
+void OperationalLog::slot_restored(std::uint32_t slot, std::string_view filename,
+                                   const ninfer::SlotRestoreResult& result) const {
+    std::ostringstream out;
+    out << "slot restore | slot " << slot << " | " << product::format_pretty_text(filename)
+        << " | " << result.tokens << " tokens | " << product::format_pretty_bytes(result.bytes)
+        << " | session " << result.session_digest << " | " << std::fixed
+        << std::setprecision(2) << result.seconds << " s";
+    write({.severity = OperationalSeverity::Info, .message = out.str()});
+}
+
+void OperationalLog::slot_erased(std::uint32_t slot, std::uint32_t tokens) const {
+    write({.severity = OperationalSeverity::Info,
+           .message  = "slot erase | slot " + std::to_string(slot) + " | " +
+                      std::to_string(tokens) + " tokens"});
+}
+
+void OperationalLog::slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const {
+    std::ostringstream out;
+    out << "slot auto-save | " << product::format_pretty_text(event.path) << " | "
+        << event.tokens << " tokens";
+    if (!event.error.empty()) {
+        out << " | failed: " << event.error;
+        write({.severity = OperationalSeverity::Warning, .message = out.str()});
+        return;
+    }
+    if (event.superseded) {
+        out << " | skipped: superseded by an explicit save, restore or erase";
+    } else if (event.skipped_behind_tokens) {
+        out << " | skipped: the file holds a deeper snapshot of " << *event.skipped_behind_tokens
+            << " tokens";
+    } else {
+        out << " | " << product::format_pretty_bytes(event.bytes) << " | " << std::fixed
+            << std::setprecision(2) << event.seconds << " s";
+    }
+    write({.severity = OperationalSeverity::Info, .message = out.str()});
 }
 
 void OperationalLog::request_start(const RequestLogContext& context) const {
@@ -457,15 +598,87 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                   product::format_pretty_count(memory.kv_capacity_max_page_groups),
                   product::format_pretty_bytes(memory.runtime_reservation_bytes),
                   product::format_pretty_bytes(memory.available_after_startup_bytes));
+    for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
+        logger_->info("device {} | weights {} | state {} | workspace {}{}", stage.device,
+                      product::format_pretty_bytes(stage.weights.capacity_bytes),
+                      product::format_pretty_bytes(stage.sequence.capacity_bytes),
+                      product::format_pretty_bytes(stage.workspace.capacity_bytes),
+                      stage.expert_cache_bytes == 0
+                          ? std::string()
+                          : " | expert cache " +
+                                product::format_pretty_bytes(stage.expert_cache_bytes));
+    }
+    if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
+        logger_->info("embedding | pinned host memory, read in place");
+    }
+    if (memory.kv_host_tier_pages != 0) {
+        logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory, read "
+                      "in place",
+                      memory.kv_host_tier_pages,
+                      memory.kv_capacity_page_groups == 0
+                          ? std::uint64_t{0}
+                          : std::uint64_t(memory.kv_host_tier_pages) * memory.kv_capacity /
+                                memory.kv_capacity_page_groups,
+                      product::format_pretty_bytes(memory.kv_host_tier_bytes));
+    }
 
-    if (cache.enabled) {
+    const std::string& architecture = service.load_summary().architecture;
+    const bool own_cache = architecture == "Gemma4ForCausalLM" ||
+                           architecture == "FlintForCausalLM" ||
+                           architecture == "DeepseekV41ForCausalLM" ||
+                           architecture == "HYV4FlashForCausalLM" ||
+                           architecture == "Inkling2ForCausalLM" ||
+                           architecture == "Qwen4ExpForCausalLM" ||
+                           architecture == "Qwen4ForCausalLM";
+    if (cache.enabled && own_cache) {
+        // These families keep state images of their own (runtime/engine/context_image_store.h),
+        // not the checkpoint catalog's cells.
+        const std::string disk =
+            cache.disk_kv_path.empty()
+                ? std::string("off")
+                : cache.disk_kv_path.string() + " (" +
+                      product::format_pretty_bytes(cache.disk_kv_capacity_bytes != 0
+                                                       ? cache.disk_kv_capacity_bytes
+                                                       : (std::uint64_t(64) << 30)) +
+                      (cache.disk_kv_restore ? ", restores)" : ", write-only)");
+        const auto& file = cache.hybrid.persistent_file;
+        logger_->info("context cache | host images {}{} | disk tier {} | prefix cache file {} | "
+                      "slots {}",
+                      product::format_pretty_bytes(memory.host_kv_capacity_bytes),
+                      cache.host_cache_sharing.value_or(false) ? ", shared pages" : "", disk,
+                      file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
+        if (memory.host_cache_refused_bytes != 0) {
+            logger_->warn("context cache | {} of the host images' budget could not be pinned, "
+                          "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
+                          "in host memory included, to every GPU's shared memory segment",
+                          product::format_pretty_bytes(memory.host_cache_refused_bytes),
+                          product::format_pretty_bytes(memory.host_kv_capacity_bytes));
+        }
+    } else if (cache.enabled) {
+        // Report what was actually pinned, not what was requested: on Windows the host KV cache
+        // is clamped against free VRAM at startup (program_impl.h), and can land at zero while
+        // `cache.host_kv_capacity_bytes` still holds the pre-clamp --host-kv-mib target. The
+        // memory summary is captured after that clamp runs, so it carries the true figure, and an
+        // engaged host-cache budget has already resolved the Host state and anchor counts.
         logger_->info(
             "context cache | {} active + {} cached device states | host {} states, {} KV | "
-            "private {} | shared {} | anchors {}",
-            engine.max_concurrency, *cache.device_state_slots, cache.host_state_slots,
-            product::format_pretty_bytes(cache.host_kv_capacity_bytes),
+            "private {} | shared {} | anchors {}{}",
+            engine.max_concurrency, *cache.device_state_slots,
+            product::format_pretty_count(memory.host_state_capacity_slots),
+            product::format_pretty_bytes(memory.host_kv_capacity_bytes),
             *cache.max_private_continuations, *cache.max_shared_prefixes,
-            *cache.max_long_anchors_per_continuation);
+            *cache.max_long_anchors_per_continuation,
+            cache.automatic_long_anchors ? " automatic" : "");
+        if (memory.host_cache_budget_bytes != 0) {
+            // Both unit costs and the count the budget bought, so an operator can check the split
+            // against the RAM they granted rather than reconstruct it from the slot count.
+            logger_->info("host cache budget | {} total | {} per state image | {} per host KV "
+                          "page group | {} anchors per continuation | state capped at half",
+                          product::format_pretty_bytes(memory.host_cache_budget_bytes),
+                          product::format_pretty_bytes(memory.host_state_image_bytes),
+                          product::format_pretty_bytes(memory.host_kv_page_group_bytes),
+                          *cache.max_long_anchors_per_continuation);
+        }
     } else {
         logger_->info("context cache | root only");
     }
@@ -478,12 +691,24 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     }
 
     logger_->debug("memory ledger | after weights {} | after startup {} | headroom {} | slack {} | "
-                   "CUDA graphs {}",
+                   "CUDA graphs {} allowed, {} used",
                    product::format_pretty_bytes(memory.available_after_weights_bytes),
                    product::format_pretty_bytes(memory.available_after_startup_bytes),
                    product::format_pretty_bytes(memory.kv_capacity_headroom_bytes),
                    product::format_pretty_bytes(memory.planned_slack_bytes),
-                   product::format_pretty_bytes(memory.cuda_graph_allowance_bytes));
+                   product::format_pretty_bytes(memory.cuda_graph_allowance_bytes),
+                   memory.cuda_graph_measured_bytes
+                       ? product::format_pretty_bytes(*memory.cuda_graph_measured_bytes)
+                       : std::string("unmeasured (no free device memory left)"));
+    if (memory.cuda_graph_measured_bytes &&
+        *memory.cuda_graph_measured_bytes > memory.cuda_graph_allowance_bytes) {
+        // The KV pool was sized against the allowance, so the excess came out of the slack left
+        // beside it; with no headroom the next allocation can fail.
+        logger_->warn("CUDA graphs used {} but the KV sizing allowed {}; leave more room with "
+                      "--kv-headroom-mib or --cuda-graph-allowance-mib, or a smaller --kv-capacity",
+                      product::format_pretty_bytes(*memory.cuda_graph_measured_bytes),
+                      product::format_pretty_bytes(memory.cuda_graph_allowance_bytes));
+    }
     logger_->debug("context cost | transfer {} | prefill {} | hardware {} | prefill signature {}",
                    ninfer::context_cost_preset_source_name(context_cost.transfer_source),
                    ninfer::context_cost_preset_source_name(context_cost.prefill_source),
@@ -521,7 +746,26 @@ void OperationalLog::server_ready(std::string_view host, int port, std::string_v
                   auth_enabled ? "bearer" : "disabled");
 }
 
+void OperationalLog::server_urls(std::string_view host, int port, bool webui) const {
+    std::string browse_host(host);
+    if (host == "0.0.0.0") {
+        browse_host = "127.0.0.1";
+    } else if (host == "::" || host == "[::]") {
+        browse_host = "[::1]";
+    } else if (host.find(':') != std::string_view::npos && !host.starts_with('[')) {
+        browse_host = "[" + browse_host + "]";
+    }
+    const std::string base = "http://" + browse_host + ":" + std::to_string(port);
+    if (webui) { logger_->info("webui {}/", product::format_pretty_text(base)); }
+    logger_->info("api base {}/v1", product::format_pretty_text(base));
+}
+
 void OperationalLog::server_stopped() const { logger_->info("server stopped"); }
+
+void OperationalLog::engine_failure() const {
+    logger_->critical("engine unavailable after an engine-wide failure | stopping the server so a "
+                      "supervisor can reload the model (exit status 2)");
+}
 
 void OperationalLog::server_failure(bool serving, std::string_view detail) const {
     logger_->critical("server failed during {} | {}", serving ? "serving" : "startup",

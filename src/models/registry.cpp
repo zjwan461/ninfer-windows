@@ -22,6 +22,20 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5ForCausalLM";
     case Architecture::Qwen3_5Moe:
         return "Qwen3_5MoeForCausalLM";
+    case Architecture::Qwen4Exp:
+        return "Qwen4ExpForCausalLM";
+    case Architecture::Qwen4:
+        return "Qwen4ForCausalLM";
+    case Architecture::Gemma4:
+        return "Gemma4ForCausalLM";
+    case Architecture::Flint:
+        return "FlintForCausalLM";
+    case Architecture::DeepSeekV41:
+        return "DeepseekV41ForCausalLM";
+    case Architecture::Inkling2:
+        return "Inkling2ForCausalLM";
+    case Architecture::Hy4Flash:
+        return "HYV4FlashForCausalLM";
     }
     return {};
 }

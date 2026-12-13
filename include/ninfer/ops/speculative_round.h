@@ -9,15 +9,18 @@
 
 namespace ninfer::ops {
 
+inline constexpr int kSparseSpeculativeCandidates = 16;
+
 struct SpeculativeAcceptExecutionEnvelope {
-    // Execution promise: every row has temperature<=0 and both penalties disabled. When false,
-    // the general route remains valid for any supported mixture of greedy and stochastic rows.
+    // Execution promise: every row has temperature<=0, both penalties disabled, and no token mask.
+    // When false, the general route remains valid for any supported mixture of greedy and
+    // stochastic rows.
     bool all_rows_greedy_without_penalties = false;
 };
 
 // Caller-owned transient capacity for every draft-count and batch-size pair in the inclusive
 // domains. token_domain is the fixed sampling profile; invalid domains throw.
-[[nodiscard]] std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(
+[[nodiscard]] std::size_t speculative_accept_coupled_drafts_workspace_capacity_bytes(
     std::int32_t token_domain, std::int32_t min_drafts, std::int32_t max_drafts,
     std::int32_t min_batch, std::int32_t max_batch);
 
@@ -57,28 +60,65 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
                                     cudaStream_t stream);
 
 /**
- * Op: speculative_accept_greedy_drafts
+ * Op: speculative_overlay_copy_proposals
+ *
+ * Math / indexing:
+ *   For row b with copy_rows[b] != 0, 0<=j<K and 0<=s<S:
+ *     drafts[j,b]       = copy_drafts[j,b];
+ *     candidates[s,j,b] = copy_candidates[s,j,b]   when the sparse planes are present;
+ *     proposal_q[s,j,b] = copy_q[s,j,b]            when the sparse planes are present.
+ *   Every element of a row with copy_rows[b] == 0 is left unchanged.
+ *
+ * Logical shapes:
+ *   All tensors are contiguous. copy_rows is I32 [B]; copy_drafts and drafts are I32 [K,B];
+ *   copy_candidates and candidates are I32 [S,K,B]; copy_q and proposal_q are FP32 [S,K,B], with
+ *   S = kSparseSpeculativeCandidates, K>=1 and B in [1,8]. The four sparse tensors are either all
+ *   empty (deterministic-draft verifiers) or all present. Inputs and outputs do not overlap.
+ *
+ * Effects:
+ *   Exact element copies; inputs remain unchanged. The row selection is read on the device, so one
+ *   captured launch serves every mixture of copied and neural rows.
+ *
+ * Workspace:
+ *   None.
+ */
+void speculative_overlay_copy_proposals(const Tensor& copy_rows, const Tensor& copy_drafts,
+                                        const Tensor& copy_candidates, const Tensor& copy_q,
+                                        Tensor& drafts, Tensor& candidates, Tensor& proposal_q,
+                                        cudaStream_t stream);
+
+/**
+ * Op: speculative_accept_coupled_drafts
  *
  * Algorithm:
  *   Independently for each row b, greedy mode accepts the longest available draft prefix matching
  *   the per-column penalty-adjusted argmax and commits that argmax at the first mismatch (or the
- *   bonus column). With both penalties disabled, target_tokens is the exact raw-logit fast path.
- *   Sampling mode applies configs[b] to each valid verification column, accepts draft i with
- *   target probability p_i(draft_i), samples from the residual distribution on first rejection,
- *   and samples a bonus from column Pcur[b] when every available draft is accepted. The draft
- *   proposal distribution is one-hot at each greedy draft token.
- *   RNG domains are the speculative accept/correction/bonus SamplePurpose values and logical
- *   positions derived from the old length.
+ *   bonus column). With both penalties disabled and no token mask, target_tokens is the exact
+ *   raw-logit fast path. Sampling mode (coupled verification) applies configs[b] to each valid
+ *   verification column i and draws t_i from it exactly as sample() would, with key
+ *   (configs[b].seed, lengths[b]+i+1, kSamplePurposeDecode): the decode key of the position the
+ *   column fills. It keeps drafts while drafts[i]==t_i and commits t_i at the first difference,
+ *   or the bonus column's draw when every available draft matched. Every committed token is thus
+ *   the target's own keyed draw whatever was drafted: drafts change how many tokens one pass
+ *   commits, never which. A greedy draft is kept with probability p_i(draft), as under one-hot
+ *   rejection sampling; a draft drawn from another distribution with the same key is kept as
+ *   often as the two inverse-CDF draws agree.
  *
  * Logical shapes:
  *   All Tensor storage is contiguous. target_tokens/licensed_tokens are I32 [K+1,B], drafts is
- *   I32 [K,B], logits is BF16 [physical_rows,K+1,B], and current_extents/lengths/anchors/
- *   licensed_counts/accepted are I32 [B]. token_domain is in [1,physical_rows], K>=1, B>=1, and
+ *   I32 [K,B], logits is BF16 or FP32 [physical_rows,K+1,B], and current_extents/lengths/anchors/
+ *   licensed_counts/accepted are I32 [B]. With column_starts (device I32 [B]) the rows are packed
+ *   at their own widths instead: target_tokens is I32 [columns] and logits BF16 or FP32
+ *   [physical_rows,columns], row b's column i at column_starts[b]+i for i<=current_extents[b];
+ *   licensed_tokens stays [K+1,B]. token_domain is in [1,physical_rows], K>=1, B>=1, and
  *   configs points to a device-resident SamplingConfig[B]. Tensor arguments, configs, and
  *   configs[b].token_counts do not overlap except for the explicitly mutated objects.
  *
  * Numeric:
- *   Sampling filtering, penalties, normalization, and RNG semantics are those of sampling.h.
+ *   Sampling filtering, penalties, normalization, the inverse-CDF draw and RNG semantics are
+ *   those of sampling.h. Column i's penalty overlay is drafts[0..i), and token mask column i is
+ *   conditioned on drafts[0..i), including the bonus column; both apply before
+ *   truncation/normalization, so each draw is from the constrained target distribution.
  *
  * Effects:
  *   For each row, let A be the accepted draft count and L=A+1. licensed_tokens[0:A,b] receives
@@ -91,14 +131,15 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
  *
  * Workspace:
  *   Caller-owned transient storage reported by
- *   speculative_accept_greedy_drafts_workspace_capacity_bytes().
+ *   speculative_accept_coupled_drafts_workspace_capacity_bytes().
  */
-void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits,
-                                      const Tensor& drafts, const Tensor& current_extents,
-                                      Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
-                                      Tensor& licensed_counts, Tensor& accepted,
-                                      std::int32_t token_domain, const SamplingConfig* configs,
-                                      WorkspaceArena& workspace, cudaStream_t stream);
+void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor& logits,
+                                       const Tensor& drafts, const Tensor& current_extents,
+                                       Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
+                                       Tensor& licensed_counts, Tensor& accepted,
+                                       std::int32_t token_domain, const SamplingConfig* configs,
+                                       WorkspaceArena& workspace, cudaStream_t stream,
+                                       const Tensor* column_starts = nullptr);
 
 // Caller-owned transient capacity over the inclusive draft-count and batch intervals.
 // The raw-greedy execution envelope requires no workspace.
@@ -120,10 +161,11 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *
  * Logical shapes and registered profile:
  *   All Tensor storage is contiguous. target_tokens/licensed_tokens are I32 [K+1,B].
- *   logits is BF16 [248320,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
+ *   logits is BF16 or FP32 [248320,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
  *   proposal_q is FP32 [16,K,B]. current_extents, round_lengths, round_anchors,
  *   licensed_counts, and accepted_drafts are I32 [B].
- *   The registered domain is token_domain=248077, K=1..15, B=1..8. Each live draft
+ *   The registered domain is token_domain=248077, K=1..31 at B=1..8, or K=32..63
+ *   at B=1. Each live draft
  *   position has distinct global candidate ids in [0,token_domain). proposal_q is the
  *   normalized FP32 distribution used to draw that draft; the draft occurs with positive q.
  *   For greedy rows without penalties, live target_tokens are the unpenalized target argmax
@@ -187,5 +229,51 @@ void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& sele
  */
 void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_map,
                               std::int32_t count, cudaStream_t stream);
+
+/**
+ * Op: proposal_expand_logits
+ *
+ * Math / indexing:
+ *   expanded[id_map[i],t] = float(subset[i,t]) for 0<=i<count, and expanded[v,t] = -infinity for
+ *   every v in [0,V) that id_map does not name, 0<=t<T.
+ *
+ * Shape / numeric / effects:
+ *   subset is contiguous BF16 or FP32 [count,T]; id_map is a distinct device I32 array [count] of
+ *   distinct ids in [0,V); expanded is a distinct contiguous FP32 [V,T]. Exact conversions. The Op
+ *   writes all of expanded and uses no workspace or other state. A subset head's proposal is then
+ *   drawn over the vocabulary, each token's draw keyed by its own id.
+ */
+void proposal_expand_logits(const Tensor& subset, const std::int32_t* id_map, std::int32_t count,
+                            Tensor& expanded, cudaStream_t stream);
+
+/**
+ * Op: proposal_join_logits
+ *
+ * Math / indexing:
+ *   joined[i,t] = head[i,t] for 0<=i<R, and joined[R+i,t] = rows[i,t] for 0<=i<S, 0<=t<T.
+ *
+ * Shape / numeric / effects:
+ *   head [R,T], rows [S,T] and joined [R+S,T] are distinct contiguous BF16 matrices at 16-byte
+ *   boundaries, R and S positive multiples of 8. Exact copies; no workspace or other state.
+ */
+void proposal_join_logits(const Tensor& head, const Tensor& rows, Tensor& joined,
+                          cudaStream_t stream);
+
+/**
+ * Op: proposal_select_sampled
+ *
+ * Math / indexing:
+ *   proposal_tokens[b]' = sampled[b] where configs[b].temperature > 0, the rows sample() draws,
+ *   and proposal_tokens[b]' = proposal_tokens[b] at every other (greedy) row, 0<=b<B.
+ *
+ * Shape / numeric / effects:
+ *   proposal_tokens and sampled are distinct contiguous non-empty I32 vectors [B]; configs is a
+ *   device-resident SamplingConfig[B] array. Updates proposal_tokens in place, reads nothing else
+ *   but sampled and each row's temperature, and uses no workspace or other state. A subset head's
+ *   greedy row so keeps its argmax over the subset, whose equal maxima select the lowest subset
+ *   row, beside the sampled rows' draws over the vocabulary.
+ */
+void proposal_select_sampled(Tensor& proposal_tokens, const Tensor& sampled,
+                             const SamplingConfig* configs, cudaStream_t stream);
 
 } // namespace ninfer::ops

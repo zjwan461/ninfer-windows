@@ -1,8 +1,10 @@
 #pragma once
 
 #include "runtime/contract/resources.h"
+#include "runtime/prefix_cache/tap_planner.h"
 
 #include "models/qwen3_5/frontend/frontend.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 
 #include <array>
 #include <cstddef>
@@ -10,6 +12,7 @@
 #include <optional>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,11 +24,8 @@ struct ToolCallOutputContract;
 
 inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
-// Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
-// media items are retained by one prepared prompt but pass through the Vision tower sequentially.
-inline constexpr std::uint64_t kMaximumPromptVisionTokens = 32'768;
-inline constexpr std::uint64_t kMaximumPromptVisionRawPatches =
-    kMaximumPromptVisionTokens * kRawPatchesPerVisionToken;
+// One item's execution capacity. A prompt's items pass through the Vision tower one at a time, so
+// their sum is bounded only by the context and the media live-byte capacity.
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
@@ -34,12 +34,16 @@ struct PreparedMediaPayload {
     // Exact row-major BF16 input consumed by the Vision patch projection.
     std::unique_ptr<std::uint16_t[]> patches;
     std::size_t patch_elements = 0;
+    // A read-only native execution slice owns its cache allocation through this reference.
+    std::shared_ptr<const PreparedMediaPayload> backing;
+    std::size_t backing_offset = 0;
 
     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
         return {patches.get(), patch_elements};
     }
 
     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
+        if (backing) { return backing->span().subspan(backing_offset, patch_elements); }
         return {patches.get(), patch_elements};
     }
 };
@@ -139,7 +143,30 @@ struct PrepareStats {
     std::size_t reused_patch_bytes       = 0;
 };
 
+// Prompt boundary facts for hybrid prefix-cache tap placement
+// (docs/maintainer/hybrid-prefix-cache-spec.md §7.1). Frontiers are exact token positions.
+struct PreparedTapHints {
+    std::vector<runtime::prefix_cache::TapHint> hints;
+    // CacheRetentionHint::Disposable: no request continues this one, so it supersedes nothing it
+    // resumed from (docs/maintainer/hybrid-prefix-cache-spec.md §9.3).
+    bool disposable = false;
+};
+
 struct PreparedPromptData {
+    // Proposal-only sources, never part of target tokens, positions or cache identity.
+    std::vector<std::vector<TokenId>> ngram_sources;
+    std::vector<TokenId> ngram_boundaries;
+    std::vector<NgramSourceView> ngram_archive_sources;
+    std::shared_ptr<const NgramSnapshot> ngram_snapshot;
+    // The build of the request's live ngram index over token_ids and ngram_sources, present
+    // whenever ngram drafting is enabled and the prompt was prepared for a drafting request.
+    // Preparation starts it; admission moves it into the request, whose first proposal waits for
+    // it.
+    std::shared_ptr<detail::NgramIndexBuild> ngram_index;
+    // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
+    // hash per full 64-token block and, with media, one cumulative Vision key per block.
+    std::vector<std::uint64_t> block_hashes;
+    std::vector<std::uint64_t> block_extras;
     std::vector<TokenId> token_ids;
     std::vector<std::uint8_t> token_types;
     std::vector<std::int32_t> positions;
@@ -149,9 +176,20 @@ struct PreparedPromptData {
     std::vector<VisionItem> vision_items;
     PromptIdentity identity;
     PreparedContextCache context_cache;
+    PreparedTapHints tap_hints;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     PrepareStats prepare;
+    std::string graft_name;
+    std::uint32_t graft_frontier = 0;
+    // The request's scale for each loaded LoRA adapter (frontend/steering.h), zero past them, and
+    // what the scales add to the prompt's cache identity: zero when every scale is zero.
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    std::array<std::uint64_t, 2> lora_key{};
+    // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
+    // runs without LoopCD-Hidden, which lora_key carries.
+    bool loop_cd_off = false;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

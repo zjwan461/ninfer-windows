@@ -3,6 +3,8 @@
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/softmax_attention/common/bf16_attention.cuh"
+#include "ops/softmax_attention/common/history_rescale.cuh"
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -269,8 +271,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
         const float next_m1 = fmaxf(m1, block_max1);
         const float m0_l2   = next_m0 * ScaleLog2E;
         const float m1_l2   = next_m1 * ScaleLog2E;
-        const float alpha0  = exp2_approx(__fmaf_rn(m0, ScaleLog2E, -m0_l2));
-        const float alpha1  = exp2_approx(__fmaf_rn(m1, ScaleLog2E, -m1_l2));
+        const float alpha0  = softmax_history_rescale(m0, ScaleLog2E, m0_l2);
+        const float alpha1  = softmax_history_rescale(m1, ScaleLog2E, m1_l2);
 
         float block_sum0 = 0.0f;
         float block_sum1 = 0.0f;
@@ -293,11 +295,11 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
             block_sum1 += p10 + p11;
             const int pk = nt >> 1;
             if ((nt & 1) == 0) {
-                p_frag[pk][0] = pack_bf16x2(p00, p01);
-                p_frag[pk][1] = pack_bf16x2(p10, p11);
+                p_frag[pk][0] = pack_attention_p(p00, p01);
+                p_frag[pk][1] = pack_attention_p(p10, p11);
             } else {
-                p_frag[pk][2] = pack_bf16x2(p00, p01);
-                p_frag[pk][3] = pack_bf16x2(p10, p11);
+                p_frag[pk][2] = pack_attention_p(p00, p01);
+                p_frag[pk][3] = pack_attention_p(p10, p11);
             }
         }
 
@@ -340,12 +342,12 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
                                   v_lane_base + static_cast<unsigned>(next_pk * 16 * RowBytes),
                                   static_cast<unsigned>(next_n2 << 4), v_as, v_r));
             }
-            mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[pk][0], p_frag[pk][1],
-                     p_frag[pk][2], p_frag[pk][3], vf[cur][0], vf[cur][1]);
+            attention_pv_mma(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[pk][0],
+                             p_frag[pk][1], p_frag[pk][2], p_frag[pk][3], vf[cur][0], vf[cur][1]);
             if (n2 + 1 < PVNt) {
-                mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
-                         p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3], vf[cur][2],
-                         vf[cur][3]);
+                attention_pv_mma(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
+                                 p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3],
+                                 vf[cur][2], vf[cur][3]);
             }
         }
     }

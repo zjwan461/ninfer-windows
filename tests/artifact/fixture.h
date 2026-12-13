@@ -47,14 +47,19 @@ struct Fixture {
     std::vector<std::byte> payload;
 
     Fixture() : payload(1344) {
-        // Portable mkdtemp: create_directory fails on an existing name, so retry fresh names.
-        std::random_device random;
-        for (int attempt = 0; attempt < 64 && directory.empty(); ++attempt) {
-            auto candidate = std::filesystem::temp_directory_path() /
-                             ("ninfer-artifact-" + std::to_string(random()) + std::to_string(random()));
-            if (std::filesystem::create_directory(candidate)) { directory = candidate; }
+        // mkdtemp is POSIX; create_directory reports whether it made a new directory, which gives
+        // the same exclusive-creation guarantee on every platform.
+        std::random_device entropy;
+        for (int attempt = 0;; ++attempt) {
+            const auto candidate = std::filesystem::temp_directory_path() /
+                                   ("ninfer-artifact-" + std::to_string(entropy()) + "-" +
+                                    std::to_string(entropy()));
+            if (std::filesystem::create_directory(candidate)) {
+                directory = candidate;
+                break;
+            }
+            if (attempt == 16) { throw std::runtime_error("cannot create fixture directory"); }
         }
-        if (directory.empty()) { throw std::runtime_error("cannot create fixture directory"); }
         entry     = directory / "model.ninfer";
         root      = {
             {"components",

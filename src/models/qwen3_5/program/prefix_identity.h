@@ -29,9 +29,8 @@ public:
     [[nodiscard]] bool equals(const ResidentPrefixIdentity& other) const;
     [[nodiscard]] bool prefix_equals(const ResidentPrefixIdentity& other, std::size_t count) const;
 
-    // Snapshot access for session persistence: expose the exact identity image and rebuild it
-    // from a saved one. restore() validates only shape consistency; content fidelity is the
-    // snapshot format's contract.
+    // Session snapshots export the identity verbatim and restore it into a fresh sequence. The
+    // restored identity must be internally consistent; it is not rederived from a prompt.
     [[nodiscard]] const std::vector<std::uint8_t>& token_types() const noexcept {
         return token_types_;
     }
@@ -44,16 +43,22 @@ public:
     [[nodiscard]] const std::vector<std::uint32_t>& rewrite_execution_frontiers() const noexcept {
         return rewrite_execution_frontiers_;
     }
+    [[nodiscard]] const std::array<std::uint64_t, 2>& lora_key() const noexcept {
+        return lora_key_;
+    }
     void restore(std::vector<std::uint8_t> token_types,
                  std::array<std::vector<std::int32_t>, 3> positions,
                  std::vector<VisionItem> vision_items,
-                 std::vector<std::uint32_t> rewrite_execution_frontiers = {});
+                 std::vector<std::uint32_t> rewrite_execution_frontiers,
+                 std::array<std::uint64_t, 2> lora_key);
 
 private:
     std::vector<std::uint8_t> token_types_;
     std::array<std::vector<std::int32_t>, 3> positions_;
     std::vector<VisionItem> vision_items_;
     std::vector<std::uint32_t> rewrite_execution_frontiers_;
+    // PreparedPromptData::lora_key: every resident position was computed under these scales.
+    std::array<std::uint64_t, 2> lora_key_{};
 };
 
 // One rolling digest per token frontier. This is only a content shortlist: exact token and
@@ -75,9 +80,8 @@ public:
 
     [[nodiscard]] std::array<std::uint64_t, 2> at(std::size_t frontier) const;
 
-    // Snapshot access for session persistence: the exact rolling-digest image (size()+1 entries,
-    // entry 0 is the seed) and its rebuild from a saved one. restore() validates only shape and
-    // the nonzero-lane invariant; content fidelity is the snapshot format's contract.
+    // The full digest image (seed plus one entry per token) for session snapshots, so a restored
+    // continuation shortlists under bit-identical keys.
     [[nodiscard]] const std::vector<std::array<std::uint64_t, 2>>& image() const noexcept {
         return digests_;
     }

@@ -1,3 +1,4 @@
+#include "models/qwen3_5/program/planning/pressure_value_ranking.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 
 #include <algorithm>
@@ -5,16 +6,43 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#ifdef _WIN32
+// Minimal declarations; including <windows.h> here would poison the TU with min/max macros.
+extern "C" {
+unsigned timeBeginPeriod(unsigned);
+unsigned timeEndPeriod(unsigned);
+}
+#pragma comment(lib, "winmm.lib")
+#endif
+
 namespace {
+
+// Windows' default system timer quantum (~15.6ms) stretches the fake's 1ms pressure-assessment
+// sleep to ~16ms, exhausting the planner's 5ms economic search budget before the deep reuse
+// closure is explored. Raise the timing resolution for the process lifetime so sleep_for
+// honors the upstream-intended durations.
+struct TimerResolution {
+    bool raised = false;
+#ifdef _WIN32
+    TimerResolution() { raised = timeBeginPeriod(1) == 0; }
+    ~TimerResolution() {
+        if (raised) { timeEndPeriod(1); }
+    }
+#endif
+};
 
 using ninfer::PrefixReusePath;
 using ninfer::RuntimeStats;
@@ -35,6 +63,8 @@ using ninfer::runtime::FinishDisposition;
 using ninfer::runtime::LaneId;
 using ninfer::runtime::MaterializationMachineWork;
 using ninfer::runtime::PrefillWork;
+using ninfer::runtime::SharedCandidateRank;
+using ninfer::runtime::strongest_shared_candidates;
 using ninfer::runtime::PlanningCandidateId;
 using ninfer::runtime::PlanningOwnerId;
 using ninfer::runtime::PrivateSourceMode;
@@ -92,6 +122,9 @@ CheckpointRecoveryAlternativeWork fake_recovery_work(std::uint64_t ns) {
 
 struct FakePreparedPrompt {
     std::uint32_t content_key = 0;
+    // The key of the prompt's stable prefix. A new question over a known system prompt shares this
+    // while its own content_key differs, which is the shape a shared prefix has to serve.
+    std::uint32_t prefix_key = 0;
 };
 
 struct FakeCacheSessionKey {
@@ -107,6 +140,9 @@ struct FakeCacheSessionKey {
 struct FakeShortlistKey {
     std::uint32_t digest   = 0;
     std::uint32_t frontier = 0;
+    // The real PrefixShortlistKey surface the NINFER_MAT_DEBUG trace prints.
+    std::array<std::uint64_t, 2> digests{};
+    std::uint32_t identity_tag = 0;
 
     friend bool operator==(FakeShortlistKey, FakeShortlistKey) = default;
 };
@@ -224,6 +260,10 @@ struct FakeRequestBasePlan {
         return FakeShortlistKey{.digest = shortlist_digest, .frontier = frontier};
     }
 
+    [[nodiscard]] std::size_t prefix_shortlist_size() const noexcept {
+        return allow_shortlist ? 1 : 0;
+    }
+
     [[nodiscard]] std::optional<PrefillWork>
     shared_candidate_rebuild_work(std::uint32_t frontier) const noexcept {
         const auto found =
@@ -277,6 +317,8 @@ struct FakeContinuationHandle {
 struct FakeSharedPrefixHandle {
     std::uint32_t id          = 0;
     std::uint32_t content_key = 0;
+    // Published checkpoint frontier; zero prices the owner's pressure impact at finish_frontier.
+    std::uint32_t frontier = 0;
 
     FakeSharedPrefixHandle()                                             = default;
     FakeSharedPrefixHandle(FakeSharedPrefixHandle&&) noexcept            = default;
@@ -305,8 +347,13 @@ struct FakeAdmissionCandidate {
     std::uint32_t shared_source_id          = 0;
     std::uint32_t shared_source_content_key = 0;
     std::uint32_t shared_source_frontier    = 0;
+    std::optional<std::uint32_t> graft_slot;
 
     [[nodiscard]] const RequestPlanSummary& summary() const noexcept { return value; }
+
+    [[nodiscard]] std::optional<std::uint32_t> graft_shared_slot() const noexcept {
+        return graft_slot;
+    }
 
     [[nodiscard]] const ninfer::runtime::IdentityMaterializationAssessment&
     identity_assessment() const noexcept {
@@ -448,6 +495,7 @@ struct FakeMaterializationResult {
     std::vector<FakeMaterializationSharedVictimResult> shared_victims;
     std::vector<ContextTransferObservation> transfer_observations;
     ContextOperationCounts operations;
+    std::string failure;
 };
 
 struct FakeSharedPrefixPublication {
@@ -495,6 +543,7 @@ struct FakeFinishResult {
     FinishDisposition disposition = FinishDisposition::Released;
     FakeTimings timings;
     FakeSpeculativeStats speculative;
+    bool salvaged = false;
     FakeContinuationSummary summary;
     std::optional<FakeContinuationHandle> continuation;
 };
@@ -503,6 +552,9 @@ struct FakeAbortResult {
     ConsumeStatus status = ConsumeStatus::InvariantMismatch;
     FakeTimings timings;
     FakeSpeculativeStats speculative;
+    bool salvaged = false;
+    FakeContinuationSummary summary;
+    std::optional<FakeContinuationHandle> continuation;
 };
 
 struct FakeReleaseResult {
@@ -524,11 +576,13 @@ struct FakeDiscardResult {
 };
 
 struct FakePhysicalUsage {
-    std::uint32_t device_state_slots      = 0;
-    std::uint32_t host_state_slots        = 0;
-    std::uint32_t device_main_kv_pages    = 0;
-    std::uint32_t device_backend_kv_pages = 0;
-    std::size_t host_kv_bytes             = 0;
+    std::uint32_t device_state_slots            = 0;
+    std::uint32_t host_state_slots              = 0;
+    std::uint32_t device_main_kv_pages          = 0;
+    std::uint32_t device_backend_kv_pages       = 0;
+    std::uint32_t device_main_kv_lease_pages    = 0;
+    std::uint32_t device_backend_kv_lease_pages = 0;
+    std::size_t host_kv_bytes                   = 0;
 };
 
 class FakeProgram;
@@ -541,7 +595,8 @@ public:
                                 std::span<const FakeContinuationHandle* const> private_owners,
                                 std::span<const PlanningOwnerId> private_owner_ids,
                                 std::span<const FakeSharedPrefixHandle* const> shared_owners,
-                                std::span<const PlanningOwnerId> shared_owner_ids);
+                                std::span<const PlanningOwnerId> shared_owner_ids,
+                                std::span<const PlanningOwnerId> recency_order);
 
     FakePressurePlanningSession(FakePressurePlanningSession&&) noexcept            = default;
     FakePressurePlanningSession& operator=(FakePressurePlanningSession&&) noexcept = default;
@@ -556,6 +611,13 @@ public:
     }
 
     [[nodiscard]] FakePressureTargetHandle root_maximal_target(PlanningCandidateId candidate);
+    [[nodiscard]] FakePressureTargetHandle
+    recency_maximal_target(PlanningCandidateId candidate, std::uint32_t sacrifice_oldest,
+                           std::span<const std::uint32_t> spared_ranks = {},
+                           bool demote_kept                            = true);
+    [[nodiscard]] std::uint32_t ranked_owner_count() const;
+    void set_eviction_licence(std::uint32_t oldest_licensed,
+                              std::span<const std::uint32_t> spared_ranks = {});
     struct Cursor;
     [[nodiscard]] FakePressureTargetHandle maximal_target(PlanningCandidateId candidate);
     [[nodiscard]] Cursor begin_construction(FakePressureTargetHandle target, bool restore = false);
@@ -563,6 +625,8 @@ public:
     next_construction_option(Cursor& cursor);
     void choose_construction(Cursor& cursor, ninfer::runtime::PressureConstructionOptionId option);
     [[nodiscard]] std::optional<FakePressureTargetHandle> construction_target(const Cursor& cursor);
+    // Mirrors the real session's arena accounting (same formula as the commit_expansion guard).
+    [[nodiscard]] std::uint32_t optional_targets_remaining() const noexcept;
     [[nodiscard]] ninfer::runtime::PressureTargetGuidance guidance(FakePressureTargetHandle target);
     [[nodiscard]] FakeAssessedPressureTarget assess(FakePressureTargetHandle target);
     [[nodiscard]] FakePreparedPressureExpansion
@@ -580,6 +644,8 @@ public:
     [[nodiscard]] std::optional<FakeResourcePlan> seal(FakeAssessedPressureTarget&& assessed);
     [[nodiscard]] std::optional<FakeResourcePlan>
     seal_capture(FakeAssessedPressureTarget&& assessed);
+    [[nodiscard]] bool try_claim_seal_window() noexcept;
+    void release_seal_window() noexcept;
 
 private:
     struct Owner {
@@ -595,6 +661,10 @@ private:
         std::uint32_t stable_ordinal       = 0;
         bool root_maximal                  = false;
         std::uint32_t next_expansion_owner = 0;
+        // -1 = not a recency-ladder rung; otherwise the rung's `sacrifice_oldest` (used by the
+        // ladder-feasibility test mode to model "host only fits the demotions after this many
+        // oldest preserved owners are given up").
+        std::int32_t sacrifice_oldest = -1;
     };
 
 public:
@@ -624,6 +694,13 @@ private:
     std::vector<const FakeAdmissionCandidate*> candidates_;
     std::vector<PlanningCandidateId> candidate_ids_;
     std::vector<Owner> owners_;
+    std::vector<std::int32_t> recency_rank_;
+    std::uint32_t ranked_owner_count_     = 0;
+    std::uint32_t eviction_licence_count_ = 0;
+    bool recency_eviction_                = false;
+    std::vector<std::uint32_t> licence_spared_ranks_;
+    // Mirrors the real session's LRU gate on incremental eviction.
+    [[nodiscard]] bool owner_eviction_licensed(std::uint32_t owner_index) const;
     std::vector<std::vector<std::vector<FakeTargetDecision>>> options_;
     std::vector<std::uint8_t> options_populated_;
     std::vector<Target> targets_;
@@ -649,21 +726,45 @@ public:
         return base.isolated_feasible;
     }
 
+    // Tokens a prompt shares with an owner's ledger: matched_tokens[id] when the content keys
+    // agree, else zero.
+    [[nodiscard]] std::uint32_t matched_prefix_tokens(const FakeContinuationHandle& owner,
+                                                      const FakePreparedPrompt& prompt) const {
+        const auto found = matched_tokens.find(owner.id);
+        return found == matched_tokens.end() || owner.content_key != prompt.content_key
+                   ? 0U
+                   : found->second;
+    }
+    [[nodiscard]] std::uint32_t matched_prefix_tokens(const FakeSharedPrefixHandle& owner,
+                                                      const FakePreparedPrompt& prompt) const {
+        const auto found = matched_tokens.find(owner.id);
+        return found == matched_tokens.end() || (owner.content_key != prompt.content_key &&
+                                                 owner.content_key != prompt.prefix_key)
+                   ? 0U
+                   : found->second;
+    }
+    std::map<std::uint32_t, std::uint32_t> matched_tokens;
+
     [[nodiscard]] std::optional<FakeAdmissionCandidate>
     inspect_admission(const FakePreparedPrompt& prompt, const FakeRequestBasePlan& base, LaneId,
                       const FakeContinuationHandle* source,
                       const FakeSharedPrefixHandle* shared_source,
                       std::optional<CheckpointRef> checkpoint, bool must_retain_source) {
         ++admission_inspections;
+        if (!admission_boundary_ready) { return std::nullopt; }
         if (source != nullptr) {
             inspected_private_sources.push_back(source->id);
             if (source->content_key != prompt.content_key || !checkpoint) { return std::nullopt; }
+            if (refuse_endpoint_admission && checkpoint->kind == CheckpointKind::SessionEndpoint) {
+                return std::nullopt;
+            }
         }
         if (shared_source != nullptr) {
             inspected_shared_sources.push_back(shared_source->id);
-            if (shared_source->content_key != prompt.content_key || !checkpoint) {
-                return std::nullopt;
-            }
+            const bool shared_matches = shared_source->content_key == prompt.content_key ||
+                                        (prompt.prefix_key != 0 &&
+                                         shared_source->content_key == prompt.prefix_key);
+            if (!shared_matches || !checkpoint) { return std::nullopt; }
         }
 
         FakeAdmissionCandidate plan;
@@ -706,8 +807,10 @@ public:
         }
         plan.identity.machine_work.remaining_prefill_work = plan.remaining;
         plan.identity.machine_work.reused_prompt_tokens   = plan.value.reusable_prompt_tokens;
+        const bool unforkable_anchor = retained_long_anchor_infeasible && must_retain_source &&
+                                       checkpoint && checkpoint->kind == CheckpointKind::LongAnchor;
         plan.identity.physical_status =
-            target_feasible(std::span<const FakeTargetDecision>{})
+            target_feasible(std::span<const FakeTargetDecision>{}) && !unforkable_anchor
                 ? ninfer::runtime::MaterializationPhysicalStatus::Feasible
                 : ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
         plan.identity.source_mode = plan.source_mode;
@@ -739,7 +842,8 @@ public:
                             std::span<const FakeContinuationHandle* const> private_owners,
                             std::span<const PlanningOwnerId> private_owner_ids,
                             std::span<const FakeSharedPrefixHandle* const> shared_owners,
-                            std::span<const PlanningOwnerId> shared_owner_ids);
+                            std::span<const PlanningOwnerId> shared_owner_ids,
+                            std::span<const PlanningOwnerId> recency_order);
 
     [[nodiscard]] PrefillWork
     shared_capture_split_prefill_work(const FakeAdmissionCandidate& candidate,
@@ -783,8 +887,9 @@ public:
     start_resource_transaction(FakeResourcePlan&& plan, FakePreparedPrompt&& prompt,
                                CancellationFlagView cancellation) {
         ++start_calls;
-        started_source_id   = plan.admission.private_source_id;
-        started_source_mode = plan.admission.source_mode;
+        started_source_id     = plan.admission.private_source_id;
+        started_source_mode   = plan.admission.source_mode;
+        started_reused_tokens = plan.admission.value.reusable_prompt_tokens;
         started_action_ids.clear();
         for (const auto& action : plan.private_actions) { started_action_ids.push_back(action.id); }
         for (const auto& action : plan.shared_actions) { started_action_ids.push_back(action.id); }
@@ -878,6 +983,7 @@ public:
                     FakeSharedPrefixHandle handle;
                     handle.id          = next_shared_id_++;
                     handle.content_key = capture_assessment.shortlist_key.digest;
+                    handle.frontier    = capture_assessment.shortlist_key.frontier;
                     result.shared      = FakeSharedPrefixPublication{
                              .handle = std::move(handle),
                              .summary =
@@ -896,6 +1002,7 @@ public:
         require(pending_plan_.has_value(), "fake materialization plan disappeared");
         const FakeResourcePlan& plan = *pending_plan_;
         FakeMaterializationResult result;
+        result.transfer_observations = transfer_observations;
         result.status = (abort_progress || cancellation.requested())
                             ? ContextTransactionStatus::Aborted
                             : ContextTransactionStatus::Published;
@@ -986,13 +1093,13 @@ public:
         return transaction_kind_ != TransactionKind::None;
     }
 
-    [[nodiscard]] FakeCaptureAssessment inspect_capture(const FakeCaptureOffer&,
-                                                        const FakeSharedPrefixHandle*,
-                                                        const FakeSharedPrefixHandle*,
-                                                        std::optional<CheckpointRef>,
-                                                        bool permit_shared_publication) const {
+    [[nodiscard]] FakeCaptureAssessment
+    inspect_capture(const FakeCaptureOffer&, const FakeSharedPrefixHandle*,
+                    const FakeSharedPrefixHandle*, std::optional<CheckpointRef> private_replacement,
+                    bool permit_shared_publication) const {
         FakeCaptureAssessment assessment = capture_assessment;
         if (!permit_shared_publication) { assessment.publishes_shared = false; }
+        last_capture_private_replacement = private_replacement;
         return assessment;
     }
 
@@ -1011,7 +1118,8 @@ public:
                                     std::span<const FakeContinuationHandle* const> private_owners,
                                     std::span<const PlanningOwnerId> private_owner_ids,
                                     std::span<const FakeSharedPrefixHandle* const> shared_owners,
-                                    std::span<const PlanningOwnerId> shared_owner_ids) {
+                                    std::span<const PlanningOwnerId> shared_owner_ids,
+                                    std::span<const PlanningOwnerId> recency_order) {
         capture_pressure_candidate_       = std::make_unique<FakeAdmissionCandidate>();
         FakeAdmissionCandidate& candidate = *capture_pressure_candidate_;
         candidate.value.prompt_tokens     = assessment.shortlist_key.frontier;
@@ -1038,7 +1146,7 @@ public:
         const std::array candidate_ids{FakePressurePlanningSession::candidate_id()};
         return begin_pressure_planning(
             std::span<const FakeAdmissionCandidate* const>(&candidate_handle, 1), candidate_ids,
-            private_owners, private_owner_ids, shared_owners, shared_owner_ids);
+            private_owners, private_owner_ids, shared_owners, shared_owner_ids, recency_order);
     }
 
     [[nodiscard]] bool shared_capture_matches(const FakeCaptureOffer&,
@@ -1102,21 +1210,61 @@ public:
         if (finish_with_rewrite) {
             result.summary.rewrite = rewrite_checkpoint(key, finish_frontier - 1U);
         }
+        for (std::size_t index = 0; index < finish_long_anchor_frontiers.size(); ++index) {
+            result.summary.long_anchors.push_back(long_anchor(
+                key, finish_long_anchor_frontiers[index], static_cast<std::uint32_t>(index + 1)));
+        }
         result.continuation.emplace(sequence.id, key);
         return result;
     }
 
-    [[nodiscard]] FakeAbortResult abort(FakeSequenceHandle) noexcept {
+    [[nodiscard]] FakeAbortResult abort(FakeSequenceHandle sequence) noexcept {
         ++abort_calls;
         advance_revision();
-        return FakeAbortResult{.status      = ConsumeStatus::Consumed,
+        FakeAbortResult result{.status      = ConsumeStatus::Consumed,
                                .timings     = FakeTimings{.value = 7},
                                .speculative = FakeSpeculativeStats{.value = 9}};
+        if (abort_salvage_next) {
+            abort_salvage_next      = false;
+            const std::uint32_t key = sequence_content_keys_[sequence.id];
+            result.salvaged         = true;
+            result.summary.endpoint = endpoint(key, finish_frontier);
+            result.continuation.emplace(sequence.id, key);
+        }
+        return result;
+    }
+
+    struct FakeDeviceKVPages {
+        std::uint32_t main    = 0;
+        std::uint32_t backend = 0;
+    };
+
+    // Device pages a retained owner would free; every owner holds one main page unless a test
+    // says otherwise (a Host-only owner frees none).
+    [[nodiscard]] FakeDeviceKVPages
+    retained_device_kv_pages(const FakeContinuationHandle& continuation) const noexcept {
+        const auto found = retained_kv_pages.find(continuation.content_key);
+        return found == retained_kv_pages.end() ? FakeDeviceKVPages{.main = 1} : found->second;
+    }
+
+    [[nodiscard]] FakeDeviceKVPages
+    retained_device_kv_pages(const FakeSharedPrefixHandle& shared) const noexcept {
+        const auto found = retained_kv_pages.find(shared.content_key);
+        return found == retained_kv_pages.end() ? FakeDeviceKVPages{.main = 1} : found->second;
     }
 
     [[nodiscard]] FakeReleaseResult
     release_continuation(FakeContinuationHandle&& continuation) noexcept {
         released_continuations.push_back(continuation.id);
+        if (capture_feasible_after_release) { capture_assessment.physically_feasible = true; }
+        released_continuation_keys.push_back(continuation.content_key);
+        advance_revision();
+        return FakeReleaseResult{.status = ConsumeStatus::Consumed};
+    }
+
+    [[nodiscard]] FakeReleaseResult
+    release_shared_prefix(FakeSharedPrefixHandle&& shared) noexcept {
+        released_shared_prefix_keys.push_back(shared.content_key);
         advance_revision();
         return FakeReleaseResult{.status = ConsumeStatus::Consumed};
     }
@@ -1141,7 +1289,15 @@ public:
     std::uint32_t pressure_assessment_delay_us           = 0;
     std::uint64_t pressure_checkpoint_recovery_ns        = 100;
     bool require_evictions                               = false;
+    // Ladder-feasibility test mode: when true, a recency-ladder rung (sacrifice_oldest >= 0) is
+    // feasible iff its sacrifice is >= `min_feasible_sacrifice` (modeling "host only fits the
+    // demotions after that many oldest preserved owners are given up"), and the terminal
+    // clear-all (root_maximal, sacrifice_oldest < 0) is always feasible. Search-path targets
+    // (not a rung, not root_maximal) keep using `target_feasible`.
+    bool ladder_feasibility_mode                         = false;
+    std::uint32_t min_feasible_sacrifice                 = 0;
     bool abort_start                                     = false;
+    bool admission_boundary_ready                        = true;
     bool abort_progress                                  = false;
     bool malform_last_private_victim                     = false;
     bool malform_last_capture_private_victim             = false;
@@ -1149,8 +1305,21 @@ public:
     bool reverse_pressure_results                        = false;
     bool progress_in_progress_once                       = false;
     bool finish_fail_next                                = false;
+    // Seal-window and capture-seal failure injection.
+    bool deny_seal_window                                = false;
+    bool fail_capture_seal                               = false;
+    std::uint64_t seal_window_claims                     = 0;
     bool finish_release                                  = false;
     bool finish_with_rewrite                             = false;
+    // Long anchors a finished continuation publishes besides its endpoint.
+    std::vector<std::uint32_t> finish_long_anchor_frontiers;
+    // A prompt that diverges below every endpoint: private endpoints refuse admission.
+    bool refuse_endpoint_admission = false;
+    // A long anchor that cannot fork beside its conversation as the cache stands.
+    bool retained_long_anchor_infeasible = false;
+    // The private replacement the most recent capture inspection was asked to price.
+    mutable std::optional<CheckpointRef> last_capture_private_replacement;
+    bool abort_salvage_next                              = false;
     bool abort_capture_start                             = false;
     bool report_shared_source_summary                    = false;
     bool change_shared_source_residency_on_second_report = false;
@@ -1159,10 +1328,15 @@ public:
     FakeCaptureAssessment capture_assessment;
     FakeContinuationSummary capture_summary;
     FakePhysicalUsage usage;
+    std::vector<ContextTransferObservation> transfer_observations;
 
     std::uint64_t admission_inspections       = 0;
     std::uint64_t pressure_planning_sessions  = 0;
+    // Continuation ids of the private owners in the recency order handed to the most recent
+    // pressure planning session (most recent first).
+    std::vector<std::uint32_t> observed_recency_ids;
     std::uint64_t pressure_target_assessments = 0;
+    bool capture_feasible_after_release        = false;
     std::uint64_t start_calls                 = 0;
     std::uint64_t finish_calls                = 0;
     std::uint64_t abort_calls                 = 0;
@@ -1171,12 +1345,16 @@ public:
     std::uint32_t finish_frontier             = 16;
     std::uint32_t started_source_id           = 0;
     PrivateSourceMode started_source_mode     = PrivateSourceMode::ConsumeToActive;
+    std::uint32_t started_reused_tokens       = 0;
     std::vector<std::uint32_t> inspected_private_sources;
     std::vector<std::uint32_t> inspected_shared_sources;
     std::vector<std::vector<std::uint64_t>> seal_attempts;
     std::vector<std::uint64_t> started_action_ids;
     std::vector<std::uint32_t> selected_shared_capture_frontiers;
     std::vector<std::uint32_t> released_continuations;
+    std::vector<std::uint32_t> released_continuation_keys;
+    std::map<std::uint32_t, FakeDeviceKVPages> retained_kv_pages;
+    std::vector<std::uint32_t> released_shared_prefix_keys;
 
 private:
     void advance_revision() noexcept {
@@ -1201,7 +1379,8 @@ FakePressurePlanningSession::FakePressurePlanningSession(
     std::span<const FakeContinuationHandle* const> private_owners,
     std::span<const PlanningOwnerId> private_owner_ids,
     std::span<const FakeSharedPrefixHandle* const> shared_owners,
-    std::span<const PlanningOwnerId> shared_owner_ids)
+    std::span<const PlanningOwnerId> shared_owner_ids,
+    std::span<const PlanningOwnerId> recency_order)
     : program_(&program), revision_(program.resource_revision()) {
     require(!candidates.empty() && candidates.size() == candidate_ids.size(),
             "fake pressure session has no candidate identity");
@@ -1221,6 +1400,29 @@ FakePressurePlanningSession::FakePressurePlanningSession(
     }
     std::sort(owners_.begin(), owners_.end(),
               [](const Owner& left, const Owner& right) { return left.id.value < right.id.value; });
+    recency_rank_.assign(owners_.size(), -1);
+    // `recency_order` is most-recent-first (like the real
+    // rank_owners_by_recency), so its index is the recency rank (0 = most recent) that
+    // orders the ladder sacrifice.
+    for (std::size_t index = 0; index < owners_.size(); ++index) {
+        const auto found = std::find(recency_order.begin(), recency_order.end(), owners_[index].id);
+        if (found != recency_order.end()) {
+            recency_rank_[index] = static_cast<std::int32_t>(found - recency_order.begin());
+            ++ranked_owner_count_;
+        }
+    }
+    program.observed_recency_ids.clear();
+    for (const PlanningOwnerId ranked : recency_order) {
+        for (std::size_t index = 0; index < private_owner_ids.size(); ++index) {
+            if (private_owner_ids[index] == ranked) {
+                program.observed_recency_ids.push_back(private_owners[index]->id);
+            }
+        }
+    }
+    // Mirror the real session default: the whole recency order is evictable until the
+    // admission planner narrows it.
+    eviction_licence_count_ = ranked_owner_count_;
+    recency_eviction_       = !recency_order.empty();
     options_.resize(candidates_.size());
     options_populated_.resize(candidates_.size());
     for (std::size_t index = 0; index < candidates_.size(); ++index) {
@@ -1365,6 +1567,87 @@ FakePressurePlanningSession::maximal_target(PlanningCandidateId candidate) {
     return target;
 }
 
+std::uint32_t FakePressurePlanningSession::ranked_owner_count() const {
+    return ranked_owner_count_;
+}
+
+void FakePressurePlanningSession::set_eviction_licence(
+    std::uint32_t oldest_licensed, std::span<const std::uint32_t> spared_ranks) {
+    eviction_licence_count_ = std::min(oldest_licensed, ranked_owner_count_);
+    licence_spared_ranks_.assign(spared_ranks.begin(), spared_ranks.end());
+}
+
+bool FakePressurePlanningSession::owner_eviction_licensed(std::uint32_t owner_index) const {
+    if (owner_index >= recency_rank_.size() || eviction_licence_count_ == 0) { return false; }
+    const std::int32_t rank = recency_rank_[owner_index];
+    if (rank < 0) { return true; }
+    return static_cast<std::uint32_t>(rank) >= ranked_owner_count_ - eviction_licence_count_ &&
+           std::find(licence_spared_ranks_.begin(), licence_spared_ranks_.end(),
+                     static_cast<std::uint32_t>(rank)) == licence_spared_ranks_.end();
+}
+
+FakePressureTargetHandle FakePressurePlanningSession::recency_maximal_target(
+    PlanningCandidateId candidate, std::uint32_t sacrifice_oldest,
+    std::span<const std::uint32_t> spared_ranks, bool demote_kept) {
+    const std::uint32_t selected = candidate_index(candidate);
+    populate_options(selected);
+    const std::uint32_t demote_count =
+        sacrifice_oldest < ranked_owner_count_ ? ranked_owner_count_ - sacrifice_oldest : 0;
+    // `sacrifice_oldest` on the target records how many ranked owners the rung actually gives up
+    // (the requested tail less the spared ranks), which is what ladder-feasibility mode tests.
+    const auto spared_in_tail = static_cast<std::uint32_t>(
+        std::count_if(spared_ranks.begin(), spared_ranks.end(), [&](std::uint32_t rank) {
+            return rank >= demote_count && rank < ranked_owner_count_;
+        }));
+    Target rung{
+        .candidate_index  = selected,
+        .choices          = std::vector<std::uint16_t>(owners_.size(), 0),
+        .root_maximal     = true,
+        .sacrifice_oldest = static_cast<std::int32_t>(
+            std::min(sacrifice_oldest, ranked_owner_count_) - spared_in_tail),
+    };
+    for (std::size_t index = 0; index < owners_.size(); ++index) {
+        const auto& alternatives = options_[selected][index];
+        const std::int32_t rank  = recency_rank_[index];
+        // The rung fully evicts the sacrificed (oldest ranked, or unranked) owners, keeps every
+        // other owner as it is, and demotes a kept private owner when a non-evict (demote) outcome
+        // exists. Keeping is choice 0: whether the sacrifice frees enough is what adoption
+        // decides.
+        const bool in_tail = rank < 0 || static_cast<std::uint32_t>(rank) >= demote_count;
+        const bool spared  = in_tail && rank >= 0 &&
+                             std::find(spared_ranks.begin(), spared_ranks.end(),
+                                       static_cast<std::uint32_t>(rank)) != spared_ranks.end();
+        // A spared owner stays at the baseline here. (The real session demotes it with the other
+        // kept owners; this fake's expansion ignores the eviction licence, so a costlier spared
+        // owner would let it reach evictions the real search cannot.)
+        std::uint16_t choice = static_cast<std::uint16_t>(alternatives.size());
+        if (spared) {
+            choice = 0U;
+        } else if (!in_tail) {
+            choice = demote_kept && alternatives.size() > 1U && !alternatives[0].evicts_continuation
+                         ? static_cast<std::uint16_t>(1)
+                         : 0U;
+        }
+        rung.choices[index] = choice;
+    }
+    auto found = std::find_if(targets_.begin(), targets_.end(), [&](const Target& target) {
+        return same_target(target, rung) && target.sacrifice_oldest == rung.sacrifice_oldest;
+    });
+    if (found != targets_.end()) {
+        found->root_maximal = true;
+        return FakePressureTargetHandle{
+            .generation = generation_,
+            .index      = static_cast<std::uint32_t>(found - targets_.begin()),
+        };
+    }
+    rung.stable_ordinal = static_cast<std::uint32_t>(targets_.size());
+    targets_.push_back(std::move(rung));
+    return FakePressureTargetHandle{
+        .generation = generation_,
+        .index      = static_cast<std::uint32_t>(targets_.size() - 1U),
+    };
+}
+
 FakePressurePlanningSession::Cursor
 FakePressurePlanningSession::begin_construction(FakePressureTargetHandle handle, bool restore) {
     require(valid(handle) && !scratch_live_, "invalid fake construction parent");
@@ -1391,6 +1674,12 @@ FakePressurePlanningSession::next_construction_option(Cursor& cursor) {
     const auto current       = cursor.target.choices[owner];
     for (std::size_t choice = cursor.restore ? 0 : 1; choice <= alternatives.size(); ++choice) {
         if (choice == current) { continue; }
+        // choice 0 is the baseline (no alternative), so it has no `alternatives[-1]` to consult;
+        // with a recency order only a licensed owner's eviction is reachable.
+        if (recency_eviction_ && choice != 0 && alternatives[choice - 1].evicts_continuation &&
+            !owner_eviction_licensed(static_cast<std::uint32_t>(owner))) {
+            continue;
+        }
         if (!cursor.restore && current != 0 &&
             (alternatives[current - 1].evicts_continuation ||
              !alternatives[choice - 1].evicts_continuation)) {
@@ -1432,6 +1721,15 @@ FakePressurePlanningSession::construction_target(const Cursor& cursor) {
     }
     return FakePressureTargetHandle{.generation = generation_,
                                     .index = static_cast<std::uint32_t>(found - targets_.begin())};
+}
+
+std::uint32_t FakePressurePlanningSession::optional_targets_remaining() const noexcept {
+    if (program_ == nullptr) { return 0; }
+    const std::size_t maximum =
+        program_->pressure_optional_target_capacity
+            ? candidates_.size() + 1U + *program_->pressure_optional_target_capacity
+            : candidates_.size() + 1U + 4096U;
+    return targets_.size() >= maximum ? 0U : static_cast<std::uint32_t>(maximum - targets_.size());
 }
 
 ninfer::runtime::PressureTargetGuidance
@@ -1507,8 +1805,9 @@ FakePressurePlanningSession::guidance_for(const Target& target) {
 FakeAssessedPressureTarget FakePressurePlanningSession::assess(FakePressureTargetHandle handle) {
     require(valid(handle) && !scratch_live_, "fake pressure assessment is stale");
     if (program_->pressure_assessment_delay_us != 0) {
-        // Spin rather than sleep: sleep_for rounds up to the OS timer tick (~15.6 ms on
-        // Windows), which would inflate the simulated cost the planner measures.
+        // Spin rather than sleep: the delay models assessment cost against the planner's wall
+        // budget, and sleep_for rounds up to the OS timer tick (~15.6 ms on Windows), which turns
+        // a 1 ms assessment into one that exhausts the 50 ms admission allowance in three steps.
         const auto until = std::chrono::steady_clock::now() +
                            std::chrono::microseconds(program_->pressure_assessment_delay_us);
         while (std::chrono::steady_clock::now() < until) {}
@@ -1557,10 +1856,14 @@ FakeAssessedPressureTarget FakePressurePlanningSession::assess(FakePressureTarge
         };
         const bool endpoint_survives =
             !decision.evicts_continuation && decision.dropped_checkpoints == 0;
+        const std::uint32_t owner_frontier =
+            owners_[index].shared && owners_[index].shared_handle->frontier != 0
+                ? owners_[index].shared_handle->frontier
+                : program_->finish_frontier;
         append_checkpoint_outcome(CheckpointRef{.kind     = owners_[index].shared
                                                                 ? CheckpointKind::SharedStablePrefix
                                                                 : CheckpointKind::SessionEndpoint,
-                                                .frontier = program_->finish_frontier,
+                                                .frontier = owner_frontier,
                                                 .ordinal  = 0},
                                   endpoint_survives);
         if (!owners_[index].shared && program_->finish_with_rewrite) {
@@ -1594,6 +1897,22 @@ FakeAssessedPressureTarget FakePressurePlanningSession::assess(FakePressureTarge
         }
     }
     const bool identity  = selected.empty();
+    // Ladder-feasibility test mode: a recency-ladder rung is feasible once the host can absorb
+    // the demotions (sacrifice >= min_feasible_sacrifice); the terminal clear-all always is.
+    // Search-path targets (not a rung, not root_maximal) keep using `target_feasible`.
+    bool feasible;
+    if (program_->ladder_feasibility_mode) {
+        if (target.sacrifice_oldest >= 0) {
+            feasible = static_cast<std::uint32_t>(target.sacrifice_oldest) >=
+                       program_->min_feasible_sacrifice;
+        } else if (target.root_maximal) {
+            feasible = true;
+        } else {
+            feasible = program_->target_feasible(selected);
+        }
+    } else {
+        feasible = program_->target_feasible(selected);
+    }
     std::uint64_t digest = candidate.identity.assessment_digest;
     if (!identity) {
         digest = 1469598103934665603ULL;
@@ -1604,14 +1923,13 @@ FakeAssessedPressureTarget FakePressurePlanningSession::assess(FakePressureTarge
         digest ^= target.candidate_index;
     }
     ninfer::runtime::PressureTargetAssessment assessment{
-        .physical_status       = program_->target_feasible(selected)
-                                     ? ninfer::runtime::MaterializationPhysicalStatus::Feasible
-                                     : ninfer::runtime::MaterializationPhysicalStatus::Infeasible,
-        .source_mode           = candidate.source_mode,
-        .machine_work          = machine,
-        .owner_outcomes        = assessment_outcomes_,
-        .checkpoint_impacts    = assessment_impacts_,
-        .candidate             = candidate_ids_[target.candidate_index],
+        .physical_status    = feasible ? ninfer::runtime::MaterializationPhysicalStatus::Feasible
+                                       : ninfer::runtime::MaterializationPhysicalStatus::Infeasible,
+        .source_mode        = candidate.source_mode,
+        .machine_work       = machine,
+        .owner_outcomes     = assessment_outcomes_,
+        .checkpoint_impacts = assessment_impacts_,
+        .candidate          = candidate_ids_[target.candidate_index],
         .stable_target_ordinal = target.stable_ordinal,
         .degradation_units     = degradation_units,
         .dropped_checkpoints   = dropped,
@@ -1764,6 +2082,7 @@ FakePressurePlanningSession::seal(FakeAssessedPressureTarget&& assessed, const F
 
 std::optional<FakeResourcePlan>
 FakePressurePlanningSession::seal_capture(FakeAssessedPressureTarget&& assessed) {
+    if (program_->fail_capture_seal) { return std::nullopt; }
     return seal(std::move(assessed), FakePreparedPrompt{}, {});
 }
 
@@ -1772,15 +2091,24 @@ FakePressurePlanningSession::seal(FakeAssessedPressureTarget&& assessed) {
     return seal_capture(std::move(assessed));
 }
 
+bool FakePressurePlanningSession::try_claim_seal_window() noexcept {
+    ++program_->seal_window_claims;
+    return !program_->deny_seal_window;
+}
+
+void FakePressurePlanningSession::release_seal_window() noexcept {}
+
 FakePressurePlanningSession
 FakeProgram::begin_pressure_planning(std::span<const FakeAdmissionCandidate* const> candidates,
                                      std::span<const PlanningCandidateId> candidate_ids,
                                      std::span<const FakeContinuationHandle* const> private_owners,
                                      std::span<const PlanningOwnerId> private_owner_ids,
                                      std::span<const FakeSharedPrefixHandle* const> shared_owners,
-                                     std::span<const PlanningOwnerId> shared_owner_ids) {
+                                     std::span<const PlanningOwnerId> shared_owner_ids,
+                                     std::span<const PlanningOwnerId> recency_order) {
     return FakePressurePlanningSession(*this, candidates, candidate_ids, private_owners,
-                                       private_owner_ids, shared_owners, shared_owner_ids);
+                                       private_owner_ids, shared_owners, shared_owner_ids,
+                                       recency_order);
 }
 
 struct FakeModelContract {
@@ -1825,13 +2153,14 @@ struct ActiveRequest {
 };
 
 ActiveRequest start_active(FakeManager& manager, FakeProgram& program, std::uint32_t content_key,
-                           const FakeRequestBasePlan& base, std::uint64_t publication_order) {
-    auto inspection =
-        manager.inspect(program, FakePreparedPrompt{content_key}, base, publication_order);
+                           const FakeRequestBasePlan& base, std::uint64_t publication_order,
+                           std::uint32_t prefix_key = 0) {
+    const FakePreparedPrompt prompt{content_key, prefix_key};
+    auto inspection = manager.inspect(program, prompt, base, publication_order);
     require(inspection.choice.has_value(), "request did not produce an admission choice");
     const LaneId lane   = inspection.choice->destination();
-    const auto reserved = manager.reserve_materialization(program, std::move(*inspection.choice),
-                                                          FakePreparedPrompt{content_key}, {});
+    const auto reserved = manager.reserve_materialization(
+        program, std::move(*inspection.choice), FakePreparedPrompt{content_key, prefix_key}, {});
     require(reserved == FakeManager::MaterializationReserveResult::Reserved,
             "request materialization was not reserved");
     auto outcome = [&]() -> FakeManager::MaterializationOutcome {
@@ -1880,6 +2209,36 @@ void test_private_portfolio_loss_keeps_checkpoint_identity_fixed() {
     require(result.baseline_public_value == 0 && result.target_public_value == 0 &&
                 result.private_transition_loss == 2800 && !result.saturated,
             "a surviving endpoint masked loss of an earlier private checkpoint");
+}
+
+void test_unreachable_checkpoint_carries_no_value() {
+    using ninfer::runtime::ContextPortfolioCheckpointValue;
+    using ninfer::runtime::ContextPortfolioOwnerPolicy;
+    using ninfer::runtime::ContextPortfolioValue;
+
+    const std::array owners{
+        ContextPortfolioOwnerPolicy{.owner                    = PlanningOwnerId{.value = 0},
+                                    .private_retention_weight = 4},
+    };
+    for (const bool unreachable : {false, true}) {
+        const std::array checkpoints{
+            ContextPortfolioCheckpointValue{
+                .owner                = PlanningOwnerId{.value = 0},
+                .demand_mask          = 1,
+                .rebuild_ns           = 1000,
+                .baseline_recovery_ns = 100,
+                .target_recovery_ns   = 800,
+                .unreachable          = unreachable,
+            },
+        };
+        ContextPortfolioValue value;
+        const auto result = value.fold(owners, checkpoints);
+        const bool valued = result.baseline_public_value != 0 || result.target_public_value != 0 ||
+                            result.private_transition_loss != 0;
+        require(valued != unreachable,
+                unreachable ? "a checkpoint its own lineage diverged from still carried value"
+                            : "a reachable checkpoint lost its value");
+    }
 }
 
 void test_portfolio_demand_and_owner_aggregation() {
@@ -2291,6 +2650,7 @@ void test_feasible_identity_expands_when_pressure_can_remove_copy() {
     candidate.identity.physical_status   = ninfer::runtime::MaterializationPhysicalStatus::Feasible;
     candidate.identity.source_mode       = PrivateSourceMode::ConsumeToActive;
     candidate.identity.assessment_digest = 17;
+    candidate.value.reusable_prompt_tokens = 12;
 
     const std::array<Planner::CandidateInput, 1> candidates{
         Planner::CandidateInput{.candidate               = &candidate,
@@ -2335,6 +2695,7 @@ void test_feasible_identity_expands_when_pressure_can_remove_copy() {
 
     require(result && result->diagnostics.predicted_now_ns == 100'000'000 &&
                 result->diagnostics.selected_degradation_units == 1 &&
+                result->diagnostics.best_reuse_prompt_tokens == 12 &&
                 program.pressure_planning_sessions == 1 && !program.seal_attempts.empty() &&
                 program.seal_attempts.back() == std::vector<std::uint64_t>{1009},
             "feasible identity suppressed a cheaper complete pressure target");
@@ -2349,6 +2710,7 @@ void test_dominating_identity_does_not_build_pressure_graph() {
     candidate.identity.physical_status   = ninfer::runtime::MaterializationPhysicalStatus::Feasible;
     candidate.identity.source_mode       = PrivateSourceMode::ConsumeToActive;
     candidate.identity.assessment_digest = 23;
+    candidate.value.reusable_prompt_tokens = 40;
     const std::array<Planner::CandidateInput, 1> candidates{
         Planner::CandidateInput{.candidate               = &candidate,
                                 .id                      = PlanningCandidateId{.value = 0},
@@ -2372,7 +2734,8 @@ void test_dominating_identity_does_not_build_pressure_graph() {
                                pressure_inputs, logical_goal, Planner::Clock::now());
     require(result &&
                 result->diagnostics.stop_reason == ninfer::MaterializationStopReason::NoPressure &&
-                !pressure_inputs_built && program.pressure_planning_sessions == 0,
+                result->diagnostics.best_reuse_prompt_tokens == 40 && !pressure_inputs_built &&
+                program.pressure_planning_sessions == 0,
             "dominating identity eagerly constructed the pressure graph");
 }
 
@@ -2409,6 +2772,149 @@ void test_root_lifecycle_and_prefix_reuse() {
             "selected endpoint did not reach the sealed Program plan");
     require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
             "failed start did not roll back its logical source claim");
+}
+
+// A branch anchor is placed at the deepest token match a catalogued owner offers, only where the
+// owner's restorable checkpoints end at least kBranchAnchorMinimumGainTokens below it.
+void test_branch_anchor_frontier_follows_the_deepest_unrestorable_match() {
+    FakeManager manager = make_manager(1, 2);
+    FakeProgram program;
+    const ActiveRequest first = start_active(manager, program, 7, make_base(7), 1);
+    (void)finish_active(manager, program, first, 16);
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "terminal continuation was not catalogued");
+    const FakePreparedPrompt prompt{7};
+    require(!manager.branch_anchor_frontier(program, prompt),
+            "an owner with no measured match produced a branch anchor");
+    program.matched_tokens[first.sequence.id] = 16 + ninfer::runtime::kBranchAnchorMinimumGainTokens - 1;
+    require(!manager.branch_anchor_frontier(program, prompt),
+            "a match within the minimum gain of the endpoint produced a branch anchor");
+    program.matched_tokens[first.sequence.id] = 4096;
+    const auto anchor = manager.branch_anchor_frontier(program, prompt);
+    require(anchor && *anchor == 4096, "the deepest unrestorable match was not anchored");
+    require(!manager.branch_anchor_frontier(program, FakePreparedPrompt{8}),
+            "a prompt of other content produced a branch anchor");
+}
+
+// An endpoint anchor is proposed at a catalogued endpoint the prompt matches all the way through,
+// only where it lies at least kEndpointAnchorMinimumGainTokens above that owner's long anchors.
+void test_endpoint_anchor_frontier_keeps_a_matched_endpoint_far_above_its_anchors() {
+    using ninfer::runtime::kEndpointAnchorMinimumGainTokens;
+    FakeManager manager = make_manager(1, 2);
+    FakeProgram program;
+    program.finish_long_anchor_frontiers = {512};
+    const ActiveRequest first = start_active(manager, program, 7, make_base(7), 1);
+    (void)finish_active(manager, program, first, 4096);
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "terminal continuation was not catalogued");
+    const FakePreparedPrompt prompt{7};
+    require(!manager.endpoint_anchor_frontier(program, prompt),
+            "an owner with no measured match produced an endpoint anchor");
+    program.matched_tokens[first.sequence.id] = 4095;
+    require(!manager.endpoint_anchor_frontier(program, prompt),
+            "a prompt that diverges before the endpoint produced an endpoint anchor");
+    program.matched_tokens[first.sequence.id] = 4200;
+    const auto anchor = manager.endpoint_anchor_frontier(program, prompt);
+    require(anchor && *anchor == 4096, "an endpoint the prompt extends was not anchored");
+    require(!manager.endpoint_anchor_frontier(program, FakePreparedPrompt{8}),
+            "a prompt of other content produced an endpoint anchor");
+
+    // The same endpoint just above a deeper anchor of its own conversation gains too little.
+    FakeManager near_manager = make_manager(1, 2);
+    FakeProgram near_program;
+    near_program.finish_long_anchor_frontiers = {4096 - kEndpointAnchorMinimumGainTokens + 1};
+    const ActiveRequest nearby = start_active(near_manager, near_program, 7, make_base(7), 1);
+    (void)finish_active(near_manager, near_program, nearby, 4096);
+    near_program.matched_tokens[nearby.sequence.id] = 4200;
+    require(!near_manager.endpoint_anchor_frontier(near_program, prompt),
+            "an endpoint within the minimum gain of an anchor was anchored again");
+    near_program.finish_long_anchor_frontiers = {4096 - kEndpointAnchorMinimumGainTokens};
+    FakeManager far_manager = make_manager(1, 2);
+    const ActiveRequest distant = start_active(far_manager, near_program, 7, make_base(7), 1);
+    (void)finish_active(far_manager, near_program, distant, 4096);
+    near_program.matched_tokens[distant.sequence.id] = 4200;
+    require(far_manager.endpoint_anchor_frontier(near_program, prompt) == 4096U,
+            "an endpoint a full minimum gain above an anchor was not anchored");
+}
+
+// A request that diverges from its conversation at a long anchor branches off it where the anchor
+// forks beside the conversation as the cache stands. Where it does not, the request rewrites the
+// conversation from the anchor, as a rewrite restore does from its checkpoint, rather than
+// re-prefilling from root.
+void test_long_anchor_reuse_retains_the_conversation_only_where_it_forks() {
+    FakeManager manager = make_manager(1, 3);
+    FakeProgram program;
+    program.finish_long_anchor_frontiers = {8};
+    const ActiveRequest owner = start_active(manager, program, 61, make_base(61), 1);
+    (void)finish_active(manager, program, owner, 16);
+    program.finish_long_anchor_frontiers.clear();
+    program.refuse_endpoint_admission = true;
+
+    const ActiveRequest branch = start_active(manager, program, 61, make_base(61), 2);
+    require(program.started_source_id == owner.sequence.id && program.started_reused_tokens == 8 &&
+                program.started_source_mode == PrivateSourceMode::Retain,
+            "a branch that forks beside its conversation consumed it");
+    (void)finish_active(manager, program, branch, 16);
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued &&
+                manager.catalog_state(1) == FakeManager::CatalogState::Catalogued,
+            "the conversation and its branch were not both catalogued");
+
+    program.retained_long_anchor_infeasible = true;
+    const ActiveRequest rewrite = start_active(manager, program, 61, make_base(61), 3);
+    require(program.started_source_id == owner.sequence.id && program.started_reused_tokens == 8 &&
+                program.started_source_mode == PrivateSourceMode::ConsumeToActive,
+            "a branch that cannot fork beside its conversation did not rewrite it from the anchor");
+    (void)finish_active(manager, program, rewrite, 16);
+
+    // A request that must keep its source never consumes it, fork or not.
+    FakeManager kept_manager = make_manager(1, 3);
+    program.finish_long_anchor_frontiers = {8};
+    const ActiveRequest kept_owner = start_active(kept_manager, program, 62, make_base(62), 1);
+    (void)finish_active(kept_manager, program, kept_owner, 16);
+    program.finish_long_anchor_frontiers.clear();
+    FakeRequestBasePlan read_only        = make_base(62);
+    read_only.value.publish_continuation = false;
+    const ActiveRequest reader = start_active(kept_manager, program, 62, read_only, 2);
+    require(program.started_source_id != kept_owner.sequence.id ||
+                program.started_source_mode == PrivateSourceMode::Retain,
+            "a read-only request consumed the conversation at its anchor");
+    (void)finish_active(kept_manager, program, reader, 16);
+    require(kept_manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "a read-only request left its conversation uncatalogued");
+}
+
+void test_state_transfer_statistics_use_payload_bytes() {
+    FakeManager manager = make_manager(1, 2);
+    FakeProgram program;
+    using ninfer::runtime::ContextResourceClass;
+    using ninfer::runtime::ContextTransferDirection;
+    program.transfer_observations = {
+        {.resource   = ContextResourceClass::State,
+         .direction  = ContextTransferDirection::DeviceToHost,
+         .units      = 2,
+         .work       = {.payload_bytes = 8192},
+         .elapsed_ns = 1000},
+        {.resource   = ContextResourceClass::State,
+         .direction  = ContextTransferDirection::HostToDevice,
+         .units      = 1,
+         .work       = {.payload_bytes = 4096},
+         .elapsed_ns = 2000},
+        {.resource   = ContextResourceClass::State,
+         .direction  = ContextTransferDirection::DeviceToDevice,
+         .units      = 1,
+         .work       = {.payload_bytes = 4096},
+         .elapsed_ns = 3000},
+    };
+    const auto active = start_active(manager, program, 7, make_base(7), 1);
+    RuntimeStats stats;
+    manager.populate_runtime_stats(program, stats);
+    require(stats.state_d2h_count == 1 && stats.state_h2d_count == 1 &&
+                stats.state_d2d_count == 1,
+            "state transfer counts must count operations, not images or bytes");
+    require(stats.state_d2h_bytes == 8192 && stats.state_h2d_bytes == 4096 &&
+                stats.state_d2d_bytes == 4096,
+            "state transfer byte counters reported image counts instead of payloads");
+    (void)finish_active(manager, program, active);
 }
 
 void test_stale_revision_is_retryable() {
@@ -2552,6 +3058,141 @@ void test_aborted_source_selection_does_not_create_hit_history() {
     require(program.started_action_ids.size() == 1 &&
                 program.started_action_ids.front() == 2000U + first.sequence.id,
             "aborted source selection incorrectly biased later retention policy");
+}
+
+// Retention depth was one in production: A reuses, B (another conversation) takes one turn, A
+// misses. The reuse hit was recorded on A's observation and then cleared on the consume path, and
+// the republished endpoint's frontier had moved so the exact-ref lookup rebuilt the observation
+// from zero anyway. The frontier must advance between A's two publications here, as it does on
+// every real turn.
+void test_republished_owner_keeps_reuse_history() {
+    constexpr std::uint32_t republish_frontier = 20;
+    FakeManager manager                        = make_manager(1, 2);
+    FakeProgram program;
+    // A into slot 0, B into slot 1: the private catalog is full.
+    const ActiveRequest a1 = start_active(manager, program, 61, make_base(61), 1);
+    (void)finish_active(manager, program, a1, 16);
+    const ActiveRequest b1 = start_active(manager, program, 62, make_base(62), 2);
+    (void)finish_active(manager, program, b1, republish_frontier);
+
+    // A reuses its own endpoint: consume, then republish into the same cell.
+    const ActiveRequest a2 = start_active(manager, program, 61, make_base(61), 3);
+    require(program.started_source_mode == PrivateSourceMode::ConsumeToActive,
+            "reuse of an owner's own endpoint was not a consume");
+    (void)finish_active(manager, program, a2, republish_frontier);
+
+    // A cold third conversation needs a slot: the never-reused B must be the victim.
+    program.required_pressure_actions = 1;
+    program.require_evictions         = true;
+    auto pressure = manager.inspect(program, FakePreparedPrompt{63}, make_base(63), 4);
+    require(pressure.choice.has_value(), "cold admission under a full catalog found no plan");
+    program.abort_start = true;
+    (void)manager.reserve_materialization(program, std::move(*pressure.choice),
+                                          FakePreparedPrompt{63}, {});
+    require(program.started_action_ids.size() == 1,
+            "cold admission under a full catalog did not evict exactly one owner");
+    const std::uint64_t action = program.started_action_ids.front();
+    require(action != 2000U + a2.sequence.id,
+            "planner evicted the owner that reused one request ago (retention depth one)");
+    require(action == 2000U + b1.sequence.id, "planner did not evict the never-reused owner");
+}
+
+// Reuse of a private checkpoint consumes it by default. A read-only request would move the only
+// copy into a lane that gives nothing back, and a request that declares an explicit boundary at
+// the reused frontier means that prefix to stay published; both retain instead.
+void test_read_only_and_declared_boundary_reuse_retain_the_source() {
+    FakeManager manager = make_manager(1, 3);
+    FakeProgram program;
+    const ActiveRequest owner = start_active(manager, program, 61, make_base(61), 1);
+    (void)finish_active(manager, program, owner, 16);
+
+    FakeRequestBasePlan read_only        = make_base(61);
+    read_only.value.publish_continuation = false;
+    const ActiveRequest reader           = start_active(manager, program, 61, read_only, 2);
+    require(program.started_source_mode == PrivateSourceMode::Retain,
+            "a read-only request consumed the checkpoint it reused");
+    (void)finish_active(manager, program, reader, 16);
+
+    FakeRequestBasePlan declared = make_base(61);
+    declared.cache.opportunities.push_back(FakeContextCache::Opportunity{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .frontier = 16,
+    });
+    const ActiveRequest publisher = start_active(manager, program, 61, declared, 3);
+    require(program.started_source_mode == PrivateSourceMode::Retain,
+            "a request declaring an explicit boundary at the reused frontier consumed it");
+    (void)finish_active(manager, program, publisher, 16);
+
+    const ActiveRequest plain = start_active(manager, program, 61, make_base(61), 4);
+    require(program.started_source_mode == PrivateSourceMode::ConsumeToActive,
+            "an ordinary same-content request no longer consumes its own endpoint");
+    (void)finish_active(manager, program, plain, 16);
+}
+
+// A read-only request that the Program releases at finish leaves the catalog exactly as it was:
+// the source still catalogued and reusable at its frontier, no entry of its own.
+void test_read_only_request_leaves_the_catalog_unchanged() {
+    FakeManager manager = make_manager(1, 3);
+    FakeProgram program;
+    const ActiveRequest owner = start_active(manager, program, 61, make_base(61), 1);
+    (void)finish_active(manager, program, owner, 16);
+    const auto catalogued = [&] {
+        std::uint32_t count = 0;
+        for (std::uint32_t slot = 0; slot < 3; ++slot) {
+            count += manager.catalog_state(slot) == FakeManager::CatalogState::Catalogued ? 1U : 0U;
+        }
+        return count;
+    };
+    require(catalogued() == 1, "the publishing owner was not catalogued");
+
+    FakeRequestBasePlan read_only        = make_base(61);
+    read_only.value.publish_continuation = false;
+    const ActiveRequest reader           = start_active(manager, program, 61, read_only, 2);
+    require(program.started_source_mode == PrivateSourceMode::Retain,
+            "a read-only request consumed the checkpoint it reused");
+    program.finish_release          = true;
+    const FakeFinishResult released = finish_active(manager, program, reader, 16);
+    program.finish_release          = false;
+    require(released.disposition == FinishDisposition::Released,
+            "the fake did not release the read-only request");
+    require(catalogued() == 1 && manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "a read-only request changed the catalog");
+    require(manager.lane_state(reader.lane) == ninfer::runtime::LogicalLaneState::Free,
+            "the read-only lane did not return to Free");
+
+    auto again = manager.inspect(program, FakePreparedPrompt{61}, make_base(61), 3);
+    require(again.readiness == Readiness::Ready && again.choice &&
+                again.choice->summary().reusable_prompt_tokens == 16,
+            "the source was not reusable after a read-only request finished");
+}
+
+void test_admission_waits_for_program_boundary() {
+    FakeManager manager = make_manager(2, 3);
+    FakeProgram program;
+    const ActiveRequest active   = start_active(manager, program, 9, make_base(9), 1);
+    const auto starts            = program.start_calls;
+    const auto planning_sessions = program.pressure_planning_sessions;
+
+    // An active lane can have an unfinished StateImage fork even with a free destination lane and
+    // enough physical capacity. Pressure cannot complete that state transition.
+    program.admission_boundary_ready = false;
+    auto blocked = manager.inspect(program, FakePreparedPrompt{77}, make_base(77), 2);
+    require(blocked.readiness == Readiness::TemporarilyBlocked && !blocked.choice,
+            "unfinished Program boundary was treated as infeasibility or a fatal root error");
+    require(program.start_calls == starts &&
+                program.pressure_planning_sessions == planning_sessions &&
+                program.started_action_ids.empty() && program.released_continuations.empty() &&
+                program.abort_calls == 0,
+            "blocked admission changed active ownership or started pressure planning");
+
+    program.admission_boundary_ready = true;
+    const ActiveRequest admitted     = start_active(manager, program, 77, make_base(77), 3);
+    require(admitted.lane != active.lane && program.start_calls == starts + 1,
+            "settled Program boundary did not admit the waiting request on the free lane");
+    (void)finish_active(manager, program, admitted);
+    (void)finish_active(manager, program, active);
+    require(program.finish_calls == 2, "retry admission damaged the already active request");
 }
 
 void test_retained_source_is_protected_until_terminal() {
@@ -2703,6 +3344,318 @@ void test_two_owners_jointly_close_pressure() {
             "planner did not combine preserving targets from two owners");
 }
 
+void test_rank_private_owners_by_recency_ranks_every_private_owner() {
+    using namespace ninfer::runtime;
+    const std::vector<MaterializationOwnerPolicy> policies{
+        MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 0}},
+        MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 1}, .last_hit_epoch = 5},
+        MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 2}, .last_hit_epoch = 3},
+    };
+    const std::vector<PlanningOwnerId> private_ids{
+        PlanningOwnerId{.value = 0}, PlanningOwnerId{.value = 1}, PlanningOwnerId{.value = 2}};
+    std::span<const MaterializationOwnerPolicy> policy_span(policies);
+    std::span<const PlanningOwnerId> id_span(private_ids);
+
+    const auto ranked = rank_owners_by_recency(policy_span, id_span);
+    require(ranked.size() == 3 && ranked[0] == PlanningOwnerId{.value = 1} &&
+                ranked[1] == PlanningOwnerId{.value = 2} &&
+                ranked[2] == PlanningOwnerId{.value = 0},
+            "every private owner must be ranked by last hit epoch, most recent first");
+    require(
+        rank_owners_by_recency(policy_span, std::span<const PlanningOwnerId>(private_ids).first(0))
+            .empty(),
+        "no private owner must rank nothing");
+}
+
+void test_publication_counts_as_recency_for_the_ladder() {
+    // A finished request's continuation has no hit history yet: a publication starts its
+    // checkpoint observations at zero, and the normal ConsumeToActive continuation clears the
+    // consumed source's history. The ladder must still rank it as the most recently used owner,
+    // otherwise the conversation most likely to be continued next is sacrificed first.
+    FakeManager manager = make_manager(1, 4);
+    FakeProgram program;
+    manager.enable_recency_eviction();
+    const ActiveRequest a = start_active(manager, program, 1, make_base(1), 1);
+    (void)finish_active(manager, program, a);
+    const ActiveRequest b = start_active(manager, program, 2, make_base(2), 2);
+    (void)finish_active(manager, program, b);
+    // Continue `a` (endpoint hit, consumed into the active lane) and publish its next turn.
+    const ActiveRequest a_next = start_active(manager, program, 1, make_base(1), 3);
+    (void)finish_active(manager, program, a_next, 24);
+    const ActiveRequest c = start_active(manager, program, 3, make_base(3), 4);
+    (void)finish_active(manager, program, c);
+
+    program.required_pressure_actions = 1;
+    auto inspection = manager.inspect(program, FakePreparedPrompt{4}, make_base(4), 5);
+    require(inspection.choice.has_value(), "pressure admission found no choice");
+    require(program.pressure_planning_sessions != 0, "admission did not plan under pressure");
+    const std::vector<std::uint32_t> expected{c.sequence.id, a_next.sequence.id, b.sequence.id};
+    require(program.observed_recency_ids == expected,
+            "recency order did not rank owners by their latest publication or hit");
+
+    // Without --recency-eviction the planners receive no recency order at all.
+    FakeManager economic = make_manager(1, 4);
+    FakeProgram economic_program;
+    const ActiveRequest d = start_active(economic, economic_program, 1, make_base(1), 1);
+    (void)finish_active(economic, economic_program, d);
+    const ActiveRequest e = start_active(economic, economic_program, 2, make_base(2), 2);
+    (void)finish_active(economic, economic_program, e);
+    economic_program.required_pressure_actions = 1;
+    auto economic_inspection =
+        economic.inspect(economic_program, FakePreparedPrompt{4}, make_base(4), 3);
+    require(economic_inspection.choice.has_value() &&
+                economic_program.pressure_planning_sessions != 0 &&
+                economic_program.observed_recency_ids.empty(),
+            "recency order reached the planners without recency eviction");
+}
+
+void test_incremental_eviction_is_licensed_by_the_lru_tail() {
+    // The admission planner licenses incremental full eviction only over the LRU tail its
+    // escape-hatch ladder had to sacrifice. Inside the session, a construction step must not
+    // offer a full eviction for a more recent owner, even when that owner has no demote outcome
+    // to fall back on.
+    FakeProgram program;
+    program.private_pressure_alternatives = 1; // one non-evict (demote) outcome per private owner
+    std::array<FakeContinuationHandle, 2> handles{FakeContinuationHandle(1, 0),
+                                                  FakeContinuationHandle(2, 0)};
+    std::array<const FakeContinuationHandle*, 2> private_owners{&handles[0], &handles[1]};
+    std::array<PlanningOwnerId, 2> private_owner_ids{PlanningOwnerId{.value = 0},
+                                                     PlanningOwnerId{.value = 1}};
+    // Owner 0 (handle 1) is the most recently hit prefix, owner 1 is the oldest.
+    std::array<PlanningOwnerId, 2> recency_order{PlanningOwnerId{.value = 0},
+                                                 PlanningOwnerId{.value = 1}};
+    FakeAdmissionCandidate candidate;
+    const std::array<const FakeAdmissionCandidate*, 1> candidates{&candidate};
+    const std::array<PlanningCandidateId, 1> candidate_ids{PlanningCandidateId{.value = 0}};
+    auto session = program.begin_pressure_planning(candidates, candidate_ids, private_owners,
+                                                   private_owner_ids, {}, {}, recency_order);
+
+    session.set_eviction_licence(1); // only the oldest owner may be fully evicted
+    auto cursor = session.begin_construction(session.identity_target(candidate_ids[0]));
+    // With one alternative plus the eviction, the eviction is the last choice the session offers.
+    const std::uint16_t eviction_choice = 2;
+    std::array<bool, 2> eviction_offered{false, false};
+    for (;;) {
+        const auto step = session.next_construction_option(cursor);
+        if (step.exhausted) { break; }
+        if (!step.guidance) { continue; } // this call only appended the next owner's options
+        const auto& child = cursor.options[step.option.index];
+        for (std::size_t owner = 0; owner < cursor.target.choices.size(); ++owner) {
+            if (child.choices[owner] != cursor.target.choices[owner] &&
+                child.choices[owner] == eviction_choice) {
+                eviction_offered[owner] = true;
+            }
+        }
+    }
+    require(eviction_offered[1] && !eviction_offered[0],
+            "incremental eviction was reachable outside the licensed LRU tail");
+
+    session.set_eviction_licence(0); // nothing must be evicted
+    auto unrestricted = session.begin_construction(session.identity_target(candidate_ids[0]));
+    std::array<bool, 2> eviction_offered_without_licence{false, false};
+    for (;;) {
+        const auto step = session.next_construction_option(unrestricted);
+        if (step.exhausted) { break; }
+        if (!step.guidance) { continue; }
+        const auto& child = unrestricted.options[step.option.index];
+        for (std::size_t owner = 0; owner < unrestricted.target.choices.size(); ++owner) {
+            if (child.choices[owner] != unrestricted.target.choices[owner] &&
+                child.choices[owner] == eviction_choice) {
+                eviction_offered_without_licence[owner] = true;
+            }
+        }
+    }
+    require(!eviction_offered_without_licence[0] && !eviction_offered_without_licence[1],
+            "an unlicensed admission still reached incremental eviction");
+}
+
+void test_escape_hatch_sacrifices_oldest_first_and_demotes_the_rest() {
+    // Three catalogued private owners published in the order a, b, c, so their recency ranks are
+    // c=0 (most recent), b=1, a=2. The pressure search fails, so the escape-hatch recency ladder
+    // runs. Host fits only after the oldest owner is given up, so rung 1 demotes c and b (kept on
+    // host) and fully evicts a: the ladder sacrifices a suffix of the recency order and keeps
+    // every more recent prefix.
+    FakeManager manager = make_manager(1, 3, 0, true);
+    FakeProgram program;
+    manager.enable_recency_eviction();
+    const ActiveRequest a = start_active(manager, program, 151, make_base(151), 1);
+    (void)finish_active(manager, program, a);
+    const ActiveRequest b = start_active(manager, program, 152, make_base(152), 2);
+    (void)finish_active(manager, program, b);
+    const ActiveRequest c = start_active(manager, program, 153, make_base(153), 3);
+    (void)finish_active(manager, program, c);
+
+    program.ladder_feasibility_mode        = true;
+    program.min_feasible_sacrifice         = 1; // host fits only after giving up the oldest owner
+    program.required_pressure_actions      = 4; // above the search's max pressure -> search fails
+    program.eviction_pressure_action_units = 1;
+    program.private_pressure_alternatives  = 1; // a non-evict (demote) alternative must exist
+    auto inspection = manager.inspect(program, FakePreparedPrompt{154}, make_base(154), 4);
+    require(inspection.choice.has_value(), "escape-hatch recency ladder found no rung");
+
+    program.abort_start = true;
+    (void)manager.reserve_materialization(program, std::move(*inspection.choice),
+                                          FakePreparedPrompt{154}, {});
+    const auto evicted = [&program](const ActiveRequest& request) {
+        return std::find(program.started_action_ids.begin(), program.started_action_ids.end(),
+                         2000U + request.sequence.id) != program.started_action_ids.end();
+    };
+    require(evicted(a) && !evicted(b) && !evicted(c),
+            "escape-hatch rung evicted a more recent owner instead of the oldest");
+}
+
+void test_escape_hatch_clears_all_when_nothing_fits() {
+    // Host cannot absorb any demotion: every ladder rung is infeasible, so the ladder falls
+    // through to the terminal clear-all (evict everything) — the liveness backstop that never
+    // blocks the active context from getting its device KV.
+    FakeManager manager = make_manager(1, 3, 0, true);
+    FakeProgram program;
+    manager.enable_recency_eviction();
+    const ActiveRequest a = start_active(manager, program, 151, make_base(151), 1);
+    (void)finish_active(manager, program, a);
+    const ActiveRequest b = start_active(manager, program, 152, make_base(152), 2);
+    (void)finish_active(manager, program, b);
+    const ActiveRequest c = start_active(manager, program, 153, make_base(153), 3);
+    (void)finish_active(manager, program, c);
+
+    program.ladder_feasibility_mode        = true;
+    program.min_feasible_sacrifice         = 3; // >= private owner count -> every rung infeasible
+    program.required_pressure_actions      = 4;
+    program.eviction_pressure_action_units = 1;
+    program.private_pressure_alternatives  = 1;
+    auto inspection = manager.inspect(program, FakePreparedPrompt{154}, make_base(154), 4);
+    require(inspection.choice.has_value(), "escape-hatch terminal clear-all was not reachable");
+
+    program.abort_start = true;
+    (void)manager.reserve_materialization(program, std::move(*inspection.choice),
+                                          FakePreparedPrompt{154}, {});
+    const auto evicted = [&program](const ActiveRequest& request) {
+        return std::find(program.started_action_ids.begin(), program.started_action_ids.end(),
+                         2000U + request.sequence.id) != program.started_action_ids.end();
+    };
+    require(evicted(a) && evicted(b) && evicted(c), "terminal clear-all did not evict every owner");
+}
+
+void test_preserved_prefix_ladder_targets_fit_the_committed_target_budget() {
+    // Regression (2026-09-22 production 503 wall): the escape-hatch recency ladder interns one
+    // arena target per rung that the planner's optional-target budget does not count. When the
+    // pressure search then exhausts its target budget, the final expansion commit crossed the
+    // session arena limit and threw std::length_error; the worker treated the consecutive
+    // occurrences as fatal (fail-all) and rejected every subsequent request until restart. The
+    // planner must count ladder rungs in its budget and bound expansion commits by the
+    // session's true remaining capacity, so a budget-exhausting search degrades to an early
+    // stop instead of throwing.
+    using Planner = ninfer::runtime::MaterializationPlanner<FakeModelContract>;
+
+    constexpr std::size_t arena_capacity = 24; // small arena: the overflow is reachable quickly
+
+    FakeProgram program;
+    program.ladder_feasibility_mode           = true;
+    program.min_feasible_sacrifice            = 1; // rung 1 (sacrifice the oldest preserved) fits
+    program.required_pressure_actions         = 5; // above the search's max pressure -> it fails
+    program.eviction_pressure_action_units    = 1;
+    program.private_pressure_alternatives     = 4; // wide per-owner target space
+    program.pressure_optional_target_capacity = arena_capacity;
+
+    FakeAdmissionCandidate root;
+    root.identity.physical_status   = ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+    root.identity.source_mode       = PrivateSourceMode::ConsumeToActive;
+    root.identity.expandable        = true;
+    root.identity.assessment_digest = 301;
+
+    const std::array<Planner::CandidateInput, 1> candidates{Planner::CandidateInput{
+        .candidate = &root, .id = PlanningCandidateId{.value = 0}, .stable_ordinal = 0}};
+
+    // Three ranked private owners (most-recent first: handle ids 1, 2, 3) plus one owner outside
+    // the recency order (handle id 4), which every rung evicts.
+    std::array<FakeContinuationHandle, 4> handles{};
+    std::array<const FakeContinuationHandle*, 4> private_owners{};
+    std::array<PlanningOwnerId, 4> private_owner_ids{};
+    for (std::size_t index = 0; index < handles.size(); ++index) {
+        handles[index]        = FakeContinuationHandle(static_cast<std::uint32_t>(index + 1U), 0);
+        private_owners[index] = &handles[index];
+        private_owner_ids[index] = PlanningOwnerId{.value = static_cast<std::uint32_t>(index)};
+    }
+    const std::array<PlanningOwnerId, 3> recency_owner_ids{
+        PlanningOwnerId{.value = 0}, PlanningOwnerId{.value = 1}, PlanningOwnerId{.value = 2}};
+    const std::array<ninfer::runtime::MaterializationOwnerPolicy, 4> owner_policy{
+        ninfer::runtime::MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 0}},
+        ninfer::runtime::MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 1}},
+        ninfer::runtime::MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 2}},
+        ninfer::runtime::MaterializationOwnerPolicy{.owner = PlanningOwnerId{.value = 3}},
+    };
+    const std::array<ninfer::runtime::MaterializationCheckpointPolicy, 4> checkpoint_policy{
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner      = PlanningOwnerId{.value = 0},
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = 16,
+                                        .ordinal  = 0},
+            .rebuild_ns = 100,
+        },
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner      = PlanningOwnerId{.value = 1},
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = 16,
+                                        .ordinal  = 0},
+            .rebuild_ns = 100,
+        },
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner      = PlanningOwnerId{.value = 2},
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = 16,
+                                        .ordinal  = 0},
+            .rebuild_ns = 100,
+        },
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner      = PlanningOwnerId{.value = 3},
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = 16,
+                                        .ordinal  = 0},
+            .rebuild_ns = 100,
+        },
+    };
+
+    const auto pressure_inputs = [&]() -> Planner::PressureInputs {
+        return Planner::PressureInputs{
+            .private_owners    = private_owners,
+            .private_owner_ids = private_owner_ids,
+            .shared_owners     = {},
+            .shared_owner_ids  = {},
+            .owner_policy      = owner_policy,
+            .checkpoint_policy = checkpoint_policy,
+            .recency_owner_ids = recency_owner_ids,
+        };
+    };
+    const auto logical_goal = [](PlanningCandidateId, PrivateSourceMode,
+                                 std::span<const ninfer::runtime::PressureOwnerOutcome>)
+        -> std::optional<Planner::LogicalGoal> {
+        return Planner::LogicalGoal{.publication_slot = 0};
+    };
+
+    Planner planner;
+    const auto result = planner.plan(program, FakePreparedPrompt{}, test_cost_model(), candidates,
+                                     0, pressure_inputs, logical_goal, Planner::Clock::now());
+
+    require(result && result->candidate == PlanningCandidateId{.value = 0},
+            "ladder rung did not survive the budget-exhausting search");
+    require(result->diagnostics.budget_exhausted &&
+                result->diagnostics.stop_reason ==
+                    ninfer::MaterializationStopReason::ExpansionCapacity,
+            "budget-exhausting search must stop on the arena capacity instead of running past it");
+    require(program.pressure_target_count_peak <= 1U + 1U + arena_capacity,
+            "search committed more canonical targets than the arena can hold");
+    // The escape-hatch rung evicts the non-preserved owner (handle id 4) to free device KV and
+    // keeps the most-recent preserved prefix (handle id 1) on host; the pressure search must
+    // preserve that disposition when it stops on capacity.
+    const auto evicted = [&result](std::uint32_t handle_id) {
+        return std::any_of(result->plan->private_actions.begin(),
+                           result->plan->private_actions.end(),
+                           [&](const auto& action) { return action.id == 2000U + handle_id; });
+    };
+    require(evicted(4) && !evicted(1),
+            "capacity stop changed the ladder's preserved/non-preserved disposition");
+}
+
 void test_materialization_result_is_validated_before_any_adoption() {
     FakeManager manager = make_manager(1, 3);
     FakeProgram program;
@@ -2818,7 +3771,13 @@ void test_guided_pressure_reaches_deep_retention_before_maximal_fallback() {
                           2000U + owner_id) == program.started_action_ids.end(),
                 "guided pressure search evicted a parked owner");
     }
-    require(program.pressure_target_assessments <= 8,
+    // The counter is time-sensitive -- the fixture injects a per-assessment delay and the search
+    // budget is time-granted -- so it depends on the platform's sleep granularity and on
+    // instrumentation such as ASan. The assertion rejects what it guards against, an eager
+    // breadth-first sweep over every owner option, without depending on that timing.
+    const std::size_t eager_sweep =
+        owner_count * (static_cast<std::size_t>(program.private_pressure_alternatives) + 2U);
+    require(program.pressure_target_assessments < eager_sweep,
             "guided pressure search returned to eager breadth-first assessment");
 }
 
@@ -2956,6 +3915,54 @@ void test_repeated_private_reuse_selects_zero_prefill_shared_promotion() {
     (void)finish_active(manager, program, second, 16);
 }
 
+void test_shared_prefix_serves_a_new_question_after_an_exact_repeat() {
+    const auto system_base = [] {
+        FakeRequestBasePlan base = make_base(91);
+        base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::EngineStructural,
+            .frontier = 16,
+        });
+        return base;
+    };
+
+    FakeManager manager = make_manager(1, 2, 4);
+    FakeProgram program;
+
+    // The cold request publishes the system prefix as a shared owner.
+    const ActiveRequest cold = start_active(manager, program, 91, system_base(), 1);
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 91, .frontier = 16},
+        .shared_evidence        = ninfer::SharedCandidateEvidence::EngineStructural,
+        .protected_rebuild_work = PrefillWork{.tokens = 16},
+        .publishes_shared       = true,
+        .physically_feasible    = true,
+    };
+    require(manager.reserve_active_capture(program, cold.lane, FakeCaptureOffer{.id = 91}, 0, {}) ==
+                FakeManager::ActiveCaptureReserveResult::Reserved,
+            "the cold request did not reserve the shared capture");
+    {
+        auto progress      = manager.progress_context_transaction(program, {});
+        const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+        require(outcome.status == ContextTransactionStatus::Published,
+                "the shared prefix was not published");
+    }
+    program.capture_assessment = FakeCaptureAssessment{};
+    (void)finish_active(manager, program, cold, 16);
+
+    // An exact repeat reuses the private continuation, as production does.
+    const ActiveRequest repeat = start_active(manager, program, 91, system_base(), 2);
+    (void)finish_active(manager, program, repeat, 16);
+
+    // The new question shares only the system prefix; one preserving private action makes room.
+    program.required_pressure_actions     = 1;
+    program.private_pressure_alternatives = 1;
+    auto inspection = manager.inspect(program, FakePreparedPrompt{92, 91}, system_base(), 3);
+    require(inspection.choice.has_value(), "the new question produced no admission choice");
+    require(inspection.choice->summary().prefix_reuse_path == PrefixReusePath::SharedStablePrefix,
+            "the new question recomputed from root while the shared prefix was resident");
+}
+
 void test_shared_fanout_keeps_owner_edges_live_across_summary_refresh() {
     FakeManager manager = make_manager(2, 3, 1);
     FakeProgram program;
@@ -3003,6 +4010,72 @@ void test_shared_fanout_keeps_owner_edges_live_across_summary_refresh() {
             "shared fanout did not release both logical owner edges");
 }
 
+// A long prompt carries more shared boundaries than the projection can search exhaustively: the
+// prefix grid alone proposes kPrefixGridCandidates, and the structural and client boundaries come
+// on top. Planning must narrow them instead of failing the Engine's admission unit, which fails
+// every running lane with the request.
+void test_more_shared_boundaries_than_the_subset_search_still_plan() {
+    FakeManager manager = make_manager(1, 4, 8);
+    FakeProgram program;
+    FakeRequestBasePlan base = make_base(51);
+    for (std::uint32_t index = 1; index <= ninfer::kPrefixGridCandidates + 1U; ++index) {
+        base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+            .frontier = 4U * index,
+        });
+    }
+    const ActiveRequest active = start_active(manager, program, 51, base, 1);
+    (void)finish_active(manager, program, active);
+}
+
+// Narrowing ranks by distinct reuse domains. One session asking for a prefix again and again is a
+// single domain however many demand records it leaves; two independent callers are the evidence
+// that a prefix is shared and must outrank it.
+void test_candidate_narrowing_ranks_distinct_reuse_domains() {
+    constexpr std::size_t kLimit = 7;
+    const auto rank = [](bool pressure, std::uint32_t domains, std::uint64_t rebuild_ns = 100) {
+        return SharedCandidateRank{
+            .pressure_capable = pressure, .reuse_domains = domains, .rebuild_ns = rebuild_ns};
+    };
+
+    // Seven candidates two independent callers asked for, one a single session asked for (however
+    // often), and one three callers asked for: with one slot short, the single-session candidate
+    // goes, never a cross-domain one.
+    std::vector<SharedCandidateRank> ranks(7, rank(true, 2));
+    ranks.push_back(
+        rank(true, 1, 1'000'000));  // index 7: one session, the most expensive to rebuild
+    ranks.push_back(rank(true, 3)); // index 8: three independent callers
+    const std::vector<std::size_t> kept = strongest_shared_candidates(ranks, kLimit);
+    require(kept.size() == kLimit, "narrowing did not keep exactly the search limit");
+    require(std::find(kept.begin(), kept.end(), std::size_t{7}) == kept.end(),
+            "a single-session candidate outranked cross-domain demand");
+    require(std::find(kept.begin(), kept.end(), std::size_t{8}) != kept.end(),
+            "a three-domain candidate was dropped");
+    require(std::is_sorted(kept.begin(), kept.end()), "narrowing reordered the candidates");
+
+    // A candidate that can force an eviction outranks any amount of surplus-only demand.
+    std::vector<SharedCandidateRank> pressure(8, rank(false, 5));
+    pressure[3]                                  = rank(true, 1);
+    const std::vector<std::size_t> pressure_kept = strongest_shared_candidates(pressure, kLimit);
+    require(std::find(pressure_kept.begin(), pressure_kept.end(), std::size_t{3}) !=
+                pressure_kept.end(),
+            "a pressure-capable candidate lost to surplus-only demand");
+
+    // Equal demand falls back to the work a hit saves, then to the earlier candidate.
+    std::vector<SharedCandidateRank> equal(8, rank(true, 2, 100));
+    equal[5]                                  = rank(true, 2, 50);
+    const std::vector<std::size_t> equal_kept = strongest_shared_candidates(equal, kLimit);
+    require(std::find(equal_kept.begin(), equal_kept.end(), std::size_t{5}) == equal_kept.end(),
+            "the candidate saving the least rebuild work was kept over equal demand");
+
+    // At or under the limit nothing is dropped.
+    require(strongest_shared_candidates(std::span<const SharedCandidateRank>(ranks).first(kLimit),
+                                        kLimit)
+                    .size() == kLimit,
+            "narrowing dropped candidates within the search limit");
+}
+
 void test_shared_capture_combines_two_pressure_owners() {
     FakeManager manager = make_manager(1, 4, 1);
     FakeProgram program;
@@ -3041,6 +4114,54 @@ void test_shared_capture_combines_two_pressure_owners() {
     manager.populate_runtime_stats(program, stats);
     require(stats.shared_active_references == 1,
             "shared capture publication did not retain the active owner reference");
+    program.required_pressure_actions = 0;
+    (void)finish_active(manager, program, active);
+}
+
+// A shared publication that is physically infeasible has to be able to look for something to
+// reclaim.  Victim enumeration used to be gated on pressure_evidence alone -- evidence that says
+// whether DISPLACING a shared slot is warranted, which is a different question from whether a
+// state image can be FREED.  With no explicit boundary and a single reuse domain the gate is
+// false, so an infeasible capture was handed zero victims and could never plan: the shared
+// frontier stopped advancing the moment the State pools saturated, while a vacant shared slot
+// sat unusable behind them.
+void test_infeasible_shared_capture_may_reclaim_without_pressure_evidence() {
+    FakeManager manager = make_manager(1, 4, 2);
+    FakeProgram program;
+    const ActiveRequest first = start_active(manager, program, 401, make_base(401), 1);
+    (void)finish_active(manager, program, first);
+    const ActiveRequest second = start_active(manager, program, 402, make_base(402), 2);
+    (void)finish_active(manager, program, second);
+
+    // No ExplicitBoundary and no RequestedAutomatic: pressure_evidence is false, which is the
+    // ordinary case for a single conversation walking its own context forward.
+    FakeRequestBasePlan request = make_base(403);
+    request.cache.opportunities.push_back(FakeContextCache::Opportunity{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = ninfer::SharedCandidateEvidence::None,
+        .frontier = 64,
+    });
+    const ActiveRequest active            = start_active(manager, program, 403, request, 3);
+    program.required_pressure_actions     = 1;
+    program.pressure_action_immediate_ns  = 0;
+    program.capture_assessment            = FakeCaptureAssessment{
+                   .shortlist_key          = FakeShortlistKey{.digest = 403, .frontier = 64},
+                   .protected_rebuild_work = PrefillWork{.tokens = 64},
+                   .publishes_shared       = true,
+                   .physically_feasible    = false,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 81}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "an infeasible shared capture was denied any reclamation victim");
+    require(program.started_action_ids.size() == program.required_pressure_actions,
+            "infeasible shared capture reserved without the reclamation it needed");
+    auto progress      = manager.progress_context_transaction(program, {});
+    const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+    require(outcome.status == ContextTransactionStatus::Published,
+            "reclaiming shared capture did not publish");
+
     program.required_pressure_actions = 0;
     (void)finish_active(manager, program, active);
 }
@@ -3092,6 +4213,261 @@ void test_aborted_shared_capture_start_rolls_back_logical_claims() {
 
     program.required_pressure_actions = 0;
     (void)finish_active(manager, program, active);
+}
+
+// Portfolio arbitration cannot justify publishing a zero-demand private checkpoint over a
+// resident that still carries demand, so a saturated catalog ossifies on the first conversation.
+// A resident whose conversation continued would have been consumed into the active lane, so one
+// left catalogued with no active edge is reclaimable by publication order.
+void test_private_only_capture_reclaims_stale_resident_by_publication_order() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest resident = start_active(manager, program, 341, make_base(341), 7);
+    (void)finish_active(manager, program, resident);
+
+    const ActiveRequest active              = start_active(manager, program, 342, make_base(342), 9);
+    program.capture_feasible_after_release  = true;
+    program.capture_assessment              = FakeCaptureAssessment{
+                     .shortlist_key          = FakeShortlistKey{.digest = 342, .frontier = 64},
+                     .protected_rebuild_work = PrefillWork{.tokens = 64},
+                     .publishes_private      = true,
+                     .publishes_shared       = false,
+                     .physically_feasible    = false,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 71}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "private-only capture did not reclaim a stale resident");
+    require(program.released_continuations.size() == 1,
+            "stale reclamation released the wrong number of continuations");
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Vacant,
+            "reclaimed resident was left catalogued");
+
+}
+
+void test_stale_reclamation_prefers_the_oldest_publication_order() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    // Catalogued newest-first, so a correct choice cannot come from slot order.
+    const ActiveRequest newer = start_active(manager, program, 351, make_base(351), 40);
+    (void)finish_active(manager, program, newer);
+    const ActiveRequest older = start_active(manager, program, 352, make_base(352), 5);
+    (void)finish_active(manager, program, older);
+
+    const ActiveRequest active             = start_active(manager, program, 353, make_base(353), 60);
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+                    .shortlist_key          = FakeShortlistKey{.digest = 353, .frontier = 64},
+                    .protected_rebuild_work = PrefillWork{.tokens = 64},
+                    .publishes_private      = true,
+                    .publishes_shared       = false,
+                    .physically_feasible    = false,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 72}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "stale reclamation did not reserve");
+    require(program.released_continuations.size() == 1 &&
+                program.released_continuations.front() == older.sequence.id,
+            "stale reclamation did not choose the oldest publication_order");
+
+}
+
+// A private-only candidate with no committed demand and no shared credit cannot outvalue a
+// resident, so the pressure search can only return no plan after spending its whole budget on the
+// engine thread. Reclamation settles it without that search.
+void test_zero_value_private_capture_skips_the_pressure_search() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest resident = start_active(manager, program, 361, make_base(361), 7);
+    (void)finish_active(manager, program, resident);
+
+    const ActiveRequest active             = start_active(manager, program, 362, make_base(362), 9);
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+                    .shortlist_key          = FakeShortlistKey{.digest = 362, .frontier = 64},
+                    .protected_rebuild_work = PrefillWork{.tokens = 64},
+                    .publishes_private      = true,
+                    .publishes_shared       = false,
+                    .physically_feasible    = false,
+    };
+    const std::uint64_t sessions_before = program.pressure_planning_sessions;
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 73}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "zero-value private capture did not reclaim a stale resident");
+    require(program.pressure_planning_sessions == sessions_before,
+            "zero-value private capture still ran the pressure search");
+    require(program.released_continuations.size() == 1,
+            "zero-value private capture released the wrong number of continuations");
+}
+
+// Shared credit gives the same private-only candidate a value of its own, so arbitration must
+// still weigh it against the residents.
+void test_credited_private_capture_keeps_the_pressure_search() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest resident = start_active(manager, program, 371, make_base(371), 7);
+    (void)finish_active(manager, program, resident);
+
+    const ActiveRequest active             = start_active(manager, program, 372, make_base(372), 9);
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+                    .shortlist_key          = FakeShortlistKey{.digest = 372, .frontier = 64},
+                    .shared_evidence        = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+                    .protected_rebuild_work = PrefillWork{.tokens = 64},
+                    .publishes_private      = true,
+                    .publishes_shared       = false,
+                    .physically_feasible    = false,
+    };
+    const std::uint64_t sessions_before = program.pressure_planning_sessions;
+
+    (void)manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 74}, 0, {});
+    require(program.pressure_planning_sessions > sessions_before,
+            "credited private capture skipped the pressure search");
+}
+
+void test_stale_reclamation_never_takes_a_retained_active_source() {
+    FakeManager manager = make_manager(2, 3, 1);
+    FakeProgram program;
+    const FakeCacheSessionKey first_session{1};
+    const FakeCacheSessionKey second_session{2};
+    const ActiveRequest seed = start_active(
+        manager, program, 9, make_base(9, first_session, RetentionClass::LiveSession), 1);
+    (void)finish_active(manager, program, seed);
+    const ActiveRequest fork = start_active(
+        manager, program, 9, make_base(9, second_session, RetentionClass::LiveSession), 2);
+    require(program.started_source_mode == PrivateSourceMode::Retain,
+            "the resident continuation was consumed instead of retained");
+
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+                    .shortlist_key          = FakeShortlistKey{.digest = 9, .frontier = 64},
+                    .protected_rebuild_work = PrefillWork{.tokens = 64},
+                    .publishes_private      = true,
+                    .publishes_shared       = false,
+                    .physically_feasible    = false,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, fork.lane, FakeCaptureOffer{.id = 73}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Skipped,
+            "stale reclamation took a source an active request still holds");
+    require(program.released_continuations.empty(),
+            "stale reclamation released a live continuation");
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "stale reclamation disturbed the retained active source");
+
+    (void)manager.abort(program, fork.lane, fork.sequence);
+}
+
+void test_stale_reclamation_does_not_run_when_the_capture_is_feasible() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest resident = start_active(manager, program, 361, make_base(361), 3);
+    (void)finish_active(manager, program, resident);
+
+    const ActiveRequest active             = start_active(manager, program, 362, make_base(362), 4);
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+                    .shortlist_key          = FakeShortlistKey{.digest = 362, .frontier = 64},
+                    .protected_rebuild_work = PrefillWork{.tokens = 64},
+                    .publishes_private      = true,
+                    .publishes_shared       = false,
+                    .physically_feasible    = true,
+    };
+
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 74}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "a feasible private capture did not reserve");
+    require(program.released_continuations.empty(),
+            "stale reclamation ran even though the capture was already feasible");
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "a feasible capture reclaimed a resident it did not need");
+
+}
+
+// An admission that had to degrade a resident is pressure deciding which residents to keep; the
+// optional capture of that same request must not reclaim one of them.
+void test_stale_reclamation_leaves_residents_kept_by_admission_pressure() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    const ActiveRequest resident = start_active(manager, program, 381, make_base(381), 1);
+    (void)finish_active(manager, program, resident);
+
+    program.required_pressure_actions = 1;
+    const ActiveRequest active        = start_active(manager, program, 382, make_base(382), 2);
+    RuntimeStats admitted;
+    manager.populate_runtime_stats(program, admitted);
+    require(admitted.pressure_private_owners_degraded == 1 &&
+                admitted.pressure_private_owners_evicted == 0,
+            "admission did not keep the resident under pressure");
+
+    program.required_pressure_actions      = 0;
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 382, .frontier = 64},
+        .protected_rebuild_work = PrefillWork{.tokens = 64},
+        .publishes_private      = true,
+        .publishes_shared       = false,
+        .physically_feasible    = false,
+    };
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 75}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Skipped,
+            "a capture reclaimed a resident its own admission pressure had kept");
+    require(program.released_continuations.empty() &&
+                manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "the resident kept by admission pressure was released");
+}
+
+// Under --recency-eviction the stale reclaim ranks residents by the owner recency the pressure path
+// uses, so an older publication that a later request reused outlives a newer one nobody reused.
+// The released checkpoints count as pressure drops like any other eviction.
+void test_stale_reclamation_ranks_by_recency_under_recency_eviction() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+    manager.enable_recency_eviction();
+    const FakeCacheSessionKey first_session{1};
+    const FakeCacheSessionKey second_session{2};
+    const ActiveRequest reused = start_active(
+        manager, program, 9, make_base(9, first_session, RetentionClass::LiveSession), 1);
+    (void)finish_active(manager, program, reused);
+    const ActiveRequest unused = start_active(manager, program, 391, make_base(391), 2);
+    (void)finish_active(manager, program, unused);
+    const ActiveRequest fork = start_active(
+        manager, program, 9, make_base(9, second_session, RetentionClass::LiveSession), 3);
+    require(program.started_source_mode == PrivateSourceMode::Retain,
+            "the reused continuation was consumed instead of retained");
+    (void)finish_active(manager, program, fork);
+
+    const ActiveRequest active             = start_active(manager, program, 392, make_base(392), 4);
+    program.capture_feasible_after_release = true;
+    program.capture_assessment             = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 392, .frontier = 64},
+        .protected_rebuild_work = PrefillWork{.tokens = 64},
+        .publishes_private      = true,
+        .publishes_shared       = false,
+        .physically_feasible    = false,
+    };
+    RuntimeStats before;
+    manager.populate_runtime_stats(program, before);
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 76}, 0, {});
+    RuntimeStats after;
+    manager.populate_runtime_stats(program, after);
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "recency-ranked stale reclamation did not reserve");
+    require(program.released_continuations.size() == 1 &&
+                program.released_continuations.front() == unused.sequence.id,
+            "stale reclamation ignored that a later request reused the older resident");
+    require(after.pressure_private_owners_evicted == before.pressure_private_owners_evicted + 1 &&
+                after.pressure_checkpoints_dropped > before.pressure_checkpoints_dropped,
+            "stale reclamation did not count the checkpoints it dropped");
 }
 
 void test_capture_result_is_validated_before_any_adoption() {
@@ -3205,6 +4581,97 @@ void test_terminal_fallback_releases_failed_retention() {
             "terminal fallback did not free every logical owner");
 }
 
+void test_abort_salvage_publishes_reusable_endpoint() {
+    FakeManager manager = make_manager(1, 1);
+    FakeProgram program;
+    const ActiveRequest active = start_active(manager, program, 41, make_base(41), 1);
+
+    program.abort_salvage_next   = true;
+    const FakeAbortResult result = manager.abort(program, active.lane, active.sequence);
+    require(result.status == ConsumeStatus::Consumed && result.salvaged,
+            "abort did not report its salvaged continuation");
+    require(result.timings.value == 7 && result.speculative.value == 9,
+            "salvage did not carry abort accounting");
+    require(program.abort_calls == 1 &&
+                manager.lane_state(active.lane) == ninfer::runtime::LogicalLaneState::Free &&
+                manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "salvaged abort did not free the lane or catalogue its endpoint");
+
+    auto reuse = manager.inspect(program, FakePreparedPrompt{41}, make_base(41), 2);
+    require(reuse.choice && reuse.choice->summary().reusable_prompt_tokens == 16,
+            "salvaged endpoint was not reusable by the retrying prompt");
+}
+
+void test_terminal_fallback_salvage_catalogues() {
+    FakeManager manager = make_manager(1, 1);
+    FakeProgram program;
+    const ActiveRequest active = start_active(manager, program, 42, make_base(42), 1);
+    manager.mark_terminal_pending(active.lane);
+    program.finish_fail_next      = true;
+    program.abort_salvage_next    = true;
+    const FakeFinishResult result = manager.finish(program, active.lane, active.sequence);
+    require(result.status == ConsumeStatus::Consumed &&
+                result.disposition == FinishDisposition::Catalogued,
+            "salvaged terminal fallback was not catalogued");
+    require(result.timings.value == 7 && result.speculative.value == 9,
+            "salvaged terminal fallback lost abort accounting");
+    require(program.abort_calls == 1 &&
+                manager.lane_state(active.lane) == ninfer::runtime::LogicalLaneState::Free &&
+                manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
+            "salvaged terminal fallback did not free every logical owner");
+
+    auto reuse = manager.inspect(program, FakePreparedPrompt{42}, make_base(42), 2);
+    require(reuse.choice && reuse.choice->summary().reusable_prompt_tokens == 16,
+            "salvaged terminal fallback endpoint was not reusable");
+}
+
+void test_abort_salvage_earns_disposable_retention_under_pressure() {
+    FakeManager manager = make_manager(1, 3);
+    FakeProgram program;
+    const ActiveRequest salvaged = start_active(
+        manager, program, 1, make_base(1, FakeCacheSessionKey{1}, RetentionClass::LiveSession), 1);
+    program.abort_salvage_next = true;
+    (void)manager.abort(program, salvaged.lane, salvaged.sequence);
+    const ActiveRequest recent = start_active(
+        manager, program, 2, make_base(2, std::nullopt, RetentionClass::RecentPrivate), 2);
+    (void)finish_active(manager, program, recent);
+
+    program.required_pressure_actions = 1;
+    auto inspection = manager.inspect(program, FakePreparedPrompt{3}, make_base(3), 3);
+    require(inspection.choice.has_value(),
+            "salvage retention pressure did not find a feasible prefix");
+    program.abort_start = true;
+    (void)manager.reserve_materialization(program, std::move(*inspection.choice),
+                                          FakePreparedPrompt{3}, {});
+    require(program.started_action_ids.size() == 1 &&
+                program.started_action_ids.front() == 1000U + salvaged.sequence.id,
+            "salvage did not earn Disposable retention below LiveSession");
+}
+
+void test_full_anchor_set_replaces_the_least_coverage_anchor() {
+    // Anchors at 1000, 5000, 5200 and 9000 with a new capture at 12000. Dropping 5200 costs
+    // (5200 - 5000) * (9000 - 5200); every other anchor covers more. The old rule always gave up
+    // the deepest anchor (1000), letting the set drift towards the endpoint.
+    FakeManager manager = make_manager(1, 4, 0);
+    FakeProgram program;
+    const ActiveRequest active = start_active(manager, program, 91, make_base(91), 1);
+    const auto anchor          = [](std::uint32_t frontier, std::uint32_t ordinal) {
+        return CheckpointRef{
+            .kind = CheckpointKind::LongAnchor, .frontier = frontier, .ordinal = ordinal};
+    };
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key                  = FakeShortlistKey{.digest = 91, .frontier = 12000},
+        .protected_rebuild_work         = PrefillWork{.tokens = 12000},
+        .private_replacement_candidates = {anchor(1000, 1), anchor(5000, 2), anchor(5200, 3),
+                                           anchor(9000, 4)},
+        .publishes_private              = true,
+        .physically_feasible            = true,
+    };
+    (void)manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 1}, 0, {});
+    require(program.last_capture_private_replacement == anchor(5200, 3),
+            "full anchor set did not give up the anchor whose loss costs the least coverage");
+}
+
 void test_terminal_settlement_waits_for_open_resource_transaction() {
     FakeManager manager = make_manager(2, 3);
     FakeProgram program;
@@ -3275,17 +4742,21 @@ void test_backfill_proof_and_stats_follow_program_revision() {
     require(!proof, "resource revision change did not invalidate persistent proof");
 
     program.usage = FakePhysicalUsage{
-        .device_state_slots      = 3,
-        .host_state_slots        = 2,
-        .device_main_kv_pages    = 11,
-        .device_backend_kv_pages = 5,
-        .host_kv_bytes           = 4096,
+        .device_state_slots            = 3,
+        .host_state_slots              = 2,
+        .device_main_kv_pages          = 11,
+        .device_backend_kv_pages       = 5,
+        .device_main_kv_lease_pages    = 4,
+        .device_backend_kv_lease_pages = 2,
+        .host_kv_bytes                 = 4096,
     };
     RuntimeStats stats;
     manager.populate_runtime_stats(program, stats);
     require(stats.device_state_occupied_slots == 3 && stats.host_state_occupied_slots == 2 &&
                 stats.device_main_kv_occupied_pages == 11 &&
-                stats.device_backend_kv_occupied_pages == 5 && stats.host_kv_occupied_bytes == 4096,
+                stats.device_backend_kv_occupied_pages == 5 &&
+                stats.device_main_kv_lease_pages == 4 && stats.device_backend_kv_lease_pages == 2 &&
+                stats.host_kv_occupied_bytes == 4096,
             "runtime physical gauges did not come directly from Program");
 }
 
@@ -3453,16 +4924,659 @@ void test_publication_only_pressure_constructs_adoptable_target() {
             "publication-only closure did not release exactly one private slot");
 }
 
+// Drives one full request lifecycle that publishes a shared prefix for `digest` at frontier 64
+// and finishes it, leaving the shared prefix catalogued. No private continuation is published
+// (publish_continuation cleared) so reuse can only come from the shared catalog.
+void publish_shared_prefix(FakeManager& manager, FakeProgram& program, std::uint32_t digest,
+                           std::uint64_t publication_order, std::uint32_t offer_id,
+                           ninfer::SharedCandidateEvidence evidence, std::uint32_t frontier = 64) {
+    FakeRequestBasePlan base        = make_base(digest);
+    base.value.publish_continuation = false;
+    base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = evidence,
+        .frontier = frontier,
+    });
+    const ActiveRequest active = start_active(manager, program, digest, base, publication_order);
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = digest, .frontier = frontier},
+        .shared_evidence        = evidence,
+        .protected_rebuild_work = PrefillWork{.tokens = frontier},
+        .publishes_shared       = true,
+        .physically_feasible    = true,
+    };
+    const auto reserved = manager.reserve_active_capture(program, active.lane,
+                                                         FakeCaptureOffer{.id = offer_id}, 0, {});
+    require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "shared capture was not reserved");
+    auto progress      = manager.progress_context_transaction(program, {});
+    const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+    require(outcome.status == ContextTransactionStatus::Published,
+            "shared capture was not published");
+    (void)finish_active(manager, program, active);
+}
+
+void require_shared_reuse(FakeManager& manager, FakeProgram& program, std::uint32_t digest,
+                          std::uint64_t publication_order, bool expected, const char* message) {
+    auto inspection =
+        manager.inspect(program, FakePreparedPrompt{digest}, make_base(digest), publication_order);
+    require(inspection.choice.has_value(), "reuse inspection produced no admission choice");
+    const bool reused = inspection.choice->summary().prefix_reuse_path ==
+                            ninfer::PrefixReusePath::SharedStablePrefix &&
+                        inspection.choice->summary().reusable_prompt_tokens == 64;
+    require(reused == expected, message);
+}
+
+void test_escape_hatch_ranks_shared_prefixes_with_private_owners() {
+    // Shared prefixes share the private owners' recency order and get a demote-to-host outcome,
+    // so a ladder rung sacrifices the oldest owners of either kind instead of destroying every
+    // shared prefix unconditionally, and spares any sacrificed owner the rung does not need. The
+    // shared prefix is published at the fake's finish frontier because the fake pressure
+    // assessment reports every owner's checkpoint at that frontier.
+    const auto run = [](bool shared_first) {
+        FakeManager manager = make_manager(1, 4, 1);
+        manager.enable_recency_eviction();
+        FakeProgram program;
+        std::uint64_t order = 1;
+        if (shared_first) {
+            publish_shared_prefix(manager, program, 71, order++, 1,
+                                  ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                                  program.finish_frontier);
+        }
+        const ActiveRequest a = start_active(manager, program, 161, make_base(161), order++);
+        (void)finish_active(manager, program, a);
+        const ActiveRequest b = start_active(manager, program, 162, make_base(162), order++);
+        (void)finish_active(manager, program, b);
+        if (!shared_first) {
+            publish_shared_prefix(manager, program, 71, order++, 1,
+                                  ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                                  program.finish_frontier);
+        }
+        const ActiveRequest c = start_active(manager, program, 163, make_base(163), order++);
+        (void)finish_active(manager, program, c);
+
+        program.ladder_feasibility_mode        = true;
+        program.min_feasible_sacrifice         = 1;
+        program.required_pressure_actions      = 16; // above the search's max pressure
+        program.eviction_pressure_action_units = 1;
+        program.private_pressure_alternatives  = 1;
+        auto inspection = manager.inspect(program, FakePreparedPrompt{164}, make_base(164), order);
+        require(inspection.choice.has_value(), "escape-hatch recency ladder found no rung");
+        program.abort_start = true;
+        (void)manager.reserve_materialization(program, std::move(*inspection.choice),
+                                              FakePreparedPrompt{164}, {});
+        const auto private_evicted = [&program](const ActiveRequest& request) {
+            return std::find(program.started_action_ids.begin(), program.started_action_ids.end(),
+                             2000U + request.sequence.id) != program.started_action_ids.end();
+        };
+        const bool shared_evicted =
+            std::any_of(program.started_action_ids.begin(), program.started_action_ids.end(),
+                        [](std::uint64_t id) { return id >= 4000U && id < 5000U; });
+        return std::array<bool, 4>{shared_evicted, private_evicted(a), private_evicted(b),
+                                   private_evicted(c)};
+    };
+    require(run(false) == std::array<bool, 4>{false, true, false, false},
+            "rung destroyed a recent shared prefix instead of the oldest private owner");
+    // With the shared prefix published first it is the oldest owner, but this admission's
+    // pressure is a private catalog slot: only a released private owner relieves it. The smallest
+    // adoptable rung gives up the shared prefix and the oldest private owner (the shared
+    // publisher's own continuation); sparing then keeps the shared prefix, whose eviction the rung
+    // does not need, so no shared prefix and none of a, b, c are evicted.
+    require(run(true) == std::array<bool, 4>{false, false, false, false},
+            "rung destroyed a shared prefix whose eviction the admission did not need");
+}
+
+// NINFER_MAT_DEBUG on or off for the admission inspections that follow.
+void set_materialization_trace(bool on) {
+#ifdef _WIN32
+    _putenv_s("NINFER_MAT_DEBUG", on ? "1" : "");
+#else
+    if (on) {
+        setenv("NINFER_MAT_DEBUG", "1", 1);
+    } else {
+        unsetenv("NINFER_MAT_DEBUG");
+    }
+#endif
+}
+
+void test_mismatching_shared_prefixes_beyond_the_private_catalog() {
+    // A shared prefix-index entry's slot numbers the shared catalog. With more shared slots than
+    // private ones, a prompt whose key differs from every catalogued shared prefix must be
+    // admitted without consulting the private catalog at those slots, traced or not (issue #39:
+    // an access violation on admission). The test target checks container bounds.
+    FakeManager manager = make_manager(1, 1, 4);
+    FakeProgram program;
+    std::uint64_t order = 1;
+    for (const std::uint32_t digest : {71U, 72U, 73U}) {
+        publish_shared_prefix(manager, program, digest, order++, digest,
+                              ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    }
+    for (const bool trace : {false, true}) {
+        set_materialization_trace(trace);
+        auto inspection =
+            manager.inspect(program, FakePreparedPrompt{99}, make_base(99), order);
+        require(inspection.choice.has_value(),
+                "a prompt matching no shared prefix produced no admission choice");
+        require(inspection.choice->summary().prefix_reuse_path !=
+                    PrefixReusePath::SharedStablePrefix,
+                "a prompt reused a shared prefix whose key it does not match");
+    }
+    set_materialization_trace(false);
+    require_shared_reuse(manager, program, 72, order, true,
+                         "a matching prompt no longer reuses its shared prefix");
+}
+
+void test_automatic_shared_capture_reclaims_oldest_catalog_entry() {
+    FakeManager manager = make_manager(1, 4, 2);
+    FakeProgram program;
+
+    publish_shared_prefix(manager, program, 71, 1, 1,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    publish_shared_prefix(manager, program, 72, 2, 2,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+
+    // The catalog (2 slots) is now full of automatic-evidence prefixes. A third distinct
+    // conversation must reclaim the oldest publication instead of losing its shared prefix
+    // forever; before the fix its capture was silently dropped and the catalog stayed frozen.
+    publish_shared_prefix(manager, program, 73, 3, 3,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    require(program.released_shared_prefix_keys == std::vector<std::uint32_t>{71},
+            "saturated catalog did not reclaim the oldest automatic shared prefix");
+    require_shared_reuse(manager, program, 73, 4, true,
+                         "reclaimed conversation has no shared prefix reuse");
+    require_shared_reuse(manager, program, 71, 5, false,
+                         "reclaimed shared prefix was still offered for reuse");
+
+    // The catalog must keep rotating for every new conversation, not freeze again after one
+    // reclaim.
+    publish_shared_prefix(manager, program, 74, 6, 4,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    require(program.released_shared_prefix_keys == std::vector<std::uint32_t>{71, 72},
+            "second saturated conversation did not reclaim the next-oldest prefix");
+    require_shared_reuse(manager, program, 72, 7, false,
+                         "second reclaimed prefix was still offered for reuse");
+}
+
+void test_explicit_credit_shared_entry_survives_automatic_reclaim() {
+    FakeManager manager = make_manager(1, 4, 2);
+    FakeProgram program;
+
+    publish_shared_prefix(manager, program, 71, 1, 1,
+                          ninfer::SharedCandidateEvidence::ExplicitBoundary);
+    publish_shared_prefix(manager, program, 72, 2, 2,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+
+    // The explicit-credit entry (71) holds client-declared intent and must not be reclaimed by
+    // ordinary automatic traffic; the automatic entry (72) is the LRU victim instead.
+    publish_shared_prefix(manager, program, 73, 3, 3,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    require(program.released_shared_prefix_keys == std::vector<std::uint32_t>{72},
+            "automatic reclaim evicted an explicit-credit shared prefix");
+    require_shared_reuse(manager, program, 71, 4, true,
+                         "explicit-credit shared prefix lost reuse after reclaim");
+}
+
+void test_shared_capture_seal_failure_skips_instead_of_throwing() {
+    // A shared capture is optional. When the seal window cannot be claimed, or the seal's
+    // revalidation fails anyway, the scenario must not plan: the capture falls back to its private
+    // baseline or is skipped, and nothing is published -- it must not throw out of the worker.
+    const auto run = [](bool deny_window) {
+        FakeManager manager = make_manager(1, 4, 2);
+        FakeProgram program;
+        FakeRequestBasePlan base        = make_base(81);
+        base.value.publish_continuation = false;
+        base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+            .frontier = 64,
+        });
+        const ActiveRequest active = start_active(manager, program, 81, base, 1);
+        program.capture_assessment = FakeCaptureAssessment{
+            .shortlist_key          = FakeShortlistKey{.digest = 81, .frontier = 64},
+            .shared_evidence        = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+            .protected_rebuild_work = PrefillWork{.tokens = 64},
+            .publishes_shared       = true,
+            .physically_feasible    = true,
+        };
+        program.deny_seal_window          = deny_window;
+        program.fail_capture_seal         = !deny_window;
+        const std::uint64_t claims_before = program.seal_window_claims;
+        const auto reserved =
+            manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 1}, 0, {});
+        require(program.seal_window_claims > claims_before,
+                "shared capture sealed without claiming the seal window");
+        program.deny_seal_window  = false;
+        program.fail_capture_seal = false;
+        if (reserved == FakeManager::ActiveCaptureReserveResult::Reserved) {
+            auto progress      = manager.progress_context_transaction(program, {});
+            const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+            require(outcome.status == ContextTransactionStatus::Published,
+                    "private baseline capture was not published");
+        }
+        (void)finish_active(manager, program, active);
+        require_shared_reuse(manager, program, 81, 2, false,
+                             "unsealed shared capture was published");
+    };
+    run(true);
+    run(false);
+}
+
+// A running answer whose Device KV lease ran out of pool space takes pages back from retained
+// cache: least recently used idle owners first, never an owner that frees no Device page.
+void test_lease_reclaim_releases_least_recent_idle_owners() {
+    FakeManager manager = make_manager(1, 4);
+    FakeProgram program;
+    for (std::uint32_t key : {81U, 82U, 83U}) {
+        const ActiveRequest request = start_active(manager, program, key, make_base(key), key);
+        (void)finish_active(manager, program, request);
+    }
+    program.retained_kv_pages[82] = {};
+
+    require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 1 &&
+                program.released_continuation_keys == std::vector<std::uint32_t>{81},
+            "lease reclaim did not release only the least recently used owner");
+    require(manager.reclaim_device_kv_for_lease(program, 2, 0) == 1 &&
+                program.released_continuation_keys == std::vector<std::uint32_t>{81, 83},
+            "lease reclaim released an owner that frees no Device page");
+    require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 0,
+            "lease reclaim released an owner with no Device page to give back");
+    auto inspection = manager.inspect(program, FakePreparedPrompt{81}, make_base(81), 90);
+    require(inspection.choice.has_value() &&
+                inspection.choice->summary().reusable_prompt_tokens == 0,
+            "a reclaimed owner was still offered for reuse");
+}
+
+// Two turns of one session run concurrently and the later-submitted one finishes first, so it
+// holds the session binding. The earlier turn publishing afterwards is a stale branch: finishing
+// last must not make it outrank the session's current continuation under pressure.
+void test_superseded_session_turn_ranks_below_its_binding() {
+    FakeManager manager = make_manager(2, 4);
+    FakeProgram program;
+    const FakeCacheSessionKey session{7};
+    const ActiveRequest older =
+        start_active(manager, program, 91, make_base(91, session, RetentionClass::LiveSession), 1);
+    const ActiveRequest newer =
+        start_active(manager, program, 92, make_base(92, session, RetentionClass::LiveSession), 2);
+    (void)finish_active(manager, program, newer);
+    (void)finish_active(manager, program, older);
+
+    require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 1 &&
+                program.released_continuation_keys == std::vector<std::uint32_t>{91},
+            "a stale session turn outranked the session's current binding");
+}
+
+void test_automatic_reclaim_picks_the_least_recently_used_entry() {
+    FakeManager manager = make_manager(1, 4, 2);
+    FakeProgram program;
+
+    publish_shared_prefix(manager, program, 71, 1, 1,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    publish_shared_prefix(manager, program, 72, 2, 2,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    // A later conversation reuses 71, so 72 is now the least recently used entry even though
+    // 71 was published first.
+    const ActiveRequest reuse = start_active(manager, program, 71, make_base(71), 3);
+    (void)finish_active(manager, program, reuse);
+
+    publish_shared_prefix(manager, program, 73, 4, 3,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    require(program.released_shared_prefix_keys == std::vector<std::uint32_t>{72},
+            "automatic reclaim chose by publication order instead of by use");
+}
+
+void test_automatic_reclaim_waits_for_a_planned_capture() {
+    FakeManager manager = make_manager(1, 4, 2);
+    FakeProgram program;
+
+    publish_shared_prefix(manager, program, 71, 1, 1,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    publish_shared_prefix(manager, program, 72, 2, 2,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+
+    // A third conversation's capture cannot fit, so no scenario plans. The saturated catalog
+    // must not give up an entry for a publication that never happens.
+    FakeRequestBasePlan base        = make_base(73);
+    base.value.publish_continuation = false;
+    base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+        .frontier = 64,
+    });
+    const ActiveRequest active = start_active(manager, program, 73, base, 3);
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 73, .frontier = 64},
+        .shared_evidence        = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+        .protected_rebuild_work = PrefillWork{.tokens = 64},
+        .publishes_shared       = true,
+        .physically_feasible    = false,
+    };
+    program.required_pressure_actions = 1; // the capture only fits with pressure it cannot get
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 3}, 0, {});
+    program.required_pressure_actions = 0;
+    if (reserved == FakeManager::ActiveCaptureReserveResult::Reserved) {
+        // Only the private baseline can proceed; the shared publication did not plan.
+        auto progress      = manager.progress_context_transaction(program, {});
+        const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+        require(outcome.status == ContextTransactionStatus::Published,
+                "private baseline capture was not published");
+    }
+    require(program.released_shared_prefix_keys.empty(),
+            "automatic reclaim released a prefix for a capture that did not plan");
+    (void)finish_active(manager, program, active);
+    require_shared_reuse(manager, program, 71, 4, true,
+                         "shared prefix was lost to a capture that never published");
+}
+
+// A request that extends the only automatic shared prefix must not reclaim it for a capture of
+// its own longer prefix, even when it resumed from a deeper private checkpoint instead: every
+// request that capture could serve also matches the shorter prefix.
+void test_automatic_reclaim_spares_the_prefix_the_capture_extends() {
+    FakeManager manager = make_manager(1, 4, 1);
+    FakeProgram program;
+
+    publish_shared_prefix(manager, program, 71, 1, 1,
+                          ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    const ActiveRequest first = start_active(manager, program, 71, make_base(71), 2);
+    (void)finish_active(manager, program, first, 96);
+
+    FakeRequestBasePlan base        = make_base(71);
+    base.value.prompt_tokens        = 128;
+    base.value.publish_continuation = false;
+    base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+        .frontier = 128,
+    });
+    auto inspection = manager.inspect(program, FakePreparedPrompt{71}, base, 3);
+    require(inspection.choice.has_value() &&
+                inspection.choice->summary().prefix_reuse_path !=
+                    ninfer::PrefixReusePath::SharedStablePrefix &&
+                inspection.choice->summary().reusable_prompt_tokens > 64,
+            "the extending request did not resume from its deeper private checkpoint");
+    const ActiveRequest active = start_active(manager, program, 71, base, 3);
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 71, .frontier = 128},
+        .shared_evidence        = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+        .protected_rebuild_work = PrefillWork{.tokens = 128},
+        .publishes_shared       = true,
+        .physically_feasible    = true,
+    };
+    const auto reserved =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 2}, 0, {});
+    if (reserved == FakeManager::ActiveCaptureReserveResult::Reserved) {
+        auto progress = manager.progress_context_transaction(program, {});
+        (void)std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+    }
+    require(program.released_shared_prefix_keys.empty(),
+            "an automatic reclaim released the shared prefix its own capture extends");
+    (void)finish_active(manager, program, active);
+    // The extending request publishes no continuation, so it retained the private checkpoint it
+    // resumed from instead of consuming it; the conversation's next request resumes there, at
+    // least as deep as the shared prefix, and the shared prefix itself was never released.
+    require(program.released_shared_prefix_keys.empty(),
+            "the extended shared prefix was released when its conversation finished");
+    auto next = manager.inspect(program, FakePreparedPrompt{71}, make_base(71), 4);
+    require(next.choice.has_value() && next.choice->summary().reusable_prompt_tokens >= 64,
+            "the extended shared prefix lost reuse to its own conversation");
+}
 
 } // namespace
 
+// Two private victims with different rebuild costs, and Host room for only one demotion: the
+// portfolio objective (each checkpoint's rebuild_ns) must demote the costly victim and evict the
+// cheap one, and when Host takes no demotion the one required eviction must fall on the cheap one.
+void test_value_aware_pressure_demotes_high_value_victim_over_eviction() {
+    using Planner                  = ninfer::runtime::MaterializationPlanner<FakeModelContract>;
+    constexpr std::uint64_t ms     = 1'000'000;
+    constexpr std::uint32_t weight = 4;
+    constexpr std::uint64_t rebuild_high = 400 * ms;
+    constexpr std::uint64_t rebuild_low  = 40 * ms;
+    // Above both rebuild costs, so an evicted victim loses its full rebuild value in the
+    // portfolio fold while a retained/demoted victim (zero restore cost) loses nothing.
+    constexpr std::uint64_t recovery_cost = 1000 * ms;
+
+    // Owner 1 carries the high re-prefill value; owner 2 the low value.
+    const std::array<FakeContinuationHandle, 2> handles{
+        FakeContinuationHandle{1, 0},
+        FakeContinuationHandle{2, 0},
+    };
+    const std::array<const FakeContinuationHandle*, 2> owners{&handles[0], &handles[1]};
+    const std::array<PlanningOwnerId, 2> ids{
+        PlanningOwnerId{.value = 0},
+        PlanningOwnerId{.value = 1},
+    };
+    const std::array<ninfer::runtime::MaterializationOwnerPolicy, 2> policies{
+        ninfer::runtime::MaterializationOwnerPolicy{.owner                    = ids[0],
+                                                    .private_retention_weight = weight},
+        ninfer::runtime::MaterializationOwnerPolicy{.owner                    = ids[1],
+                                                    .private_retention_weight = weight},
+    };
+    const std::array<ninfer::runtime::MaterializationCheckpointPolicy, 2> checkpoints{
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner       = ids[0],
+            .checkpoint  = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                         .frontier = 16,
+                                         .ordinal  = 0},
+            .demand_mask = 1,
+            .rebuild_ns  = rebuild_high},
+        ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner       = ids[1],
+            .checkpoint  = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                         .frontier = 16,
+                                         .ordinal  = 0},
+            .demand_mask = 1,
+            .rebuild_ns  = rebuild_low},
+    };
+    // Each owner can demote-to-host (preserve, one relief unit) or evict-and-drop (one relief
+    // unit). Both owners are touched under primary pressure; the host constraint decides the mix.
+    const std::vector<std::pair<std::uint32_t, std::vector<FakeTargetDecision>>> owner_decisions{
+        {1,
+         {{.id = 1000U + 1, .immediate_ns = 0, .degradation_units = 1},
+          {.id                  = 2000U + 1,
+           .immediate_ns        = 0,
+           .degradation_units   = 4,
+           .dropped_checkpoints = 1,
+           .evicts_continuation = true}}},
+        {2,
+         {{.id = 1000U + 2, .immediate_ns = 0, .degradation_units = 1},
+          {.id                  = 2000U + 2,
+           .immediate_ns        = 0,
+           .degradation_units   = 4,
+           .dropped_checkpoints = 1,
+           .evicts_continuation = true}}},
+    };
+    const auto inputs = [&]() -> Planner::PressureInputs {
+        return Planner::PressureInputs{
+            .private_owners    = owners,
+            .private_owner_ids = ids,
+            .shared_owners     = {},
+            .shared_owner_ids  = {},
+            .owner_policy      = policies,
+            .checkpoint_policy = checkpoints,
+        };
+    };
+
+    // Primary: host room holds exactly one demote, so one victim must evict. The value-aware
+    // objective must demote the high-value owner and evict the low-value owner.
+    {
+        FakeProgram program;
+        program.required_pressure_actions       = 2;
+        program.eviction_pressure_action_units  = 1;
+        program.pressure_action_immediate_ns    = 0;
+        program.pressure_checkpoint_recovery_ns = recovery_cost;
+        program.owner_decisions                 = owner_decisions;
+
+        FakeAdmissionCandidate root;
+        set_fake_machine_costs(root.identity.machine_work, 100 * ms, 100 * ms);
+        root.identity.physical_status = ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+        root.identity.expandable      = true;
+        root.identity.assessment_digest = 7;
+        const std::array<Planner::CandidateInput, 1> candidates{
+            Planner::CandidateInput{.candidate               = &root,
+                                    .id                      = PlanningCandidateId{.value = 0},
+                                    .stable_ordinal          = 0,
+                                    .current_session_binding = false},
+        };
+        const auto goal = [](PlanningCandidateId, PrivateSourceMode,
+                             std::span<const ninfer::runtime::PressureOwnerOutcome> outcomes)
+            -> std::optional<Planner::LogicalGoal> {
+            std::uint32_t evicted = 0;
+            for (const auto& outcome : outcomes) {
+                if (outcome.disposition == VictimDisposition::Evicted) { ++evicted; }
+            }
+            if (evicted == 0) { return std::nullopt; } // host can't hold every demote
+            return Planner::LogicalGoal{.publication_slot = 0};
+        };
+        Planner planner;
+        auto allowance     = ninfer::runtime::PlanningAllowance::boundary(0);
+        allowance.limit_ns = 100 * ms;
+        const auto result =
+            planner.plan(program, FakePreparedPrompt{}, test_cost_model(), candidates, 0, inputs,
+                         goal, Planner::Clock::now(), allowance);
+        require(result && result->plan,
+                "value-aware pressure search found no demote/evict closure");
+        const auto& plan = *result->plan;
+        require(plan.private_owner_ids.size() == 2 && plan.private_actions.size() == 2,
+                "value-aware pressure closure did not act on both victims");
+        std::uint64_t action_for_high = 0, action_for_low = 0;
+        for (std::size_t index = 0; index < plan.private_owner_ids.size(); ++index) {
+            if (plan.private_owner_ids[index] == 1) {
+                action_for_high = plan.private_actions[index].id;
+            }
+            if (plan.private_owner_ids[index] == 2) {
+                action_for_low = plan.private_actions[index].id;
+            }
+        }
+        require(
+            action_for_high == 1000U + 1,
+            "planner evicted (or failed to demote) the HIGH-value victim instead of demoting it");
+        require(action_for_low == 2000U + 2,
+                "planner demoted the LOW-value victim and evicted a higher-value one");
+        // The evicted victim is the low-value owner, so the value-aware cost is the candidate
+        // immediate plus rebuild_low * retention_weight; the retained high-value owner keeps the
+        // public portfolio value, so it adds no future loss.
+        const std::uint64_t expected = 100 * ms + static_cast<std::uint64_t>(weight) * rebuild_low;
+        require(result->diagnostics.predicted_total_ns == expected,
+                "value-aware cost model mis-priced the demote-high/evict-low closure");
+    }
+
+    // Fallback: host is full (no demote successor), so the victim that must be sacrificed evicts.
+    // With relief = 1 the cheaper (low-value) victim evicts, preserving the value-aware outcome.
+    {
+        FakeProgram program;
+        program.required_pressure_actions       = 1;
+        program.eviction_pressure_action_units  = 1;
+        program.pressure_action_immediate_ns    = 0;
+        program.pressure_checkpoint_recovery_ns = recovery_cost;
+        program.owner_decisions                 = owner_decisions;
+
+        FakeAdmissionCandidate root;
+        set_fake_machine_costs(root.identity.machine_work, 100 * ms, 100 * ms);
+        root.identity.physical_status = ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+        root.identity.expandable      = true;
+        root.identity.assessment_digest = 7;
+        const std::array<Planner::CandidateInput, 1> candidates{
+            Planner::CandidateInput{.candidate               = &root,
+                                    .id                      = PlanningCandidateId{.value = 0},
+                                    .stable_ordinal          = 0,
+                                    .current_session_binding = false},
+        };
+        const auto goal = [](PlanningCandidateId, PrivateSourceMode,
+                             std::span<const ninfer::runtime::PressureOwnerOutcome> outcomes)
+            -> std::optional<Planner::LogicalGoal> {
+            std::uint32_t evicted = 0;
+            for (const auto& outcome : outcomes) {
+                if (outcome.disposition == VictimDisposition::Evicted) { ++evicted; }
+            }
+            if (evicted == 0) { return std::nullopt; } // host full: a demote is impossible
+            return Planner::LogicalGoal{.publication_slot = 0};
+        };
+        Planner planner;
+        auto allowance     = ninfer::runtime::PlanningAllowance::boundary(0);
+        allowance.limit_ns = 100 * ms;
+        const auto result =
+            planner.plan(program, FakePreparedPrompt{}, test_cost_model(), candidates, 0, inputs,
+                         goal, Planner::Clock::now(), allowance);
+        require(result && result->plan, "full-host pressure search found no evicting closure");
+        const auto& plan = *result->plan;
+        require(plan.private_owner_ids.size() == 1,
+                "full-host closure evicted more than the one required victim");
+        require(plan.private_owner_ids[0] == 2 && plan.private_actions[0].id == 2000U + 2,
+                "full-host closure did not evict the cheaper (low-value) victim");
+        // Same value-aware pricing as the primary closure: the sacrificed victim is the
+        // low-value owner, so the cost is the candidate immediate plus rebuild_low * weight.
+        const std::uint64_t expected = 100 * ms + static_cast<std::uint64_t>(weight) * rebuild_low;
+        require(result->diagnostics.predicted_total_ns == expected,
+                "full-host closure was not priced as a low-value eviction");
+    }
+}
+
+// The ranking --value-aware-demote charges to an eviction: private victims ordered by rebuild
+// cost from 0, shared victims 0, ties in victim order.
+void test_value_weights_rank_private_victims_by_rebuild_cost() {
+    using ninfer::models::qwen3_5::detail::value_weights_for_victims;
+
+    // Costs: A=high, B=low, C=mid, D=shared. Expected weights: A=3, B=0, C=1, D=0.
+    {
+        const std::array<std::uint8_t, 4> is_shared = {0, 0, 0, 1};
+        const std::array<std::uint64_t, 4> cost     = {9000, 100, 5000, 0};
+        const auto weights                          = value_weights_for_victims(is_shared, cost);
+        require(weights.size() == 4, "weight vector size mismatch");
+        // 3 non-shared victims -> ranks are 0..2; the highest cost takes the top rank (2).
+        require(weights[0] == 2, "high-cost private victim did not get the top rank");
+        require(weights[1] == 0, "lowest-cost private victim did not get rank 0");
+        require(weights[2] == 1, "mid-cost private victim did not get rank 1");
+        require(weights[3] == 0, "shared victim must stay weight 0");
+    }
+
+    // All shared -> all weights 0 (nothing to rank).
+    {
+        const std::array<std::uint8_t, 2> is_shared = {1, 1};
+        const std::array<std::uint64_t, 2> cost     = {123, 456};
+        const auto weights                          = value_weights_for_victims(is_shared, cost);
+        require(weights[0] == 0 && weights[1] == 0, "all-shared victims must all be weight 0");
+    }
+
+    // Ties are deterministic (the victim index breaks them): equal costs keep ascending order.
+    {
+        const std::array<std::uint8_t, 3> is_shared = {0, 0, 0};
+        const std::array<std::uint64_t, 3> cost     = {7, 7, 7};
+        const auto weights                          = value_weights_for_victims(is_shared, cost);
+        require(weights[0] == 0 && weights[1] == 1 && weights[2] == 2,
+                "equal-cost victims must keep deterministic ascending order");
+    }
+
+    // Empty: no victims, no weights.
+    {
+        const std::array<std::uint8_t, 0> is_shared = {};
+        const std::array<std::uint64_t, 0> cost     = {};
+        const auto weights                          = value_weights_for_victims(is_shared, cost);
+        require(weights.empty(), "no victims -> no weights");
+    }
+}
+
 int main() {
+    TimerResolution timer_resolution;
+    run_test("state transfer payload statistics", test_state_transfer_statistics_use_payload_bytes);
+    run_test("branch anchor at the deepest unrestorable match",
+             test_branch_anchor_frontier_follows_the_deepest_unrestorable_match);
+    run_test("endpoint anchor frontier keeps a matched endpoint far above its anchors",
+             test_endpoint_anchor_frontier_keeps_a_matched_endpoint_far_above_its_anchors);
+    run_test("long-anchor reuse keeps the conversation only where it forks",
+             test_long_anchor_reuse_retains_the_conversation_only_where_it_forks);
     run_test("independent complete-target oracle",
              test_complete_search_against_small_exhaustive_oracle);
     run_test("publication-only construction",
              test_publication_only_pressure_constructs_adoptable_target);
+    run_test("value-aware demotes high-value victim over eviction",
+             test_value_aware_pressure_demotes_high_value_victim_over_eviction);
+    run_test("value-aware ranking of private victims by rebuild cost",
+             test_value_weights_rank_private_victims_by_rebuild_cost);
     run_test("private checkpoint identity loss",
              test_private_portfolio_loss_keeps_checkpoint_identity_fixed);
+    run_test("unreachable checkpoint carries no value",
+             test_unreachable_checkpoint_carries_no_value);
     run_test("portfolio demand and owner aggregation", test_portfolio_demand_and_owner_aggregation);
     run_test("shared capture private transition loss",
              test_shared_capture_subtracts_private_transition_loss);
@@ -3486,7 +5600,13 @@ int main() {
              test_uncommitted_pressure_acknowledgement_is_not_degradation);
     run_test("aborted source is not a hit",
              test_aborted_source_selection_does_not_create_hit_history);
+    run_test("republished owner keeps reuse history", test_republished_owner_keeps_reuse_history);
+    run_test("read-only and declared-boundary reuse retain the source",
+             test_read_only_and_declared_boundary_reuse_retain_the_source);
+    run_test("read-only request leaves the catalog unchanged",
+             test_read_only_request_leaves_the_catalog_unchanged);
     run_test("retained source protection", test_retained_source_is_protected_until_terminal);
+    run_test("admission waits for Program boundary", test_admission_waits_for_program_boundary);
     run_test("session publication order", test_session_publication_order_controls_tied_source);
     run_test("canonical pressure", test_canonical_pressure_starts_with_disposable_owner);
     run_test("all preserving pressure alternatives",
@@ -3511,22 +5631,85 @@ int main() {
              test_observed_shared_candidate_requires_independent_domains);
     run_test("zero-prefill private promotion",
              test_repeated_private_reuse_selects_zero_prefill_shared_promotion);
+    run_test("shared prefix after an exact repeat",
+             test_shared_prefix_serves_a_new_question_after_an_exact_repeat);
+    run_test("automatic shared capture LRU reclaim",
+             test_automatic_shared_capture_reclaims_oldest_catalog_entry);
+    run_test("explicit credit survives automatic reclaim",
+             test_explicit_credit_shared_entry_survives_automatic_reclaim);
     run_test("shared fanout owner edges",
              test_shared_fanout_keeps_owner_edges_live_across_summary_refresh);
     run_test("shared capture multi-owner pressure",
              test_shared_capture_combines_two_pressure_owners);
+    run_test("shared boundaries beyond the subset search",
+             test_more_shared_boundaries_than_the_subset_search_still_plan);
+    run_test("shared candidate narrowing ranks reuse domains",
+             test_candidate_narrowing_ranks_distinct_reuse_domains);
+    run_test("infeasible shared capture may reclaim without pressure evidence",
+             test_infeasible_shared_capture_may_reclaim_without_pressure_evidence);
     run_test("aborted shared capture logical rollback",
              test_aborted_shared_capture_start_rolls_back_logical_claims);
+    run_test("stale private reclamation by publication order",
+             test_private_only_capture_reclaims_stale_resident_by_publication_order);
+    run_test("stale reclamation prefers oldest publication order",
+             test_stale_reclamation_prefers_the_oldest_publication_order);
+    run_test("zero-value private capture skips the pressure search",
+             test_zero_value_private_capture_skips_the_pressure_search);
+    run_test("credited private capture keeps the pressure search",
+             test_credited_private_capture_keeps_the_pressure_search);
+    run_test("stale reclamation never takes a retained active source",
+             test_stale_reclamation_never_takes_a_retained_active_source);
+    run_test("stale reclamation is not run for a feasible capture",
+             test_stale_reclamation_does_not_run_when_the_capture_is_feasible);
+    run_test("stale reclamation leaves residents kept by admission pressure",
+             test_stale_reclamation_leaves_residents_kept_by_admission_pressure);
+    run_test("stale reclamation ranks by recency under recency eviction",
+             test_stale_reclamation_ranks_by_recency_under_recency_eviction);
     run_test("validate complete capture result before adoption",
              test_capture_result_is_validated_before_any_adoption);
     run_test("capture result owner identity", test_capture_result_is_adopted_by_owner_identity);
     run_test("terminal fallback", test_terminal_fallback_releases_failed_retention);
+    run_test("abort salvage publishes reusable endpoint",
+             test_abort_salvage_publishes_reusable_endpoint);
+    run_test("terminal fallback salvage", test_terminal_fallback_salvage_catalogues);
+    run_test("abort salvage earns disposable retention",
+             test_abort_salvage_earns_disposable_retention_under_pressure);
+    run_test("full anchor set replaces the least-coverage anchor",
+             test_full_anchor_set_replaces_the_least_coverage_anchor);
     run_test("terminal waits for resource transaction",
              test_terminal_settlement_waits_for_open_resource_transaction);
     run_test("commit and discard", test_commit_and_discard_terminal_states);
     run_test("backfill proof and stats", test_backfill_proof_and_stats_follow_program_revision);
     run_test("shortlist exact verification",
              test_shortlist_collision_requires_program_exact_verification);
+    run_test("private owner recency ranking",
+             test_rank_private_owners_by_recency_ranks_every_private_owner);
+    run_test("publication counts as recency for the ladder",
+             test_publication_counts_as_recency_for_the_ladder);
+    run_test("incremental eviction is LRU-licensed",
+             test_incremental_eviction_is_licensed_by_the_lru_tail);
+    run_test("escape hatch sacrifices oldest first and demotes the rest",
+             test_escape_hatch_sacrifices_oldest_first_and_demotes_the_rest);
+    run_test("escape hatch ranks shared prefixes with private owners",
+             test_escape_hatch_ranks_shared_prefixes_with_private_owners);
+    run_test("mismatching shared prefixes beyond the private catalog",
+             test_mismatching_shared_prefixes_beyond_the_private_catalog);
+    run_test("shared capture seal failure skips instead of throwing",
+             test_shared_capture_seal_failure_skips_instead_of_throwing);
+    run_test("automatic reclaim picks the least recently used entry",
+             test_automatic_reclaim_picks_the_least_recently_used_entry);
+    run_test("lease reclaim releases least recent idle owners",
+             test_lease_reclaim_releases_least_recent_idle_owners);
+    run_test("superseded session turn ranks below its binding",
+             test_superseded_session_turn_ranks_below_its_binding);
+    run_test("automatic reclaim waits for a planned capture",
+             test_automatic_reclaim_waits_for_a_planned_capture);
+    run_test("automatic reclaim spares the prefix the capture extends",
+             test_automatic_reclaim_spares_the_prefix_the_capture_extends);
+    run_test("escape hatch clears all when nothing fits",
+             test_escape_hatch_clears_all_when_nothing_fits);
+    run_test("escape hatch ladder fits the committed target budget",
+             test_preserved_prefix_ladder_targets_fit_the_committed_target_budget);
     if (failures != 0) { return 1; }
     std::cout << "ok\n";
     return 0;

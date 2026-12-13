@@ -1,5 +1,7 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ops/common/sampling_workspace.h"
 #include "ops/launcher/speculative_round.h"
+#include "ninfer/base.h"
 
 #include <algorithm>
 #include <limits>
@@ -9,11 +11,21 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kSparseMaxDrafts    = 15;
-constexpr std::int32_t kSparseCandidates   = 16;
-constexpr std::int32_t kSparsePhysicalRows = 248320;
-constexpr std::int32_t kSparseTokenDomain  = 248077;
-constexpr std::int32_t kSparseMaxBatch     = 8;
+constexpr std::int32_t kSparseMaxDrafts        = 63;
+constexpr std::int32_t kSparseBatchedMaxDrafts = 31;
+constexpr std::int32_t kSparseCandidates       = 16;
+constexpr std::int32_t kSparsePhysicalRows     = 248320;
+constexpr std::int32_t kSparseTokenDomain      = 248077;
+constexpr std::int32_t kSparseMaxBatch         = 8;
+
+std::size_t speculative_workspace_row_bytes(std::int32_t token_domain, std::int32_t min_drafts,
+                                            std::int32_t max_drafts) {
+    if (min_drafts >= kSpeculativeSamplerMaxColumns) { return 0; }
+    return make_sampling_workspace_layout(token_domain,
+                                          std::min(max_drafts + 1, kSpeculativeSamplerMaxColumns),
+                                          kSpeculativeSamplerMaxColumns)
+        .bytes;
+}
 
 void require_contiguous_nonnull(const Tensor& t, const char* op, const char* name) {
     if (!t.is_contiguous()) {
@@ -29,6 +41,11 @@ void require_dtype(const Tensor& t, DType dtype, const char* op, const char* nam
         throw std::invalid_argument(std::string(op) + ": invalid dtype for " + name);
     }
     require_contiguous_nonnull(t, op, name);
+}
+
+// Verification logits are BF16, or FP32 where the head writes its unrounded sums.
+DType logits_dtype(const Tensor& logits) {
+    return logits.dtype == DType::FP32 ? DType::FP32 : DType::BF16;
 }
 
 void require_scalar(const Tensor& t, DType dtype, const char* op, const char* name) {
@@ -66,17 +83,17 @@ void require_tensor3(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t
 
 } // namespace
 
-std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32_t token_domain,
-                                                                      std::int32_t min_drafts,
-                                                                      std::int32_t max_drafts,
-                                                                      std::int32_t min_batch,
-                                                                      std::int32_t max_batch) {
+std::size_t speculative_accept_coupled_drafts_workspace_capacity_bytes(std::int32_t token_domain,
+                                                                       std::int32_t min_drafts,
+                                                                       std::int32_t max_drafts,
+                                                                       std::int32_t min_batch,
+                                                                       std::int32_t max_batch) {
     if (token_domain <= 0 || min_drafts <= 0 || max_drafts < min_drafts || min_batch <= 0 ||
         max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
     const std::size_t row_bytes =
-        sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
+        speculative_workspace_row_bytes(token_domain, min_drafts, max_drafts);
     if (row_bytes != 0 &&
         static_cast<std::size_t>(max_batch) > std::numeric_limits<std::size_t>::max() / row_bytes) {
         throw std::overflow_error("speculative accept workspace capacity overflows size_t");
@@ -89,12 +106,12 @@ std::size_t speculative_accept_sparse_drafts_workspace_capacity_bytes(
     std::int32_t max_drafts, std::int32_t min_batch, std::int32_t max_batch) {
     if (token_domain != kSparseTokenDomain || min_drafts < 1 || max_drafts < min_drafts ||
         max_drafts > kSparseMaxDrafts || min_batch < 1 || max_batch < min_batch ||
-        max_batch > kSparseMaxBatch) {
+        max_batch > kSparseMaxBatch || (max_drafts > kSparseBatchedMaxDrafts && max_batch != 1)) {
         throw std::invalid_argument("sparse speculative accept workspace: unsupported profile");
     }
     if (envelope.all_rows_greedy_without_penalties) { return 0; }
     const std::size_t row_bytes =
-        sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
+        speculative_workspace_row_bytes(token_domain, min_drafts, max_drafts);
     return row_bytes * static_cast<std::size_t>(max_batch);
 }
 
@@ -135,28 +152,74 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
                                                   stream);
 }
 
-void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits,
-                                      const Tensor& drafts, const Tensor& current_extents,
-                                      Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
-                                      Tensor& licensed_counts, Tensor& accepted,
-                                      std::int32_t token_domain, const SamplingConfig* configs,
-                                      WorkspaceArena& workspace, cudaStream_t stream) {
-    constexpr const char* op = "speculative_accept_greedy_drafts";
+void speculative_overlay_copy_proposals(const Tensor& copy_rows, const Tensor& copy_drafts,
+                                        const Tensor& copy_candidates, const Tensor& copy_q,
+                                        Tensor& drafts, Tensor& candidates, Tensor& proposal_q,
+                                        cudaStream_t stream) {
+    constexpr const char* op = "speculative_overlay_copy_proposals";
     const std::int32_t k     = drafts.ne[0];
     const std::int32_t batch = drafts.ne[1];
-    if (k < 1) { throw std::invalid_argument("speculative_accept_greedy_drafts: K must be >=1"); }
-    if (batch < 1) {
-        throw std::invalid_argument("speculative_accept_greedy_drafts: B must be >=1");
-    }
-    require_matrix(target_tokens, DType::I32, k + 1, batch, op, "target_tokens");
-    require_dtype(logits, DType::BF16, op, "logits");
-    if (logits.ne[0] <= 0 || logits.ne[1] != k + 1 || logits.ne[2] != batch || logits.ne[3] != 1) {
+    if (k < 1 || batch < 1 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument(
-            "speculative_accept_greedy_drafts: logits must be [physical_rows,K+1,B]");
+            "speculative_overlay_copy_proposals: K must be >=1 and B must be in [1,8]");
+    }
+    require_vector(copy_rows, DType::I32, batch, op, "copy_rows");
+    require_matrix(copy_drafts, DType::I32, k, batch, op, "copy_drafts");
+    require_matrix(drafts, DType::I32, k, batch, op, "drafts");
+    const bool sparse = candidates.data != nullptr;
+    if (sparse != (proposal_q.data != nullptr) || sparse != (copy_candidates.data != nullptr) ||
+        sparse != (copy_q.data != nullptr)) {
+        throw std::invalid_argument(
+            "speculative_overlay_copy_proposals: sparse planes must be all present or all empty");
+    }
+    if (sparse) {
+        require_tensor3(copy_candidates, DType::I32, kSparseSpeculativeCandidates, k, batch, op,
+                        "copy_candidates");
+        require_tensor3(candidates, DType::I32, kSparseSpeculativeCandidates, k, batch, op,
+                        "candidates");
+        require_tensor3(copy_q, DType::FP32, kSparseSpeculativeCandidates, k, batch, op, "copy_q");
+        require_tensor3(proposal_q, DType::FP32, kSparseSpeculativeCandidates, k, batch, op,
+                        "proposal_q");
+    }
+    detail::speculative_overlay_copy_proposals_launch(
+        copy_rows, copy_drafts, copy_candidates, copy_q, drafts, candidates, proposal_q, stream);
+}
+
+void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor& logits,
+                                       const Tensor& drafts, const Tensor& current_extents,
+                                       Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
+                                       Tensor& licensed_counts, Tensor& accepted,
+                                       std::int32_t token_domain, const SamplingConfig* configs,
+                                       WorkspaceArena& workspace, cudaStream_t stream,
+                                       const Tensor* column_starts) {
+    constexpr const char* op = "speculative_accept_coupled_drafts";
+    const std::int32_t k     = drafts.ne[0];
+    const std::int32_t batch = drafts.ne[1];
+    if (k < 1) { throw std::invalid_argument("speculative_accept_coupled_drafts: K must be >=1"); }
+    if (batch < 1) {
+        throw std::invalid_argument("speculative_accept_coupled_drafts: B must be >=1");
+    }
+    require_dtype(logits, logits_dtype(logits), op, "logits");
+    if (column_starts != nullptr) {
+        require_vector(*column_starts, DType::I32, batch, op, "column_starts");
+        const std::int32_t columns = target_tokens.ne[0];
+        require_vector(target_tokens, DType::I32, columns, op, "target_tokens");
+        if (columns < batch || logits.ne[0] <= 0 || logits.ne[1] != columns ||
+            logits.ne[2] != 1 || logits.ne[3] != 1) {
+            throw std::invalid_argument(
+                "speculative_accept_coupled_drafts: packed logits must be [physical_rows,columns]");
+        }
+    } else {
+        require_matrix(target_tokens, DType::I32, k + 1, batch, op, "target_tokens");
+        if (logits.ne[0] <= 0 || logits.ne[1] != k + 1 || logits.ne[2] != batch ||
+            logits.ne[3] != 1) {
+            throw std::invalid_argument(
+                "speculative_accept_coupled_drafts: logits must be [physical_rows,K+1,B]");
+        }
     }
     if (token_domain <= 0 || token_domain > logits.ne[0]) {
         throw std::invalid_argument(
-            "speculative_accept_greedy_drafts: token_domain must be in [1, logits.ne[0]]");
+            "speculative_accept_coupled_drafts: token_domain must be in [1, logits.ne[0]]");
     }
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_vector(current_extents, DType::I32, batch, op, "current_extents");
@@ -166,15 +229,17 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     require_vector(licensed_counts, DType::I32, batch, op, "licensed_counts");
     require_vector(accepted, DType::I32, batch, op, "accepted");
     if (configs == nullptr) {
-        throw std::invalid_argument("speculative_accept_greedy_drafts: configs must be non-null");
+        throw std::invalid_argument("speculative_accept_coupled_drafts: configs must be non-null");
     }
     auto scratch_scope = workspace.scope();
     const std::size_t bytes =
-        speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k, batch, batch);
+        speculative_accept_coupled_drafts_workspace_capacity_bytes(token_domain, k, k, batch, batch);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
-    detail::speculative_accept_greedy_drafts_launch(
+    detail::speculative_accept_coupled_drafts_launch(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
-        licensed_counts, accepted, token_domain, configs, scratch, stream);
+        licensed_counts, accepted, token_domain, configs,
+        column_starts != nullptr ? static_cast<const std::int32_t*>(column_starts->data) : nullptr,
+        scratch, stream);
 }
 
 void speculative_accept_sparse_drafts(
@@ -190,14 +255,18 @@ void speculative_accept_sparse_drafts(
     }
     const std::int32_t k = drafts.ne[0];
     if (k < 1 || k > kSparseMaxDrafts)
-        throw std::invalid_argument("speculative_accept_sparse_drafts: K must be 1..15");
+        throw std::invalid_argument("speculative_accept_sparse_drafts: K must be 1..63");
     const std::int32_t columns = k + 1;
     const std::int32_t batch   = drafts.ne[1];
     if (batch < 1 || batch > kSparseMaxBatch) {
         throw std::invalid_argument("speculative_accept_sparse_drafts: B must be 1..8");
     }
+    if (k > kSparseBatchedMaxDrafts && batch != 1) {
+        throw std::invalid_argument("speculative_accept_sparse_drafts: K>31 requires B=1");
+    }
     require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
-    require_tensor3(logits, DType::BF16, kSparsePhysicalRows, columns, batch, op, "logits");
+    require_tensor3(logits, logits_dtype(logits), kSparsePhysicalRows, columns, batch, op,
+                    "logits");
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
     require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");
@@ -250,6 +319,59 @@ void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_ma
         throw std::invalid_argument("proposal_remap_token_ids: id_map must be non-null and n>0");
     }
     detail::proposal_remap_token_ids_launch(proposal_tokens, id_map, n, stream);
+}
+
+void proposal_expand_logits(const Tensor& subset, const std::int32_t* id_map, std::int32_t count,
+                            Tensor& expanded, cudaStream_t stream) {
+    constexpr const char* op = "proposal_expand_logits";
+    require_dtype(subset, logits_dtype(subset), op, "subset");
+    require_dtype(expanded, DType::FP32, op, "expanded");
+    if (subset.ne[2] != 1 || subset.ne[3] != 1 || expanded.ne[2] != 1 || expanded.ne[3] != 1 ||
+        subset.ne[1] <= 0 || expanded.ne[1] != subset.ne[1]) {
+        throw std::invalid_argument(
+            "proposal_expand_logits: subset [count,T] and expanded [V,T] must share T>0");
+    }
+    if (id_map == nullptr || count <= 0 || subset.ne[0] != count || expanded.ne[0] < count) {
+        throw std::invalid_argument(
+            "proposal_expand_logits: id_map must be non-null with count = subset rows <= V");
+    }
+    detail::proposal_expand_logits_launch(subset, id_map, count, expanded, stream);
+}
+
+void proposal_join_logits(const Tensor& head, const Tensor& rows, Tensor& joined,
+                          cudaStream_t stream) {
+    constexpr const char* op = "proposal_join_logits";
+    for (const Tensor* x : {&head, &rows, static_cast<const Tensor*>(&joined)}) {
+        require_dtype(*x, DType::BF16, op, "logits");
+        if (x->ne[0] <= 0 || x->ne[0] % 8 != 0 || x->ne[1] != joined.ne[1] || x->ne[1] <= 0 ||
+            x->ne[2] != 1 || x->ne[3] != 1 || !x->is_contiguous() || x->data == nullptr ||
+            reinterpret_cast<std::uintptr_t>(x->data) % 16 != 0) {
+            throw std::invalid_argument("proposal_join_logits: contiguous [R,T] matrices of whole "
+                                        "8-row groups at 16-byte boundaries");
+        }
+    }
+    if (joined.ne[0] != head.ne[0] + rows.ne[0] || joined.data == head.data ||
+        joined.data == rows.data) {
+        throw std::invalid_argument("proposal_join_logits: joined must be a distinct [R+S,T]");
+    }
+    detail::proposal_join_logits_launch(head, rows, joined, stream);
+}
+
+void proposal_select_sampled(Tensor& proposal_tokens, const Tensor& sampled,
+                             const SamplingConfig* configs, cudaStream_t stream) {
+    constexpr const char* op = "proposal_select_sampled";
+    require_vector(proposal_tokens, DType::I32, proposal_tokens.ne[0], op, "proposal_tokens");
+    require_vector(sampled, DType::I32, proposal_tokens.ne[0], op, "sampled");
+    if (!proposal_tokens.is_contiguous() || !sampled.is_contiguous()) {
+        throw std::invalid_argument("proposal_select_sampled: vectors must be contiguous");
+    }
+    if (configs == nullptr) {
+        throw std::invalid_argument("proposal_select_sampled: configs must be non-null");
+    }
+    if (proposal_tokens.data == sampled.data) {
+        throw std::invalid_argument("proposal_select_sampled: sampled must be distinct");
+    }
+    detail::proposal_select_sampled_launch(proposal_tokens, sampled, configs, stream);
 }
 
 } // namespace ninfer::ops

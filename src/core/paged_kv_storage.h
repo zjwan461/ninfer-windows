@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/dtype.h"
-#include "ninfer/types.h"
+#include "ninfer/kv_cache_storage.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -64,12 +64,46 @@ struct PagedKVStorageLayout {
     };
     switch (storage) {
     case KvCacheStorage::BFloat16:
-        return {storage,
-                head_dim,
-                {DType::BF16, head_dim, DType::U8, 0},
-                {DType::FP16, head_dim, DType::U8, 0}};
+        return symmetric({DType::BF16, head_dim, DType::U8, 0});
+    case KvCacheStorage::Float16:
+        if (head_dim == kD256KVCacheHeadDim) {
+            return symmetric({DType::FP16, head_dim, DType::U8, 0});
+        }
+        break;
     case KvCacheStorage::Int8Group64:
         if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::I8, 256, DType::FP16, 4}); }
+        break;
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        // RotorQuant rk8v4 (this fork only): the key plane is the same rotated INT8 coding as
+        // Int8Group64; the value plane packs two signed 4-bit codes per byte (U8, half the
+        // leading extent) with a finer 32-value scale group, so its scale plane is twice as wide.
+        if (head_dim == kD256KVCacheHeadDim) {
+            return {storage,
+                    head_dim,
+                    {DType::I8, head_dim, DType::FP16, 4},
+                    {DType::U8, head_dim / 2, DType::FP16, 8}};
+        }
+        break;
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+    case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+        // rk4v4 and rk4v4-e8: both code planes pack two 4-bit codes per byte. Keys keep the INT8
+        // coding's G64 scale plane; values are rk8v4's G32 plane.
+        if (head_dim == kD256KVCacheHeadDim) {
+            return {storage,
+                    head_dim,
+                    {DType::U8, head_dim / 2, DType::FP16, 4},
+                    {DType::U8, head_dim / 2, DType::FP16, 8}};
+        }
+        break;
+    case KvCacheStorage::RotatedE8RootKeyInt4Value:
+        // rk2v4-e8: two code bytes per eight key dimensions (U8, a quarter of the leading extent)
+        // over the four G64 FP16 scales; the value plane is rk8v4's.
+        if (head_dim == kD256KVCacheHeadDim) {
+            return {storage,
+                    head_dim,
+                    {DType::U8, head_dim / 4, DType::FP16, 4},
+                    {DType::U8, head_dim / 2, DType::FP16, 8}};
+        }
         break;
     case KvCacheStorage::Fp8E4M3Row256:
         if (head_dim == kD256KVCacheHeadDim) {
@@ -79,6 +113,10 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::Nvfp4Group16:
         if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 128, DType::U8, 16}); }
         break;
+    case KvCacheStorage::Bf16Packed:
+        // 384 bytes of codes and exponent nibbles and an 8-byte side record a row.
+        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 384, DType::U8, 8}); }
+        break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         if (head_dim == kD256KVCacheHeadDim) {
             return {storage,
@@ -87,74 +125,11 @@ struct PagedKVStorageLayout {
                     {DType::U8, 128, DType::U8, 16}};
         }
         break;
-    // Fork-local (rtx4090-port) int8-family modes: group-64 FP16 scales on both planes, keys
-    // rotated and packed to 4 bits (U8 pairs) or to 2-bit E8-root codes (U8 quads), values
-    // rotated and packed to 4 bits. See docs/udp-fork-comparison.md.
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        if (head_dim == kD256KVCacheHeadDim) {
-            return {storage,
-                    head_dim,
-                    {DType::I8, 256, DType::FP16, 4},
-                    {DType::U8, 128, DType::FP16, 4}};
-        }
-        break;
-    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
-    case KvCacheStorage::RK4V4E8:
-        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 128, DType::FP16, 4}); }
-        break;
-    case KvCacheStorage::RK2V4E8:
-        if (head_dim == kD256KVCacheHeadDim) {
-            return {storage,
-                    head_dim,
-                    {DType::U8, 64, DType::FP16, 4},
-                    {DType::U8, 128, DType::FP16, 4}};
-        }
+    case KvCacheStorage::Mxfp8:
+        // Inkling 2's own planes (models/inkling2/kv_format.h); no paged form.
         break;
     }
     throw std::invalid_argument("unsupported paged KV-cache storage geometry");
-}
-
-/** Fork-local (rtx4090-port): how an int8-family storage packs its planes. Kernels dispatch on
- *  these flags; the storage enum stays the single source of truth for them. */
-struct KvForkModeFlags {
-    bool packed_v   = false;
-    bool rotate_k   = false;
-    bool rotate_v   = false;
-    bool packed_k   = false;
-    bool e8_lattice = false;
-    bool e8_root    = false;
-};
-
-[[nodiscard]] constexpr bool kv_storage_is_int8_family(KvCacheStorage storage) noexcept {
-    switch (storage) {
-    case KvCacheStorage::Int8Group64:
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
-    case KvCacheStorage::RK4V4E8:
-    case KvCacheStorage::RK2V4E8:
-        return true;
-    default:
-        return false;
-    }
-}
-
-[[nodiscard]] constexpr KvForkModeFlags kv_fork_mode_flags(KvCacheStorage storage) noexcept {
-    switch (storage) {
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return {.packed_v = true, .rotate_k = true, .rotate_v = true};
-    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
-        return {.packed_v = true, .rotate_k = true, .rotate_v = true, .packed_k = true};
-    case KvCacheStorage::RK4V4E8:
-        return {.packed_v   = true,
-                .rotate_k   = true,
-                .rotate_v   = true,
-                .packed_k   = true,
-                .e8_lattice = true};
-    case KvCacheStorage::RK2V4E8:
-        return {.packed_v = true, .rotate_k = true, .rotate_v = true, .e8_root = true};
-    default:
-        return {};
-    }
 }
 
 } // namespace ninfer

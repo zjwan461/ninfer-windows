@@ -1,5 +1,7 @@
 // Cold-cache benchmark for the complete DFlash2 five-layer context state transition.
 
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/context_kv_materialize.h"
 
@@ -145,7 +147,7 @@ struct Fixture {
         for (int layer = 0; layer < kLayers; ++layer) {
             parents[static_cast<std::size_t>(layer)] =
                 bench::make_row_split_weight(QType::Q8_G32_FP16, kParentRows, kHidden, kHidden,
-                                             {static_cast<std::uint8_t>(0x31 + layer), 0, 0x2800});
+                                             0x2800ULL + static_cast<std::uint64_t>(layer));
             norms[static_cast<std::size_t>(layer)]   = bench::make_bf16(kHeadDim);
             cache_k[static_cast<std::size_t>(layer)] = DeviceBuffer(cache_bytes);
             cache_v[static_cast<std::size_t>(layer)] = DeviceBuffer(cache_bytes);
@@ -156,7 +158,9 @@ struct Fixture {
                 CyclicKVCacheLayerView{
                      .k        = Tensor(cache_k[static_cast<std::size_t>(layer)].p, DType::BF16,
                                         {kHeadDim, kCapacity, kHeads, kLaneCapacity}),
-                     .v        = Tensor(cache_v[static_cast<std::size_t>(layer)].p, DType::FP16,
+                     // BF16, symmetric with K. The Op validates both planes against
+                     // d256_kv_cache_profile, so an FP16 V here fails every nonzero case.
+                     .v        = Tensor(cache_v[static_cast<std::size_t>(layer)].p, DType::BF16,
                                         {kHeadDim, kCapacity, kHeads, kLaneCapacity}),
                      .capacity = kCapacity,
                      .padded_capacity = kCapacity,

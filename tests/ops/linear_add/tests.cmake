@@ -12,6 +12,10 @@ ninfer_add_op_test(ninfer_linear_add_q5_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q5_a16.cpp"
   LIBRARIES ninfer_linear_add_test_support)
 
+ninfer_add_op_test(ninfer_linear_add_q5_small_t_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q5_small_t.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_add_bf16_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_a16.cpp"
   LIBRARIES ninfer_linear_add_test_support)
@@ -28,6 +32,7 @@ ninfer_add_op_test(ninfer_linear_add_fp8_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8.cpp"
   LIBRARIES ninfer_ops)
 
-ninfer_add_op_test(ninfer_linear_add_q5_a8_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q5_a8.cpp"
-  LIBRARIES ninfer_linear_add_test_support)
+add_test(NAME ninfer_linear_add_fp8_wide_test
+  COMMAND ninfer_tests ninfer_linear_add_fp8_test --wide-only)
+set_tests_properties(ninfer_linear_add_fp8_wide_test
+  PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)

@@ -7,9 +7,11 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/kv_cache_append.h"
 
-#include "core/device.h"
-#include "core/paged_kv_cache.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
+#include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer_bench_common.h"
 
 #include <cuda_profiler_api.h>
@@ -33,18 +35,30 @@ using namespace ninfer;
 
 namespace {
 
-constexpr std::int32_t kHeadDim   = 256;
-constexpr float kScale            = 0.0625F;
-constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
-
+constexpr std::int32_t kHeadDim          = 256;
+constexpr float kScale                   = 0.0625F;
+constexpr std::size_t kFlushBytes        = std::size_t{256} << 20;
+constexpr double kDenseF16Bf16TcTflops   = 209.5;
+const double kDenseFp8TcTflops = bench::device_specs().fp8_f32acc_tflops;
+constexpr double kMixedFp8F16TcTflops    = 279.333;
+const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
+const double kColdPureReadCeilingGBs = bench::device_specs().sustained_read_gbs;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
 enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Int8, RK8V4, RK4V4, RK4V4E8, RK2V4E8, Fp8, Nvfp4, K8V4, All };
+enum class KvChoice : std::uint8_t {
+    Bf16, Int8, Fp8, Rk8V4, Rk4V4, Rk4V4E8, Rk2V4E8, Nvfp4, K8V4, All
+};
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 enum class PageMapping : std::uint8_t { Identity, Fragmented };
+// off: no gate at all. standalone: the Op runs ungated and the standalone sigmoid_mul follows,
+// which is exactly what a full-attention layer used to issue. fused: the gate is handed to the Op.
+// standalone and fused compute the same bytes, so their medians compare directly; off is the
+// control that neither form changes. The cached entry takes no gate parameter, so it applies the
+// standalone multiply in both gated modes and is a second control inside the same table.
+enum class GateMode : std::uint8_t { Off, Standalone, Fused };
 
 struct Geometry {
     const char* name;
@@ -62,6 +76,7 @@ struct Options {
     Execution execution     = Execution::Graph;
     CacheMode cache         = CacheMode::Cold;
     PageMapping mapping     = PageMapping::Identity;
+    GateMode gate           = GateMode::Off;
     std::vector<std::int32_t> batches{1};
     std::vector<std::int32_t> tokens{1, 2, 4, 6, 8, 12, 16, 1024};
     std::vector<std::int32_t> contexts{0, 128, 2048, 8192};
@@ -72,8 +87,26 @@ struct Options {
     int warmup      = 5;
     int repeat      = 30;
     bool profile    = false;
+    // Execution-envelope hints: single-row widths up to 64 may take the chunked small-T route as
+    // a verification or as a prefill step, and the prompt route may take the fast INT8 kernel.
+    bool wide          = false;
+    bool small_prefill = false;
+    bool fast_prompt   = false;
     std::string csv_out;
 };
+
+// The envelope hints of the current run; every envelope this bench builds carries them.
+bool envelope_wide          = false;
+bool envelope_small_prefill = false;
+bool envelope_fast_prompt   = false;
+
+ops::CausalAttentionExecutionEnvelope bench_envelope(std::int32_t visible) {
+    return {.min_visible_keys   = static_cast<std::uint32_t>(visible),
+            .max_visible_keys   = static_cast<std::uint32_t>(visible),
+            .fast_prompt_kernel = envelope_fast_prompt,
+            .wide_verification  = envelope_wide,
+            .small_prefill      = envelope_small_prefill};
+}
 
 struct Result {
     Entry entry;
@@ -100,7 +133,21 @@ struct Result {
     bench::ColdTiming timing;
     std::size_t graph_nodes = 0, workspace_peak = 0;
     int graph_calls = 1;
+    // The mode this row was actually measured in, not the one asked for on the command line: the
+    // cached entry takes no gate parameter, so it is standalone whenever a gate is requested.
+    GateMode gate = GateMode::Off;
 };
+
+const char* gate_name(GateMode gate) noexcept {
+    return gate == GateMode::Off ? "off" : gate == GateMode::Standalone ? "standalone" : "fused";
+}
+
+// The cached entry takes no gate parameter, so a requested fused gate is a standalone multiply
+// there. Every line that names a gate names this one.
+GateMode effective_gate(GateMode requested, Entry entry) noexcept {
+    return entry == Entry::Cached && requested == GateMode::Fused ? GateMode::Standalone
+                                                                  : requested;
+}
 
 [[noreturn]] void usage(const char* message) {
     std::fprintf(stderr,
@@ -108,13 +155,14 @@ struct Result {
                  "usage: ninfer_causal_softmax_attention_bench "
                  "[--entry append|cached|both] "
                  "[--geometry d256-h24-kv4|d256-h16-kv2|all] "
-                 "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|fp8|nvfp4|k8v4|all] "
-                 "[--batch B,...] [--tokens W,...] "
+                 "[--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--execution eager|graph|both] [--cache cold|warm|both] "
-                 "[--mapping identity|fragmented] "
-                 "[--warmup N] [--repeat N] [--graph-calls N] [--profile] [--csv-out PATH]\n",
+                 "[--mapping identity|fragmented] [--gate off|standalone|fused] "
+                 "[--warmup N] [--repeat N] [--graph-calls N] [--profile] [--wide] [--small-prefill] "
+                 "[--fast-prompt] "
+                 "[--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -182,16 +230,16 @@ Options parse_options(int argc, char** argv) {
                 options.kv = KvChoice::Bf16;
             else if (value == "int8")
                 options.kv = KvChoice::Int8;
-            else if (value == "rk8v4")
-                options.kv = KvChoice::RK8V4;
-            else if (value == "rk4v4")
-                options.kv = KvChoice::RK4V4;
-            else if (value == "rk4v4-e8")
-                options.kv = KvChoice::RK4V4E8;
-            else if (value == "rk2v4-e8")
-                options.kv = KvChoice::RK2V4E8;
             else if (value == "fp8")
                 options.kv = KvChoice::Fp8;
+            else if (value == "rk8v4")
+                options.kv = KvChoice::Rk8V4;
+            else if (value == "rk4v4")
+                options.kv = KvChoice::Rk4V4;
+            else if (value == "rk4v4-e8")
+                options.kv = KvChoice::Rk4V4E8;
+            else if (value == "rk2v4-e8")
+                options.kv = KvChoice::Rk2V4E8;
             else if (value == "nvfp4")
                 options.kv = KvChoice::Nvfp4;
             else if (value == "k8v4")
@@ -199,8 +247,7 @@ Options parse_options(int argc, char** argv) {
             else if (value == "all")
                 options.kv = KvChoice::All;
             else
-                usage("--kv-dtype expects bf16, int8, rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, fp8, nvfp4, "
-                      "k8v4, or all");
+                usage("--kv-dtype expects bf16, int8, fp8, rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, or all");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -245,6 +292,16 @@ Options parse_options(int argc, char** argv) {
                 options.mapping = PageMapping::Fragmented;
             else
                 usage("--mapping expects identity or fragmented");
+        } else if (argument == "--gate") {
+            const std::string_view value(next("--gate requires a value"));
+            if (value == "off")
+                options.gate = GateMode::Off;
+            else if (value == "standalone")
+                options.gate = GateMode::Standalone;
+            else if (value == "fused")
+                options.gate = GateMode::Fused;
+            else
+                usage("--gate expects off, standalone, or fused");
         } else if (argument == "--graph-calls") {
             options.graph_calls =
                 parse_i32(next("--graph-calls requires a value"), 1, 128, "--graph-calls");
@@ -254,6 +311,12 @@ Options parse_options(int argc, char** argv) {
             options.repeat = parse_i32(next("--repeat requires a value"), 1, 10000, "--repeat");
         } else if (argument == "--profile") {
             options.profile = true;
+        } else if (argument == "--wide") {
+            options.wide = true;
+        } else if (argument == "--small-prefill") {
+            options.small_prefill = true;
+        } else if (argument == "--fast-prompt") {
+            options.fast_prompt = true;
         } else if (argument == "--csv-out") {
             options.csv_out = next("--csv-out requires a path");
         } else if (argument == "--help" || argument == "-h") {
@@ -385,8 +448,7 @@ PagedKVBatchLayerView make_batch_cache_view(DeviceBuffer& k, DeviceBuffer& v, De
 
 std::size_t workspace_capacity(const Geometry& geometry, KvCacheStorage storage,
                                std::int32_t tokens, std::int32_t batch, std::int32_t visible) {
-    const ops::CausalAttentionExecutionEnvelope envelope{static_cast<std::uint32_t>(visible),
-                                                         static_cast<std::uint32_t>(visible)};
+    const ops::CausalAttentionExecutionEnvelope envelope = bench_envelope(visible);
     return ops::causal_softmax_attention_workspace_capacity_bytes(
         {kHeadDim, geometry.query_heads, geometry.kv_heads}, storage, envelope, batch, tokens,
         tokens);
@@ -427,8 +489,9 @@ class Case {
 public:
     Case(Geometry geometry, KvCacheStorage storage, std::int32_t tokens,
          std::span<const std::int32_t> contexts, std::span<const std::int32_t> valid_columns,
-         std::span<const std::int32_t> table_rows, PageMapping mapping)
-        : storage_layout_(paged_kv_storage_layout(storage, kHeadDim)),
+         std::span<const std::int32_t> table_rows, PageMapping mapping,
+         GateMode gate = GateMode::Off)
+        : storage_layout_(paged_kv_storage_layout(storage, kHeadDim)), gate_(gate),
           batch_(static_cast<std::int32_t>(contexts.size())),
           masked_(std::any_of(valid_columns.begin(), valid_columns.end(),
                               [tokens](std::int32_t valid) { return valid != tokens; })),
@@ -461,6 +524,8 @@ public:
           block_table_(static_cast<std::size_t>(logical_pages_) * batch_ * sizeof(std::int32_t)),
           output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
                                     tokens * batch_ * 2)),
+          gate_buffer_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
+                                        tokens * batch_)),
           workspace_bytes_(workspace_capacity(geometry, storage, tokens, batch_, visible_)),
           workspace_(std::max<std::size_t>(workspace_bytes_, 1)),
           q_tensor_(q_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
@@ -470,12 +535,14 @@ public:
           valid_columns_tensor_(valid_columns_.p, DType::I32, {batch_}),
           table_rows_tensor_(table_rows_.p, DType::I32, {batch_}),
           output_tensor_(output_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
+          gate_tensor_(gate_buffer_.p, DType::BF16,
+                       {kHeadDim, geometry.query_heads, tokens, batch_}),
           cache_view_(make_cache_view(cache_k_, cache_v_, cache_k_scale_, cache_v_scale_,
                                       block_table_, geometry, storage, padded_, physical_pages_)),
           batch_cache_view_(make_batch_cache_view(cache_k_, cache_v_, cache_k_scale_,
                                                   cache_v_scale_, block_table_, geometry, storage,
                                                   padded_, physical_pages_, batch_)),
-          envelope_{static_cast<std::uint32_t>(visible_), static_cast<std::uint32_t>(visible_)} {
+          envelope_(bench_envelope(visible_)) {
         std::vector<std::int32_t> host_positions(static_cast<std::size_t>(tokens) * batch_, 0);
         for (std::int32_t row = 0; row < batch_; ++row) {
             const std::int32_t valid = valid_columns[static_cast<std::size_t>(row)];
@@ -534,11 +601,15 @@ public:
             ops::causal_softmax_attention(
                 q_tensor_, k_tensor_, v_tensor_, positions_tensor_, validity, table_rows_tensor_,
                 {kHeadDim, q_tensor_.ne[1], k_tensor_.ne[1]}, kScale, batch_cache_view_, envelope_,
-                workspace_, output_tensor_, stream);
+                workspace_, output_tensor_, stream,
+                gate_ == GateMode::Fused ? &gate_tensor_ : nullptr);
         } else {
             ops::causal_softmax_attention_cached(
                 q_tensor_, positions_tensor_, {kHeadDim, q_tensor_.ne[1], cache_view_.num_kv_heads},
                 kScale, cache_view_, envelope_, workspace_, output_tensor_, stream);
+        }
+        if (gate_ == GateMode::Standalone || (gate_ == GateMode::Fused && entry == Entry::Cached)) {
+            ops::sigmoid_mul(gate_tensor_, output_tensor_, stream);
         }
     }
 
@@ -552,6 +623,7 @@ public:
 
 private:
     PagedKVStorageLayout storage_layout_;
+    GateMode gate_;
     std::int32_t batch_;
     bool masked_;
     std::int32_t visible_;
@@ -571,6 +643,7 @@ private:
     DeviceBuffer cache_v_scale_;
     DeviceBuffer block_table_;
     DeviceBuffer output_;
+    DeviceBuffer gate_buffer_;
     std::size_t workspace_bytes_;
     WorkspaceArena workspace_;
     Tensor q_tensor_;
@@ -580,6 +653,7 @@ private:
     Tensor valid_columns_tensor_;
     Tensor table_rows_tensor_;
     Tensor output_tensor_;
+    Tensor gate_tensor_;
     PagedKVLayerView cache_view_;
     PagedKVBatchLayerView batch_cache_view_;
     ops::CausalAttentionExecutionEnvelope envelope_;
@@ -593,20 +667,22 @@ const char* storage_name(KvCacheStorage storage) {
         return "bf16";
     case KvCacheStorage::Int8Group64:
         return "int8";
-    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
-        return "rk4v4";
-    case KvCacheStorage::RK4V4E8:
-        return "rk4v4-e8";
-    case KvCacheStorage::RK2V4E8:
-        return "rk2v4-e8";
     case KvCacheStorage::Fp8E4M3Row256:
         return "fp8";
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        return "rk8v4";
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        return "rk4v4";
+    case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+        return "rk4v4-e8";
+    case KvCacheStorage::RotatedE8RootKeyInt4Value:
+        return "rk2v4-e8";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case KvCacheStorage::Bf16Packed:
+        return "bf16p";
     }
     return "unknown";
 }
@@ -724,15 +800,15 @@ void report(const Result& result) {
     const double pv_tflops     = result.pv_flops / seconds / 1.0e12;
     std::printf(
         "entry=%-6s geometry=%-14s kv=%-6s mapping=%-10s execution=%-5s cache=%-4s "
-        "B=%d W=%d contexts=%s valid=%s rows=%s "
+        "gate=%-10s B=%d W=%d contexts=%s valid=%s rows=%s "
         "workspace=%9zu peak=%9zu nodes=%zu calls=%d median=%10.3f us min=%10.3f us p95=%10.3f us "
         "logical_payload=%8.1f GB/s physical_payload=%8.1f GB/s math=%7.2f TFLOP/s\n",
         entry_name(result.entry), result.geometry.name, storage_name(result.storage),
         mapping_name(result.mapping), execution_name(result.execution), cache_name(result.cache),
-        result.batch, result.tokens, result.row_contexts.c_str(), result.valid_columns.c_str(),
-        result.table_rows.c_str(), result.workspace_bytes, result.workspace_peak,
-        result.graph_nodes, result.graph_calls, result.timing.median_us, result.timing.min_us,
-        result.timing.p95_us, logical_gbps, physical_gbps, tflops);
+        gate_name(result.gate), result.batch, result.tokens, result.row_contexts.c_str(),
+        result.valid_columns.c_str(), result.table_rows.c_str(), result.workspace_bytes,
+        result.workspace_peak, result.graph_nodes, result.graph_calls, result.timing.median_us,
+        result.timing.min_us, result.timing.p95_us, logical_gbps, physical_gbps, tflops);
     std::printf("  vectors K=%.0f V=%.0f bytes cache logical=%.0f physical=%.0f bytes "
                 "qk_flops=%.0f pv_flops=%.0f qk_full_op=%7.2f TFLOP/s "
                 "pv_full_op=%7.2f TFLOP/s unique_kv=%.0f bytes "
@@ -749,7 +825,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     std::ofstream output(path);
     if (!output) { throw std::runtime_error("failed to open CSV output"); }
     output
-        << "entry,geometry,kv_dtype,mapping,execution,cache,B,W,row_contexts,valid_columns,"
+        << "entry,geometry,kv_dtype,mapping,execution,cache,gate,B,W,row_contexts,valid_columns,"
            "table_rows,workspace_bytes,logical_bytes,physical_bytes,logical_cache_bytes,"
            "key_vector_bytes,value_vector_bytes,physical_cache_bytes,qk_flops,pv_flops,"
            "qk_full_op_tflops,pv_full_op_tflops,"
@@ -759,12 +835,13 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
         output << entry_name(result.entry) << ',' << result.geometry.name << ','
                << storage_name(result.storage) << ',' << mapping_name(result.mapping) << ','
                << execution_name(result.execution) << ',' << cache_name(result.cache) << ','
-               << result.batch << ',' << result.tokens << ',' << result.row_contexts << ','
-               << result.valid_columns << ',' << result.table_rows << ',' << result.workspace_bytes
-               << ',' << result.logical_bytes << ',' << result.physical_bytes << ','
-               << result.logical_cache_bytes << ',' << result.key_vector_bytes << ','
-               << result.value_vector_bytes << ',' << result.physical_cache_bytes << ','
-               << result.qk_flops << ',' << result.pv_flops << ',';
+               << gate_name(result.gate) << ',' << result.batch << ',' << result.tokens << ','
+               << result.row_contexts << ',' << result.valid_columns << ',' << result.table_rows
+               << ',' << result.workspace_bytes << ',' << result.logical_bytes << ','
+               << result.physical_bytes << ',' << result.logical_cache_bytes << ','
+               << result.key_vector_bytes << ',' << result.value_vector_bytes << ','
+               << result.physical_cache_bytes << ',' << result.qk_flops << ',' << result.pv_flops
+               << ',';
         const double seconds = result.timing.median_us * 1.0e-6;
         output << result.qk_flops / seconds / 1.0e12 << ',' << result.pv_flops / seconds / 1.0e12
                << ',' << result.unique_kv_bytes << ',' << result.unique_kv_bytes / seconds / 1.0e9;
@@ -799,9 +876,10 @@ void profile(Case& data, Entry entry, const Geometry& geometry, KvCacheStorage s
     }
     std::printf(
         "PROFILE entry=%s geometry=%s kv=%s mapping=%s dispatch=public execution=%s cache=%s "
-        "B=%d W=%d contexts=%.*s valid=%.*s rows=%.*s graph_calls=%d\n",
+        "gate=%s B=%d W=%d contexts=%.*s valid=%.*s rows=%.*s graph_calls=%d\n",
         entry_name(entry), geometry.name, storage_name(storage), mapping_name(options.mapping),
-        execution_name(execution), cache_name(cache), batch, width,
+        execution_name(execution), cache_name(cache),
+        gate_name(effective_gate(options.gate, entry)), batch, width,
         static_cast<int>(contexts.size()), contexts.data(), static_cast<int>(valid_columns.size()),
         valid_columns.data(), static_cast<int>(table_rows.size()), table_rows.data(),
         options.graph_calls);
@@ -824,20 +902,20 @@ std::vector<Geometry> selected_geometries(GeometryChoice choice) {
 std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
     if (choice == KvChoice::Bf16) { return {KvCacheStorage::BFloat16}; }
     if (choice == KvChoice::Int8) { return {KvCacheStorage::Int8Group64}; }
-    if (choice == KvChoice::RK8V4) { return {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64}; }
-    if (choice == KvChoice::RK4V4) { return {KvCacheStorage::RotatedInt4KeyInt4ValueGroup64}; }
-    if (choice == KvChoice::RK4V4E8) { return {KvCacheStorage::RK4V4E8}; }
-    if (choice == KvChoice::RK2V4E8) { return {KvCacheStorage::RK2V4E8}; }
     if (choice == KvChoice::Fp8) { return {KvCacheStorage::Fp8E4M3Row256}; }
+    if (choice == KvChoice::Rk8V4) { return {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64}; }
+    if (choice == KvChoice::Rk4V4) { return {KvCacheStorage::RotatedLloyd4KeyInt4Value}; }
+    if (choice == KvChoice::Rk4V4E8) { return {KvCacheStorage::RotatedInt4KeyInt4ValueE8}; }
+    if (choice == KvChoice::Rk2V4E8) { return {KvCacheStorage::RotatedE8RootKeyInt4Value}; }
     if (choice == KvChoice::Nvfp4) { return {KvCacheStorage::Nvfp4Group16}; }
     if (choice == KvChoice::K8V4) { return {KvCacheStorage::Fp8KeyNvfp4Value}; }
     return {KvCacheStorage::BFloat16,
             KvCacheStorage::Int8Group64,
-            KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
-            KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
-            KvCacheStorage::RK4V4E8,
-            KvCacheStorage::RK2V4E8,
             KvCacheStorage::Fp8E4M3Row256,
+            KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+            KvCacheStorage::RotatedLloyd4KeyInt4Value,
+            KvCacheStorage::RotatedInt4KeyInt4ValueE8,
+            KvCacheStorage::RotatedE8RootKeyInt4Value,
             KvCacheStorage::Nvfp4Group16,
             KvCacheStorage::Fp8KeyNvfp4Value};
 }
@@ -887,6 +965,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         const Options options = parse_options(argc, argv);
+        envelope_wide          = options.wide;
+        envelope_small_prefill = options.small_prefill;
+        envelope_fast_prompt   = options.fast_prompt;
         cudaStream_t stream   = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         DeviceBuffer flush(kFlushBytes);
@@ -903,7 +984,7 @@ int main(int argc, char** argv) {
                 options.row_contexts.empty() ? options.contexts.front() : 0;
             const RowProfile rows = make_row_profile(options, batch, width, context);
             Case data(geometry, storage, width, rows.contexts, rows.valid_columns, rows.table_rows,
-                      options.mapping);
+                      options.mapping, options.gate);
             const std::string context_name = profile_name(rows.contexts);
             const std::string valid_name   = profile_name(rows.valid_columns);
             const std::string table_name   = profile_name(rows.table_rows);
@@ -913,6 +994,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        std::printf("gate=%s\n", gate_name(options.gate));
         std::vector<Result> results;
         const std::vector<std::int32_t> context_profiles =
             options.row_contexts.empty() ? options.contexts : std::vector<std::int32_t>{0};
@@ -924,7 +1006,7 @@ int main(int argc, char** argv) {
                             const RowProfile rows =
                                 make_row_profile(options, batch, tokens, context);
                             Case data(geometry, storage, tokens, rows.contexts, rows.valid_columns,
-                                      rows.table_rows, options.mapping);
+                                      rows.table_rows, options.mapping, options.gate);
                             for (const Entry entry : {Entry::Append, Entry::Cached}) {
                                 if ((options.entry == Entry::Append && entry != Entry::Append) ||
                                     (options.entry == Entry::Cached && entry != Entry::Cached) ||
@@ -994,6 +1076,7 @@ int main(int argc, char** argv) {
                                         result.workspace_peak = data.workspace_peak();
                                         result.graph_calls =
                                             execution == Execution::Graph ? options.graph_calls : 1;
+                                        result.gate = effective_gate(options.gate, entry);
                                         result.timing.median_us /= result.graph_calls;
                                         result.timing.min_us /= result.graph_calls;
                                         result.timing.p95_us /= result.graph_calls;

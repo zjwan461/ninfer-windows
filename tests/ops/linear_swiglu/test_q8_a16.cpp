@@ -1,3 +1,4 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear_swiglu/linear_swiglu_test_common.h"
 
@@ -11,7 +12,8 @@ int dflash2_conformance() {
     using namespace ninfer::test::linear_swiglu;
     std::vector<std::int32_t> tokens;
     for (int t = 1; t <= 128; ++t) tokens.push_back(t);
-    for (int t : {129, 256, 1024}) tokens.push_back(t);
+    // 175/176 and 207/208 are the sm_86 DFlash2 route boundaries (q8_linear_swiglu_plan.cpp).
+    for (int t : {129, 175, 176, 207, 208, 256, 1024}) tokens.push_back(t);
     constexpr std::array graphs{1,  16, 32, 40, 41, 51, 52, 63,  64,
                                 65, 80, 81, 88, 89, 96, 97, 128, 129};
     return run_profile("LinearSwiGLU Q8_A16 DFlash2",
@@ -23,6 +25,10 @@ int main() {
     using namespace ninfer;
     using namespace ninfer::test::linear_swiglu;
 
+    if (!cuda_available()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
     try {
         // One public numerical case begins each materially distinct Q8 implementation interval;
         // selected endpoints exercise exact-T and predicated tails without inspecting selectors.

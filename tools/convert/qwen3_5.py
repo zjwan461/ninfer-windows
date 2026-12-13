@@ -1,16 +1,21 @@
 """Qwen3.5 architecture adapter: mathematical config, source axes, and packing groups.
 
-Dense/MoE text, Vision, MTP, DFlash, and DFlash2 share this explicit mapping.
+Dense/MoE text, Vision, MTP, DFlash, DFlash2 and a recurrent-depth loop adapter share this
+explicit mapping.
 Official checkpoint names and quantization assignments live in official_recipes.
 """
 
 from __future__ import annotations
 
-from math import isfinite, isqrt
+from dataclasses import replace
+from math import isqrt
 from pathlib import Path
-import struct
 from typing import Mapping
 
+from .config_fields import _f32, _fixed, _positive, _rope_source
+from .loop_adapter import Adapter, Writer as LoopWriter, read_adapter
+from .loop_adapter import write_entry as write_loop_entry, write_lora as write_loop_lora
+from .loop_adapter import write_mixer as write_loop_mixer
 from .model import Model, Parameter
 from .resources import load_resources
 from .sources.logical import LogicalSource, select_rows, transpose_source
@@ -23,52 +28,6 @@ _TEXT_ARCHITECTURES = {
     "Qwen3_5MoeForCausalLM": True,
     "Qwen3_5MoeForConditionalGeneration": True,
 }
-
-
-def _positive(value, name):
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{name}: expected a positive integer")
-    return value
-
-
-def _f32(value, name):
-    if type(value) not in (float, int):
-        raise ValueError(f"{name}: expected a real value")
-    try:
-        result = struct.unpack("<f", struct.pack("<f", value))[0]
-    except (OverflowError, struct.error) as error:
-        raise ValueError(f"{name}: not representable as F32") from error
-    if not isfinite(result) or result <= 0:
-        raise ValueError(f"{name}: expected positive finite F32")
-    return result
-
-
-def _fixed(config, key, value, label):
-    if key in config and (
-        config[key] != value
-        or isinstance(value, bool)
-        and type(config[key]) is not bool
-    ):
-        raise ValueError(f"{label}.{key}: expected {value!r}, got {config[key]!r}")
-
-
-def _rope_source(raw: dict, label: str) -> dict:
-    rope = {}
-    for field in ("rope_scaling", "rope_parameters"):
-        value = raw.get(field)
-        if value is None:
-            continue
-        if not isinstance(value, dict):
-            raise ValueError(f"{label}.{field}: expected an object")
-        for alias in ("type", "rope_type"):
-            _fixed(value, alias, "default", label + "." + field)
-        if "factor" in value and _f32(value["factor"], label + ".factor") != 1.0:
-            raise ValueError(f"{label}: scaled RoPE is not implemented")
-        for key, item in value.items():
-            if key in rope and rope[key] != item:
-                raise ValueError(f"{label}: conflicting RoPE field {key}")
-            rope[key] = item
-    return rope
 
 
 def text_config(source: dict, *, mtp: bool) -> dict:
@@ -215,91 +174,98 @@ def vision_config(source: dict, text: dict) -> dict:
     positions = result["num_position_embeddings"]
     if h % heads or (h // heads) % 4 or isqrt(positions) ** 2 != positions:
         raise ValueError("Vision head or square position geometry is invalid")
+    if "direct_format" in raw:
+        if raw["direct_format"] not in ("bf16", "fp32"):
+            raise ValueError("Vision direct_format must be bf16 or fp32")
+        result["direct_format"] = raw["direct_format"]
     return result
 
 
-_DRAFT_ARCHITECTURES = {
-    "dflash": "DFlashDraftModel",
-    "dflash2": "DFlash2DraftModel",
-    # DSpine keeps the DFlash architecture name in its checkpoint and is selected by its own
-    # code-bridge config block instead.
-    "dspine": "DFlashDraftModel",
-}
+# A recurrent-depth loop adapter (docs/looped-qwen.md) over Qwen3.5 Dense layers.
+LOOP_ARCHITECTURE = "LoopedQwen3_5Adapter"
+
+# The LoRA targets of `lora_targets: routing_and_out`: (logical role, source module).
+_LOOP_GDN_TARGETS = (
+    ("gdn/qkv", "linear_attn.in_proj_qkv"),
+    ("gdn/a", "linear_attn.in_proj_a"),
+    ("gdn/b", "linear_attn.in_proj_b"),
+    ("gdn/output", "linear_attn.out_proj"),
+)
+_LOOP_ATTENTION_TARGETS = (
+    ("attention/query", "self_attn.q_proj"),
+    ("attention/key", "self_attn.k_proj"),
+    ("attention/value", "self_attn.v_proj"),
+    ("attention/output", "self_attn.o_proj"),
+)
+_LOOP_MLP_TARGETS = (("mlp/up", "mlp.up_proj"), ("mlp/down", "mlp.down_proj"))
 
 
-def _dspine_bridge(raw: dict, backend: str, layers: int) -> dict:
-    """Validate the DSpine code-bridge blocks and normalize them to 0-based layer ids."""
-    draft = raw["dflash_config"]
-    if draft.get("draft_block_causal") is not True:
-        raise ValueError(f"{backend}: requires draft_block_causal")
-    for key, expected in (
-        ("selected_prefix_terminal", False),
-        ("selected_prefix_decode_mode", "serial"),
-        ("selected_prefix_feature_writes", True),
-        ("selected_prefix_feature_write_mode", "independent"),
-    ):
-        _fixed(draft, key, expected, backend)
-    if draft.get("conv_kernel_size") or draft.get("conv_group_size"):
-        raise ValueError(f"{backend}: the grouped convolution is not part of DSpine")
-    bridge = draft.get("selected_prefix_code_bridge")
-    if not isinstance(bridge, dict):
-        raise ValueError(f"{backend}: missing selected_prefix_code_bridge")
-    code_size = _positive(bridge.get("code_size"), backend + ".code_size")
-    rank = _positive(bridge.get("rank"), backend + ".rank")
-    eps = _f32(bridge.get("eps"), backend + ".code_bridge_eps")
-    if not 0 < eps < 1:
-        raise ValueError(f"{backend}: code bridge epsilon must be in (0,1)")
-    kappa = bridge.get("kappa")
-    if kappa is not None and _f32(kappa, backend + ".kappa") <= 0:
-        raise ValueError(f"{backend}: code bridge kappa must be positive")
-    feature = draft.get("selected_prefix_feature_layers")
-    if not isinstance(feature, list) or any(type(i) is not int for i in feature):
-        raise ValueError(f"{backend}: missing selected_prefix_feature_layers")
-    # The checkpoint writes one-based draft layer ids.
-    writes = tuple(i - 1 for i in feature)
-    if writes != tuple(range(layers)):
-        raise ValueError(f"{backend}: every draft layer must carry a bridge write")
-    refine = draft.get("selected_prefix_last_write_refine")
-    if not isinstance(refine, dict) or refine.get("kind") != "exact_sender":
-        raise ValueError(f"{backend}: requires an exact_sender last-write refinement")
-    if int(refine.get("version", 0)) != 1:
-        raise ValueError(f"{backend}: unsupported last-write refinement version")
-    if float(refine.get("weight", -1)) < 0:
-        raise ValueError(f"{backend}: last-write refinement weight must be nonnegative")
-    second = raw.get("code_bridge_second_pass")
-    if not isinstance(second, dict) or second.get("mode") != "serial_table":
-        raise ValueError(f"{backend}: requires code_bridge_second_pass serial_table")
-    if int(second.get("first_exact", -1)) != layers - 1:
-        raise ValueError(
-            f"{backend}: first_exact must be layers-1 (only the last write is redone)"
-        )
-    widths = {int(refine.get("head_topk", 0)), int(second.get("head_topk", 0))}
-    if len(widths) != 1:
-        raise ValueError(f"{backend}: refinement width differs between config blocks")
-    head_topk = widths.pop()
-    if head_topk & (head_topk - 1) or not 2 <= head_topk <= 64:
-        raise ValueError(f"{backend}: head_topk must be a power of two in [2,64]")
+def loop_config(adapter: Adapter, target: dict) -> dict:
+    """The `loop` component's config for a loop adapter in any published layout
+    (tools/convert/loop_adapter.py), in the forms the Qwen3.5 Dense loop runs: the 27B adapter's
+    RMS-matched entry, a mixer on every core layer reading the previous pass's core exit, one LoRA
+    rank in core and coda, no router."""
+    if "num_experts" in target:
+        raise ValueError("a loop adapter requires Qwen3.5 Dense mathematics")
+    begin, end = adapter.core
+    if adapter.coda_end > target["num_hidden_layers"]:
+        raise ValueError("loop adapter core and coda layers lie outside the target")
+    if adapter.width != target["hidden_size"]:
+        raise ValueError("loop adapter width differs from the target's hidden size")
+    if (adapter.entry_scale != "rms_match" or adapter.mixer_source != "core_exit"
+            or adapter.mixer_layers != tuple(range(begin, end))
+            or adapter.router_rank or adapter.coda_router_rank or adapter.delta_scale != "raw"):
+        raise ValueError("Qwen3.5 runs a loop adapter with an RMS-matched entry and a mixer on "
+                         "every core layer over the previous pass's core exit, without a router "
+                         "or matched deltas")
+    if adapter.coda_lora_layers and adapter.coda_lora_rank != adapter.lora_rank:
+        raise ValueError("loop adapter coda LoRA rank differs from the core's")
+    if adapter.trained_passes > adapter.max_passes:
+        raise ValueError("loop adapter trained passes exceed max_passes")
     return {
-        "code_size": code_size,
-        "rank": rank,
-        "eps": eps,
-        "kappa": None if kappa is None else _f32(kappa, backend + ".kappa"),
-        "feature_layers": list(writes),
-        "head_topk": head_topk,
+        "architectures": [LOOP_ARCHITECTURE],
+        "core_layers": [begin, end],
+        "coda_lora_layers": adapter.coda_lora_layers,
+        "lora_rank": adapter.lora_rank,
+        "lora_alpha": adapter.lora_alpha,
+        "mixer_rank": adapter.mixer_rank,
+        "entry_rank": adapter.entry_rank,
+        # Per-pass gate rows: pass p of T reads row min(p - 1, T_max - 2) of the pass table and
+        # row min(T - 1 - p, T_max - 2) of the remaining table.
+        "gate_slots": adapter.gate_slots,
+        "trained_passes": adapter.trained_passes,
+        "max_passes": adapter.max_passes,
+        "passes": adapter.passes,
+        "loop_cd": {"omega": adapter.cd_omega, "reference": adapter.cd_reference,
+                    "rms_match": adapter.cd_rms_match},
     }
 
 
 def draft_config(raw: dict, target: dict, backend: str) -> dict:
-    architecture = _DRAFT_ARCHITECTURES[backend]
+    architecture = "DFlash2DraftModel" if backend == "dflash2" else "DFlashDraftModel"
     _fixed(raw, "architectures", [architecture], backend)
     _fixed(raw, "model_type", "qwen3", backend)
     _fixed(raw, "hidden_act", "silu", backend)
     _fixed(raw, "attention_bias", False, backend)
-    _fixed(raw, "is_causal", backend == "dspine", backend)
+    # DFlash drafts attend across the whole block. A DFlash2 drafter may declare causal attention
+    # inside the block (RadixArk's Qwen4-35B-A3B drafter, served by SGLang as decoder attention).
+    causal = raw.get("is_causal", False)
+    if type(causal) is not bool or (causal and backend != "dflash2"):
+        raise ValueError(f"{backend}.is_causal: expected a boolean, True only for DFlash2")
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
-        ("num_target_layers", target["num_hidden_layers"]),
+    ):
+        _fixed(raw, key, value, backend)
+    if raw.get("num_target_layers") is not None:
+        _fixed(raw, "num_target_layers", target["num_hidden_layers"], backend)
+    # SGLang's draft options this engine does not implement must keep their plain values.
+    for key, value in (
+        ("use_gemma_norm", False),
+        ("attention_sink_bias", False),
+        ("partial_rotary_factor", 1.0),
+        ("rope_is_neox_style", True),
+        ("is_neox_style", True),
     ):
         _fixed(raw, key, value, backend)
     result = {"architectures": [architecture], "model_type": "qwen3"}
@@ -321,6 +287,8 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
         raw.get("rms_norm_eps", 1e-6), backend + ".rms_norm_eps"
     )
     rope = _rope_source(raw, backend)
+    for key, value in (("use_fope", False), ("partial_rotary_factor", 1.0)):
+        _fixed(rope, key, value, backend + ".rope_parameters")
     result["rope_parameters"] = {
         "rope_theta": _f32(
             rope.get("rope_theta", raw.get("rope_theta", 10_000_000)),
@@ -366,6 +334,29 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     if type(mask) is not int or not 0 <= mask < target["vocab_size"]:
         raise ValueError(f"{backend}: mask token outside target embedding")
     output = {"target_layer_ids": list(taps), "mask_token_id": mask}
+    if raw.get("num_target_layers") is None and draft.get("num_target_layers") is not None:
+        _fixed(draft, "num_target_layers", target["num_hidden_layers"], backend)
+    for key, value in (("attention_sink_bias", False), ("attention_mode", "gqa")):
+        _fixed(draft, key, value, backend)
+    for key in ("attention_value_scale", "projector_type"):
+        if draft.get(key) is not None:
+            raise ValueError(f"{backend}.{key} must be unset")
+    if causal:
+        output["causal"] = True
+    # What a tapped layer gives a DFlash2 drafter: the residual after it (the default; of a
+    # hyper-connection target the mean of its streams), or the next layer's attention read of its
+    # streams, which SGLang's Qwen4-35B-A3B drafter (RadixArk) was trained on.
+    feature = draft.get("target_feature")
+    if feature is not None:
+        if backend != "dflash2" or feature not in ("stream_mean", "attention_read"):
+            raise ValueError(
+                f"{backend}.target_feature: expected stream_mean or attention_read (DFlash2)"
+            )
+        if feature == "attention_read" and target.get("hc_count", 1) < 2:
+            raise ValueError(
+                f"{backend}.target_feature attention_read needs a hyper-connection target"
+            )
+        output["target_feature"] = feature
     if backend == "dflash2":
         for key in (
             "conv_kernel_size",
@@ -387,27 +378,6 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
                 _fixed(scope, key, expected, backend)
             if scope.get("final_logit_softcapping") not in (None, 0, 0.0):
                 raise ValueError("DFlash2 final_logit_softcapping must be disabled")
-    elif backend == "dspine":
-        block = raw.get("block_size")
-        if type(block) is not int or not 2 <= block <= 64:
-            raise ValueError(f"{backend}: block_size must be in [2,64]")
-        draft_vocab = raw.get("draft_vocab_size")
-        if draft_vocab is not None and draft_vocab != target["vocab_size"]:
-            raise ValueError(f"{backend}: draft_vocab_size differs from the target vocabulary")
-        for scope in (raw, draft):
-            for key, expected in (
-                ("sample_from_anchor", False),
-                ("input_embedding_scale", 1.0),
-                ("output_multiplier", 1.0),
-            ):
-                _fixed(scope, key, expected, backend)
-            if scope.get("final_logit_softcapping") not in (None, 0, 0.0):
-                raise ValueError("DSpine final_logit_softcapping must be disabled")
-        output["draft_block_causal"] = True
-        output["block_size"] = block
-        output["code_bridge"] = _dspine_bridge(
-            raw, backend, result["num_hidden_layers"]
-        )
     result["dflash_config"] = output
     return result
 
@@ -441,10 +411,20 @@ class _Builder:
         if selected is original or not _has_model_config(selected):
             return
         component = name.split("/", 1)[0]
+        if component == "loop":
+            return
         target = self.model.config
         if component in ("text", "mtp"):
-            actual = text_config(selected.config, mtp=component == "mtp")
             expected = target
+            if target.get("model_type") == "qwen4_exp_text":
+                from .qwen4_exp import mtp_config as flash_mtp_config, text_config as flash_text_config
+
+                actual = flash_text_config(selected.config)
+                if component == "mtp":
+                    actual = actual | flash_mtp_config(selected.config)
+                    expected = target | self.model.components["mtp"]["config"]
+            else:
+                actual = text_config(selected.config, mtp=component == "mtp")
             fields = {"hidden_size"}
             if name.endswith(("token_embedding", "output_head")):
                 fields.add("vocab_size")
@@ -516,8 +496,10 @@ class _Builder:
             elif component == "mtp":
                 compatible = index == 0
             else:
-                compatible = index < len(actual["layer_types"]) and (
-                    actual["layer_types"][index] == expected["layer_types"][index]
+                source_index = (self.model.source_layers[index]
+                                if self.model.source_layers is not None else index)
+                compatible = source_index < len(actual["layer_types"]) and (
+                    actual["layer_types"][source_index] == expected["layer_types"][index]
                 )
             if not compatible:
                 raise ValueError(
@@ -538,36 +520,39 @@ class _Builder:
         offset=0,
         rows=None,
         transpose=None,
+        split_source_name=None,
     ):
         shape = tuple(shape)
         original = shape if source_shape is None else tuple(source_shape)
 
         def factory(selected, format=None):
             self.validate_source(selected, store, name)
-            selected_name = source_name
-            if name.startswith("text/") and _has_model_config(selected):
-                if "text_config" not in selected.config:
-                    selected_name = selected_name.replace(
-                        "model.language_model.", "model.", 1
-                    )
-                elif "text_config" not in store.config and selected_name.startswith(
-                    "model."
-                ):
-                    selected_name = selected_name.replace(
-                        "model.", "model.language_model.", 1
-                    )
+            def remap(source_key):
+                if name.startswith("text/") and _has_model_config(selected):
+                    if "text_config" not in selected.config:
+                        return source_key.replace("model.language_model.", "model.", 1)
+                    if "text_config" not in store.config and source_key.startswith("model."):
+                        return source_key.replace("model.", "model.language_model.", 1)
+                return source_key
+
+            selected_name = remap(source_name)
+            selected_shape, selected_offset = original, offset
+            # Check the selected checkpoint, including recipe source overrides.
+            if split_source_name is not None and selected.has(remap(split_source_name)):
+                selected_name = remap(split_source_name)
+                selected_shape, selected_offset = shape, 0
             if transpose is not None:
                 if format is not None:
                     raise ValueError(f"{name}: transpose source requires value access")
                 ref = tensor_source(selected, selected_name, original)
                 return transpose_source(ref, transpose, shape)
-            if len(original) == 2 and offset == 0:
-                ref = matrix_source(selected, selected_name, original, format)
+            if len(selected_shape) == 2 and selected_offset == 0:
+                ref = matrix_source(selected, selected_name, selected_shape, format)
                 return select_rows(ref, rows) if rows is not None else ref
             if format is not None:
                 raise ValueError(f"{name}: provide an explicit encoded source mapping")
             return tensor_source(
-                selected, selected_name, shape, offset=offset, source_shape=original
+                selected, selected_name, shape, offset=selected_offset, source_shape=selected_shape
             )
 
         self.model.add(
@@ -579,7 +564,6 @@ class _Builder:
                 tuple(inputs),
                 direct,
                 residency=name.split("/", 1)[0],
-                source_name=source_name,
             )
         )
 
@@ -724,7 +708,8 @@ class _Builder:
         )
         self.group(prefix + "mlp/gate", prefix + "mlp/up")
 
-    def moe(self, prefix, source_prefix, store, config):
+    def moe(self, prefix, source_prefix, store, config, *, routed=True):
+        """The router, the shared expert and, with `routed`, the routed experts of one MoE."""
         h, e = config["hidden_size"], config["num_experts"]
         ir, shared = (
             config["moe_intermediate_size"],
@@ -747,7 +732,7 @@ class _Builder:
         )
         self.group(p + "router", p + "shared_score")
         gate_up, downs = [], []
-        for expert in range(e):
+        for expert in range(e if routed else 0):
             ep = p + f"experts/{expert}/"
             for role, half in (("gate", 0), ("up", 1)):
                 self.add(
@@ -757,6 +742,7 @@ class _Builder:
                     (ir, h),
                     source_shape=(e, 2 * ir, h),
                     offset=(expert * 2 + half) * ir * h,
+                    split_source_name=sp + f"experts.{expert}.{role}_proj.weight",
                     inputs=(prefix + "ffn_input",),
                 )
                 gate_up.append(ep + role)
@@ -767,11 +753,13 @@ class _Builder:
                 (h, ir),
                 source_shape=(e, h, ir),
                 offset=expert * h * ir,
+                split_source_name=sp + f"experts.{expert}.down_proj.weight",
                 inputs=(ep + "product",),
             )
             downs.append(ep + "down")
-        self.group(*gate_up)
-        self.group(*downs)
+        if routed:
+            self.group(*gate_up)
+            self.group(*downs)
         for role in ("gate", "up"):
             self.add(
                 p + "shared/" + role,
@@ -808,6 +796,61 @@ class _Builder:
             self.moe(prefix, source_prefix, store, config)
         else:
             self.dense(prefix, source_prefix, store, h, config["intermediate_size"])
+
+    def mtp(self, head, config, *, companion):
+        """The MTP head from `head`: the base checkpoint's, or a separately published one
+        (`companion`), whose norms may be stored as gains."""
+        h = config["hidden_size"]
+        self.add("mtp/input_projection", head, "mtp.fc.weight", (h, 2 * h),
+                 inputs=("mtp/stem_input",))
+        for role, field in (
+            ("embedding_norm", "pre_fc_norm_embedding"),
+            ("hidden_norm", "pre_fc_norm_hidden"),
+            ("final_norm", "norm"),
+        ):
+            self.add("mtp/" + role, head, "mtp." + field + ".weight", (h,))
+        self.block("mtp/layers/0/", "mtp.layers.0.", head, config, "full_attention")
+        if companion:
+            _offset_gain_norms(self.model, head, "mtp/")
+
+    def loop(self, adapter, config, target):
+        """A loop adapter's parameters, FP32 as stored: the workspace entry, each core layer's
+        cross-pass mixer and per-pass LoRA, and the coda layers' LoRA. Every adapter tensor maps to
+        exactly one parameter."""
+        h = target["hidden_size"]
+        begin, end = config["core_layers"]
+        d, heads = target["head_dim"], target["num_attention_heads"]
+        q, kv = heads * d, target["num_key_value_heads"] * d
+        kg = target["linear_num_key_heads"] * target["linear_key_head_dim"]
+        vg = target["linear_num_value_heads"] * target["linear_value_head_dim"]
+        nv, inter = target["linear_num_value_heads"], target["intermediate_size"]
+        widths = {
+            "gdn/qkv": (h, 2 * kg + vg),
+            "gdn/a": (h, nv),
+            "gdn/b": (h, nv),
+            "gdn/output": (vg, h),
+            "attention/query": (h, 2 * q),
+            "attention/key": (h, kv),
+            "attention/value": (h, kv),
+            "attention/output": (q, h),
+            "mlp/up": (h, inter),
+            "mlp/down": (inter, h),
+        }
+        writer = LoopWriter(self, adapter)
+        write_loop_entry(writer, h)
+        for layer in range(begin, end + config["coda_lora_layers"]):
+            if layer < end:
+                write_loop_mixer(writer, layer, h)
+            kind = target["layer_types"][layer]
+            targets = (
+                _LOOP_GDN_TARGETS if kind == "linear_attention" else _LOOP_ATTENTION_TARGETS
+            ) + _LOOP_MLP_TARGETS
+            for role, module in targets:
+                inputs, outputs = widths[role]
+                # The query and gate rows of each head, as text/layers/*/attention splits them.
+                write_loop_lora(writer, layer, module, role, inputs, outputs,
+                                query=(heads, d) if role == "attention/query" else None)
+        writer.finish()
 
     def vision(self, store, config, output_width):
         h, intermediate = config["hidden_size"], config["intermediate_size"]
@@ -905,78 +948,6 @@ class _Builder:
                 inputs=inputs,
             )
 
-    @staticmethod
-    def _dspine_version(store, name: str) -> None:
-        info = store.describe(name)
-        if info.shape != ():
-            raise ValueError(f"{name}: expected a scalar version tensor")
-        value = int(store.read_flat(name, 0, 1).reshape(-1)[0].item())
-        if value != 1:
-            raise ValueError(f"{name}: unsupported version {value}")
-
-    def dspine_bridge(self, store, prefix, index, layers, h, bridge):
-        """One draft layer's bridge read/write pair. Later layers read the target-context stream
-        too, so the read projection is shared with the context prefill exactly as DFlash shares
-        its K/V projections."""
-        code, rank = bridge["code_size"], bridge["rank"]
-        read = prefix + "bridge/read"
-        if index < layers - 1:
-            self.add(
-                read,
-                store,
-                "selected_prefix_bridge.early_read_weights",
-                (code, h),
-                source_shape=(layers - 1, code, h),
-                offset=index * code * h,
-            )
-        else:
-            self.add(read, store, "selected_prefix_bridge.read_weight", (code, h))
-        self.add(
-            prefix + "bridge/write",
-            store,
-            "selected_prefix_bridge.feature_write_weights",
-            (h, rank),
-            source_shape=(layers, h, rank),
-            offset=index * h * rank,
-        )
-
-    def dspine_shared(self, store, target, bridge):
-        """The bridge tensors every write and the last-write refinement read."""
-        for name in (
-            "draft_block_causal_version",
-            "last_write_refine_version",
-            "selected_prefix_bridge.independent_write_version",
-            "selected_prefix_bridge.terminal_disabled_version",
-        ):
-            self._dspine_version(store, name)
-        terminal = store.describe("selected_prefix_bridge.out.weight")
-        h, code, rank = target["hidden_size"], bridge["code_size"], bridge["rank"]
-        if terminal.shape != (code, rank):
-            raise ValueError("selected_prefix_bridge.out.weight: unexpected shape")
-        if bool(store.read_flat("selected_prefix_bridge.out.weight", 0, code * rank).any()):
-            raise ValueError(
-                "terminal-disabled checkpoint carries a nonzero terminal projection"
-            )
-        self.add(
-            "dspine/bridge/codebook",
-            store,
-            "selected_prefix_bridge.codebook",
-            (target["vocab_size"], code),
-        )
-        for name, field, shape in (
-            ("gate_projection", "gate.weight", (rank, code)),
-            ("gate_bias", "gate.bias", (rank,)),
-            ("predecessor_projection", "predecessor_gate.weight", (rank, code)),
-            ("value_projection", "prev.weight", (rank, code)),
-            ("final_read", "read_weight", (code, h)),
-        ):
-            self.add(
-                "dspine/bridge/" + name,
-                store,
-                "selected_prefix_bridge." + field,
-                shape,
-            )
-
     def draft(self, store, config, target, backend):
         h, d = target["hidden_size"], config["head_dim"]
         q, k = config["num_attention_heads"] * d, config["num_key_value_heads"] * d
@@ -1051,17 +1022,6 @@ class _Builder:
                         (2 * taps * groups, h),
                         inputs=(p + branch + "_input",),
                     )
-            if backend == "dspine":
-                self.dspine_bridge(
-                    store,
-                    p,
-                    i,
-                    config["num_hidden_layers"],
-                    h,
-                    draft["code_bridge"],
-                )
-        if backend == "dspine":
-            self.dspine_shared(store, target, draft["code_bridge"])
         if backend == "dflash2":
             rank = draft["selector_rank"]
             self.add(
@@ -1080,26 +1040,85 @@ class _Builder:
                 )
 
 
+def _offset_source(source: LogicalSource) -> LogicalSource:
+    return LogicalSource(
+        source.shape, source.label, lambda begin, end: source.read_values(begin, end) - 1.0
+    )
+
+
+def _offset_gain_norms(model: Model, store, prefix: str) -> None:
+    """A separately published head may store its RMSNorm weights as gains (1 + w) instead of
+    Qwen3.5's offsets w (the looped release's calibrated MTP head does). Like the release's own
+    loader, a head whose input, query and final norms are each under 5% negative is read as gains
+    and stored as offsets."""
+    norms = [
+        name
+        for name in model.parameters
+        if name.startswith(prefix) and name.endswith("_norm") and not model.parameters[name].inputs
+    ]
+    probes = {
+        "layers/0/input_norm": "mtp.layers.0.input_layernorm.weight",
+        "layers/0/attention/query_norm": "mtp.layers.0.self_attn.q_norm.weight",
+        "final_norm": "mtp.norm.weight",
+    }
+    if not all(store.has(source) for source in probes.values()):
+        return
+    negative = max(
+        float((model.parameters[prefix + name].source.values() < 0).double().mean())
+        for name in probes
+    )
+    if negative > 0.05:
+        return
+    for name in norms:
+        parameter = model.parameters[name]
+        factory   = parameter.source_factory
+        model.parameters[name] = replace(
+            parameter,
+            source=_offset_source(parameter.source),
+            source_factory=None
+            if factory is None
+            else lambda selected, format=None, factory=factory: _offset_source(
+                factory(selected, format)
+            ),
+        )
+
+
 def build_model(
     base: SafetensorsSource,
     *,
     components: tuple[str, ...] = ("text",),
     companions: Mapping[str, SafetensorsSource] | None = None,
     resource_overrides: Mapping[str, str | Path] | None = None,
+    loop_metadata: dict | None = None,
+    mtp_hidden: str = "final_norm",
 ) -> Model:
+    """`loop_metadata` is the loop adapter's metadata (component `loop`, from companions["loop"]);
+    `mtp_hidden` is the hidden state the MTP head reads: the final-normed state the base release's
+    head reads, or `pre_norm`, the last layer's residual (a head calibrated on it).
+
+    Components without `text` (`loop`, optionally with `mtp`) form a loop adapter overlay: the
+    engine attaches it to an artifact of the base model (--loop-adapter), whose `text` the
+    components target and whose components of the same names they replace."""
     selected = set(components)
-    if "text" not in selected or selected - {
-        "text",
-        "vision",
-        "mtp",
-        "dflash",
-        "dflash2",
-        "dspine",
-    }:
+    overlay = "text" not in selected
+    if overlay:
+        if "loop" not in selected or selected - {"loop", "mtp"}:
+            raise ValueError("a loop adapter overlay selects loop, optionally with mtp")
+    elif selected - {"text", "vision", "mtp", "dflash", "dflash2", "loop"}:
         raise ValueError("select text and supported optional components")
+    if mtp_hidden not in ("final_norm", "pre_norm") or (
+        mtp_hidden != "final_norm" and "mtp" not in selected
+    ):
+        raise ValueError("mtp_hidden is final_norm or pre_norm, and pre_norm requires mtp")
     companions = {} if companions is None else companions
     config = text_config(base.config, mtp="mtp" in selected)
-    records = {"text": {"config": config}}
+    records = {} if overlay else {"text": {"config": config}}
+    adapter = None
+    if "loop" in selected:
+        if "loop" not in companions or loop_metadata is None:
+            raise ValueError("selected loop requires its adapter source and metadata")
+        adapter = read_adapter(loop_metadata, companions["loop"])
+        records["loop"] = {"config": loop_config(adapter, config), "target": "text"}
     if "vision" in selected:
         records["vision"] = {
             "config": vision_config(base.config, config),
@@ -1108,7 +1127,9 @@ def build_model(
     if "mtp" in selected:
         architecture = "Qwen3_5MoeMTP" if "num_experts" in config else "Qwen3_5MTP"
         records["mtp"] = {"config": {"architectures": [architecture]}, "target": "text"}
-    for backend in ("dflash", "dflash2", "dspine"):
+        if mtp_hidden == "pre_norm":
+            records["mtp"]["config"]["hidden_input"] = "pre_norm"
+    for backend in ("dflash", "dflash2"):
         if backend in selected:
             if backend not in companions:
                 raise ValueError(f"selected {backend} requires its source")
@@ -1116,6 +1137,16 @@ def build_model(
                 "config": draft_config(companions[backend].config, config, backend),
                 "target": "text",
             }
+    h, r = config["hidden_size"], config["vocab_size"]
+    if overlay:
+        if resource_overrides:
+            raise ValueError("a loop adapter overlay has no frontend resources")
+        model = Model(records, overlay_target=config)
+        builder = _Builder(model)
+        if "mtp" in selected:
+            builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
+        builder.loop(adapter, records["loop"]["config"], config)
+        return model
     refs, resources, count, special = load_resources(
         base.root,
         vocab_size=config["vocab_size"],
@@ -1128,7 +1159,6 @@ def build_model(
         records, resources=resources, token_count=count, special_token_ids=special
     )
     builder = _Builder(model)
-    h, r = config["hidden_size"], config["vocab_size"]
     text_prefix = "model.language_model." if "text_config" in base.config else "model."
     builder.add(
         "text/token_embedding", base, text_prefix + "embed_tokens.weight", (r, h)
@@ -1139,7 +1169,7 @@ def build_model(
         else "lm_head.weight"
     )
     head_inputs = ("text/final_hidden",) + tuple(
-        c + "/final_hidden" for c in ("mtp", "dflash", "dflash2", "dspine") if c in selected
+        c + "/final_hidden" for c in ("mtp", "dflash", "dflash2") if c in selected
     )
     builder.add("text/output_head", base, head_source, (r, h), inputs=head_inputs)
     builder.add("text/final_norm", base, text_prefix + "norm.weight", (h,))
@@ -1148,23 +1178,12 @@ def build_model(
             f"text/layers/{i}/", text_prefix + f"layers.{i}.", base, config, kind
         )
     if "mtp" in selected:
-        builder.add(
-            "mtp/input_projection",
-            base,
-            "mtp.fc.weight",
-            (h, 2 * h),
-            inputs=("mtp/stem_input",),
-        )
-        for role, field in (
-            ("embedding_norm", "pre_fc_norm_embedding"),
-            ("hidden_norm", "pre_fc_norm_hidden"),
-            ("final_norm", "norm"),
-        ):
-            builder.add("mtp/" + role, base, "mtp." + field + ".weight", (h,))
-        builder.block("mtp/layers/0/", "mtp.layers.0.", base, config, "full_attention")
+        builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
-    for backend in ("dflash", "dflash2", "dspine"):
+    if "loop" in selected:
+        builder.loop(adapter, records["loop"]["config"], config)
+    for backend in ("dflash", "dflash2"):
         if backend in selected:
             if (
                 backend == "dflash2"

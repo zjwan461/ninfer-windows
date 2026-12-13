@@ -21,10 +21,11 @@
 
 Generation purpose 的 NInfer Engine 固定运行：
 
-- 一张 GPU；
+- 一张 GPU，或 Linux 上按层切成最多八个 pipeline stage 的多张 GPU（见第 8 节）；
 - 一个常驻模型实例；
-- 启动时确定的 `max_concurrency=1..8`；
-- 一个有界 FIFO 等待队列；
+- 启动时确定的 `max_concurrency=1..64`（`auto` 在权重加载后取能放下的最大值；speculative 后端与
+  自带 Engine core 的家族为 `1..8`）；
+- 一个有界 FIFO 等待队列（等待中的单 token 读取请求之间按剩余工作量交换位置，见 5.2）；
 - 不抢占已经激活的请求；
 - 每个 decode round 将全部 decode-ready 请求组成一个紧凑批次。
 
@@ -50,7 +51,21 @@ inactive cache 的保留而丢失完成能力。
 
 模型代码拥有数学公式、调用顺序、组件交接和状态转移。Config 提供层数、维度、Attention/GDN
 分布和 expert 几何等实例参数。当前标准架构入口是 `Qwen3_5ForCausalLM` 与
-`Qwen3_5MoeForCausalLM`；训练实例和物理权重分配作为数据进入对应实现。
+`Qwen3_5MoeForCausalLM`；训练实例和物理权重分配作为数据进入对应实现。Qwen3.8-Flash-Next
+（`Qwen4ExpForCausalLM`，`models/qwen4_exp`）是第二个显式模型族：它有自己的 load、executor 和
+Engine core（`runtime/engine/qwen4_exp_core`），共享 Qwen3.5 的 Frontend 与 Vision tower，并通过同一个
+公共 `ninfer::Engine` 服务请求。Gemma 4 26B-A4B（`Gemma4ForCausalLM`，`models/gemma4`）、Flint
+（`FlintForCausalLM`，`models/flint`）、DeepSeek-V4.1-Flash（`DeepseekV41ForCausalLM`，
+`models/deepseek_v41`）与 Inkling 2 Mini（`Inkling2ForCausalLM`，`models/inkling2`，引擎中第一个
+循环 Transformer：24 个存储层按 48 次访问执行）是另外四个显式模型族：各自拥有 load、executor 与
+Engine core（`runtime/engine/gemma4_core`、`flint_core`、`deepseek_v41_core`、`inkling2_core`），
+以各自的方言共享 Qwen3.5 的 Frontend，只在一个 GPU 上运行。
+这五个 Engine core 的上下文缓存共用 `runtime/engine/context_image_store.h`：序列整体状态在 pinned
+host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 checkpoint，executor 只提供
+`image_bytes`、`save_image`、`load_image`，以及 `--host-cache-sharing` 下的 `image_stable_bytes` 与
+`take_image_floor`：image 以整块（1024 个位置）的只追加缓存开头，同一序列状态的后续 image 共用这些
+host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从不依据相同的 token；会话 slot 的保存、恢复与
+清除在 `runtime/engine/session_slots.h`，由 worker 在两步之间执行。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定
@@ -120,6 +135,15 @@ Frontend 拥有模型家族的输入与输出语义：
 
 Frontend 可以预览一次模型输出将产生的语义效果，但只有 Engine 完成提交后才能发布该效果。
 Frontend 不拥有等待队列、cache catalog 或物理模型状态。
+
+结构化输出（`OutputOptions::format`，JSON object/schema）同样属于 Frontend：它在提交线程上用模型
+tokenizer 编译语法（XGrammar，按语法文本缓存），`OutputSession` 持有随 preview/commit 推进的 matcher，
+并以 `runtime::TokenMaskSource` 的形式暴露给 Program。Engine 在每次 `decode`/`advance_prefill`
+调用中按行借出这些 source；Program 在每个采样决策前向其索取 mask（投机轮按每个验证列、以该列之前的
+draft 为前缀计算），经 `SamplingConfig::token_mask` 交给采样 Op。Program 只读取 mask，不推进 matcher
+状态；因此 preview 永远不会看到语法外的 token，第 6.2 节的 accepted-prefix 规则不变。DFlash/DFlash2
+在轮内产生 draft，其 round 分为 proposal、target verify、accept 三段 CUDA Graph，受约束的轮在后两段
+之间读取 draft 并上传 mask。
 
 ### 2.3 Engine
 
@@ -222,6 +246,15 @@ Frontend 和 Parameters，最后释放 Model backing。Reader 与上传 staging 
 
 权重、State/KV backing、block-table matrices、workspace 与 CUDA Graph resources 在 Engine 开始接受请求前
 建立。运行期改变 ownership、mapping、frontier 与 replica placement，但不重建这些大块 Device allocations。
+
+启用模型挂起（`EngineOptions::suspend`）时，这些 Device allocations 位于固定虚拟地址（`core/vmm.h` 的
+`VmmRegion` 与两个 eviction pool），物理内存可以释放与重建而地址不变，因此 Parameters、Program 的
+tensor 视图与已捕获的 CUDA Graph 保持有效。挂起只在 Engine 空闲时进行：Program 把各 rank persistent
+arena 中除空闲 KV 页之外的字节复制到 host（`DeviceSnapshot`），然后释放 persistent、workspace 与权重的
+物理内存；恢复时在原地址重新映射，从 artifact（materializer 保留 Reader 与 device placement，按加载
+时的 direct-I/O 路径重新上传）或 host 副本恢复权重，再写回 persistent 字节。workspace 在请求之间不承载
+状态，恢复后直接使用新的物理内存。ModelInstance 编排两者的顺序与失败回滚；EngineCore 持有挂起状态、
+snapshot 和自动恢复策略，worker 在挂起期间不执行任何单元。
 
 ### 3.5 固定执行与原生参数
 
@@ -348,6 +381,10 @@ Session key 只是查找提示，不拥有 continuation。每个请求进入 Eng
 Scheduler 先确定唯一可尝试的 waiting request，ResourceManager 再为它选择缓存与资源终态。
 资源条件不能反向改变 FIFO 所有权。
 
+每次 admission 尝试前，Scheduler 按 PrefillOnly（arXiv 2505.07203）的规则重排等待中的单 token
+请求（决策读取）：它们只在彼此占有的队列位置之间交换，按 prompt token 数（含分支）减去已等待时间
+折算的 token 数（每秒 4096）升序，长读取不会被饿死；其他请求位置不变；存在 protected head 时不重排。
+
 FIFO head 暂时受 active incumbents 阻塞时，Scheduler 记录 protected head 和必须结束的 donor set。
 后续请求只有在 Program 证明以下条件时才能 backfill：
 
@@ -361,8 +398,35 @@ FIFO head 暂时受 active incumbents 阻塞时，Scheduler 记录 protected hea
 
 Scheduler 保证：
 
-- 同时最多一个 staged-prefill request；
-- 已有 decode work 不会被连续 prefill 饿死；
+- staged prefill 按 lane 持有；prefill unit 每次 worker boundary 推进一个 lane 的一个
+  chunk（剩余 prompt 最短的可运行 lane；被跳过 `kPrefillMaxSkip` 次的 lane 优先）。若该 chunk
+  是 prompt 的最后一段且可共享（`Program::prefill_batch_unit`：纯文本、段内无 capture、exact
+  tap 或 drafter 工作；带 grammar 的 request 以其 lane 采样记录中的首个 mask 采样自己的行），
+  其它 staged lane 同样可共享的最后一段在合计不超过
+  `prefill_chunk` 时并入同一次 pass（`Program::prefill_batch`），随后各 lane 按 lane 顺序各自
+  完成 prefill step。分支读取（`Engine::submit_branches`）的 step 总以这种 pass 运行，但 pass
+  只含它自己的 segment（前缀的最后一段与分支块），不并入其它 lane，因此它的答案不取决于同时
+  运行的其它请求。lane 在其 staged prefill 完成、settle 或 cancel 时从集合中清除。默认情况下
+  staged prefill 期间不进行 admission，除非每个 staged prefill 都只剩可共享的最后一段：此时新
+  request 被接纳并可加入同一次 pass。启用 `concurrent_prefill`（`--concurrent-prefill`）后，由于
+  prefill 不持有 resource transaction，admission 可以在其它 request prefill 期间进行（仍受 open
+  global topology transition 与 decode 连续性的门控），多个 request 可以同时处于 staged-prefill
+  状态。admission 门打开时，一个 boundary 接纳所有能立即进入空闲 lane 的等待 request，使同时
+  到达的短 request 共享一次 prefill pass。`Engine::submit_group` 在一次 queue lock 下按序入队
+  一组 request（先为整组预留容量，任一成员出错则整组都不入队），worker 因此在同一 boundary
+  看到整组，而不是先启动第一个、其余在它的 pass 期间才到达（serve 的 decision read 与 rerank
+  window 即如此提交）；
+- Gemma 4、Flint、Inkling 2 与 DeepSeek-V4.1 的 Engine core 同样共享 prompt pass：剩余 prompt
+  最短的请求的 prefill step 按同一顺序带上其它正在 prefill 的纯文本 prompt 的下一步，合计不超过
+  `prefill_chunk`；不结束其 prompt 的 step 可截到剩余空间（至少 64 token）。executor 的
+  `forward_pieces` 让投影、norm、router、expert 与 head 一次处理所有行，KV、窗口环、卷积与循环
+  状态、Engram 历史和 attention 则按各自的序列运行；一行的算术随 pass 的宽度而定，与多请求的
+  decode step 相同。带 media 或分支的 prompt、DSpine drafter（Inkling 2 还有 DFlash2）、
+  DeepSeek 的 prefill tail 与 host/disk expert 的 prompt span 单独运行；
+- 已有 decode work 不会被连续 prefill 饿死：只要有 decode work，每个 prefill unit 之前先运行
+  `decode_rounds_per_prefill` 个 decode（或 control）unit（按该 unit 的 token 数相对一个 chunk
+  成比例，至少一个；`0` 为 `prefill_chunk / 64`，`1` 为严格交替），短 prompt 因此一轮之后即可
+  prefill；
 - decode round 包含所有且仅包含当前 decode-ready requests；
 - batch 使用精确 `B`，不以 inactive lane padding 到 `max_concurrency`。
 
@@ -375,7 +439,9 @@ prefill，不创建另一条调度路径。
 
 - waiting queue 或 FIFO head 变化；
 - lane 释放；
-- staged-prefill gate 变化；
+- staged-prefill lane 集合变化（prefill 完成、staged lane 进入 terminal 或 cancel 均会清除对应
+  lane；每个 prefill unit 边界本身也是 admission 检查点，使等待中的新 request 可以进入空闲
+  lane 与其它 request 的 prefill 重叠）；
 - resource transition 到达终态；
 - Program 的全局资源 revision 变化。
 
@@ -428,6 +494,11 @@ Program-owned provisional state
 Engine 对每行输出进行 Frontend preview，形成 accepted-prefix decision，再用一次
 `Program::commit` 或 `Program::abort_pending` 消费整个 batch。Program 同时提交或回滚该 prefix
 对应的 Main/backend KV、recurrent state、RNG 和 speculative state。
+
+投机轮的 recurrent fold 在 commit 中入队到 Program stream 后即返回，不等待设备完成：之后读写该 state
+的 decode、capture、transfer 与 prefill 都在同一 stream 上排在它之后，host 不读取 fold 的结果。只有
+terminal DFlash 行经 pinned ingress 追加 context 时才在 commit 内同步，因为下一轮提交会改写该 ingress。
+fold 的设备错误在下一次同步时作为执行失败报告。
 
 非取消行遵循：
 
@@ -515,6 +586,56 @@ Cancellation 不修改 in-flight mapping，也不从未完成的 active state �
 Cleanup 顺序必须先终止 Program 中未决的 resource/model transaction，再释放 active state，最后清空
 ResourceManager 与完成所有 request response。内部不变量错误不能降级成 cache miss、等待或重试。
 
+Worker 捕获的 host 侧异常（CUDA 错误直接终止进程，不会到达这里）先同步 device（恢复与锁存都会释放
+物理状态，二者都必须先等待已发出的工作），再尝试恢复而不是永久锁存：执行同样的 Program cleanup 与
+ResourceManager 清空，以错误完成 active lanes 与 materializing request，保留尚未触及物理状态的 FIFO
+队列。只有 cleanup 后 Program 没有打开的 transaction、`physical_usage()` 的 Device/Host State 与 KV
+占用全部为零时才继续服务；否则，或连续八次恢复之后的下一次失败时，才锁存为 Engine-wide failure，
+`is_available()` 此后为 false。连续指其间没有 work unit（control batch、prefill step、decode round）
+完成，且相邻两次失败相隔不到 30 秒（`runtime/engine/worker_recovery.h` 的 `RecoveryStreak`）：每次恢复
+都经过验证，相隔更久的失败不是该上限要阻止的紧密循环，例如一个客户端反复重发同一个在 admission 时
+耗尽内存的请求。
+恢复清空整个 context cache 而不是把不变量错误解释成 cache miss；启动时 pinned 的 prompt graft 随之
+释放，因此在确认物理占用为零之后按启动时的同一路径重新注入并登记为 external shared prefix，失败则锁存；`RuntimeStats::engine_recoveries`
+计数每次恢复。修复后的缺陷不再能从公开 API 触发，因此 `runtime/engine/worker_fault.h` 提供验证
+接缝：`arm_worker_failures(N)` 让随后 N 个 prefill unit 在 Program 执行后抛出，使恢复必须释放持有
+live KV 与 State 的 lane；未启用时每个 prefill unit 只多一次 relaxed atomic load。
+
+数值失败（logits 非有限，sampler 返回 `ops::kSamplerNonFiniteToken`，或 licensed token 超出公开词表）
+不是 Engine 缺陷，也不终止服务。到达 MoE router 的 NaN（溢出的 hidden state）按 `ops::route_order` 当作最小的
+有限分数，仍选出范围内互不相同的 expert，于是 NaN 沿 residual 到达 logits，而不是以越界 expert id 让设备
+出错。decode round 中 Program 把该行的越界 token 置为 0 并在
+`PendingBatch::numerical_fault(row)` 上报告；`commit_pending` 以 `RequestErrorKind::NumericalFailure`
+结束该行的请求，其 sequence 按取消的方式释放（接受 0 个 token），其余行照常提交：该 sequence 此前发布
+的状态都由更早的有限 logits 担保。prompt 末尾的第一个 token 非有限时没有这样的担保（该次 prefill
+写入的 KV、State 与途中采集的前缀快照都可能已被污染），Program 抛出 `runtime::NumericalFault`，worker
+走与 out-of-memory 相同的恢复并以 `NumericalFailure` 完成 active 请求；context transaction 期间的
+decode 行失败也走这条路。GGUF 家族的 core（Flash-Next、Gemma 4、Flint、DeepSeek、Inkling 2）没有 Engine 级
+恢复：它们只结束该请求，并在 prompt 阶段失败时丢弃所有是该 prompt 前缀的已存前缀映像。验证接缝
+`arm_decode_numerical_faults(N)` 与 `arm_prefill_numerical_faults(N)` 位于同一头文件。
+
+设备停止完成工作时 CUDA 不报告任何错误，等待它的线程永远停在驱动里。`core/device_wait.h` 用两种监视
+结束这样的进程。其一监视每个线程的设备等待：`src/` 中等待设备的代码一律调用 `wait_for_stream`、
+`wait_for_event`、`wait_for_device`、`copy_and_wait`、`copy_between_devices_and_wait`、`fill_and_wait`；
+可能隐式等待设备的调用经由 `free_device_memory`（`cudaFree`）、`free_host_memory`、
+`unregister_host_memory`、`launch_graph`（launch 队列已满时等待）与 `DeviceWaitScope`（`vmm::unmap`、
+`vmm::set_access`）。`copy_and_wait`、`copy_between_devices_and_wait` 与 `fill_and_wait` 在 CUDA 调用之后还等待
+legacy stream：pageable 拷入、设备间拷贝与设备 memset 在调用返回时未必落地，而 `DeviceContext` 的
+non-blocking stream 不与 legacy stream 同步。Engine 的 worker 与调用方线程（suspend、resume、slot 操作、score）持有
+`DeviceWaitWatch`，以名字出现在消息中；其他线程（例如加载模型的启动线程）以操作系统线程号出现。其二是
+设备探针：`DeviceContext` 的每个 rank 持有其设备的探针，进程内一个线程每 5 s 在独立的最高优先级 stream
+上向使用中的设备提交一次 4 字节拷入、单线程 kernel 与拷回。设备在最近一次受监视的等待、取得探针或请求提交
+（`note_device_use`）之后 30 s 内（停止限值更短时取该限值）视为使用中；此后不再提交探针，空闲的 GeForce
+得以降频，空闲期间停止的设备在下一个请求时才被发现。探针不依赖任何线程的等待，因此也覆盖因 launch
+队列已满而停在 kernel launch 中的线程，以及 pageable 内存的异步拷贝。探针的 stream、event、内存
+与 kernel 在第一个持有者的线程上创建并先运行一次，此后不再分配或加载任何东西。等待或探针持续停止限值
+（`DeviceWaitWatch::kStallLimit`，120 s；`NINFER_DEVICE_STALL_SECONDS` 可改，0 关闭两者），且期间该设备
+的 host service（`CudaHostHandshake` 与 Flash-Next expert misses 服务的应答）没有任何进展时，进程打印
+线程或设备与等待种类后 `std::abort()`，与 CUDA 错误的处理相同；只有新进程才能恢复设备。检查线程自身
+停顿 2 s 以上（停止信号、调试器、暂停的容器）时，所有等待与探针重新计时。两种监视都看不到的只剩一种
+情形：只有一个 stream 停止，而停在它上面的线程正处于未包装的隐式等待（kernel launch 或 pageable
+拷贝）中。
+
 ---
 
 ## 8. 物理执行的顶层约束
@@ -524,18 +645,19 @@ ResourceManager 与完成所有 request response。内部不变量错误不能�
 - Program 在启动时建立固定数量的 control/state/table resources；
 - growing KV 由共享 paged pools 支持，active request 持有完整增长 reservation；
 - 一个 GPU execution unit 内 State/KV mapping 保持稳定；
-- CUDA Graph 按合法 exact-`B` topology 建立，request identity 和 page IDs 是稳定输入数据，不是 graph key；
+- CUDA Graph 按合法 exact-`B` topology 建立（`B<=8`；更宽的 ordinary decode round 直接 launch kernels），
+  request identity 和 page IDs 是稳定输入数据，不是 graph key；
 - ordinary decode 不运行 catalog scan、pressure search 或后台 replica scan；
 - workspace 是 Program 启动时统一规划的 backing，Vision、Text 和 speculative schedule 按互斥 lifetime
-  使用其内部区域。
-- MTP 的 verify window `V`（每轮最多 `V` 个 draft，`V <= 15`）与 MTP 提议深度 `K` 分离。没有 n-gram
-  draft 时 `V = K`；启用 `--ngram chain` 时 `V = max_drafts`，每轮在 `K+1` 与 `V+1` 两种宽度之间选择
-  （某行可用 draft 达到 `K+3` 才用 `V+1`）。每种宽度拥有独立的 CUDA Graph family 与 ReplaySSM record
-  视图，交替的轮次不会更新彼此的 executable；宽轮 profile 的 topology class 来自 attention Op 的
-  `causal_softmax_attention_topology_class`。
-- n-gram draft pool 属于 Program，由同一 Program 的所有 lane 共享，只在 Engine worker 中修改；每个
-  sequence 只保存已报告给 pool 的 ledger 前缀长度，并在请求重新绑定 ledger、retire 和 session restore
-  时归零。pool 只影响 draft 内容，不改变 verify、accept 或提交语义。
+  使用其内部区域；
+- 多 GPU 时（`--devices A,B,...`，Linux）模型按层切成 pipeline stage，每个 stage 整层拥有自己的权重、
+  KV plane、GDN state、replay records 和 workspace，位于各自设备上；仍然是一个 Program、一个 KV page
+  allocator（每个 plane 绑定一个 rank）、一个 Scheduler 和一个 commit 序列。embedding、head、round state、
+  sampling 和 MTP 留在 rank 0，residual 经 `StageLink` 逐 stage 传递并由最后一个 stage 送回。KV 容量取各设备
+  可承载页数的最小值。产物为许多 Use 只存一份的 auxiliary（输入列 gather、Hadamard 符号向量）只物化在
+  rank 0；Model 为每个读取它的其他 rank 保留一份副本（`AuxiliaryReplicas`，两个模型族共用），Use 读取
+  权重所在设备上的那一份，因此没有 P2P 的设备之间也不会跨卡访存。设计与限制见
+  [pipeline-stages.md](pipeline-stages.md)。
 
 容量查询消费与执行同源的逐层参数和 Use。Allocation scope 同时用于布局计算与实际执行；
 顺序互斥的 scratch 取峰值，跨阶段仍活跃的数据计入完整存活期。Vision handoff 保留至 Text
@@ -579,6 +701,10 @@ checkpoint catalog。
 | 原生参数与固定模型调用 | `src/models/qwen3_5/execution/` |
 | Program 规划、存储与事务 | `src/models/qwen3_5/program/` |
 | Frontend 与模型状态布局 | `src/models/qwen3_5/frontend/`, `state/` |
+| Qwen3.8-Flash-Next 模型族与其 Engine core | `src/models/qwen4_exp/`, `src/runtime/engine/qwen4_exp_core.*` |
+| Gemma 4、Flint、DeepSeek-V4.1-Flash、Inkling 2 模型族与其 Engine core | `src/models/gemma4/`, `src/models/flint/`, `src/models/deepseek_v41/`, `src/models/inkling2/`, `src/runtime/engine/{gemma4,flint,deepseek_v41,inkling2}_core.*` |
+| 这五个模型族的上下文缓存与会话 slot | `src/runtime/engine/context_image_store.h`, `src/runtime/engine/session_slots.h` |
+| 每卡 route profile 与 calibration | `src/runtime/engine/device_profile.*`, `src/calibration/`, `src/ops/common/device_route.*` |
 | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV, raw transfers | `src/core/` |
 | generic `.ninfer` framing, descriptors, binding primitives, materialization | `src/artifact/` |
 | semantic Ops | `src/ops/`, `include/ninfer/ops/` |
@@ -591,8 +717,12 @@ checkpoint catalog。
 
 这些路径用于定位当前 authority，不把文件拆分固化为外部接口。
 
-`include/ninfer/engine.h` 与 `include/ninfer/types.h` 是 in-tree application 使用的 opaque Engine
-interface 和 owning host values；NInfer 当前不安装或导出 C++ SDK。`include/ninfer/ops/` 是
+`include/ninfer/engine.h` 是 in-tree application 使用的 opaque Engine interface；owning host values
+按领域分布在 `include/ninfer/` 的头文件中：`base.h`、`model_enums.h`、`kv_cache_storage.h`、
+`startup.h`、`engine_options.h`、`request.h` 与 `observability/{execution,resources,snapshot}.h`。
+`types_fwd.h` 声明其中全部 struct、class 与 enum；只按引用、指针使用类型或不使用 enumerator 的头文件包含
+它而非定义头文件。`types.h` 汇总这些头文件，只有 `engine.h` 包含它；其他代码包含定义所用类型的头文件。NInfer 当前不
+安装或导出 C++ SDK。`include/ninfer/ops/` 是
 repository-internal semantic Op contracts。`.ninfer` 是唯一 C++ 产品 artifact，不通过扩展名检测、
 兼容 shim 或第二套产品入口加载其他格式。CLI、server 和 inference benchmark 只通过公共 Engine
 推理；converter 不提供 Python model-inference route。
@@ -609,3 +739,56 @@ fixed-shape 和 device-specialized 实现）都归 `src/ops`。
   和 consumer address contract；
 - [Op development](op-development.md)：Op 正确性与性能准入；
 - [CLI](../cli.md)与 [HTTP serving](../serving.md)：外部行为。
+
+## Structured output transaction
+
+`StructuredOutputOptions` crosses the public Engine boundary as schema data. Frontend compiles it
+with a tokenizer-specific XGrammar compiler (bounded 256 MiB cache) and creates a request-owned
+`GrammarState`. Engine passes the same state through the base plan, admission plan, and request
+control. Sequence/checkpoint/cache state never owns it. OutputSession previews on a fork and
+moves the fork into the committed state only after Program commit succeeds. Cancellation before
+output preview advances no grammar state.
+
+CLI and serving use the shared product prompt adapter to expose an explicit response format and
+schema as a leading instruction before preparation. It retains caller message contents and remaps
+explicit cache boundaries if a system message is inserted. This aligns model behavior with the
+constraint, especially when an automatic tool-call alternative remains available; enforcement
+still belongs to the matcher. Requests without a format are unchanged.
+
+The model frontend supplies its reasoning-close delimiter and native tool envelope. The text layer
+composes these with the final JSON grammar into one matcher. Thus a candidate token, or a speculative
+block, may cross from reasoning into tool calls or final JSON without an out-of-band phase switch.
+The first reasoning-close delimiter ends unrestricted reasoning. The model's tool grammar uses
+declared names and optional non-strict parameters in prompt declaration order. OutputSession also previews and
+commits forced thinking-control tokens through the matcher; the injected closure cannot leave the
+grammar in the reasoning phase. Framing and grammar state have identical rollback/commit ownership.
+
+Program reserves vocabulary bitsets in its planned persistent device arena and owns pinned host
+staging. Prefill sampling uses the mask installed with the request. An ordinary or MTP round
+starts each structured lane's mask job (a fork of its grammar; MTP supplies the round's draft
+prefixes, whose columns fill in parallel) on host threads before launch; a non-blocking upload
+stream collects the jobs in a host function, uploads their columns and records an event, and the
+round's graph waits on that event (an external event node) just before it samples, so the masks
+compute while the forward pass runs. DFlash/DFlash2 must first generate device drafts: their graph
+captures D2H draft transfer and a host function that starts the lanes' jobs from them, then target
+verification, then a host function that collects the jobs and the H2D mask transfer before the
+acceptance. Host functions call no CUDA API; they capture exceptions for rethrow after stream
+synchronization and before any token can be published. All node addresses belong to Program and
+outlive graph replay. A structured lane whose last masks took over 4 ms verifies no drafts (its
+extent is zero) until they are cheap again. Its next mask then computes ahead: the Engine asks
+`Program::structured_readiness` for every decode-ready lane before a round, which starts the
+lane's job at its committed ledger frontier and leaves the lane out of rounds until the job is
+ready; the round adopts the finished job instead of starting one. A job that fails, or runs over
+5 s, ends that request with an explicit error.
+
+Draft frames are compact at each round's actual proposal width, which may be narrower than the
+maximum ngram/copy window. D2H staging must preserve the fixed host-row pitch used by the grammar
+callback; a contiguous whole-frame copy cannot substitute for row-strided transfer. Graph replay
+must retain this mapping for every compact row, independently of its physical lane.
+
+SamplingConfig carries an optional bitset pointer and column stride. Column i describes the
+grammar after drafts[0..i). The mask is applied before penalties and sampling filters. After an
+illegal draft or EOS, suffix columns are unreachable and need no grammar traversal. Every reachable
+mask must be nonempty. Raw-logit fast paths require a null mask. Draft proposal probabilities are
+unchanged; target p is constrained and normalized before the existing p/q and residual calculation.
+Existing KV, recurrence replay, token-count, and terminal-prefix commit rules remain authoritative.

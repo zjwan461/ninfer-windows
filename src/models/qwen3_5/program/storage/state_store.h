@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/state/state_image.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -97,15 +98,20 @@ class StateImageStore {
 public:
     StateImageStore(qwen3_5::StateImageDevicePool& device, qwen3_5::HostStatePool* host,
                     std::uint32_t logical_capacity)
+        : StateImageStore(device, host, logical_capacity,
+                          static_cast<std::uint32_t>(std::max(device.slot_count(), 0))) {}
+
+    // The store owns the pool's first `device_slots` slots; the pool's later ones stay with the
+    // Program (the stop-string hold images of a catalog Program).
+    StateImageStore(qwen3_5::StateImageDevicePool& device, qwen3_5::HostStatePool* host,
+                    std::uint32_t logical_capacity, std::uint32_t device_slots)
         : device_(&device), host_(host), objects_(logical_capacity),
-          free_objects_(logical_capacity),
-          free_device_slots_(static_cast<std::size_t>(device.slot_count())),
-          free_object_count_(logical_capacity),
-          free_device_count_(static_cast<std::uint32_t>(device.slot_count())) {
-        if (logical_capacity == 0 || device.slot_count() <= 0 ||
-            logical_capacity < static_cast<std::uint32_t>(device.slot_count()) ||
-            (host != nullptr && logical_capacity < static_cast<std::uint32_t>(device.slot_count()) +
-                                                       host->capacity())) {
+          free_objects_(logical_capacity), free_device_slots_(device_slots),
+          free_object_count_(logical_capacity), free_device_count_(device_slots) {
+        if (logical_capacity == 0 || device_slots == 0 || device.slot_count() <= 0 ||
+            device_slots > static_cast<std::uint32_t>(device.slot_count()) ||
+            logical_capacity < device_slots ||
+            (host != nullptr && logical_capacity < device_slots + host->capacity())) {
             throw std::invalid_argument("StateImageStore capacity is inconsistent");
         }
         for (std::uint32_t index = 0; index < logical_capacity; ++index) {
@@ -150,7 +156,7 @@ public:
         return allocate(StateImageRole::ReservedDestination, false);
     }
 
-    [[nodiscard]] std::optional<StateImageHandle> reserve_reset(cudaStream_t stream = nullptr) {
+    [[nodiscard]] std::optional<StateImageHandle> reserve_reset(RankStreams stream = {}) {
         std::optional<StateImageHandle> handle = allocate(StateImageRole::ActiveMutable, true);
         if (!handle) { return std::nullopt; }
         try {
@@ -164,7 +170,7 @@ public:
         return handle;
     }
 
-    void activate_reset(StateImageHandle handle, cudaStream_t stream = nullptr) {
+    void activate_reset(StateImageHandle handle, RankStreams stream = {}) {
         Object& object = require(handle);
         if (object.role != StateImageRole::ReservedDestination || !object.device_slot ||
             object.source_pins != 0 || object.destination_pinned || has_pending_replica(object)) {
@@ -173,6 +179,21 @@ public:
         device_->zero_slot(*object.device_slot, stream);
         object.content_epoch = next_epoch();
         object.role          = StateImageRole::ActiveMutable;
+    }
+
+    // Hybrid prefix cache: a reserved Device destination whose slot the caller filled with a
+    // stream-ordered copy becomes the active image (snapshot restore) or an immutable checkpoint
+    // (prefill tap). The copy is ordered before any consumer on the same stream.
+    void activate_copied(StateImageHandle handle) {
+        Object& object       = require_copied_destination(handle);
+        object.content_epoch = next_epoch();
+        object.role          = StateImageRole::ActiveMutable;
+    }
+
+    void publish_copied_checkpoint(StateImageHandle handle) {
+        Object& object       = require_copied_destination(handle);
+        object.content_epoch = next_epoch();
+        object.role          = StateImageRole::CheckpointImmutable;
     }
 
     [[nodiscard]] bool valid(StateImageHandle handle) const noexcept {
@@ -200,6 +221,14 @@ public:
 
     [[nodiscard]] std::uint64_t content_epoch(StateImageHandle handle) const {
         return require(handle).content_epoch;
+    }
+
+    // The Host replica's bytes, or nothing when the image has no Host replica.
+    [[nodiscard]] std::optional<qwen3_5::HostStateImageConstView>
+    host_view(StateImageHandle handle) const {
+        const Object& object = require(handle);
+        if (host_ == nullptr || !object.host_slot) { return std::nullopt; }
+        return host_->view(*object.host_slot);
     }
 
     [[nodiscard]] std::uint32_t source_pins(StateImageHandle handle) const {
@@ -236,20 +265,9 @@ public:
         return *object.device_slot;
     }
 
-    // Fork-local (session persistence): read access to a published Host replica so a snapshot
-    // can serialize a demoted StateImage without forcing it back onto the device.
-    [[nodiscard]] qwen3_5::HostStateImageConstView host_view(StateImageHandle handle) const {
-        const Object& object = require(handle);
-        if (host_ == nullptr || !object.host_slot) {
-            throw std::logic_error("StateImage has no published Host replica");
-        }
-        return host_->view(*object.host_slot);
-    }
-
-    // Fork-local (session persistence): mint a HostOnly CheckpointImmutable image directly from
-    // host bytes - the shape a demoted checkpoint has - so a snapshot restore can land
-    // checkpoints without a free Device slot. Returns nullopt when the Host pool is absent or
-    // full.
+    // Session restore lands a checkpoint image from snapshot bytes as a HostOnly
+    // CheckpointImmutable image, the shape a demoted checkpoint has, so it needs no Device slot.
+    // Returns nullopt when the Host pool is absent or full.
     [[nodiscard]] std::optional<StateImageHandle>
     adopt_host_image(const qwen3_5::HostStateImageConstView& source) {
         if (host_ == nullptr || source.data == nullptr || source.layout == nullptr ||
@@ -514,7 +532,7 @@ public:
                                   source);
     }
 
-    void enqueue_device_to_host(const StateImageTransfer& transfer, cudaStream_t stream = nullptr) {
+    void enqueue_device_to_host(const StateImageTransfer& transfer, RankStreams stream = {}) {
         validate_transfer(transfer);
         Object& object = require(transfer.source_);
         if (transfer.direction_ != StateTransferDirection::DeviceToHost || host_ == nullptr ||
@@ -526,7 +544,7 @@ public:
     }
 
     [[nodiscard]] std::optional<StateImageTransfer>
-    begin_device_to_host(StateImageHandle source, cudaStream_t stream = nullptr) {
+    begin_device_to_host(StateImageHandle source, RankStreams stream = {}) {
         std::optional<StateImageTransfer> transfer = reserve_device_to_host(source);
         if (!transfer) { return std::nullopt; }
         try {
@@ -539,7 +557,7 @@ public:
     }
 
     [[nodiscard]] std::optional<StateImageTransfer>
-    begin_host_to_device(StateImageHandle source, cudaStream_t stream = nullptr) {
+    begin_host_to_device(StateImageHandle source, RankStreams stream = {}) {
         Object& object = require(source);
         if (host_ == nullptr || object.role != StateImageRole::CheckpointImmutable ||
             !object.host_slot || object.device_slot || has_pending_replica(object) ||
@@ -569,7 +587,7 @@ public:
 
     [[nodiscard]] std::optional<StateImageTransfer> begin_host_fork(StateImageHandle source,
                                                                     StateImageHandle destination,
-                                                                    cudaStream_t stream = nullptr) {
+                                                                    RankStreams stream = {}) {
         Object& source_object      = require(source);
         Object& destination_object = require(destination);
         if (host_ == nullptr || source == destination ||
@@ -777,6 +795,16 @@ private:
     [[nodiscard]] const Object& require(StateImageHandle handle) const {
         if (!valid(handle)) { throw std::invalid_argument("StateImage handle is stale"); }
         return objects_[handle.index_];
+    }
+
+    [[nodiscard]] Object& require_copied_destination(StateImageHandle handle) {
+        Object& object = require(handle);
+        if (object.role != StateImageRole::ReservedDestination || !object.device_slot ||
+            object.host_slot || object.source_pins != 0 || object.destination_pinned ||
+            object.checkpoint_references != 0 || has_pending_replica(object)) {
+            throw std::logic_error("StateImage copied destination is not publishable");
+        }
+        return object;
     }
 
     [[nodiscard]] bool valid_transfer(const StateImageTransfer& transfer) const noexcept {

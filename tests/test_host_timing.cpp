@@ -5,6 +5,12 @@
 #include <cstdint>
 #include <iostream>
 
+// The Windows SDK's minwindef.h defines `near` as an empty legacy compatibility
+// macro; drop it so the local helper below keeps its name.
+#ifdef _WIN32
+#undef near
+#endif
+
 namespace {
 
 int check(bool condition, const char* message) {
@@ -13,6 +19,8 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
+// Not named `near`: minwindef.h defines near/far as empty legacy
+// memory-model macros, which mangles the declaration on MSVC.
 bool nearly_equal(double lhs, double rhs) { return std::abs(lhs - rhs) <= 1.0e-20; }
 
 } // namespace

@@ -1,29 +1,52 @@
 #pragma once
+#include "runtime/contract/grammar_masks.h"
+#include "runtime/contract/lookup_draft.h"
+#include "runtime/contract/mtp_adaptive.h"
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/arena.h"
+#include "core/device_snapshot.h"
+#include "core/pinned_memory.h"
+#include "core/vmm.h"
+#include "core/disk_kv_bridge.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
+#include "core/kv_expert_loan.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
+#include "models/qwen3_5/execution/expert_read_ahead.h"
+#include "models/weight_read_ahead.h"
+#include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/frontend/steering.h"
+#include "models/qwen3_5/program/graft_injection.h"
 
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/storage/draft_context.h"
+#include "models/dspine/drafter.h"
 #include "models/qwen3_5/program/storage/host_kv_store.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
+#include "models/qwen3_5/program/prefix/hybrid_cache.h"
 #include "models/qwen3_5/program/prefix_identity.h"
-#include "models/qwen3_5/program/speculative/ngram_pool.h"
+#include "models/qwen3_5/program/shared_slot_release.h"
+#include "models/qwen3_5/program/planning/output_budget.h"
 #include "models/qwen3_5/program/planning/resource_projection.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 
 #include <algorithm>
+#include <string_view>
+#include <filesystem>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -31,15 +54,31 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::detail {
 
+using runtime::MaskedWidthController;
+using runtime::MaskedWidthSignal;
+using runtime::MtpAdaptiveBatchController;
+using runtime::MtpAdaptiveSignal;
 using PreparedPromptData    = qwen3_5::PreparedPromptData;
 using RewriteCheckpointKind = qwen3_5::RewriteCheckpointKind;
 using RewriteCheckpointSpec = qwen3_5::RewriteCheckpointSpec;
+
+// Device KV is leased on demand. An active request holds a bounded window of its remaining
+// output rather than the whole client budget, and extends that window at a decode-round
+// boundary; a full window is requested first and a step-sized extension is enough when the pool
+// cannot spare one.
+inline constexpr std::uint32_t kKVLeaseGrowthMarginTokens = 4096;
+
+// kv_pages_for_tokens lives in planning/output_budget.h, beside the entitlement formula.
+[[nodiscard]] constexpr std::uint32_t kv_tokens_for_pages(std::uint32_t pages) noexcept {
+    return pages == 0 ? 0U : (pages - 1U) * static_cast<std::uint32_t>(kPagedKVPageSize) + 1U;
+}
 
 using ReusePath = ninfer::PrefixReusePath;
 
@@ -176,6 +215,19 @@ struct CaptureAssessmentImpl {
     PhysicalResources capacity_preparation_removed;
 };
 
+// The most tokens a branched read's branches extend its prompt by; zero without branches.
+[[nodiscard]] inline std::uint32_t
+branch_extent(const std::vector<runtime::ReadBranch>* branches) noexcept {
+    std::size_t extent = 0;
+    if (branches != nullptr) {
+        for (const runtime::ReadBranch& branch : *branches) {
+            extent = std::max(extent, branch.tokens.size());
+        }
+    }
+    return static_cast<std::uint32_t>(
+        std::min<std::size_t>(extent, std::numeric_limits<std::uint32_t>::max()));
+}
+
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     detail::PhysicalDemand root_demand;
@@ -183,6 +235,19 @@ struct RequestBasePlanImpl {
     std::uint32_t root_rebuild_tail_begin = 0;
     qwen3_5::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
+    std::shared_ptr<text::GrammarState> grammar;
+    // The request asked for each generated token's log probability.
+    bool logprobs = false;
+    // With logprobs: the token ids read out exactly on the first generated token.
+    std::vector<TokenId> readout_tokens;
+    // The prompt's last tokens the penalties count (runtime::ResolvedExecutionOptions).
+    std::uint32_t penalized_prompt_tokens = 0;
+    // A branched read's branches (runtime::ResolvedExecutionOptions::branches), or null.
+    std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
+    // The speculative drafter serves this request (ExecutionOptions::speculative_drafting, or a
+    // Program without one). Without it, the drafter's prompt work stops at the deepest cache entry
+    // the request publishes.
+    bool drafting                             = true;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
     std::shared_ptr<const qwen3_5::VisionControlPlan> vision_control_plan;
@@ -247,17 +312,119 @@ struct AdmissionCandidateImpl : ResourceCandidateState {
     std::vector<CaptureGroup> capture_groups;
     std::vector<CaptureGroup> shared_candidates;
     ops::SamplingConfig sampling;
+    std::shared_ptr<text::GrammarState> grammar;
+    bool logprobs                             = false;
+    std::vector<TokenId> readout_tokens;
+    std::uint32_t penalized_prompt_tokens     = 0;
+    std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
+    bool drafting                             = true;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
     runtime::LaneId destination{};
     std::uint64_t destination_epoch = 0;
     runtime::PrefillWork root_rebuild_work;
     std::uint32_t root_rebuild_tail_begin = 0;
+    // A root whose prefix [0, frontier) the disk tier can restore; zero otherwise.
+    std::uint32_t disk_restore_frontier   = 0;
     bool text_retained_tail_release       = false;
     bool backend_retained_tail_release    = false;
+    std::optional<std::uint32_t> graft_shared_slot_index;
 };
 
 struct CapturePressureCandidateImpl : ResourceCandidateState {};
+
+// Hybrid prefix cache admission decision (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
+// base-plan facts the start path needs are copied so the quote outlives the Engine's base plan.
+struct HybridQuoteImpl {
+    runtime::RequestPlanSummary summary;
+    ops::SamplingConfig sampling;
+    std::shared_ptr<text::GrammarState> grammar;
+    bool logprobs                             = false;
+    std::vector<TokenId> readout_tokens;
+    std::uint32_t penalized_prompt_tokens     = 0;
+    std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
+    bool drafting                             = true;
+    std::uint32_t text_kv_page_entitlement    = 0;
+    std::uint32_t backend_kv_page_entitlement = 0;
+    std::shared_ptr<const qwen3_5::VisionControlPlan> vision_control_plan;
+    runtime::PrefillWork root_rebuild_work;
+    std::uint32_t root_rebuild_tail_begin = 0;
+    runtime::prefix_cache::SnapshotRef snapshot; // invalid: root
+    std::uint32_t reuse_frontier = 0;
+    // Longest prompt prefix held as cached full blocks, reusable or not.
+    std::uint32_t cached_prefix_tokens = 0;
+    std::uint32_t destination          = 0;
+    std::uint64_t destination_epoch    = 0;
+};
+
+// A prefill tap whose StateImage is captured but whose snapshot waits for the blocks it anchors
+// on: a frontier inside a block needs that block complete, and an MTP backend trails the text
+// frontier by one token, so even a page-aligned frontier waits for its last block's backend page.
+struct HybridPendingTap {
+    std::uint32_t frontier = 0;
+    StateImageHandle image;
+    std::uint32_t slot = 0; // staging device snapshot slot
+    bool boundary      = false;
+    // A stop string's hold checkpoint published as the turn's endpoint.
+    bool endpoint = false;
+};
+
+// Per-lane hybrid bookkeeping for the active sequence.
+struct HybridLaneState {
+    bool active  = false;
+    bool publish = false;
+    // PreparedTapHints::disposable: the snapshot it resumed from is never superseded.
+    bool disposable = false;
+    // Root path of full blocks this sequence pins, in prompt order. Blocks past the reuse
+    // frontier are appended as the sequence commits them.
+    std::vector<runtime::prefix_cache::NodeRef> path;
+    std::uint64_t path_hash = runtime::prefix_cache::kRootLookupHash;
+    // Extra key of every full prompt block (Vision identity), empty for text-only prompts.
+    std::vector<std::uint64_t> prompt_extras;
+    // Extra key of blocks after the last full prompt block: every Vision item precedes them.
+    std::uint64_t trailing_extra = 0;
+    std::vector<runtime::prefix_cache::PlannedTap> taps;
+    std::size_t next_tap = 0;
+    std::vector<runtime::prefix_cache::TapExclusion> exclusions;
+    std::vector<HybridPendingTap> pending;
+    // Most recent snapshot frontier this sequence reused or captured.
+    std::uint32_t last_capture = 0;
+    // Deepest snapshot frontier known on this path (reused or created by this sequence).
+    std::uint32_t deepest_snapshot = 0;
+    // The snapshot this sequence resumed from (invalid: root). Once the sequence publishes a
+    // deeper tap, its lineage resumes from that one and this one is superseded; its endpoint
+    // supersedes only an endpoint it resumed from.
+    runtime::prefix_cache::SnapshotRef resume_snapshot;
+    std::uint32_t resume_frontier = 0;
+    // Hits the superseded resume snapshot still counted: the snapshots this sequence publishes
+    // next start with them (§9.3).
+    std::uint32_t lineage_hits = 0;
+    // The newest Tap (not Boundary) this sequence published. A deeper tap of the same prompt
+    // supersedes it: the lineage resumes from the deeper one, and it only serves a request
+    // diverging between them. The endpoint does not, since a next turn whose template re-renders
+    // the reply resumes from the prompt-end tap.
+    runtime::prefix_cache::SnapshotRef tap_snapshot;
+    std::uint32_t tap_frontier = 0;
+    // The newest tap a deeper tap of the same prompt superseded. This sequence's Host writes
+    // (its snapshot images and the block write-through at release) do not evict it (§9.3): a
+    // request diverging later in this prompt (the next question about the same document) resumes
+    // from it, and the blocks written are its own.
+    runtime::prefix_cache::SnapshotRef superseded_tap;
+    // Snapshots this sequence published (taps and endpoint). The block write-through at release
+    // displaces no retained snapshot worth more than the most valuable of them still retained.
+    std::vector<runtime::prefix_cache::SnapshotRef> published;
+    // The Host restore this sequence was admitted from (0 without one). Its first prefill pass
+    // queues behind the restore's per-layer events; releasing the lane queues behind the whole
+    // restore if it may still be landing.
+    std::uint64_t restore_ticket = 0;
+    bool restore_layers_pending  = false;
+    // The state after the last generated token that no stop string can cut any more, kept while
+    // a stop string's match prefix is held back (runtime::CommitDecision::stop_hold_after). A
+    // turn that ends at the stop string publishes it in place of its endpoint, whose state has
+    // read tokens the visible text does not have.
+    std::optional<HybridPendingTap> hold;
+    bool stop_cut = false;
+};
 
 } // namespace ninfer::models::qwen3_5::detail
 
@@ -282,6 +449,16 @@ struct PendingCandidate {
     std::uint32_t base_S        = 0;
     std::uint32_t prompt_tokens = 0;
     std::uint32_t produced      = 0;
+    // Columns the speculative round recorded GDN transitions at; the fold reads them back at it.
+    std::uint32_t record_width = 0;
+};
+
+// Why every owner is being dropped: a failure discards everything; an orderly shutdown first saves
+// the hybrid Host tier when a cache file is attached and writes the resident continuations to the
+// disk tier when one is configured.
+enum class ProgramCleanup : std::uint8_t {
+    Failure,
+    Shutdown,
 };
 
 enum class Lifecycle : std::uint8_t {
@@ -328,6 +505,8 @@ struct DecodeGraphProfile {
     std::uint32_t min_execution_frontier = 0;
     std::uint32_t max_execution_frontier = 0;
     std::uint32_t topology_class         = 0;
+    // MTP: the drafts the round verifies; zero for the other families.
+    std::uint32_t verify_window = 0;
     DecodeGraphDefinition definition;
 };
 
@@ -335,11 +514,6 @@ struct DecodeGraphTopology {
     std::uint32_t topology_class = 0;
     DecodeGraphExecutable executable;
     std::optional<std::size_t> installed_profile;
-    // A class groups profiles that are expected to capture the same kernel sequence, so one
-    // executable can be updated between them. A route that changes with the visible context breaks
-    // that expectation (cudaErrorGraphExecUpdateFailure); the class then instantiates a fresh
-    // executable per profile instead of refusing to start.
-    bool updatable = true;
 };
 
 struct DecodeGraphFamily {
@@ -370,8 +544,10 @@ struct SequenceState {
     std::uint32_t dflash_context_frontier = 0;
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};
     std::uint32_t mtp_draft_count = 0;
-    // Ledger prefix already reported to the n-gram pool; reset where a request rebinds the ledger.
-    std::size_t ngram_observed    = 0;
+    // runtime::lookup_draft's copy source, as its distance from the end of `ledger`.
+    runtime::LookupCursor lookup_cursor;
+    // The initial drafts are still on their way from the device (settle_initial_drafts).
+    bool mtp_drafts_pending       = false;
     bool tail_hidden_valid        = false;
     bool endpoint_valid           = false;
     RewriteCheckpoint rewrite_checkpoint;
@@ -380,6 +556,7 @@ struct SequenceState {
     runtime::PrefillWork rebuild_work;
     std::uint32_t rebuild_tail_begin = 0;
 };
+
 struct SharedPrefixState {
     std::optional<SequenceKVBundle> kv;
     StateImageHandle state;
@@ -392,12 +569,17 @@ struct SharedPrefixState {
     std::uint32_t active_references = 0;
 };
 
-enum class SharedPrefixSlotRole : std::uint8_t {
-    Free,
-    ReservedCapture,
-    ReservedReplacement,
-    Catalogued,
-};
+// A direct graft's pinned prefix is the only shared prefix without a capture identity: it is
+// restored from its own container rather than captured from a prompt, so there is no ledger to
+// compare the request against. Its content is selected by name, and the prompt's placeholder ids
+// stand for it.
+inline bool is_pinned_graft(const SharedPrefixState& state) noexcept {
+    return state.identity == nullptr;
+}
+
+constexpr bool is_live_shared_prefix_role(SharedPrefixSlotRole role) noexcept {
+    return role == SharedPrefixSlotRole::Catalogued || role == SharedPrefixSlotRole::Pinned;
+}
 
 struct SharedPrefixSlot {
     SharedPrefixSlotRole role = SharedPrefixSlotRole::Free;
@@ -407,14 +589,54 @@ struct SharedPrefixSlot {
 // Request/round control is not retained with a reusable SequenceState. A later concurrent Engine
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
-    Lifecycle lifecycle = Lifecycle::Empty;
+    runtime::LookupIndex lookup_index;
+    std::unique_ptr<NgramProposer> ngram;
+    // The build of `ngram` until its first proposal takes it.
+    std::shared_ptr<NgramIndexBuild> ngram_build;
+    std::shared_ptr<const NgramSnapshot> ngram_snapshot;
+    std::uint64_t ngram_copy_source = 0;
+    std::uint32_t ngram_copy_offset = 0;
+    std::size_t ngram_copy_ledger   = 0;
+    std::size_t ngram_indexed       = 0;
+    Lifecycle lifecycle             = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
+    // runtime::draft_sampling(sampling_host): the request's MTP proposal sampler.
+    ops::SamplingConfig draft_sampling_host;
+    std::shared_ptr<text::GrammarState> grammar;
+    // With a grammar: whether its masks are cheap enough for its rounds to verify drafts, and
+    // while they are not, the mask of its next token computing ahead of its next round, started
+    // at the ledger frontier it was computed for.
+    runtime::GrammarMaskCost mask_cost;
+    std::shared_ptr<runtime::GrammarMaskJob> next_mask;
+    std::uint32_t next_mask_frontier = 0;
+    std::chrono::steady_clock::time_point next_mask_started;
+    bool logprobs = false;
+    // The typed readout's token ids; read on the sequence's first generated token only.
+    std::vector<TokenId> readout_tokens;
+    // A branched read: after the prompt, each branch runs as a block over it and its first
+    // generated token is read (runtime::ResolvedExecutionOptions::branches); null otherwise.
+    std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    // Adaptive MTP: how far this request's drafts survive.
+    MtpAdaptiveSignal mtp_signal;
+    // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
+    MaskedWidthSignal masked_signal;
     detail::PhysicalResources active_resources;
     detail::PhysicalResources optional_resources;
     bool publish_continuation = true;
+    // The sequence's own output ceiling: the largest frontier its lease may ever cover, so
+    // on-demand growth never leases pages the request cannot reach.
+    std::uint32_t lease_ceiling = 0;
+    // Set when the Device KV lease cannot be extended any further: the request finishes at the
+    // frontier its lease covers with its generation limit reason instead of failing a launch on
+    // coverage.
+    bool lease_settled = false;
+    // A settlement caused by pool space rather than the output ceiling, and the entitlement its
+    // smallest growth step asked for: retained cache may give those pages back.
+    bool lease_space_limited = false;
+    DeviceKVPages lease_minimum_target;
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -425,16 +647,71 @@ struct RequestControl {
         std::uint64_t pending_capture_offer = 0;
         std::uint32_t base                  = 0;
         std::uint32_t cursor                = 0;
+        // A root admitted on a disk-restorable prefix reports that frontier as reused whether or
+        // not the restore succeeds; after a failed restore the prefill recomputes [0, frontier)
+        // and keeps those tokens out of its reports, so the admitted suffix stays exact.
+        std::uint32_t disk_restore_frontier = 0;
+        std::uint32_t hidden_replay_tokens  = 0;
         std::uint32_t prompt_tokens         = 0;
         std::uint32_t initial_mtp_extent    = 0;
+        // A request without drafting runs the drafter's prompt work (the MTP bridge and KV, the
+        // DFlash context) only below this frontier, the deepest cache entry it may publish; every
+        // prefill pass lies wholly below or above it. Empty: over the whole prompt.
+        std::optional<std::uint32_t> drafter_frontier;
         double elapsed_seconds              = 0.0;
         bool prepare_mtp                    = false;
         ReusePath reuse                     = ReusePath::Root;
         MtpBridgeMode mtp_bridge            = MtpBridgeMode::None;
+        // Set once a batched pass (advance_prefill_batch) has computed the rest of the prompt:
+        // the KV and state reach the prompt frontier, and the sampled token waits here for the
+        // lane's next advance_prefill, which completes the step without device work.
+        struct Batched {
+            TokenId token = 0;
+            runtime::RawTokenLogprob logprob;
+            std::uint32_t processed_prompt_tokens = 0;
+            // False when a branched read still has branches to run: the step reports the
+            // prompt tokens the pass computed and stays incomplete.
+            bool complete = true;
+        };
+        std::optional<Batched> batched;
+        // A branched read: the next branch a pass computes, and the records of those computed.
+        // Its prompt ends without sampling; the branches then run in one pass or several.
+        std::size_t next_branch = 0;
+        std::vector<runtime::RawTokenLogprob> branch_records;
+        // A pass computed the prompt's last column, so the tail hidden is the prompt frontier's.
+        bool branch_tail = false;
     };
 
     std::optional<Prefill> prefill;
+
+    // Returns the request slot to Empty once its lane's resources have been released. Nothing of
+    // the request survives into the lane's next one: its grammar and its logprob switch belong to
+    // the request, whichever admission path installs the next.
+    void retire() noexcept {
+        lookup_index.reset();
+        prefill.reset();
+        lifecycle            = Lifecycle::Empty;
+        pending              = {};
+        mask_cost            = {};
+        next_mask_frontier   = 0;
+        logprobs             = false;
+        branches.reset();
+        active_resources     = {};
+        optional_resources   = {};
+        publish_continuation = true;
+        lease_settled        = false;
+        lease_space_limited  = false;
+        lease_minimum_target = {};
+        lease_ceiling        = 0;
+        grammar.reset();
+        next_mask.reset();
+    }
 };
+
+// FNV-1a 64 over the token ids of a ledger prefix, as 16 lowercase hex characters. Session and
+// checkpoint digests both use it, so a checkpoint digest equals the session digest of the same
+// prefix.
+[[nodiscard]] std::string ledger_prefix_digest(std::span<const TokenId> tokens);
 
 class ProgramImpl {
 public:
@@ -466,11 +743,18 @@ public:
     };
 
     ProgramImpl(const execution::Parameters& parameters, const SequencePlanImpl& plan,
-                DeviceContext& device, const StartupObserver& startup_observer);
+                DeviceContext& device, const StartupObserver& startup_observer,
+                std::unique_ptr<execution::NativeExpertRuntime> experts,
+                const Steering* steering);
     ~ProgramImpl() noexcept;
 
     [[nodiscard]] RequestBasePlan plan_request(const PreparedPromptData& prompt,
-                                               const runtime::ResolvedExecutionOptions& options);
+                                               const runtime::ResolvedExecutionOptions& options,
+                                               std::span<const std::uint32_t> engine_anchors = {});
+    [[nodiscard]] std::uint32_t matched_prefix_tokens(const ContinuationHandle& owner,
+                                                      const PreparedPromptData& prompt) const;
+    [[nodiscard]] std::uint32_t matched_prefix_tokens(const SharedPrefixHandle& owner,
+                                                      const PreparedPromptData& prompt) const;
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&& prompt,
                                                   std::uint32_t first_target);
     [[nodiscard]] std::optional<AdmissionCandidate> inspect_admission(
@@ -506,9 +790,37 @@ public:
     [[nodiscard]] ContextTransactionProgress
     progress_context_transaction(runtime::CancellationFlagView cancellation);
     void finalize_context_transaction() noexcept;
+    // Model suspend (see Program::suspend_device_state).
+    [[nodiscard]] bool shutdown_persists() const noexcept {
+        return (hybrid_ && !hybrid_file_.empty()) || disk_kv != nullptr;
+    }
+    [[nodiscard]] std::uint64_t device_state_backing_bytes() const noexcept;
+    DeviceSnapshot::Stats suspend_device_state(DeviceSnapshot& snapshot);
+    DeviceSnapshot::Stats resume_device_state(DeviceSnapshot& snapshot);
+    [[nodiscard]] std::vector<DeviceSnapshot::Range> live_persistent_ranges() const;
+    void release_device_state_backing();
+    // Loans the free KV pages no reservation needs to the elastic expert cache (KvExpertLoan).
+    void lend_kv_to_experts();
+    void restore_device_state_backing();
     [[nodiscard]] bool has_context_transaction() const noexcept;
+    // True while this sequence waits for a media item submitted to a concurrent overlay window:
+    // the lane must not be given a prefill unit, and every other lane keeps running.
+    [[nodiscard]] bool vision_pending(SequenceHandle sequence) const noexcept;
+    void update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling);
+    [[nodiscard]] StructuredReadiness structured_readiness(SequenceHandle sequence);
+    [[nodiscard]] bool wait_context_transfer() noexcept;
+    [[nodiscard]] bool try_claim_seal_window() noexcept;
+    void release_seal_window() noexcept;
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
-                                                  runtime::ExecutionTiming* failed_timing);
+                                                  runtime::ExecutionTiming* failed_timing,
+                                                  std::uint32_t max_tokens = 0);
+    // The sequence's share of a batched pass (advance_prefill_batch), or empty.
+    [[nodiscard]] std::optional<PrefillBatchUnit>
+    prefill_batch_unit(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] std::uint32_t pending_branch_tokens(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] runtime::ExecutionTiming
+    prefill_batch(std::span<const SequenceHandle> sequences,
+                  runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] CaptureAssessment
     inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle* exact_shared,
                     const SharedPrefixHandle* replacement,
@@ -550,16 +862,82 @@ public:
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     [[nodiscard]] ReleaseResult release_continuation(ContinuationHandle&& continuation) noexcept;
+
+    [[nodiscard]] qwen3_5::SessionSnapshot
+    save_continuation(const ContinuationHandle& continuation, std::string_view model_binding);
+    [[nodiscard]] ContinuationHandle restore_continuation(std::span<const std::uint8_t> snapshot,
+                                                          std::string_view model_binding);
+    [[nodiscard]] std::uint32_t
+    continuation_depth(const ContinuationHandle& continuation) const noexcept;
+    [[nodiscard]] std::string continuation_digest(const ContinuationHandle& continuation) const;
+    [[nodiscard]] std::vector<SlotCheckpoint>
+    continuation_checkpoints(const ContinuationHandle& continuation) const;
+    [[nodiscard]] qwen3_5::ContinuationSummary
+    continuation_summary(const ContinuationHandle& continuation) const;
     [[nodiscard]] ReleaseResult release_shared_prefix(SharedPrefixHandle&& shared) noexcept;
-    void fail_all_cleanup() noexcept;
+    [[nodiscard]] std::optional<qwen3_5::PhysicalUsageSnapshot>
+    fail_all_cleanup(ProgramCleanup cleanup) noexcept;
+    [[nodiscard]] bool context_stores_idle() const noexcept;
+    [[nodiscard]] bool rebuild_context_stores() noexcept;
     [[nodiscard]] detail::PhysicalResources admission_capacity() const noexcept;
+    [[nodiscard]] KVEntitlementShape kv_entitlement_shape() const noexcept;
+    [[nodiscard]] std::uint32_t concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept;
+    // Pages of each KV pool the derived output budget leaves beside one lane's entitlement for the
+    // prefix cache's tail copies.
+    [[nodiscard]] KVPageEntitlement prefix_cache_copy_headroom() const noexcept;
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;
+
+    [[nodiscard]] bool hybrid_prefix_cache() const noexcept { return hybrid_ != nullptr; }
+
+    [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPromptData& prompt,
+                                                    const RequestBasePlan& base,
+                                                    runtime::LaneId destination);
+    [[nodiscard]] bool hybrid_reservable(const HybridAdmissionQuote& quote,
+                                         runtime::CancellationFlagView cancellation) const noexcept;
+    [[nodiscard]] runtime::ContextTransactionReserveStatus
+    hybrid_reserve_materialization(HybridAdmissionQuote&& quote, const PreparedPromptData& prompt,
+                                   const std::function<PreparedPromptData()>& take_prompt,
+                                   runtime::CancellationFlagView cancellation);
+    [[nodiscard]] std::uint32_t hybrid_reclaim_device_kv(std::uint32_t main_pages,
+                                                         std::uint32_t backend_pages);
+    // Prefetch for a waiting request (spec §6.6): blocks whose copy started, absent while a
+    // prefetch or an admission is still in flight.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const PreparedPromptData& prompt,
+                                                               const RequestBasePlan& base);
+    // Device pages a prefetch could fill now: free ones and host-backed cached ones.
+    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
+    [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
+    // Installs the Engine's calibrated machine model for hybrid admission and eviction.
+    void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost);
+
+    void set_hybrid_coalesce_wait_limit(double seconds) noexcept {
+        hybrid_coalesce_wait_seconds_ = seconds > 0.0 ? seconds : 0.0;
+    }
+
+    [[nodiscard]] HybridCachePersistence attach_hybrid_cache_file(const std::filesystem::path& path,
+                                                                  std::string fingerprint,
+                                                                  const StartupObserver& observer);
+
+    [[nodiscard]] std::optional<HybridCachePersistence> hybrid_shutdown_save() const {
+        return hybrid_shutdown_save_;
+    }
 
     [[nodiscard]] runtime::ProgramResourceRevision resource_revision() const noexcept {
         return resource_revision_;
     }
 
     [[nodiscard]] qwen3_5::PhysicalUsageSnapshot physical_usage() const noexcept;
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    device_kv_lease_settlement_tokens(SequenceHandle sequence,
+                                      std::uint32_t forced_span_tokens) const noexcept;
+    [[nodiscard]] std::optional<DeviceKVLeaseShortfall>
+    device_kv_lease_shortfall(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] bool resume_device_kv_lease(SequenceHandle sequence) noexcept;
+    [[nodiscard]] DeviceKVPages
+    retained_device_kv_pages(const ContinuationHandle& continuation) const noexcept;
+    [[nodiscard]] DeviceKVPages
+    retained_device_kv_pages(const SharedPrefixHandle& shared) const noexcept;
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
 
@@ -572,34 +950,78 @@ public:
     const std::uint32_t capacity;
     const std::uint32_t kv_capacity;
     const std::uint32_t max_concurrency;
+    // Frozen context-cache shape: an engaged host budget has already resolved host_state_slots,
+    // host_kv_capacity_bytes and the long-anchor count on the plan this Program was built from.
     const ContextCacheOptions context_cache;
     const std::uint32_t continuation_capacity;
     const std::uint32_t shared_prefix_capacity;
     const std::uint32_t prefill_chunk;
+    const bool fast_prefill_kernel;
     const std::uint32_t draft_window;
-    // MTP: the widest verify window V, and the width of the round in flight (read at commit).
-    const std::uint32_t verify_window;
-    std::uint32_t mtp_round_width = 0;
-    const NgramOptions ngram;
-    // Shared by every lane of this Program; only the Engine worker mutates it.
-    std::optional<NgramDraftPool> ngram_pool;
+    const std::uint32_t lookup_ngram;
+    const MtpDraftPolicy mtp_policy;
+    // Copy proposals verified alongside the neural drafter; zero disables them.
+    const std::uint32_t ngram_draft_window;
+    const std::uint32_t ngram_min_match;
+
+    // The widest round the decode frame verifies: the draft window, or the copy window when wider.
+    [[nodiscard]] std::uint32_t widest_verify_window() const noexcept {
+        return std::max(draft_window, ngram_draft_window);
+    }
     const SpeculativeBackend speculative_backend;
     const KvCacheStorage kv_storage;
     const ProposalHead proposal_head;
+    const ops::RopeYarn rope_yarn;
+    const MtpAttentionWindow mtp_attention_window;
+
+    // A checkpoint captured under one execution profile (backend, proposal head, KV coding) must
+    // never be replayed under another. Capture and reuse-lookup derive the tag from this one place:
+    // a divergent copy is what once made every stored rk8v4 checkpoint carry a tag no lookup could
+    // produce, so prefix reuse missed unconditionally under that profile.
+    [[nodiscard]] std::uint32_t capture_identity_tag() const noexcept {
+        return static_cast<std::uint32_t>(speculative_backend) |
+               (static_cast<std::uint32_t>(proposal_head) << 8U) |
+               (static_cast<std::uint32_t>(kv_storage) << 16U);
+    }
     const bool vision_enabled;
     const bool use_cuda_graph;
     const bool causal_scoring;
+    // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw at the keys of the
+    // columns they fill.
+    const bool gumbel_sampling;
     const std::size_t kv_payload_bytes;
-    const std::size_t text_kv_bytes;
-    const std::size_t mtp_kv_bytes;
-    const std::size_t gdn_state_bytes;
-    const std::size_t dflash_kv_bytes;
-    const std::size_t replay_records_bytes;
+    const std::uint32_t kv_host_pages;
     const std::size_t graph_allowance_bytes;
+    // Free device memory CUDA Graph preparation consumed at startup (instantiate, upload and one
+    // launch of every executable), for comparison with graph_allowance_bytes; empty when no free
+    // memory was left to measure it by.
+    std::optional<std::size_t> graph_measured_bytes = 0;
     const WorkspacePlan workspace_plan;
 
+    // Overlay Vision residency only: the persistent arena is VMM-backed so free KV granules can be
+    // lent to a Vision window. Null otherwise, where `persistent` owns a plain allocation.
+    std::unique_ptr<EvictableKVPool> kv_arena;
+    // Model suspend only (the Model was materialized suspendable): fixed-address memory behind the
+    // persistent state and workspace of every rank, which a suspend releases and a resume maps
+    // again. Rank 0's persistent state is the KV pool's when there is one. Empty otherwise, where
+    // the arenas below own plain allocations; declared before them, which only view it.
+    struct SuspendableStorage {
+        std::optional<VmmRegion> persistent;
+        std::vector<VmmRegion> persistent_by_rank; // ranks 1..
+        std::optional<VmmRegion> workspace;
+        std::vector<VmmRegion> workspace_by_rank; // ranks 1..
+        bool enabled = false;
+    };
+    SuspendableStorage suspendable;
     DeviceArena persistent;
+    // Pipeline stages only: the persistent state of each further device -- its layers' KV planes,
+    // block-table copy and recurrent state -- allocated in that device's own memory.
+    std::vector<DeviceArena> persistent_by_rank;
     DeviceArena workspace_storage;
+    // Pipeline stages only: scratch for the ranks past the primary device, each allocated in its
+    // own card's memory. `work` borrows a slice of each and switches between them as the layer
+    // loop walks stages, so every existing workspace call site keeps using one arena object.
+    std::vector<DeviceArena> workspace_storage_by_rank;
     WorkspaceArena work;
     std::unique_ptr<qwen3_5::DecoderState> decoder;
     std::unique_ptr<HostKVArena> host_kv_arena;
@@ -611,41 +1033,110 @@ public:
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
     std::unique_ptr<qwen3_5::StateImageDevicePool> state_images;
+    // Only when the model is split over several devices: the state shards and the links between
+    // stages that a forward pass crosses.
+    std::unique_ptr<execution::StageRuntime> stage_runtime;
     std::unique_ptr<qwen3_5::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
+    // Disk (L3) tier, null unless configured. Its staging lives in its own pinned arena and state
+    // pool, so the tier takes nothing from the Host tier's capacity. The bridge is declared after
+    // everything its queued writes borrow, so it drains them before that memory is released.
+    std::unique_ptr<HostKVArena> disk_staging_arena;
+    std::optional<HostKVAllocation> disk_main_staging;
+    std::optional<HostKVAllocation> disk_backend_staging;
+    std::unique_ptr<qwen3_5::HostStatePool> disk_state_staging_pool;
+    std::optional<qwen3_5::HostStateSlotHandle> disk_state_staging;
+    std::unique_ptr<DiskKVBridge> disk_kv;
+    bool disk_kv_restore = false;
+    // ReplaySSM records and their fold, for the first state shard; the rest, on other devices, are
+    // in the `extra_` vectors.
     std::optional<GdnReplayRecords> replay_records;
     std::optional<ops::GdnReplayFoldPlan> replay_fold;
-    // MTP with n-gram drafts: the same record planes at the MTP width K+1, for rounds that do not
-    // widen to V+1. A round records and folds through the view of its own width.
-    std::optional<GdnReplayRecords> narrow_replay_records;
-    std::optional<ops::GdnReplayFoldPlan> narrow_replay_fold;
-
-    [[nodiscard]] const GdnReplayRecords* round_replay_records(std::uint32_t width) const;
-    [[nodiscard]] const ops::GdnReplayFoldPlan& round_replay_fold(std::uint32_t width) const;
+    std::vector<std::unique_ptr<GdnReplayRecords>> extra_replay_records;
+    std::vector<std::unique_ptr<ops::GdnReplayFoldPlan>> extra_replay_fold;
     std::optional<DFlashPersistentState> dflash;
+    // --spec dspine: the standalone drafter over this Program's target, its ring the state
+    // images' local cache and its table dflash->dspine_head_write.
+    std::optional<dspine::Drafter> dspine_drafter;
     qwen3_5::RoundState io;
     Tensor prefill_hidden;
     std::optional<Tensor> score_hidden;
     Tensor sampling_config;
+    // Each lane's MTP proposal sampler; unbound without MTP or --gumbel-sampling.
+    Tensor draft_sampling_config;
     Tensor token_counts;
+    std::unique_ptr<qwen3_5::StructuredRound> structured_round;
 
     std::vector<SequenceState> continuation_states;
     std::vector<ContinuationSlot> continuation_slots;
     std::vector<SharedPrefixState> shared_prefix_states;
     std::vector<SharedPrefixSlot> shared_prefix_slots;
+    struct GraftPrefixEntry {
+        std::uint32_t slot_index;
+        std::uint64_t generation;
+    };
+    std::unordered_map<std::string, GraftPrefixEntry> graft_prefix_slots;
+    std::unordered_map<std::string, std::uint32_t> graft_rm_catalog_slots;
     std::array<std::uint32_t, kMaximumConcurrency> active_continuations{};
+    // Overlay Vision residency only: the one-window broker and the per-lane pinned result slots.
+    // Declared before `requests`, whose Vision sessions borrow both.
+    std::optional<execution::VisionResidencyBroker> vision_broker;
+    std::optional<execution::PinnedResultPool> vision_results;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
 
+    // Declared before Graphs so all graph users die before the delivery tables and service.
+    std::unique_ptr<execution::NativeExpertRuntime> experts;
+    // LoRA adapters and control vectors on every rank; null without either.
+    std::unique_ptr<execution::SteeringView> steering;
+    // One device with resident MoE experts: ordinary decode reads its guessed experts ahead.
+    std::unique_ptr<execution::ExpertReadAhead> read_ahead;
+    // One device that runs every layer: narrow decode and verification passes read each layer's
+    // weights ahead on these lanes.
+    std::unique_ptr<WeightReadAhead> weight_ahead;
+    ExpertDeliveryStats expert_startup_stats;
+    // One device with host or disk experts: free KV pages fund the elastic expert cache. Declared
+    // after the arena, the decoder's pools and the experts, whose recall hooks it clears first.
+    std::unique_ptr<KvExpertLoan> kv_expert_loan;
     DecodeGraphFamily ordinary_graphs;
     DecodeGraphFamily mtp_graphs;
-    // MTP rounds at the n-gram verify window V+1; empty without n-gram drafts.
-    DecodeGraphFamily mtp_wide_graphs;
     DecodeGraphFamily dflash_graphs;
+    DecodeGraphFamily ngram_graphs;
 
     std::optional<PinnedHostBuffer> round_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;
+    // Present under adaptive MTP: picks each round's verification width.
+    std::optional<MtpAdaptiveBatchController> mtp_controller;
+    // Present under adaptive MTP with a masked drafter: picks the width of each round without a
+    // copy, the draft window or its half.
+    std::optional<MaskedWidthController> masked_controller;
+    // Under MTP: whether a round of that many rows drafts or runs as an ordinary round.
+    runtime::BatchSpeculationGate batch_gate;
     TokenId* host_tokens = nullptr;
+    // The round's logprob records, [row, column]; a returned round's span points here until the
+    // Engine commits it. The host copy of the device gather lands in logprobs_host, and
+    // logprobs_armed mirrors the device flag that enables the gather, unknown after a resume.
+    std::array<runtime::RawTokenLogprob,
+               std::max(kMaximumConcurrency,
+                        kMaximumSpeculativeRows *
+                            std::max(kMtpDecodeMaximumWidth, kDFlashVerifyMaximumWidth))>
+        round_logprobs{};
+    std::optional<PinnedHostBuffer> logprobs_host;
+    std::optional<bool> logprobs_armed;
+    // The host copy of a prefill's typed readout (io.readout_values).
+    std::optional<PinnedHostBuffer> readout_host;
+    // A prompt's first token leaves the device ahead of the drafter's work on the prompt's end:
+    // `first_token_ready` follows its copies, and each lane's initial drafts land in its row of
+    // `initial_drafts_host` behind `initial_drafts_ready[lane]`. Made on first use.
+    std::optional<CudaCompletionEvent> first_token_ready;
+    std::vector<CudaCompletionEvent> initial_drafts_ready;
+    std::optional<PinnedHostBuffer> initial_drafts_host;
+    // A batched prefill's outputs (execution::PrefillBatchHost), kMaximumPrefillSegments rows.
+    std::optional<PinnedHostBuffer> prefill_batch_host;
+    // A completed branched read's records; its returned round's branches span points here until
+    // the step is wrapped.
+    std::vector<runtime::RawTokenLogprob> branch_round;
+
     std::optional<PinnedHostBuffer> ordinary_host;
     qwen3_5::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
     qwen3_5::OrdinaryDecodeEgress* ordinary_host_egress   = nullptr;
@@ -659,27 +1150,9 @@ public:
     std::size_t workspace_logical_peak_bytes = 0;
     std::size_t vision_handoff_peak_bytes    = 0;
 
-    // Fork-local session persistence (disk slots): serialize one catalogued continuation to a
-    // host snapshot and rebuild one from a snapshot. Digest identity hashes the ledger prefix
-    // (FNV-1a 64, session_snapshot.cpp). The v3 format persists the rewrite checkpoint and long
-    // anchors beside the endpoint, so a restored continuation offers every surviving checkpoint
-    // frontier that fit the server's state pools and anchor capacity, not just the endpoint.
-    [[nodiscard]] std::uint32_t
-    continuation_depth(const ContinuationHandle& continuation) const noexcept;
-    [[nodiscard]] std::string continuation_digest(const ContinuationHandle& continuation) const;
-    [[nodiscard]] std::vector<SlotCheckpoint>
-    continuation_checkpoints(const ContinuationHandle& continuation) const;
-    [[nodiscard]] qwen3_5::ContinuationSummary
-    continuation_summary(const ContinuationHandle& continuation) const;
-    [[nodiscard]] qwen3_5::RetainedSessionSnapshot
-    save_continuation(const ContinuationHandle& continuation, std::string_view model_binding);
-    [[nodiscard]] ContinuationHandle restore_continuation(std::span<const std::uint8_t> snapshot,
-                                                          std::string_view model_binding);
-    [[nodiscard]] qwen3_5::SessionSnapshotTraffic session_snapshot_traffic() const noexcept {
-        return snapshot_traffic_;
-    }
-
-    qwen3_5::SessionSnapshotTraffic snapshot_traffic_;
+    friend class qwen3_5::Program;
+    // Injection builds the shared-prefix entry's backend KV through the private accessor.
+    friend void qwen3_5::inject_direct_graft(ProgramImpl&, const PromptGraft&);
 
 private:
     void advance_resource_revision() noexcept {
@@ -759,6 +1232,12 @@ private:
     std::optional<PendingTransaction> pending_transaction_;
     std::uint64_t next_transaction_id_ = 1;
 
+    // Serializes the materialization seal window (final assess -> seal) so a concurrent
+    // demote cannot steal the incumbent's allocation and bump a victim's slot generation
+    // between assess and seal. Claimed by the planner, released after seal (success or
+    // failure) or on the planner's early exit.
+    std::atomic<bool> seal_window_claimed_ = false;
+
     enum class PressureTransitionPhase : std::uint8_t {
         HostReleases,
         CopyPreparation,
@@ -773,6 +1252,30 @@ private:
         std::array<std::uint32_t, 3> transfer_pages{};
         std::uint64_t state_images = 0;
         std::uint8_t timer_mask    = 0;
+    };
+
+    // An evicted owner's disk write, resumable across transaction steps: the KV prefix chains, the
+    // endpoint StateImage, and the tail page and StateImage of its rewrite seam and earliest long
+    // anchors. Items are staged a batch at a time through the tier's own staging memory.
+    struct DiskSpillItem {
+        DiskKVKind kind         = DiskKVKind::MainKV;
+        std::uint32_t frontier  = 0; // the digest frontier that keys the item
+        std::uint32_t page      = 0; // KV row page for KV items
+        StateImageHandle state;
+    };
+
+    struct DiskOwnerSpill {
+        std::vector<DiskSpillItem> items;
+        std::size_t next = 0;
+        DiskKVKind batch_kind = DiskKVKind::MainKV;
+        std::vector<DiskKVIdentity> batch_ids;
+        std::vector<std::span<const std::byte>> batch_bytes;
+        std::size_t batch_submitted = 0;
+        std::vector<SpillTicket> tickets;
+        std::uint64_t written      = 0;
+        std::uint64_t deduplicated = 0;
+        bool stopped               = false;
+        std::chrono::steady_clock::time_point last_progress = std::chrono::steady_clock::now();
     };
 
     struct MaterializationTransaction {
@@ -808,6 +1311,7 @@ private:
             bool checkpoint_drop_published = false;
             bool mutation_published        = false;
             std::uint64_t spill_pages      = 0;
+            std::optional<DiskOwnerSpill> disk_spill;
         };
 
         std::uint64_t id = 0;
@@ -828,6 +1332,9 @@ private:
         std::vector<MaterializationVictimResult> pressure_results;
         std::size_t pressure_cursor = 0;
         std::size_t victim_count    = 0;
+        // Host releases resume here while an evicted owner is still being written to disk.
+        std::size_t host_release_cursor        = 0;
+        std::size_t shared_host_release_cursor = 0;
         std::vector<std::uint32_t> shared_victim_indices;
         std::vector<std::uint64_t> shared_victim_generations;
         std::vector<bool> shared_victim_released;
@@ -877,8 +1384,12 @@ private:
     };
 
     std::uint64_t next_materialization_id_ = 1;
-    CudaCompletionEvent context_source_ready_;
-    CudaCompletionEvent context_completion_;
+    // Every rank's compute and transfer stream. Context transactions fan their copies out across
+    // ranks and fence on all of them.
+    RankStreams compute_streams;
+    RankStreams transfer_streams;
+    RankFenceSet context_source_ready_;
+    RankFenceSet context_completion_;
     std::vector<TokenId> materialization_ledger_;
     qwen3_5::detail::ResidentPrefixIdentity materialization_identity_;
     qwen3_5::detail::PrefixShortlistDigests materialization_prefix_digests_;
@@ -930,8 +1441,31 @@ private:
 
     std::uint64_t next_capture_offer_id_ = 1;
 
+    struct HybridMaterializationTransaction {
+        std::shared_ptr<HybridQuoteImpl> quote;
+        PreparedPromptData prompt;
+        // Staged by the first progress step: the pinned path and snapshot, the Device pages the
+        // restore and the fork consume, the reserved StateImage destination and whether Host
+        // slabs filled it. A Host restore in flight keeps the transaction in progress.
+        bool staged          = false;
+        bool snapshot_pinned = false;
+        bool state_restored  = false;
+        bool terminal        = false;
+        std::vector<runtime::prefix_cache::NodeRef> path;
+        std::vector<std::uint64_t> hashes;
+        std::vector<std::uint64_t> extras;
+        std::optional<StateImageHandle> state;
+        std::optional<DeviceKVPageReservation> text_pages;
+        std::optional<DeviceKVPageReservation> backend_pages;
+        std::uint64_t restore_bytes = 0;
+        // Names the landing Host restore whose per-layer events the lane's first prefill pass
+        // waits on (0 without one).
+        std::uint64_t restore_ticket = 0;
+    };
+
     using ContextTransaction =
-        std::variant<std::monostate, MaterializationTransaction, ActiveCaptureTransaction>;
+        std::variant<std::monostate, MaterializationTransaction, ActiveCaptureTransaction,
+                     HybridMaterializationTransaction>;
     ContextTransaction context_transaction_;
 
     [[nodiscard]] MaterializationResult
@@ -948,14 +1482,126 @@ private:
 
     std::array<CudaEventTimer, 3> context_transfer_timers_;
 
+    // Hybrid prefix cache (null in Legacy mode).
+    std::unique_ptr<HybridPrefixCache> hybrid_;
+    std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
+    runtime::prefix_cache::CacheCostModel hybrid_cost_;
+    double hybrid_coalesce_wait_seconds_ = 0.0;
+    std::filesystem::path hybrid_file_;
+    std::string hybrid_fingerprint_;
+    std::optional<HybridCachePersistence> hybrid_shutdown_save_;
+
+    void create_hybrid_prefix_cache(const StartupObserver& observer);
+    // The per-layer events the lane's first prefill pass waits on, consumed by this call; empty
+    // once the batch has landed. The view is valid only until the cache's next poll(), which every
+    // KV commit runs, so only PrefillContext::take_layer_ready calls it, inside the chunk function.
+    [[nodiscard]] std::span<const cudaEvent_t> hybrid_take_restore_layers(std::uint32_t lane);
+    // True when a sibling lane still prefilling a prompt that shares more with this one than the
+    // cache offers will publish a snapshot where they diverge soon enough to wait for. Plans that
+    // snapshot as an exact tap of the sibling when none is planned near the divergence.
+    [[nodiscard]] bool hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse,
+                                            std::uint32_t destination);
+    // Writes the Host tier to the attached file once every Host write has landed. Called by the
+    // shutdown cleanup after the lanes wrote their blocks through.
+    void save_hybrid_cache_for_shutdown() noexcept;
+    [[nodiscard]] MaterializationResult
+    progress_hybrid_materialization(runtime::CancellationFlagView cancellation);
+    // Pins the quoted path and snapshot, reserves every Device page the admission needs and
+    // submits the Host restores its source requires. Returns false, with nothing staged left
+    // behind by the caller's abort, when the quote went stale or the pools cannot supply it.
+    [[nodiscard]] bool hybrid_stage(HybridMaterializationTransaction& transaction,
+                                    const PreparedPromptData& prompt);
+    // Builds the lane from the staged, Device-resident source.
+    [[nodiscard]] StartResult hybrid_activate(HybridMaterializationTransaction& transaction);
+    void hybrid_abort_materialization(HybridMaterializationTransaction& transaction) noexcept;
+    [[nodiscard]] bool hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages,
+                                        bool admission);
+    // The backend KV frontier restored with a snapshot at `frontier` (MTP trails by one token).
+    [[nodiscard]] std::uint32_t hybrid_backend_frontier(std::uint32_t frontier) const noexcept;
+    // Inserts every newly committed full block of the lane's sequence into the tree, then
+    // publishes the pending taps those blocks complete.
+    void hybrid_publish_blocks(SequenceState& sequence);
+    // Snapshots the lane's committed state at the prefill frontier `frontier`; a boundary tap is
+    // published as SnapshotKind::Boundary.
+    void hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier, bool boundary);
+    // An exact tap taken inside a prefill pass: the image and staging slot the pass writes, kept
+    // as a pending tap once the chunk ran (keep) or given back (release).
+    [[nodiscard]] std::optional<HybridPendingTap>
+    hybrid_in_pass_reserve(SequenceState& sequence, std::uint32_t frontier, bool boundary);
+    void hybrid_in_pass_keep(SequenceState& sequence, const HybridPendingTap& tap);
+    void hybrid_in_pass_release(const HybridPendingTap& tap) noexcept;
+    // Realizes the planned taps a completed prefill chunk reached.
+    void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
+                                    std::uint32_t prompt_tokens);
+    // Publishes pending taps whose blocks are committed; a finishing lane hands its own last
+    // pages to the remaining ones or drops them.
+    void hybrid_publish_pending(SequenceState& sequence, bool finishing);
+    // Copies a tail bundle into cache-owned pages; absent when no Device page can be freed.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_copy_tail(const HybridBlockPages& source,
+                                                                std::uint32_t columns);
+    // Terminal publication: committed blocks and, when useful, an endpoint snapshot; the snapshot
+    // the lane resumed from is superseded once a deeper one exists. Then the lane's sequence is
+    // released. Returns false when the lane could not be released strictly.
+    [[nodiscard]] bool hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
+                                          std::uint32_t lane, bool endpoint) noexcept;
+    // Drops the lane's index pins. Safe on any lane state.
+    void hybrid_release_lane(std::uint32_t lane) noexcept;
+    // Supersedes the snapshot the sequence resumed from once it snapshots past it at
+    // `frontier`, before the new snapshot takes a slot or slabs (spec §9.2, §9.3), and keeps the
+    // hits it still counted for the snapshots the lane publishes next. `cause` is Resumed for a
+    // tap and Endpoint for the endpoint.
+    void hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t frontier,
+                                 runtime::prefix_cache::Supersession cause);
+    void hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t frontier);
+    // Stop-string hold checkpoint (HybridLaneState::hold). reserve drops the one the lane held and
+    // returns the Device image a checkpoint at `frontier` is written to, when the lane publishes
+    // and a snapshot there could be reused; keep makes the written image the lane's checkpoint;
+    // copy takes the sequence's committed state as it is.
+    [[nodiscard]] std::optional<HybridPendingTap> hybrid_hold_reserve(SequenceState& sequence,
+                                                                     std::uint32_t frontier);
+    void hybrid_hold_keep(SequenceState& sequence, const HybridPendingTap& hold);
+    void hybrid_hold_drop(HybridLaneState& lane) noexcept;
+
+    // Stop-string hold of a catalog Program (models::stop_hold_slots): the state where a stop
+    // string's match began, in a hold image past the catalog's slots that the lane holds until it
+    // ends. A turn that ends at that stop string returns to it before it is published, so its
+    // endpoint is the state a turn that ended there leaves, and the next turn resumes from it like
+    // from any endpoint.
+    struct StopHold {
+        std::uint32_t frontier = 0;
+        // A masked-draft backend: the frontier the image's draft context reaches.
+        std::uint32_t draft_context_frontier = 0;
+        runtime::PrefillWork rebuild_work;
+        std::uint32_t rebuild_tail_begin = 0;
+        bool tail_hidden_valid           = false;
+    };
+    std::uint32_t stop_hold_slots_ = 0;
+    std::array<std::optional<StopHold>, kMaximumConcurrency> stop_holds_;
+    // The hold image each lane holds (an index among the last stop_hold_slots_ pool slots), and
+    // the free ones (bit i: image i). Past kDefaultCheckpointImages lanes the images are shared.
+    std::array<std::optional<std::uint32_t>, kMaximumConcurrency> stop_hold_images_;
+    std::uint64_t stop_hold_free_ = 0;
+    // Drops the lane's hold and gives its image back.
+    void stop_hold_release(std::uint32_t lane) noexcept;
+    // Drops the lane's hold and returns the pool slot a hold at `frontier` is written to, when
+    // the lane keeps one.
+    [[nodiscard]] std::optional<std::int32_t> stop_hold_slot(SequenceState& sequence,
+                                                             std::uint32_t frontier);
+    void stop_hold_keep(SequenceState& sequence, std::uint32_t frontier, bool tail_hidden_valid,
+                        std::uint32_t draft_context_frontier = 0);
+    // The sequence's committed state as it is, to the hybrid cache's checkpoint or the catalog
+    // lane's image.
+    void stop_hold_copy(SequenceState& sequence);
+    // A finishable catalog sequence returns to its hold: state, ledger, identity and KV extents.
+    void stop_hold_rewind(std::uint32_t lane);
+
     [[nodiscard]] std::optional<AdmissionCandidate>
     inspect_lane(std::uint32_t lane, const PreparedPromptData& prompt, const RequestBasePlan& base,
                  const SequenceState* source, const SharedPrefixState* shared_source,
-                 std::optional<runtime::CheckpointRef> checkpoint, bool must_retain_private_source);
+                 std::optional<runtime::CheckpointRef> checkpoint, bool must_retain_private_source,
+                 bool is_graft = false);
     [[nodiscard]] StartResult start_request(MaterializationTransaction& transaction);
-    // False when the plan went stale between planning and preparation. The caller aborts the
-    // transaction instead of failing the Engine: nothing has been mutated at that point.
-    [[nodiscard]] bool prepare_materialization(MaterializationTransaction& transaction);
+    void prepare_materialization(MaterializationTransaction& transaction);
     void enqueue_materialization_transfers(MaterializationTransaction& transaction);
     void record_materialization_transfer_observations(MaterializationTransaction& transaction);
     void publish_materialization_transfers(MaterializationTransaction& transaction);
@@ -967,6 +1613,7 @@ private:
                                runtime::ContextResourceClass resource);
     void publish_pressure_host_releases(MaterializationTransaction::PressureWork& work);
     void publish_pressure_work(MaterializationTransaction::PressureWork& work) noexcept;
+    void synchronize_transfer_streams() const;
     void abort_pressure_work(MaterializationTransaction::PressureWork& work) noexcept;
     void start_context_transfer_timer(runtime::ContextResourceClass resource);
     void stop_context_transfer_timer(runtime::ContextResourceClass resource);
@@ -985,7 +1632,8 @@ private:
                         MaterializationTransaction& transaction);
     void release_materialization_staging(MaterializationTransaction& transaction) noexcept;
     [[nodiscard]] runtime::PrefillStepResult
-    advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing);
+    advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing,
+                        std::uint32_t max_tokens = 0);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_raw(std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
                runtime::ExecutionTiming* failed_timing);
@@ -995,6 +1643,7 @@ private:
         std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> accepted_tokens,
         std::span<const std::uint8_t> terminal, std::span<const std::uint8_t> cancelled,
         std::span<const std::optional<std::uint32_t>> prefix_execution_splits,
+        std::span<const std::optional<std::uint32_t>> stop_holds,
         runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] bool valid_sequence(SequenceHandle handle) const noexcept;
     [[nodiscard]] bool valid_continuation(const ContinuationHandle& handle) const noexcept;
@@ -1010,11 +1659,26 @@ private:
     owner_exclusive_resources(const SequenceState& sequence) const;
     [[nodiscard]] detail::PhysicalResources
     owner_exclusive_resources(const SharedPrefixState& shared) const;
+    // What an active snapshot of this sequence moves out of its exclusive ownership: every full
+    // page it alone references (Device page and any Host replica).
+    [[nodiscard]] detail::PhysicalResources
+    active_snapshot_shared_resources(const SequenceState& sequence) const;
+
+    // Releasing an owner can leave pages or checkpoints it shared with an active sequence
+    // referenced by that sequence alone. Their ownership then moves into the active lineage, so
+    // the active entitlement grows by exactly what became exclusive. A release site takes the
+    // baseline first and credits after; lanes whose continuation changed in between are skipped.
+    struct ActiveExclusiveEntry {
+        std::uint32_t continuation = 0;
+        detail::PhysicalResources resources;
+    };
+
+    using ActiveExclusiveBaseline =
+        std::array<std::optional<ActiveExclusiveEntry>, kMaximumConcurrency>;
+    [[nodiscard]] ActiveExclusiveBaseline active_exclusive_baseline() const noexcept;
+    void credit_active_ownership_transfers(const ActiveExclusiveBaseline& baseline) noexcept;
     [[nodiscard]] detail::PhysicalResources physical_occupancy() const noexcept;
     [[nodiscard]] bool physical_peak_fits(detail::PhysicalResources peak) const noexcept;
-    [[nodiscard]] std::optional<StateImageHandle>
-    try_selected_state(const SequenceState& sequence, ReusePath reuse,
-                       std::optional<runtime::CheckpointRef> checkpoint) const;
     [[nodiscard]] StateImageHandle
     selected_state(const SequenceState& sequence, ReusePath reuse,
                    std::optional<runtime::CheckpointRef> checkpoint) const;
@@ -1125,6 +1789,26 @@ private:
         std::vector<runtime::CheckpointRecoveryAlternativeWork>& alternatives,
         PressureRecoveryScratch& scratch, std::uint64_t& projection_work) const;
     void publish_checkpoint_drop(SequenceState& sequence, runtime::CheckpointRef checkpoint);
+    // Disk tier (storage/disk_tier.cpp).
+    void open_disk_tier(const SequencePlanImpl& plan);
+    [[nodiscard]] DiskKVIdentity disk_identity(const qwen3_5::detail::PrefixShortlistDigests& digests,
+                                               std::uint32_t frontier) const;
+    [[nodiscard]] DiskOwnerSpill plan_owner_spill(const SequenceState& sequence) const;
+    // One bounded step of an owner's disk write; true once every item is written or skipped.
+    [[nodiscard]] bool progress_owner_spill(const SequenceState& sequence, DiskOwnerSpill& spill);
+    [[nodiscard]] static bool owner_spill_in_flight(const DiskOwnerSpill& spill) noexcept;
+    // Writes an owner released outside a materialization; what is not queued by the deadline stays
+    // unwritten and costs a recompute later.
+    void spill_owner_to_disk(const SequenceState& sequence,
+                             std::chrono::steady_clock::time_point deadline) noexcept;
+    void spill_released_owner(const SequenceState& sequence) noexcept;
+    void flush_disk_tier() noexcept;
+    [[nodiscard]] std::optional<std::uint32_t>
+    disk_restorable_frontier(const RequestBasePlanImpl& base, const PreparedPromptData& prompt,
+                             std::uint32_t prompt_tokens) const;
+    [[nodiscard]] bool restore_prefix_from_disk(SequenceState& sequence,
+                                                RequestControl::Prefill& staged,
+                                                std::uint32_t frontier);
     [[nodiscard]] PrefillProgress wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step);
     [[nodiscard]] PendingBatch wrap_pending(std::span<const std::uint32_t> lanes,
                                             const runtime::BatchedGeneratedRound& round);
@@ -1133,7 +1817,8 @@ private:
     [[nodiscard]] const SequenceState& active_sequence(std::uint32_t lane) const;
     [[nodiscard]] std::optional<std::uint32_t> allocate_continuation_slot() noexcept;
     [[nodiscard]] bool can_release_continuation_slot_strict(std::uint32_t index) const;
-    void release_continuation_slot_strict(std::uint32_t index) noexcept;
+    void release_continuation_slot_strict(std::uint32_t index,
+                                          bool written_to_disk = false) noexcept;
     void release_continuation_slot_best_effort(std::uint32_t index) noexcept;
     void retire_continuation_slot(std::uint32_t index) noexcept;
     void clear_execution_failure_lanes(std::span<const std::uint32_t> lanes) noexcept;
@@ -1166,6 +1851,18 @@ private:
     void refresh_state_views(SequenceState& sequence);
     void reserve_state_entitlement(SequenceState& sequence, std::uint32_t slots);
     void settle_state_fork(SequenceState& sequence);
+    bool publish_active_continuation(SequenceState& state, RequestControl& request,
+                                     std::uint32_t lane, std::uint32_t continuation_index,
+                                     qwen3_5::ContinuationSummary& summary) noexcept;
+    bool salvage_continuation(SequenceState& state, RequestControl& request, std::uint32_t lane,
+                              std::uint32_t continuation_index, qwen3_5::AbortResult& out) noexcept;
+    // Keeps the checkpoints a cancelled prefill has already captured when its live state cannot
+    // be salvaged as an endpoint: they are published as a continuation without one, truncated to
+    // the deepest checkpoint. Declines, leaving the lane untouched for the strict clear, unless
+    // the lane holds a retained checkpoint and a settled exclusive writer.
+    bool retain_prefill_progress(SequenceState& state, RequestControl& request, std::uint32_t lane,
+                                 std::uint32_t continuation_index,
+                                 qwen3_5::AbortResult& out) noexcept;
     [[nodiscard]] detail::PhysicalResources
     release_checkpoint_reference(StateImageHandle checkpoint) noexcept;
     [[nodiscard]] bool can_release_shared_prefix_state(std::uint32_t index,
@@ -1177,7 +1874,9 @@ private:
     install_private_capture(SequenceState& sequence, const CaptureGroup& group,
                             StateImageHandle checkpoint,
                             std::optional<runtime::CheckpointRef> replacement);
-    void prepare_active_capture(ActiveCaptureTransaction& transaction);
+    // False when the shared replacement released less than its assessment; the replacement is
+    // gone and the capture must be aborted.
+    [[nodiscard]] bool prepare_active_capture(ActiveCaptureTransaction& transaction);
     void enqueue_active_capture_transfers(ActiveCaptureTransaction& transaction);
     void abort_active_capture(ActiveCaptureTransaction& transaction) noexcept;
     [[nodiscard]] ActiveCaptureResult publish_active_capture(ActiveCaptureTransaction& transaction);
@@ -1187,11 +1886,39 @@ private:
     void release_sequence_state_strict(SequenceState& sequence) noexcept;
     void release_sequence_state(SequenceState& sequence) noexcept;
     void prepare_graphs();
+    // Writes the request's sampler and its MTP proposal sampler to the lane's device records.
+    void upload_sampling(std::uint32_t lane, RequestControl& request);
+    // `penalized` are the prompt's tokens the penalties count as generated ones.
     void install_sampling(SequenceState& sequence, RequestControl& request,
-                          const ops::SamplingConfig& config);
+                          const ops::SamplingConfig& config,
+                          std::span<const TokenId> penalized = {});
     void set_device_i32(Tensor& tensor, std::int32_t value);
+    // Writes the adapter scales `prompt` runs under to the lane scales of the sequence's KV table
+    // row on every rank, and its LoopCD-Hidden weight, ahead of its passes; a no-op without
+    // either.
+    void write_lane_scales(const SequenceState& sequence, const PreparedPromptData& prompt);
+    // Binds and uploads the loaded adapters and control vectors on every rank, before the graphs
+    // that read them are captured.
+    void bind_steering(const SequencePlanImpl& plan, const Steering* source,
+                       std::span<const DeviceSpan> backings);
+    // Enables the device logprob gather for the next round when one of its rows asked for it.
+    void arm_logprobs(bool any);
+    // Copies the first `rows` gathered records to the host, ordered after the enqueued round.
+    void fetch_logprobs(std::int32_t rows);
+    // The fetched record of gather row `row`, for the token that row produced.
+    [[nodiscard]] runtime::RawTokenLogprob fetched_logprob(std::int32_t row, TokenId token) const;
+    // Uploads a request's readout token ids ahead of its prefill and returns their count.
+    std::int32_t arm_readout(std::span<const TokenId> ids);
+    // Copies the first `count` readout values to the host, ordered after the enqueued prefill.
+    void fetch_readout(std::int32_t count);
+    // Attaches the fetched readout values of batched prefill row `row` to its token's record.
+    void attach_readout(runtime::RawTokenLogprob& record, std::int32_t count,
+                        std::int32_t row = 0) const;
     void copy_tail(SequenceState& sequence, const Tensor& source);
     void copy_round_token();
+    void make_early_token_resources();
+    // Waits for a lane's initial drafts if they are still landing and takes them.
+    void settle_initial_drafts(SequenceState& sequence);
     void
     commit_generated_prefix_identity(SequenceState& sequence, std::uint32_t base_ledger_frontier,
                                      std::span<const TokenId> accepted_tokens,
@@ -1200,15 +1927,63 @@ private:
     resolve_non_speculative_pending(SequenceState& sequence, RequestControl& request,
                                     std::uint32_t accepted_tokens, bool terminal,
                                     std::optional<std::uint32_t> prefix_execution_split_after,
+                                    std::optional<std::uint32_t> stop_hold_after,
                                     runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill(SequenceState& sequence, RequestControl& request,
-                    runtime::ExecutionTiming* failed_timing);
+                    runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens = 0);
+    // The lane's share of one pass shared with others: the rest of its prompt, or a branched
+    // read's prompt part and the branches that fit after it.
+    [[nodiscard]] std::optional<PrefillBatchUnit> prefill_batch_unit(std::uint32_t lane) const;
+    // One pass computing each lane's unit (every lane prefill_batch_unit admits, together within
+    // one prefill chunk and kMaximumPrefillSegments segments): the rest of a prompt and its first
+    // token, or a branched read's prompt part and next branches' first tokens; each lane's next
+    // advance_prefill returns its step.
+    [[nodiscard]] runtime::ExecutionTiming
+    advance_prefill_batch(std::span<const std::uint32_t> lanes,
+                          runtime::ExecutionTiming* failed_timing);
+    // The bookkeeping of a step that sampled the lane's first token, host_tokens[0] (and with
+    // logprobs round_logprobs[0]): the ledger, the Begin candidate and the step result.
+    [[nodiscard]] runtime::PrefillStepResult
+    complete_prefill_step(SequenceState& sequence, RequestControl& request,
+                          const runtime::BeginSummary& summary,
+                          std::uint32_t processed_prompt_tokens,
+                          std::span<const TokenId> initial_drafts, bool drafts_pending,
+                          runtime::ExecutionTimingRecorder& timing);
+    // `destinations`: the state slots whose draft context receives the rows, in place of each
+    // lane's own (a stop-string hold image, which holds a copy of the lane's context).
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                        std::span<const std::uint32_t> starts,
-                                       std::span<const std::uint32_t> counts);
-    void validate_licensed_tokens(std::span<const TokenId> tokens) const;
+                                       std::span<const std::uint32_t> counts,
+                                       std::span<const std::int32_t> destinations = {});
+    // Whether every token lies inside the public domain. A token outside it (the sampler's
+    // non-finite marker, or an id past the vocabulary) becomes 0, so nothing downstream reads an
+    // out-of-range id; a decode round marks the row in numerical_faults, a prompt's first token
+    // throws runtime::NumericalFault.
+    [[nodiscard]] bool license_tokens(std::span<TokenId> tokens) const noexcept;
+    // Rows of the decode round whose sampled or licensed tokens left the public domain, in the
+    // round's row order. wrap_pending reports them on the PendingBatch: the Engine ends those
+    // requests and commits the other rows.
+    std::array<bool, kMaximumConcurrency> numerical_faults{};
+    // The drafts a lane's round may verify: none for a structured lane whose masks cost more than
+    // a verification hides, so its round computes one mask for it.
+    [[nodiscard]] static std::uint32_t speculative_extent(const RequestControl& request) noexcept;
+    // The lane's next mask computed ahead (structured_readiness), handed to the round when it
+    // verifies no drafts; otherwise none and the round starts the lane's masks itself.
+    [[nodiscard]] std::shared_ptr<runtime::GrammarMaskJob>
+    take_next_mask(RequestControl& request, const SequenceState& sequence, std::uint32_t extent);
+    // After a round: rethrows a mask job's error and updates each structured lane's mask cost.
+    void observe_masks(std::span<const std::uint32_t> lanes);
     void mark_workspace_usage(std::size_t phase_bytes) noexcept;
+    [[nodiscard]] std::vector<NgramProposer::Match>
+    propose_ngram(std::span<const std::uint32_t> lanes,
+                  std::span<const runtime::RoundBudget> budgets);
+    // Moves the prepared prompt's ngram index and archive snapshot into an admitted request.
+    static void take_ngram_index(RequestControl& request, PreparedPromptData& prompt);
+    [[nodiscard]] NgramProposer::Match propose_ngram_one(std::uint32_t lane,
+                                                         const runtime::RoundBudget& budget);
+    static void record_ngram_round(RequestControl& request, const NgramProposer::Match& match,
+                                   std::uint32_t drafted, std::uint32_t accepted) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                           std::span<const runtime::RoundBudget> budgets,
@@ -1227,11 +2002,40 @@ private:
     void unbind_sequence_kv(SequenceState& sequence) noexcept;
     void ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                    std::uint32_t backend_tokens = 0);
+
+    [[nodiscard]] std::uint32_t kv_lease_growth_margin_tokens() const noexcept {
+        return std::max(prefill_chunk, kKVLeaseGrowthMarginTokens);
+    }
+
+    [[nodiscard]] std::uint32_t kv_lease_cushion_pages() const noexcept {
+        // One round's Backend requirement can sit a verified extent plus a draft window above the
+        // frontier the previous round checked, so the cushion has to absorb that jump before the
+        // lease is extended again. A copy round can verify wider than the neural draft window.
+        const auto page  = static_cast<std::uint32_t>(kPagedKVPageSize);
+        const auto slack = widest_verify_window() + draft_window + 2U;
+        return (slack + page - 1U) / page + 1U;
+    }
+
+    // The Backend lease also covers the drafts a round may still verify past the sequence's
+    // output ceiling, and one forced control span.
+    [[nodiscard]] std::uint32_t kv_lease_backend_allowance_tokens() const noexcept {
+        return widest_verify_window() + std::min(draft_window, qwen3_5::kMtpDecodeMaximumDrafts) +
+               1U;
+    }
+
+    // Page groups an entitlement needs to cover `tokens` and still hold a full cushion.
+    [[nodiscard]] std::uint32_t kv_lease_pages_for_tokens(std::uint32_t tokens) const noexcept {
+        return kv_pages_for_tokens(tokens) + kv_lease_cushion_pages();
+    }
+
+    void ensure_sequence_kv_lease(SequenceState& sequence, std::uint32_t main_tokens,
+                                  std::uint32_t backend_tokens);
     void trim_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                           std::uint32_t backend_tokens = 0);
     void release_sequence_growth_entitlement(SequenceState& sequence) noexcept;
     void release_active_sequence_kv_strict(SequenceState& sequence) noexcept;
-    void release_sequence_kv_strict(SequenceState& sequence) noexcept;
+    void release_sequence_kv_strict(SequenceState& sequence,
+                                    bool written_to_disk = false) noexcept;
     void release_sequence_kv(SequenceState& sequence) noexcept;
     void commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                             std::uint32_t backend_tokens = 0);
@@ -1283,6 +2087,13 @@ struct PressurePlanningSessionImpl {
         std::uint32_t owner_index = 0;
         std::vector<PressureDecision> decisions;
         std::uint16_t eviction_choice = 0;
+        // Escape-hatch preserve choice: frees this owner's device KV while keeping its host copy
+        // (a demote-to-host outcome). Zero when the owner cannot be preserved this way; the
+        // protected maximal target then falls back to eviction for that owner.
+        std::uint16_t preserve_choice = 0;
+        // With value-aware demotion, this private owner's rank by rebuild cost among the
+        // candidate's victims, charged to its eviction; zero for shared owners and otherwise.
+        std::uint32_t value_weight = 0;
     };
 
     struct CandidateOptions {
@@ -1330,8 +2141,24 @@ struct PressurePlanningSessionImpl {
         std::span<const ContinuationHandle* const> private_owners,
         std::span<const runtime::PlanningOwnerId> private_owner_ids,
         std::span<const SharedPrefixHandle* const> shared_owners,
-        std::span<const runtime::PlanningOwnerId> shared_owner_ids);
+        std::span<const runtime::PlanningOwnerId> shared_owner_ids,
+        std::span<const runtime::PlanningOwnerId> recency_order);
     ~PressurePlanningSessionImpl() noexcept;
+
+    // Full eviction of an owner is reachable from incremental enumeration only inside the LRU tail
+    // the admission planner had to sacrifice: one of the `eviction_licence_count_` oldest ranks.
+    // Every other ranked owner, private or shared, is either demoted to Host (leaving its prefix
+    // matchable) or kept, so a plan can never trade a more recent prefix's content for an older
+    // one's device KV. An owner the caller left out of the recency order (rank -1) is sacrificed
+    // by every escape-hatch rung, so it is licensed whenever any sacrifice is licensed.
+    [[nodiscard]] bool owner_eviction_licensed(std::uint32_t owner_index) const {
+        if (owner_index >= recency_rank_.size() || eviction_licence_count_ == 0) { return false; }
+        const std::int32_t rank = recency_rank_[owner_index];
+        if (rank < 0) { return true; }
+        return static_cast<std::uint32_t>(rank) >= ranked_owner_count_ - eviction_licence_count_ &&
+               std::find(licence_spared_ranks_.begin(), licence_spared_ranks_.end(),
+                         static_cast<std::uint32_t>(rank)) == licence_spared_ranks_.end();
+    }
 
     [[nodiscard]] qwen3_5::PressureTargetHandle
     identity_target(runtime::PlanningCandidateId candidate) const;
@@ -1339,6 +2166,26 @@ struct PressurePlanningSessionImpl {
     root_maximal_target(runtime::PlanningCandidateId root_candidate);
     [[nodiscard]] qwen3_5::PressureTargetHandle
     maximal_target(runtime::PlanningCandidateId candidate);
+    // Escape-hatch recency-ladder rung. For `sacrifice_oldest` = k, the k oldest ranked owners
+    // (private and shared, by recency rank) are fully evicted, and every other owner is kept — a
+    // kept owner frees its device resources through a demote-to-host outcome wherever Host can
+    // take it (keeping its host copy). Whether the sacrifice frees enough device and host capacity
+    // is the rung's adoption check, so a pool without a host tier still expresses "evict the k
+    // oldest and keep the rest". The ladder walks k = 0..R-1 (most-preserving first) and, if no
+    // rung is adoptable, the caller falls back to `root_maximal_target` (k = R: clear everything),
+    // the guaranteed liveness backstop.
+    [[nodiscard]] qwen3_5::PressureTargetHandle
+    recency_maximal_target(runtime::PlanningCandidateId candidate, std::uint32_t sacrifice_oldest,
+                           std::span<const std::uint32_t> spared_ranks = {},
+                           bool demote_kept                            = true);
+    // Number of owners in the recency order; bounds the escape-hatch ladder (rungs 0..R-1, then
+    // terminal).
+    [[nodiscard]] std::uint32_t ranked_owner_count() const;
+    // Licences incremental eviction of the `oldest_licensed` oldest ranked owners. Set once per
+    // admission, from the escape-hatch ladder's smallest feasible sacrifice count (0 when the
+    // identity target is feasible, i.e. nothing needs to be evicted).
+    void set_eviction_licence(std::uint32_t oldest_licensed,
+                              std::span<const std::uint32_t> spared_ranks = {});
     [[nodiscard]] qwen3_5::PressureConstructionCursor
     begin_construction(qwen3_5::PressureTargetHandle target, bool restore = false);
     [[nodiscard]] runtime::PressureConstructionStep
@@ -1347,6 +2194,12 @@ struct PressurePlanningSessionImpl {
                              runtime::PressureConstructionOptionId option);
     [[nodiscard]] std::optional<qwen3_5::PressureTargetHandle>
     construction_target(const qwen3_5::PressureConstructionCursor& cursor);
+    // Canonical target slots the arena can still hold. The arena also holds targets a planning
+    // layer does not count in its own budget (identity targets, escape-hatch maximal rungs), so
+    // layers must bound expansion commits by optional_targets_remaining, not by their own
+    // budget, or commit_expansion rejects a commit the layer approved.
+    [[nodiscard]] std::size_t target_arena_maximum() const noexcept;
+    [[nodiscard]] std::uint32_t optional_targets_remaining() const noexcept;
     [[nodiscard]] ConstructionSlot&
     construction_slot(const qwen3_5::PressureConstructionCursor& cursor);
     static void release_construction(const void*, std::uint32_t, std::uint32_t) noexcept;
@@ -1389,6 +2242,7 @@ struct PressurePlanningSessionImpl {
                                               bool root_maximal = false);
     void index_target(std::uint32_t target_index);
     void populate_options(std::uint32_t candidate_index);
+    void rank_victims_by_rebuild_cost(CandidateOptions& options) const;
     [[nodiscard]] std::vector<PressureDecision>
     pressure_successors(const CandidateVictimOptions& victim_options,
                         const detail::PhysicalResources& residual,
@@ -1405,6 +2259,21 @@ struct PressurePlanningSessionImpl {
     std::vector<PhysicalCandidateBinding> candidates;
     std::vector<runtime::PlanningCandidateId> candidate_ids;
     std::vector<Owner> owners;
+    // Parallel to `owners`; recency rank in the caller's order over private and shared owners
+    // (0 = most recently hit or published), or -1 for an owner left out of it. Orders the
+    // escape-hatch sacrifice: the oldest ranked owner (highest rank) gives up its host copy first.
+    std::vector<std::int32_t> recency_rank_;
+    // A caller that passes no recency order keeps the economic search alone: no demote-to-host
+    // preserve outcomes, and full eviction stays reachable for every owner.
+    bool recency_eviction_ = false;
+    // Number of ranked owners; the escape-hatch ladder has this many sacrifice rungs
+    // plus the clear-all terminal.
+    std::uint32_t ranked_owner_count_ = 0;
+    // Ranked owners the escape-hatch ladder had to sacrifice for the current admission, oldest
+    // first. Full eviction is reachable from incremental enumeration only inside this LRU tail.
+    std::uint32_t eviction_licence_count_ = 0;
+    // Ranks inside that tail the ladder proved it did not need to sacrifice.
+    std::vector<std::uint32_t> licence_spared_ranks_;
     std::vector<CandidateOptions> candidate_options;
     std::vector<TargetNode> targets;
     std::vector<std::uint16_t> target_choice_arena;

@@ -2,16 +2,15 @@
 
 #include "runtime/contract/request.h"
 #include "core/transfer_work.h"
+#include "core/wide_math.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
-
-#ifdef _WIN32
-#include <intrin.h>
-#endif
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -40,34 +39,18 @@ struct PrefillWork {
     result.tokens                       = suffix_tokens;
     result.vision_items                 = vision_items;
     result.vision_patches               = vision_patches;
-    // Attention work is prefix*suffix + suffix*(suffix+1)/2, saturating at u64 max. Compute each
-    // 64x64->128 product portably (MSVC lacks unsigned __int128) and saturate on any overflow.
-    constexpr std::uint64_t u64_max = std::numeric_limits<std::uint64_t>::max();
-#ifdef _WIN32
-    std::uint64_t linear_hi       = 0;
-    const std::uint64_t linear_lo = _umul128(prefix_tokens, suffix_tokens, &linear_hi);
-    // triangular = suffix*(suffix+1)/2. suffix*(suffix+1) is even, so the 128-bit product's
-    // low bit is 0; a 128-bit right shift by 1 is exact.
-    std::uint64_t tri_hi           = 0;
-    const std::uint64_t tri_lo_raw = _umul128(suffix_tokens, suffix_tokens + 1U, &tri_hi);
-    const std::uint64_t tri_lo     = (tri_lo_raw >> 1U) | (tri_hi << 63U);
-    tri_hi >>= 1U;
-
-    std::uint64_t attention = u64_max;
-    if (linear_hi == 0 && tri_hi == 0) {
-        const std::uint64_t sum = linear_lo + tri_lo;
-        attention = sum < linear_lo ? u64_max : sum; // carry out of 64 bits => saturate
-    }
-    result.attention_pairs = attention;
-#else
-    const unsigned __int128 suffix      = suffix_tokens;
-    const unsigned __int128 linear      = static_cast<unsigned __int128>(prefix_tokens) * suffix;
-    const unsigned __int128 triangular  = suffix * (suffix + 1U) / 2U;
-    constexpr unsigned __int128 maximum = ~static_cast<unsigned __int128>(0);
-    const unsigned __int128 attention =
-        triangular > maximum - linear ? maximum : linear + triangular;
-    result.attention_pairs = attention > u64_max ? u64_max : static_cast<std::uint64_t>(attention);
-#endif
+    const core::Uint128 linear = core::wide_multiply(prefix_tokens, suffix_tokens);
+    // suffix*(suffix+1)/2 without a 128-bit divide. Exactly one of the two factors is even, so
+    // halving that one first keeps both operands inside uint64 even at suffix_tokens ==
+    // UINT64_MAX, where suffix_tokens + 1 would otherwise wrap.
+    const core::Uint128 triangular =
+        (suffix_tokens & 1U) == 0U
+            ? core::wide_multiply(suffix_tokens >> 1U, suffix_tokens + 1U)
+            : core::wide_multiply(suffix_tokens, (suffix_tokens >> 1U) + 1U);
+    bool overflowed               = false;
+    const core::Uint128 attention = core::wide_add(linear, triangular, overflowed);
+    result.attention_pairs        = overflowed ? std::numeric_limits<std::uint64_t>::max()
+                                               : core::wide_clamp_to_uint64(attention);
     return result;
 }
 
@@ -305,8 +288,13 @@ struct PressureCheckpointRecoveryImpact {
     bool survives = true;
 
     [[nodiscard]] friend constexpr bool
-    operator==(const PressureCheckpointRecoveryImpact&,
-               const PressureCheckpointRecoveryImpact&) noexcept = default;
+    operator==(const PressureCheckpointRecoveryImpact& left,
+               const PressureCheckpointRecoveryImpact& right) noexcept {
+        return left.owner == right.owner && left.checkpoint == right.checkpoint &&
+               left.survives == right.survives &&
+               std::equal(left.target_recovery_work.begin(), left.target_recovery_work.end(),
+                          right.target_recovery_work.begin(), right.target_recovery_work.end());
+    }
 };
 
 struct PressureCheckpointOutcome {
@@ -397,14 +385,42 @@ struct PressureTargetAssessment {
 // Target-produced affine reservation curve for one Main KV physical-capacity axis. The byte
 // values come from complete target physical layout plans, not from a model geometry formula in
 // the common runtime.
+//
+// The primary device's curve is the flat fields below. A model split into pipeline stages has the
+// same curve for every further device in `extra_ranks`: each holds its own layers' KV, so a page
+// group costs each device a different number of bytes, and the capacity that fits is the smallest
+// any one of them allows. A device with no KV cost (stride zero) does not constrain it.
+struct RankCapacityCurve {
+    std::size_t minimum_device_reservation_bytes     = 0;
+    std::size_t bytes_per_additional_main_page_group = 0;
+    std::size_t bytes_per_state_slot                 = 0;
+};
+
 struct SequenceCapacityCurve {
     std::uint32_t main_page_tokens                   = 0;
     std::uint32_t minimum_main_page_groups           = 0;
     std::uint32_t maximum_main_page_groups           = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
+    // Pages held for good by injected graft prefixes. They sit inside the range above, so an
+    // explicit capacity asks for them on top of the requested tokens.
+    std::uint32_t resident_main_pages = 0;
+    std::vector<RankCapacityCurve> extra_ranks;
+    // Device state slots the reservation holds beyond one per request lane (the hybrid cache's
+    // snapshot slots, the catalog's checkpoint slots), the fewest the cache accepts, what each
+    // costs on each device and the option that sets them. With `state_slots_automatic` (the count
+    // is a default) a reservation that does not fit gives up slots, down to the fewest, before it
+    // fails; otherwise a failure names the option. Zero bytes: the curve has no such axis.
+    std::uint32_t state_slots          = 0;
+    std::uint32_t minimum_state_slots  = 0;
+    bool state_slots_automatic         = false;
+    std::size_t bytes_per_state_slot   = 0;
+    const char* state_slot_option      = nullptr;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
+    // Bytes further device `extra_rank` (0-based, so device 1 is index 0) must hold.
+    [[nodiscard]] std::size_t extra_rank_reservation_bytes(std::size_t extra_rank,
+                                                           std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
 };
 
@@ -416,10 +432,16 @@ struct KvCapacityResolution {
     std::size_t minimum_runtime_reservation_bytes    = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
     std::size_t runtime_reservation_bytes            = 0;
+    // What each further device reserves (device 1 first), and which device bound the capacity.
+    std::vector<std::size_t> extra_rank_reservation_bytes;
+    std::size_t binding_rank                         = 0;
     std::size_t available_after_weights_bytes        = 0;
     std::size_t available_after_startup_bytes        = 0;
     std::size_t automatic_headroom_bytes             = 0;
     std::size_t planned_slack_bytes                  = 0;
+    // Default state slots given up so the reservation fits; the reservation above is already the
+    // smaller one. The plan is then built again with that many fewer slots.
+    std::uint32_t yielded_state_slots = 0;
 };
 
 } // namespace ninfer::runtime

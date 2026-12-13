@@ -94,22 +94,38 @@ const Component& Directory::component(std::string_view name) const {
 }
 
 Json parse_json(std::string_view text, std::string_view label) {
-    std::vector<std::unordered_set<std::string>> member_stack;
-    const auto callback = [&](int, Json::parse_event_t event, Json& parsed) {
-        if (event == Json::parse_event_t::object_start) {
-            member_stack.emplace_back();
-        } else if (event == Json::parse_event_t::key) {
-            const auto& key = parsed.get_ref<const std::string&>();
-            if (!member_stack.back().insert(key).second) {
+    // The DOM callback parser scans a parent for discarded values after each object. Large
+    // binding maps then take quadratic time even though our callback never discards anything.
+    // Validate keys with the public SAX interface, then build the DOM without that callback.
+    struct UniqueKeys final : nlohmann::json_sax<Json> {
+        explicit UniqueKeys(std::string_view name) : label(name) {}
+        std::string_view label;
+        std::vector<std::unordered_set<std::string>> members;
+        bool null() override { return true; }
+        bool boolean(bool) override { return true; }
+        bool number_integer(number_integer_t) override { return true; }
+        bool number_unsigned(number_unsigned_t) override { return true; }
+        bool number_float(number_float_t, const string_t&) override { return true; }
+        bool string(string_t&) override { return true; }
+        bool binary(binary_t&) override { return true; }
+        bool start_object(std::size_t) override { members.emplace_back(); return true; }
+        bool key(string_t& key) override {
+            if (!members.back().insert(key).second) {
                 throw ArtifactError(std::string(label) + ": duplicate JSON member " + key);
             }
-        } else if (event == Json::parse_event_t::object_end) {
-            member_stack.pop_back();
+            return true;
         }
-        return true;
+        bool end_object() override { members.pop_back(); return true; }
+        bool start_array(std::size_t) override { return true; }
+        bool end_array() override { return true; }
+        bool parse_error(std::size_t, const std::string&, const Json::exception& error) override {
+            throw ArtifactError(std::string(label) + ": " + error.what());
+        }
     };
     try {
-        return Json::parse(text.begin(), text.end(), callback);
+        UniqueKeys keys(label);
+        (void)Json::sax_parse(text.begin(), text.end(), &keys);
+        return Json::parse(text.begin(), text.end());
     } catch (const Json::exception& error) {
         throw ArtifactError(std::string(label) + ": " + error.what());
     }
@@ -218,7 +234,7 @@ void parse_objects(Directory& out, const Json& objects) {
         const auto kind = require_id(value.at("kind"), "object kind");
         if (kind == "tensor") {
             require_members(value, {"id", "kind", "shape", "format", "layout", "offset", "bytes"},
-                            {}, "tensor");
+                            {"divisors"}, "tensor");
         } else if (kind == "resource") {
             require_members(value, {"id", "kind", "encoding", "offset", "bytes"}, {}, "resource");
         } else {
@@ -236,9 +252,11 @@ void parse_objects(Directory& out, const Json& objects) {
         }
         previous_end = end;
         if (kind == "tensor") {
+            const std::uint64_t divisors =
+                value.contains("divisors") ? require_u64(value.at("divisors"), id, true) : 1;
             out.objects.emplace_back(TensorObject{
                 id, parse_shape(value.at("shape"), id), require_id(value.at("format"), id),
-                require_id(value.at("layout"), id), offset, bytes});
+                require_id(value.at("layout"), id), offset, bytes, divisors});
         } else {
             out.objects.emplace_back(
                 ResourceObject{id, require_id(value.at("encoding"), id), offset, bytes});
@@ -246,9 +264,9 @@ void parse_objects(Directory& out, const Json& objects) {
     }
 }
 
-void parse_components(Directory& out, const Json& values) {
-    if (!values.is_object() || !values.contains("text")) {
-        throw ArtifactError("components must contain text");
+void parse_components(Directory& out, const Json& values, DirectoryRole role) {
+    if (!values.is_object() || values.empty()) {
+        throw ArtifactError("components must be a nonempty object");
     }
     for (const auto& [name, value] : values.items()) {
         (void)require_id(Json(name), "component id");
@@ -260,9 +278,14 @@ void parse_components(Directory& out, const Json& values) {
         }
         if (value.contains("target")) {
             component.target = require_id(value.at("target"), name + " target");
-            if (!values.contains(*component.target)) {
+            if (role == DirectoryRole::Artifact && !values.contains(*component.target)) {
                 throw ArtifactError(name + ": missing target " + *component.target);
             }
+            if (role == DirectoryRole::Overlay && values.contains(*component.target)) {
+                throw ArtifactError(name + ": an overlay component targets a base component");
+            }
+        } else if (role == DirectoryRole::Overlay) {
+            throw ArtifactError(name + ": an overlay component needs a target");
         }
         if (value.contains("resources")) {
             const auto& resources = value.at("resources");
@@ -335,13 +358,31 @@ void parse_uses(Directory& out, const Json& values) {
 
 } // namespace
 
-Directory parse_directory(const Json& root, std::string_view entry_name) {
+Directory parse_directory(const Json& root, std::string_view entry_name, DirectoryRole role) {
     require_members(root, {"components", "objects", "bindings", "uses", "files"},
                     {"metadata", "provenance"}, "directory");
+    const Json* const overlay_flag = root.contains("metadata") && root.at("metadata").is_object() &&
+                                             root.at("metadata").contains("overlay")
+                                         ? &root.at("metadata").at("overlay")
+                                         : nullptr;
+    if (overlay_flag != nullptr && !overlay_flag->is_boolean()) {
+        throw ArtifactError("metadata.overlay must be a boolean");
+    }
+    const bool overlay = overlay_flag != nullptr && overlay_flag->get<bool>();
+    if (overlay != (role == DirectoryRole::Overlay)) {
+        throw ArtifactError(
+            std::string(entry_name) +
+            (overlay
+                 ? ": a component overlay, which runs attached to a base artifact (--loop-adapter)"
+                 : ": not a component overlay"));
+    }
     Directory out;
     parse_files(out, root.at("files"), entry_name);
+    if (overlay && out.files.size() != 1) {
+        throw ArtifactError(std::string(entry_name) + ": a component overlay is one file");
+    }
     parse_objects(out, root.at("objects"));
-    parse_components(out, root.at("components"));
+    parse_components(out, root.at("components"), role);
     const auto& bindings = root.at("bindings");
     if (!bindings.is_object()) { throw ArtifactError("bindings must be an object"); }
     for (const auto& [name, value] : bindings.items()) {

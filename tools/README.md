@@ -14,28 +14,37 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Task | Location |
 |---|---|
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](../docs/weight-conversion.md) |
+| Convert a Basalt Flash-Next pack and serving JSON | [`convert/basalt.py`](convert/basalt.py), [`convert/basalt_config.py`](convert/basalt_config.py); [guide](../docs/basalt-conversion.md) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
+| Count the bytes one decoded token reads (roofline denominator) | [`decode_byte_accounting.py`](decode_byte_accounting.py) |
+| Measure the card's sustained memory bandwidth | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu) |
 | One-time upgrade of official v2 artifacts | [`upgrade_ninfer_v2_to_v3.py`](upgrade_ninfer_v2_to_v3.py), with positional `INPUT OUTPUT` paths |
 | Run benchmark matrices | [`bench/`](bench/README.md) |
+| Reference measurements against a running server (the suites behind the [reference tables](../docs/performance/reference-2026-09.md)) | [`bench/refbench.py`](bench/README.md#reference-measurements-refbenchpy) |
+| FP64 reference forward of Qwen3.8-Flash-Next for golden tensors | [`reference/qwen4_exp.py`](reference/qwen4_exp.py) |
+| FP64 reference forward of Gemma 4 26B-A4B over its GGUF: golden tensors, per-token NLL and the assistant's drafts | [`reference/gemma4.py`](reference/gemma4.py) |
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
+| Watch a resident server: dashboard, and restart on a wedge | [`monitor/`](monitor/README.md) |
+| Check long-context recall, cold prefill against a cached prefix | [`longctx_recall_probe.py`](longctx_recall_probe.py) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
-| Configure and supervise the server from a local WebUI | [`launcher/`](launcher/launcher.py); [user guide](../docs/launcher.md) |
 | Measure the physical HBM read/copy ceiling | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu); [build command](#standalone-hbm-probe) |
-| Compare task-level answer quality of served models | [`eval/`](eval/README.md) |
-| Simulate n-gram/MTP speculative decoding on recorded sequences | [`spec_sim/`](spec_sim/README.md) |
 
 ## Standalone HBM probe
 
 This maintainer probe has an explicit standalone CUDA build, independent of the CMake benchmark
-targets. Build it with the project's CUDA toolkit and run it from the repository root:
+targets. Build it with the project's CUDA toolkit for the card's architecture (`sm_86` for the RTX
+30 and 40 series, `sm_120a` for Blackwell) and run it from the repository root:
 
 ```bash
 mkdir -p build
-nvcc -O3 -std=c++17 -arch=sm_89 tools/hbm_bandwidth_probe.cu \
+nvcc -O3 -std=c++17 -arch=sm_86 tools/hbm_bandwidth_probe.cu \
   -o build/hbm_bandwidth_probe
 ./build/hbm_bandwidth_probe
 ```
+
+The other `*_probe.cu` files in this directory are one-off measurements built the same way; most
+give their purpose and build command at the top of the file.
 
 ## Artifact workflow
 

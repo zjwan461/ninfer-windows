@@ -1,13 +1,22 @@
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
+#include "ops/kv_cache/append/launch.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_plan.h"
-#include "ops/linear/nvfp4/nvfp4_w4a4_tma_launch.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_w4a4_tma_launch.h"
-#include "ops/kv_cache/append/launch.h"
-#include "ops/softmax_attention/dense/causal_cache/launch.h"
-#include "ops/softmax_attention/dense/causal_cache/prompt_nvfp4_non_rdc_launch.h"
+
+#include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_a4_tma_launch.h"
+#include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan_unified.h"
+#include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_a4_tma_launch.h"
+#include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan_unified.h"
+#include "ops/linear/nvfp4/nvfp4_a4_plan.h"
+#include "ops/linear/nvfp4/nvfp4_a4_tma_launch.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear_add/nvfp4/nvfp4_linear_add_a4_tma_launch.h"
+#include "ops/linear_add/nvfp4/nvfp4_linear_add_plan_unified.h"
+#include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_a4_tma_launch.h"
+#include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan_unified.h"
 
 #include <stdexcept>
 
@@ -18,42 +27,14 @@ namespace {
     throw std::runtime_error("NVFP4 A4 execution requires an sm_120a GPU");
 }
 
-[[noreturn]] void reject_nvfp4_kv() {
-    throw std::runtime_error("NVFP4 KV-cache storage requires an sm_120a GPU");
-}
-
 } // namespace
 
-void launch_nvfp4_w4a4_quantize(const Tensor&, const Weight&, Nvfp4W4a4Workspace,
-                                Nvfp4ScaleLayout, cudaStream_t) {
+void launch_nvfp4_w4a4_quantize(const Tensor&, const Weight&, Nvfp4W4a4Workspace, Nvfp4ScaleLayout,
+                                cudaStream_t) {
     reject_nvfp4_a4();
 }
 
-// The A4 TMA GEMMs live in the sm_120a-only non-RDC archive. The per-shape A4 routes in
-// ops/linear/nvfp4/shapes reference the linear launcher from translation units that stay in
-// this build, so all four launchers are stubbed here.
-void launch_nvfp4_w4a4_tma_linear(Nvfp4GeometryId, const std::uint8_t*, const std::uint8_t*,
-                                  const std::uint8_t*, const std::uint8_t*, __nv_bfloat16*,
-                                  std::int32_t, float, cudaStream_t) {
-    reject_nvfp4_a4();
-}
-
-void launch_nvfp4_w4a4_tma_attention(const std::uint8_t*, const std::uint8_t*,
-                                     const std::uint8_t*, const std::uint8_t*, __nv_bfloat16*,
-                                     __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*,
-                                     std::int32_t, float, cudaStream_t) {
-    reject_nvfp4_a4();
-}
-
-void launch_nvfp4_w4a4_tma_gdn(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
-                               const std::uint8_t*, __nv_bfloat16*, __nv_bfloat16*, std::int32_t,
-                               float, cudaStream_t) {
-    reject_nvfp4_a4();
-}
-
-void launch_nvfp4_w4a4_tma_linear_add(Nvfp4GeometryId, const std::uint8_t*, const std::uint8_t*,
-                                      const std::uint8_t*, const std::uint8_t*, __nv_bfloat16*,
-                                      std::int32_t, float, cudaStream_t) {
+void nvfp4_general_a4(const Tensor&, const Weight&, Tensor&, WorkspaceArena&, cudaStream_t) {
     reject_nvfp4_a4();
 }
 
@@ -83,72 +64,77 @@ void nvfp4_gdn_input_w4a4_launch(const Tensor&, const Weight&, Tensor&, Tensor&,
     reject_nvfp4_a4();
 }
 
-// The NVFP4 KV-cache prompt kernel lives in the sm_120a-only non-RDC archive (setmaxnreg); the
-// storage mode itself is rejected at option parsing on this build, so these never run.
-void causal_attention_prompt_nvfp4_kernel_launch(const Tensor&, const Tensor&, float,
-                                                 const PagedKVLayerView&, Tensor&, cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_attn_input_fused_rmsnorm_quantize(const Tensor&, const Tensor&, float, float,
+                                                    Nvfp4W4a4Workspace, cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void causal_attention_prompt_nvfp4_batch_kernel_launch(const Tensor&, const Tensor&, const Tensor&,
-                                                       const Tensor&, float,
-                                                       const PagedKVBatchLayerView&, Tensor&,
-                                                       cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_attn_input_fused_rmsnorm_quantize_rowmajor(const Tensor&, const Tensor&, float,
+                                                             float, Nvfp4W4a4Workspace,
+                                                             cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-// The small-T decode kernels and the append kernels for both NVFP4-valued modes quantize with
-// cvt.e2m1x2, which sm_89 lacks, so their translation units are excluded from this build.
-void causal_attention_small_t_nvfp4_launch(const Tensor&, const Tensor&, const Tensor&,
-                                           const Tensor&, const Tensor&, const Tensor&, float,
-                                           PagedKVBatchLayerView, CausalAttentionExecutionEnvelope,
-                                           std::int32_t, std::int32_t, Tensor&, Tensor&, Tensor&,
-                                           Tensor&, cudaStream_t) {
-    reject_nvfp4_kv();
+void nvfp4_attn_input_fused_rmsnorm_launch(const Tensor&, const Tensor&, float, const Weight&,
+                                           Tensor&, Tensor&, Tensor&, Tensor&, WorkspaceArena&,
+                                           cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void causal_attention_cached_small_t_nvfp4_launch(const Tensor&, const Tensor&, float,
-                                                  const PagedKVLayerView&,
-                                                  CausalAttentionExecutionEnvelope, Tensor&,
-                                                  Tensor&, Tensor&, Tensor&, cudaStream_t) {
-    reject_nvfp4_kv();
+// The same routes of upstream's unified NVFP4 family.
+namespace unified {
+
+void launch_nvfp4_a4_quantize(const Tensor&, const Weight&, Nvfp4A4Workspace, Nvfp4ScaleLayout,
+                              cudaStream_t, bool) {
+    reject_nvfp4_a4();
 }
 
-void causal_attention_small_t_k8v4_launch(const Tensor&, const Tensor&, const Tensor&,
-                                          const Tensor&, const Tensor&, const Tensor&, float,
-                                          PagedKVBatchLayerView, CausalAttentionExecutionEnvelope,
-                                          std::int32_t, std::int32_t, Tensor&, Tensor&, Tensor&,
-                                          Tensor&, cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_a4_tma_general(const Nvfp4A4Operands&, const Tensor&, cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void causal_attention_cached_small_t_k8v4_launch(const Tensor&, const Tensor&, float,
-                                                 const PagedKVLayerView&,
-                                                 CausalAttentionExecutionEnvelope, Tensor&,
-                                                 Tensor&, Tensor&, Tensor&, cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_a4_tma_linear(Nvfp4GeometryId, const Nvfp4A4Operands&, __nv_bfloat16*,
+                                cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void kv_cache_append_nvfp4_launch(const Tensor&, const Tensor&, const Tensor&, PagedKVLayerView,
-                                  cudaStream_t) {
-    reject_nvfp4_kv();
+void nvfp4_attn_input_a4_launch(const Tensor&, const Weight&, Tensor&, Tensor&, Tensor&, Tensor&,
+                                Nvfp4A4Workspace, cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void kv_cache_append_nvfp4_batch_launch(const Tensor&, const Tensor&, const Tensor&,
-                                        const Tensor&, const Tensor&, PagedKVBatchLayerView,
-                                        cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_a4_tma_attention(const Nvfp4A4Operands&, __nv_bfloat16*, __nv_bfloat16*,
+                                   __nv_bfloat16*, __nv_bfloat16*, cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void kv_cache_append_k8v4_launch(const Tensor&, const Tensor&, const Tensor&, PagedKVLayerView,
-                                 cudaStream_t) {
-    reject_nvfp4_kv();
+void nvfp4_gdn_input_a4_launch(const Tensor&, const Weight&, Tensor&, Tensor&, Nvfp4A4Workspace,
+                               cudaStream_t) {
+    reject_nvfp4_a4();
 }
 
-void kv_cache_append_k8v4_batch_launch(const Tensor&, const Tensor&, const Tensor&,
-                                       const Tensor&, const Tensor&, PagedKVBatchLayerView,
-                                       cudaStream_t) {
-    reject_nvfp4_kv();
+void launch_nvfp4_a4_tma_gdn(const Nvfp4A4Operands&, __nv_bfloat16*, __nv_bfloat16*, cudaStream_t) {
+    reject_nvfp4_a4();
 }
+
+void nvfp4_linear_add_a4_launch(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace,
+                                cudaStream_t) {
+    reject_nvfp4_a4();
+}
+
+void launch_nvfp4_a4_tma_linear_add(const Nvfp4A4Operands&, __nv_bfloat16*, cudaStream_t) {
+    reject_nvfp4_a4();
+}
+
+void nvfp4_linear_swiglu_a4_launch(const Tensor&, const Weight&, Tensor&, WorkspaceArena&,
+                                   cudaStream_t) {
+    reject_nvfp4_a4();
+}
+
+void launch_nvfp4_linear_swiglu_a4_tma(const Nvfp4A4Operands&, __nv_bfloat16*, cudaStream_t) {
+    reject_nvfp4_a4();
+}
+
+} // namespace unified
 
 } // namespace ninfer::ops::detail

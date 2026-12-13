@@ -5,6 +5,7 @@
 namespace ninfer::ops {
 
 struct ContextAttentionPolicy {
+    using Heads                      = ContextQueryWide;
     static constexpr bool PageMapped = true;
 
     const std::int32_t* block_table;
@@ -19,7 +20,6 @@ struct ContextAttentionPolicy {
 
     __device__ __forceinline__ bool allow_context(int, int) const { return true; }
 
-    // The full-context draft path exposes every live query row of its block.
     __device__ __forceinline__ bool allow_query(int, int) const { return true; }
 
     __device__ __forceinline__ std::int64_t context_tile(int kv_head, int key0,
@@ -75,7 +75,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_attention_split_p
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
     const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ context_length,
     const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ table_rows,
-    const __nv_bfloat16* __restrict__ context_k, const __half* __restrict__ context_v,
+    const __nv_bfloat16* __restrict__ context_k, const __nv_bfloat16* __restrict__ context_v,
     const std::int32_t* __restrict__ block_tables, int physical_pages, int logical_pages,
     int max_context, int split_capacity, float scale, __nv_bfloat16* __restrict__ partial_acc,
     float* __restrict__ partial_m, float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out) {

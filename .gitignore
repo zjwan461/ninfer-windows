@@ -33,7 +33,8 @@ venv/
 *.ninfer
 *.ninfer.conversion.json
 /models/
-# (bare "models/" intentionally absent: it would also swallow src/models/)
+# Optional local prompt grafts (scripts/run.*); never part of the repository.
+/grafts/
 out/
 vcpkg_installed/
 
@@ -55,6 +56,17 @@ vcpkg_installed/
 tools/freq_corpus/fixtures/*
 !tools/freq_corpus/fixtures/ranking/
 
+# A/B rig outputs and control builds (bench/ab, bench/agentic_ab; the scripts and README are
+# tracked)
+/bench/ab/ab_report.md
+/bench/ab/AB_DONE.txt
+/bench/ab/runner.log
+/bench/ab/watchdog.log
+/bench/ab/serve_*.log
+/bench/ab/arm_*.jsonl
+/bench/ab/control/
+/bench/agentic_ab/control/
+
 # Editor / OS
 .vscode/
 .idea/
@@ -64,9 +76,18 @@ profiles/
 .chatgpt/
 benchmark_results/
 
-# Local release products. Keep the publishing guide, upload archives as GitHub Release assets.
-dist/*
-!dist/README.md
+# Local release products; the archives are uploaded as GitHub Release assets.
+dist/
 
 # Claude Code personal/local settings (may contain API tokens)
 .claude/settings.local.json
+
+# Captured request payloads kept for reproducing a specific investigation locally. Deliberately not
+# committed: they are whole real prompts, so they carry third-party system-prompt text and are
+# large (100 KB+ each) for something only the person who captured them can act on.
+repro/
+
+# WebUI releases unpacked by scripts/fetch-webui.sh for -DNINFER_WEBUI_DIR.
+third_party/webui/
+# FFmpeg and dav1d release archives fetched by scripts/fetch-media-sources.sh.
+third_party/media-sources/

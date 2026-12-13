@@ -209,7 +209,7 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                                              request_plan.reuse_base)) {
             throw std::logic_error("planned resident prefix is no longer reusable");
         }
-        if (shared_state != nullptr &&
+        if (shared_state != nullptr && !is_pinned_graft(*shared_state) &&
             (!shared_state->identity || shared_state->identity->prefix_identity() == nullptr ||
              !qwen3_5::detail::prefix_matches(prompt, shared_state->identity->ledger(),
                                               *shared_state->identity->prefix_identity(),
@@ -260,11 +260,17 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                           }))) {
             throw std::logic_error("planned rewrite checkpoint capture is invalid");
         }
+        // A capture at the reuse base records the resumed state itself: a shared promotion, or a
+        // long anchor on an endpoint the request resumes from in place (request_plan.cpp).
+        const bool resumes_endpoint_in_place =
+            request_plan.reuse == ReusePath::PrivateEndpoint &&
+            request_plan.source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
+            !request_plan.state_fork_required;
         for (const CaptureGroup& group : request_plan.capture_groups) {
-            const bool base_shared_promotion = group.frontier == request_plan.reuse_base &&
-                                               group.shared && !group.rewrite && !group.long_anchor;
-            if (!group.identity ||
-                (group.frontier <= request_plan.reuse_base && !base_shared_promotion) ||
+            const bool base_capture =
+                group.frontier == request_plan.reuse_base && !group.rewrite &&
+                (group.long_anchor ? resumes_endpoint_in_place : group.shared);
+            if (!group.identity || (group.frontier <= request_plan.reuse_base && !base_capture) ||
                 group.frontier > prompt_tokens ||
                 group.identity->shortlist_key.frontier != group.frontier ||
                 group.identity->prefix_identity() == nullptr ||
@@ -314,6 +320,7 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
         if (prompt.has_media() && !request_plan.vision) { prompt.release_all_media_payloads(); }
 
         materialization_ledger_.assign(prompt.token_ids.begin(), prompt.token_ids.end());
+        if (ngram_draft_window != 0) { take_ngram_index(request, prompt); }
         materialization_identity_.assign(prompt);
         materialization_prefix_digests_.assign(prompt);
 
@@ -325,15 +332,29 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                                 : 0U,
                             capacity - prompt_tokens > 0 ? capacity - prompt_tokens - 1 : 0U})
                 : 0U;
+        const std::uint32_t prefill_base =
+            request_plan.reuse == ReusePath::Root ? 0U : request_plan.reuse_base;
+        // Without drafting, the drafter covers the prompt up to its deepest capture only.
+        std::optional<std::uint32_t> drafter_frontier;
+        if (!request_plan.drafting) {
+            std::uint32_t deepest = prefill_base;
+            for (const CaptureGroup& group : request_plan.capture_groups) {
+                deepest = std::max(deepest, group.frontier);
+            }
+            drafter_frontier = deepest;
+        }
         RequestControl::Prefill prefill{
             .prompt             = std::move(prompt),
             .vision_plan        = std::move(request_plan.vision),
             .vision             = nullptr,
             .capture_groups     = std::move(request_plan.capture_groups),
-            .base               = request_plan.reuse_base,
-            .cursor             = request_plan.reuse_base,
+            // A root starts from an empty sequence; a disk-restorable prefix is seeded later.
+            .base                  = prefill_base,
+            .cursor                = prefill_base,
+            .disk_restore_frontier = request_plan.disk_restore_frontier,
             .prompt_tokens      = prompt_tokens,
             .initial_mtp_extent = initial_mtp_extent,
+            .drafter_frontier   = drafter_frontier,
             .elapsed_seconds    = 0.0,
             .prepare_mtp        = request_plan.prepare_mtp,
             .reuse              = request_plan.reuse,
@@ -344,11 +365,30 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             if (!workspace_plan.vision) {
                 throw std::logic_error("Vision prefill has no startup workspace plan");
             }
-            request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
-                device, parameters,
-                DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
-                *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
-                vision_handoff_peak_bytes);
+            if (parameters.model.cpu_vision()) {
+                request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
+                    device, parameters, *workspace_plan.vision, request.prefill->prompt,
+                    *request.prefill->vision_plan, vision_handoff_peak_bytes,
+                    DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
+                                   workspace_plan.vision_bridge_offset,
+                               workspace_plan.vision_bridge_bytes});
+                // The first item starts encoding on CPU threads while other lanes decode.
+                request.prefill->vision->submit_next_item();
+            } else if (vision_broker) {
+                request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
+                    device, parameters, *workspace_plan.vision, request.prefill->prompt,
+                    *request.prefill->vision_plan, vision_handoff_peak_bytes, *vision_broker,
+                    vision_results->acquire(),
+                    DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
+                                   workspace_plan.vision_bridge_offset,
+                               workspace_plan.vision_bridge_bytes});
+            } else {
+                request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
+                    device, parameters,
+                    DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
+                    *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
+                    vision_handoff_peak_bytes);
+            }
         }
         request.prefill->elapsed_seconds =
             std::chrono::duration<double>(Clock::now() - host_started).count();
@@ -483,7 +523,10 @@ void ProgramImpl::prepare_consumed_source(MaterializationTransaction& transactio
         }
     };
 
-    if (source.endpoint_valid && source.execution_frontier > details.reuse_base) {
+    // A long-anchor resume rewrites the conversation from the anchor, so its endpoint goes even
+    // where it ends there too.
+    if (source.endpoint_valid && (source.execution_frontier > details.reuse_base ||
+                                  details.reuse == ReusePath::PrivateLongAnchor)) {
         const StateImageHandle endpoint = source.state.read;
         source.endpoint_valid           = false;
         source.state                    = {};
@@ -500,7 +543,8 @@ void ProgramImpl::prepare_consumed_source(MaterializationTransaction& transactio
                                   static_cast<std::ptrdiff_t>(index - 1U));
         release_if_unreferenced(state);
     }
-    if (details.reuse == ReusePath::PrivateEndpoint &&
+    if ((details.reuse == ReusePath::PrivateEndpoint ||
+         details.reuse == ReusePath::PrivateLongAnchor) &&
         details.rewrite_disposition != RewriteCheckpointDisposition::RetainExisting &&
         source.rewrite_state) {
         const StateImageHandle rewrite = *source.rewrite_state;
@@ -595,11 +639,13 @@ void ProgramImpl::prepare_consumed_source(MaterializationTransaction& transactio
     refresh_state_views(source);
 
     const detail::PhysicalResources after   = owner_exclusive_resources(source);
-    const detail::PhysicalResources removed = checked_resource_difference(before, after);
-    (void)checked_resource_difference(details.demand.final_removed, removed);
+    const detail::PhysicalResources removed =
+        checked_resource_difference(before, after, "materialization source truncation");
+    (void)checked_resource_difference(details.demand.final_removed, removed,
+                                      "materialization source truncation against plan");
 }
 
-bool ProgramImpl::prepare_materialization(MaterializationTransaction& transaction) {
+void ProgramImpl::prepare_materialization(MaterializationTransaction& transaction) {
     if (transaction.prepared || !transaction.plan ||
         transaction.destination.value >= max_concurrency ||
         !requests[transaction.destination.value].prefill || !transaction.source_prepared) {
@@ -620,36 +666,22 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
          continuation_slots[transaction.source_index].role != ContinuationSlotRole::Catalogued ||
          continuation_slots[transaction.source_index].generation !=
              transaction.source_generation)) {
-        return false;
+        throw std::logic_error("materialization source changed during capacity preparation");
     }
     if (transaction.has_shared_source &&
         (transaction.shared_source_index >= shared_prefix_capacity ||
-         shared_prefix_slots[transaction.shared_source_index].role !=
-             SharedPrefixSlotRole::Catalogued ||
+         !is_live_shared_prefix_role(
+             shared_prefix_slots[transaction.shared_source_index].role) ||
          shared_prefix_slots[transaction.shared_source_index].generation !=
              transaction.shared_source_generation)) {
-        return false;
+        throw std::logic_error("materialization shared source changed during capacity preparation");
     }
     SequenceState* source_state =
         transaction.has_source ? &continuation_states[transaction.source_index] : nullptr;
     SharedPrefixState* shared_state = transaction.has_shared_source
                                           ? &shared_prefix_states[transaction.shared_source_index]
                                           : nullptr;
-    // Residency of the *selected* checkpoint is what preparation is about to use, so that is what
-    // must be validated. resident_resources() is the wrong question here: it filters through
-    // state_exclusive_to_sequence, which answers "may this sequence release the image", not "is the
-    // image readable". A checkpoint that a published shared prefix also references is not exclusive
-    // and is therefore counted as zero, even though it is fully resident and is exactly the image
-    // the response-replay path is about to restore from.
-    if (source_state != nullptr) {
-        const std::optional<StateImageHandle> selected =
-            try_selected_state(*source_state, details.reuse, details.selected_checkpoint);
-        if (!selected || state_store->residency(*selected) == StateReplicaResidency::None) {
-            return false;
-        }
-    }
-
-    std::uint32_t state_count = demand.reservation_added.device.state_slots;
+    std::uint32_t state_count       = demand.reservation_added.device.state_slots;
     std::optional<StateImageHandle> host_state_restore;
     std::optional<StateImageHandle> host_state_fork_destination;
     if (source_state != nullptr || shared_state != nullptr) {
@@ -677,7 +709,9 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
             if (details.source_mode == runtime::PrivateSourceMode::Retain || consuming_fork) {
                 std::optional<StateImageHandle> destination =
                     state_store->reserve_logical_destination();
-                if (!destination) { throw std::bad_alloc(); }
+                if (!destination) {
+                    throw ninfer::ContextCacheExhausted("Device StateImage store has no free slot to retain the source");
+                }
                 if (consuming_fork) {
                     transaction.state_fork_destination = *destination;
                 } else {
@@ -691,7 +725,9 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
             }
             --state_count;
             transaction.state_fork_destination = state_store->reserve_destination();
-            if (!transaction.state_fork_destination) { throw std::bad_alloc(); }
+            if (!transaction.state_fork_destination) {
+                throw ninfer::ContextCacheExhausted("Device StateImage store has no free slot for the fork");
+            }
         } else if (source_state != nullptr &&
                    details.source_mode == runtime::PrivateSourceMode::Retain &&
                    residency == StateReplicaResidency::Both) {
@@ -701,7 +737,9 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
             --state_count;
             std::optional<StateImageHandle> destination =
                 state_store->reserve_logical_destination();
-            if (!destination) { throw std::bad_alloc(); }
+            if (!destination) {
+                throw ninfer::ContextCacheExhausted("Device StateImage store has no free slot for the split");
+            }
             transaction.reserved_states[transaction.reserved_state_count++] = *destination;
             transaction.split_state_identity                                = true;
         }
@@ -711,7 +749,9 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
     }
     for (std::uint32_t index = 0; index < state_count; ++index) {
         std::optional<StateImageHandle> state = state_store->reserve_destination();
-        if (!state) { throw std::bad_alloc(); }
+        if (!state) {
+            throw ninfer::ContextCacheExhausted("Device StateImage store has no free slot for the destination");
+        }
         transaction.reserved_states[transaction.reserved_state_count++] = *state;
     }
     if (!transaction.has_source && !transaction.has_shared_source) {
@@ -721,7 +761,7 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
             transaction.reserved_state_count == 0) {
             throw std::logic_error("root materialization destination is not reserved");
         }
-        state_store->activate_reset(transaction.reserved_states[0], device.stream);
+        state_store->activate_reset(transaction.reserved_states[0], compute_streams);
     }
 
     KVAddressSpaceHandle text_address;
@@ -864,9 +904,9 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
         std::optional<StateImageTransfer> restore =
             host_state_fork_destination
                 ? state_store->begin_host_fork(*host_state_restore, *host_state_fork_destination,
-                                               device.transfer_stream)
-                : state_store->begin_host_to_device(*host_state_restore, device.transfer_stream);
-        if (!restore) { throw std::bad_alloc(); }
+                                               transfer_streams)
+                : state_store->begin_host_to_device(*host_state_restore, transfer_streams);
+        if (!restore) { throw ninfer::ContextCacheExhausted("Host StateImage restore could not be started"); }
         transaction.state_restore.emplace(std::move(*restore));
         stop_context_transfer_timer(runtime::ContextResourceClass::State);
         transaction.transfer_timer_mask |=
@@ -875,7 +915,6 @@ bool ProgramImpl::prepare_materialization(MaterializationTransaction& transactio
     transaction.prepared = true;
     requests[lane].prefill->elapsed_seconds +=
         std::chrono::duration<double>(Clock::now() - prepare_started).count();
-    return true;
 }
 
 void ProgramImpl::prepare_prefix_forks(MaterializationTransaction& transaction) {
@@ -932,7 +971,9 @@ void ProgramImpl::prepare_prefix_forks(MaterializationTransaction& transaction) 
         const std::array membership{tail};
         std::optional<HostKVExtentReservation> reserved =
             host_kv_extents->prepare(pages, membership);
-        if (!reserved) { throw std::bad_alloc(); }
+        if (!reserved) {
+            throw ninfer::ContextCacheExhausted("Host KV extent store cannot hold the retained KV tail backup");
+        }
         backup.emplace(std::move(*reserved));
     };
     bool copied_tail = false;
@@ -953,7 +994,7 @@ void ProgramImpl::prepare_prefix_forks(MaterializationTransaction& transaction) 
             text_kv_pages->physical_pool().copy_page(
                 text_kv_addresses->prefix_fork_tail_source(*transaction.text_prefix_fork),
                 text_kv_addresses->prefix_fork_tail_destination(*transaction.text_prefix_fork),
-                device.transfer_stream);
+                transfer_streams);
             stop_context_transfer_timer(runtime::ContextResourceClass::MainKV);
             transaction.transfer_timer_mask |=
                 1U << context_resource_index(runtime::ContextResourceClass::MainKV);
@@ -987,7 +1028,7 @@ void ProgramImpl::prepare_prefix_forks(MaterializationTransaction& transaction) 
                 backend_kv_addresses->prefix_fork_tail_source(*transaction.backend_prefix_fork),
                 backend_kv_addresses->prefix_fork_tail_destination(
                     *transaction.backend_prefix_fork),
-                device.transfer_stream);
+                transfer_streams);
             stop_context_transfer_timer(runtime::ContextResourceClass::BackendKV);
             transaction.transfer_timer_mask |=
                 1U << context_resource_index(runtime::ContextResourceClass::BackendKV);
@@ -997,7 +1038,7 @@ void ProgramImpl::prepare_prefix_forks(MaterializationTransaction& transaction) 
     }
 
     if (copied_tail) {
-        context_completion_.record(device.transfer_stream);
+        context_completion_.record(transfer_streams);
         transaction.prefix_tail_submitted = true;
         transaction.transfer_submitted    = true;
     } else {
@@ -1033,7 +1074,7 @@ void ProgramImpl::enqueue_materialization_transfers(MaterializationTransaction& 
                 pages.physical_pool().copy_from_host(
                     source,
                     std::span<const DeviceKVPageHandle>(destinations.data() + begin, end - begin),
-                    device.transfer_stream);
+                    transfer_streams);
                 begin = end;
             }
             stop_context_transfer_timer(resource);
@@ -1049,7 +1090,7 @@ void ProgramImpl::enqueue_materialization_transfers(MaterializationTransaction& 
     const bool any = transaction.state_restore.has_value() || !transaction.text_restores.empty() ||
                      !transaction.backend_restores.empty();
     if (any) {
-        context_completion_.record(device.transfer_stream);
+        context_completion_.record(transfer_streams);
         transaction.transfer_submitted = true;
     } else if (transaction.plan && transaction.plan->impl_ &&
                (transaction.plan->impl_->text_prefix_fork_required ||
@@ -1160,7 +1201,7 @@ void ProgramImpl::publish_materialization_transfers(MaterializationTransaction& 
             host_kv_extents->device_sources(*backup, source);
             start_context_transfer_timer(resource);
             pages.physical_pool().copy_to_host(source, host_kv_extents->writable_view(*backup),
-                                               device.transfer_stream);
+                                               transfer_streams);
             stop_context_transfer_timer(resource);
             transaction.transfer_timer_mask |= 1U << context_resource_index(resource);
             submitted = true;
@@ -1172,7 +1213,7 @@ void ProgramImpl::publish_materialization_transfers(MaterializationTransaction& 
                     runtime::ContextResourceClass::BackendKV);
         }
         if (submitted) {
-            context_completion_.record(device.transfer_stream);
+            context_completion_.record(transfer_streams);
             transaction.retained_tail_backup_submitted = true;
             transaction.transfer_submitted             = true;
         }
@@ -1513,8 +1554,11 @@ void ProgramImpl::prepare_pressure_work(MaterializationTransaction::PressureWork
                 pressure_state_source(action, sequence, shared);
             if (!source) { throw std::logic_error("pressure State transfer has no source"); }
             std::optional<StateImageTransfer> transfer =
-                state_store->begin_device_to_host(*source, device.transfer_stream);
-            if (!transfer) { throw std::bad_alloc(); }
+                state_store->begin_device_to_host(*source, transfer_streams);
+            if (!transfer) {
+                throw ninfer::ContextCacheExhausted(
+                    "Host StateImage store has no free slot for the pressure offload");
+            }
             change.transfer.emplace(std::move(*transfer));
         }
     }
@@ -1566,13 +1610,13 @@ void ProgramImpl::prepare_pressure_work(MaterializationTransaction::PressureWork
         if (!host_kv_extents) { throw std::logic_error("Host KV extent store is unavailable"); }
         std::optional<HostKVExtentReservation> reserved =
             host_kv_extents->prepare(pages, change.pages);
-        if (!reserved) { throw std::bad_alloc(); }
+        if (!reserved) { throw ninfer::ContextCacheExhausted("Host KV extent store cannot hold the pressure KV offload"); }
         if (change.sources.size() != change.pages.size()) {
             throw std::logic_error("pressure KV source backing was not prepared");
         }
         host_kv_extents->device_sources(*reserved, change.sources);
         pages.physical_pool().copy_to_host(
-            change.sources, host_kv_extents->writable_view(*reserved), device.transfer_stream);
+            change.sources, host_kv_extents->writable_view(*reserved), transfer_streams);
         change.backup.emplace(std::move(*reserved));
     };
     const SequenceKVBundle* kv = sequence != nullptr ? (sequence->kv ? &*sequence->kv : nullptr)
@@ -1688,6 +1732,11 @@ void ProgramImpl::publish_pressure_work(MaterializationTransaction::PressureWork
 
 void ProgramImpl::abort_pressure_work(MaterializationTransaction::PressureWork& work) noexcept {
     try {
+        if (work.disk_spill) {
+            // Queued writes borrow the owner, which outlives this abort only as long as they do.
+            if (owner_spill_in_flight(*work.disk_spill)) { disk_kv->wait_idle(); }
+            work.disk_spill.reset();
+        }
         if (work.completed) { return; }
         for (auto& change : work.state_changes) {
             if (change.transfer) {
@@ -1723,7 +1772,7 @@ ProgramImpl::release_materialization_victim(MaterializationTransaction& transact
     }
 
     out.delta.removed = owner_exclusive_resources(continuation_states[index]);
-    release_continuation_slot_strict(index);
+    release_continuation_slot_strict(index, disk_kv != nullptr);
     if (transaction.root_waiting_for_victim && transaction.root_continuation_index == index) {
         continuation_slots[index].role      = ContinuationSlotRole::ReservedMaterialization;
         transaction.root_waiting_for_victim = false;
@@ -1810,8 +1859,8 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     const auto complete_shared_source_acknowledgement = [&](bool published) {
         if (!transaction.has_shared_source) { return; }
         if (transaction.shared_source_index >= shared_prefix_capacity ||
-            shared_prefix_slots[transaction.shared_source_index].role !=
-                SharedPrefixSlotRole::Catalogued ||
+            !is_live_shared_prefix_role(
+                shared_prefix_slots[transaction.shared_source_index].role) ||
             shared_prefix_slots[transaction.shared_source_index].generation !=
                 transaction.shared_source_generation) {
             throw std::logic_error("retained materialization shared source is unavailable");
@@ -1856,15 +1905,34 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
         complete_victim_acknowledgement();
         complete_shared_victim_acknowledgement();
     };
+    // Store exhaustion during placement is a per-request failure: the transaction rolls back the
+    // way a cancellation does and the Engine fails only this request instead of the whole worker.
+    const auto fail_transaction = [&](const ninfer::ContextCacheExhausted& error) {
+        out.failure = error.what();
+        abort_transaction();
+    };
 
     if (cancellation.requested()) { transaction.cancel_pending = true; }
 
     if (pressure_transition.phase == PressureTransitionPhase::HostReleases) {
         if (transaction.cancel_pending) {
+            // A disk write in flight still reads its owner; the claim returns only after it lands.
+            for (std::size_t position = 0; position < transaction.victim_count; ++position) {
+                MaterializationTransaction::PressureWork& work = transaction.pressure[position];
+                if (!work.disk_spill) { continue; }
+                work.disk_spill->stopped = true;
+                if (!progress_owner_spill(continuation_states[transaction.victim_indices[position]],
+                                          *work.disk_spill)) {
+                    out.status = runtime::ContextTransactionStatus::InProgress;
+                    return out;
+                }
+                work.disk_spill.reset();
+            }
             abort_transaction();
             return out;
         }
-        for (std::size_t position = 0; position < transaction.shared_victim_count; ++position) {
+        for (std::size_t& position = transaction.shared_host_release_cursor;
+             position < transaction.shared_victim_count; ++position) {
             MaterializationTransaction::PressureWork& work = transaction.shared_pressure[position];
             if (work.option.evicts_continuation) {
                 const std::uint32_t index      = transaction.shared_victim_indices[position];
@@ -1901,9 +1969,43 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
                 publish_pressure_host_releases(work);
             }
         }
-        for (std::size_t position = 0; position < transaction.victim_count; ++position) {
+        for (std::size_t& position = transaction.host_release_cursor;
+             position < transaction.victim_count; ++position) {
             MaterializationTransaction::PressureWork& work = transaction.pressure[position];
             if (work.option.evicts_continuation) {
+                // An evicted owner is first written to the disk tier, a bounded batch per step, so
+                // decoding continues between batches.
+                if (disk_kv) {
+                    const std::uint32_t index = transaction.victim_indices[position];
+                    if (index >= continuation_capacity ||
+                        continuation_slots[index].role != ContinuationSlotRole::Catalogued ||
+                        continuation_slots[index].generation !=
+                            transaction.victim_generations[position]) {
+                        throw std::logic_error("disk spill victim changed while claimed");
+                    }
+                    const SequenceState& victim = continuation_states[index];
+                    if (!work.disk_spill) { work.disk_spill.emplace(plan_owner_spill(victim)); }
+                    DiskOwnerSpill& spill = *work.disk_spill;
+                    bool written          = false;
+                    try {
+                        written = progress_owner_spill(victim, spill);
+                    } catch (const std::exception&) {
+                        // The tier is best effort: settle what was queued and evict regardless.
+                        disk_kv->wait_idle();
+                        written = true;
+                    }
+                    if (!written) {
+                        // A write that stops advancing must not hold admission forever: stage no
+                        // more, let what is queued land, and evict with the shorter chain.
+                        if (std::chrono::steady_clock::now() - spill.last_progress >
+                            std::chrono::seconds(15)) {
+                            spill.stopped = true;
+                        }
+                        out.status = runtime::ContextTransactionStatus::InProgress;
+                        return out;
+                    }
+                    work.disk_spill.reset();
+                }
                 const PhysicalReleaseResult released =
                     release_materialization_victim(transaction, position);
                 if (released.status != runtime::ConsumeStatus::Consumed ||
@@ -1934,8 +2036,10 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     }
 
     const auto complete_pressure_delta = [&](MaterializationTransaction::PressureWork& work) {
-        (void)checked_resource_difference(work.option.effect.removed, work.committed_delta.removed);
-        (void)checked_resource_difference(work.option.effect.added, work.committed_delta.added);
+        (void)checked_resource_difference(work.option.effect.removed, work.committed_delta.removed,
+                                          "materialization pressure removed");
+        (void)checked_resource_difference(work.option.effect.added, work.committed_delta.added,
+                                          "materialization pressure added");
         work.committed_delta = work.option.effect;
     };
 
@@ -1980,6 +2084,10 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
                     for_each_pending_pressure([&](MaterializationTransaction::PressureWork& work) {
                         prepare_pressure_work(work, resource);
                     });
+                } catch (const ninfer::ContextCacheExhausted& error) {
+                    if (has_copy) { stop_context_transfer_timer(resource); }
+                    fail_transaction(error);
+                    return out;
                 } catch (...) {
                     if (has_copy) { stop_context_transfer_timer(resource); }
                     throw;
@@ -2030,7 +2138,7 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
                     });
             }
         } catch (...) {
-            (void)cudaStreamSynchronize(device.transfer_stream);
+            synchronize_transfer_streams();
             for_each_pending_pressure(
                 [&](MaterializationTransaction::PressureWork& work) { abort_pressure_work(work); });
             throw;
@@ -2043,7 +2151,7 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
         pressure_transition.phase = copies_submitted ? PressureTransitionPhase::CopiesInFlight
                                                      : PressureTransitionPhase::CopyPublication;
         if (copies_submitted) {
-            context_completion_.record(device.transfer_stream);
+            context_completion_.record(transfer_streams);
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
         }
@@ -2138,7 +2246,12 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
             abort_transaction();
             return out;
         }
-        publish_materialization_transfers(transaction);
+        try {
+            publish_materialization_transfers(transaction);
+        } catch (const ninfer::ContextCacheExhausted& error) {
+            fail_transaction(error);
+            return out;
+        }
         if (transaction.transfer_submitted) {
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
@@ -2151,14 +2264,13 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     }
 
     if (!transaction.prepared) {
-        // A stale plan is a planning-order fact, not physical corruption: preparation validates
-        // its source before mutating anything, so the transaction unwinds through the ordinary
-        // abort path and only this request is cancelled.
-        if (!prepare_materialization(transaction)) {
-            abort_transaction();
+        try {
+            prepare_materialization(transaction);
+            enqueue_materialization_transfers(transaction);
+        } catch (const ninfer::ContextCacheExhausted& error) {
+            fail_transaction(error);
             return out;
         }
-        enqueue_materialization_transfers(transaction);
         if (transaction.transfer_submitted) {
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
@@ -2176,12 +2288,6 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
         materialization_ledger_.clear();
         materialization_identity_.clear();
         materialization_prefix_digests_.clear();
-    } catch (const std::logic_error&) {
-        // A per-request planning/state invariant (stale epoch, unmoved endpoint, entitlement
-        // mismatch, ...): the lane is already unwound by start_request, so abort this one
-        // request instead of tearing down the whole engine.
-        abort_transaction();
-        return out;
     } catch (...) {
         release_materialization_staging(transaction);
         throw;
@@ -2217,6 +2323,8 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
                 throw std::logic_error("Program has no progressable context transaction");
             } else if constexpr (std::is_same_v<Transaction, MaterializationTransaction>) {
                 return terminal_or_pending(progress_materialization_transaction(cancellation));
+            } else if constexpr (std::is_same_v<Transaction, HybridMaterializationTransaction>) {
+                return terminal_or_pending(progress_hybrid_materialization(cancellation));
             } else {
                 return terminal_or_pending(progress_active_capture_transaction(cancellation));
             }
@@ -2225,23 +2333,74 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
 }
 
 void ProgramImpl::finalize_context_transaction() noexcept {
+    std::optional<std::uint32_t> vision_ready_lane;
     const bool terminal = std::visit(
-        [](const auto& transaction) {
+        [&](const auto& transaction) {
             using T = std::decay_t<decltype(transaction)>;
             if constexpr (std::is_same_v<T, std::monostate>) {
                 return false;
             } else if constexpr (std::is_same_v<T, ActiveCaptureTransaction>) {
                 return transaction.published;
             } else {
+                if constexpr (std::is_same_v<T, MaterializationTransaction>) {
+                    if (transaction.terminal) { vision_ready_lane = transaction.destination.value; }
+                }
                 return transaction.terminal;
             }
         },
         context_transaction_);
     if (terminal) { context_transaction_.emplace<std::monostate>(); }
+    // has_context_transaction() is false from here on, so the KV-lending gate in
+    // program_impl.cpp no longer blocks on this transaction. Start the lane's vision encode now,
+    // rather than earlier while the gate would have refused the loan: its own KV entitlement is
+    // already bound (prefill.cpp sets Lifecycle::Prefilling before start_request() returns), and
+    // its own prefill unit still runs later via the scheduler, so the window still overlaps
+    // decode rounds that run before then. A cancelled/aborted admission clears requests[lane]
+    // .prefill before reaching here, so this is a no-op in that case.
+    if (vision_ready_lane) {
+        RequestControl& request = requests[*vision_ready_lane];
+        if (request.prefill && request.prefill->vision) {
+            // Best effort: this is an opportunistic overlap optimization, not a correctness
+            // requirement. A failed submission just leaves the item to prepare_chunk()'s
+            // synchronous encode fallback, so a failure here (this function is noexcept) must not
+            // propagate.
+            try {
+                request.prefill->vision->submit_next_item();
+            } catch (...) {}
+        }
+    }
 }
 
 bool ProgramImpl::has_context_transaction() const noexcept {
     return !std::holds_alternative<std::monostate>(context_transaction_);
+}
+
+bool ProgramImpl::vision_pending(SequenceHandle sequence) const noexcept {
+    if (!valid_sequence(sequence)) { return false; }
+    const RequestControl& request = requests[ContractAccess::lane(sequence).value];
+    if (!request.prefill || !request.prefill->vision) { return false; }
+    try {
+        return request.prefill->vision->vision_pending();
+    } catch (...) {
+        // A failed completion query surfaces when the prefill unit synchronizes the item.
+        return false;
+    }
+}
+
+bool ProgramImpl::wait_context_transfer() noexcept {
+    bool submitted = false;
+    if (const auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_)) {
+        submitted = transaction->transfer_submitted;
+    } else if (const auto* capture = std::get_if<ActiveCaptureTransaction>(&context_transaction_)) {
+        submitted = capture->transfer_submitted;
+    }
+    // A Legacy transaction may stay in progress after its copy landed; only a wait that was
+    // actually needed resumes the worker at once, so such a transaction never spins it.
+    try {
+        if (!submitted || context_completion_.ready()) { return false; }
+        context_completion_.synchronize();
+    } catch (...) {}
+    return true;
 }
 
 

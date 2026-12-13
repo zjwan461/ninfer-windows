@@ -1,4 +1,5 @@
 #include "media/decode/decode.h"
+#include "media/decode/png_decode.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -6,6 +7,7 @@ extern "C" {
 #include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -14,15 +16,19 @@ extern "C" {
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -451,10 +457,19 @@ int count_frames(std::span<const std::uint8_t> input, const Policy& policy) {
 }
 
 std::vector<int> sample_indices(int total, double source_fps, double target_fps, int min_frames,
-                                int max_frames) {
+                                int max_frames, FrameSpacing spacing) {
     if (total <= 0 || source_fps <= 0.0 || target_fps <= 0.0 || min_frames <= 0 ||
         max_frames < min_frames) {
         throw std::invalid_argument("invalid video sampling configuration");
+    }
+    if (spacing == FrameSpacing::Floor) {
+        const int count = std::min(max_frames, total);
+        std::vector<int> indices(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            indices[static_cast<std::size_t>(i)] =
+                static_cast<int>(static_cast<std::int64_t>(i) * total / count);
+        }
+        return indices;
     }
     int count = static_cast<int>(static_cast<double>(total) / source_fps * target_fps);
     count     = std::min({std::max(count, min_frames), max_frames, total});
@@ -480,7 +495,8 @@ struct VideoPlan {
 };
 
 VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& policy,
-                          double target_fps, int min_frames, int max_frames) {
+                          double target_fps, int min_frames, int max_frames,
+                          FrameSpacing spacing) {
     Decoder probe(bytes, policy.max_decoded_pixels);
     VideoPlan plan;
     plan.fps          = fps_of(probe.stream());
@@ -500,7 +516,8 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
     if (plan.total_frames > policy.max_video_source_frames) {
         throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
     }
-    plan.indices = sample_indices(plan.total_frames, plan.fps, target_fps, min_frames, max_frames);
+    plan.indices =
+        sample_indices(plan.total_frames, plan.fps, target_fps, min_frames, max_frames, spacing);
     const std::uint64_t coded_pixels =
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->width, 0)) *
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->height, 0));
@@ -516,6 +533,7 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
 struct VideoScan {
     ImageInfo first_frame;
     int sampled_frames = 0;
+    int decoded_frames = 0;
 };
 
 template <typename Retain>
@@ -554,7 +572,87 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
         }
     }
     scan.sampled_frames = static_cast<int>(wanted);
+    scan.decoded_frames = decoded;
     return scan;
+}
+
+std::mutex library_log_mutex;
+std::shared_ptr<const LibraryLogHandler> library_log_handler;
+
+std::shared_ptr<const LibraryLogHandler> current_library_log_handler() {
+    std::lock_guard lock(library_log_mutex);
+    return library_log_handler;
+}
+
+std::string_view library_log_source(void* context) noexcept {
+    if (context == nullptr) { return {}; }
+    const AVClass* av_class = *static_cast<const AVClass* const*>(context);
+    if (av_class == nullptr || av_class->item_name == nullptr) { return {}; }
+    const char* name = av_class->item_name(context);
+    return name == nullptr ? std::string_view{} : std::string_view(name);
+}
+
+LibraryLogSeverity library_log_severity(int level) noexcept {
+    if (level <= AV_LOG_ERROR) { return LibraryLogSeverity::Error; }
+    if (level <= AV_LOG_WARNING) { return LibraryLogSeverity::Warning; }
+    return LibraryLogSeverity::Info;
+}
+
+// FFmpeg may build one line from several calls, so each decoding thread assembles its own; the
+// line keeps the source of its first part and the most severe level of any part.
+struct PendingLibraryLine {
+    std::string text;
+    std::string source;
+    int level = AV_LOG_QUIET;
+};
+
+void forward_library_log(void* context, int level, const char* format, std::va_list args) {
+    const std::shared_ptr<const LibraryLogHandler> handler = current_library_log_handler();
+    if (!handler) {
+        // The default was restored between FFmpeg reading its callback and calling it.
+        av_log_default_callback(context, level, format, args);
+        return;
+    }
+    // The high byte carries FFmpeg's colour hint.
+    const int severity_level = level & 0xff;
+    if (severity_level > av_log_get_level()) { return; }
+    thread_local PendingLibraryLine pending;
+    try {
+        std::array<char, 1024> buffer;
+        std::va_list measured;
+        va_copy(measured, args);
+        const int length = std::vsnprintf(buffer.data(), buffer.size(), format, measured);
+        va_end(measured);
+        if (length < 0) { return; }
+        if (pending.text.empty()) {
+            pending.source = library_log_source(context);
+            pending.level  = severity_level;
+        } else {
+            pending.level = std::min(pending.level, severity_level);
+        }
+        if (static_cast<std::size_t>(length) < buffer.size()) {
+            pending.text.append(buffer.data(), static_cast<std::size_t>(length));
+        } else {
+            const std::size_t offset = pending.text.size();
+            pending.text.resize(offset + static_cast<std::size_t>(length));
+            std::vsnprintf(pending.text.data() + offset, static_cast<std::size_t>(length) + 1,
+                           format, args);
+        }
+        std::size_t start = 0;
+        for (std::size_t end = pending.text.find('\n'); end != std::string::npos;
+             start = end + 1, end = pending.text.find('\n', start)) {
+            std::string_view message(pending.text.data() + start, end - start);
+            if (message.ends_with('\r')) { message.remove_suffix(1); }
+            if (message.empty()) { continue; }
+            (*handler)(LibraryLogLine{.severity = library_log_severity(pending.level),
+                                      .source   = pending.source,
+                                      .message  = message});
+        }
+        pending.text.erase(0, start);
+    } catch (...) {
+        // An exception must not unwind through FFmpeg; the line is dropped.
+        pending.text.clear();
+    }
 }
 
 } // namespace
@@ -562,6 +660,11 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
+#ifdef NINFER_MEDIA_NATIVE_PNG
+    if (is_png(bytes)) {
+        return png_image_info(bytes, policy.max_decoded_pixels);
+    }
+#endif
     Decoder decoder(bytes, policy.max_decoded_pixels);
     int orientation = exif_orientation(bytes);
     if (orientation == 1) {
@@ -583,10 +686,13 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
 }
 
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                        double target_fps, int min_frames, int max_frames) {
+                        double target_fps, int min_frames, int max_frames, FrameSpacing spacing,
+                        int* planned_samples) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
-    VideoPlan plan       = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
+    VideoPlan plan =
+        make_video_plan(bytes, policy, target_fps, min_frames, max_frames, spacing);
+    if (planned_samples) { *planned_samples = static_cast<int>(plan.indices.size()); }
     const VideoScan scan = scan_video(bytes, policy, plan, [](Decoder&, const AVFrame*, int) {});
     VideoInfo out;
     out.width          = scan.first_frame.width;
@@ -596,6 +702,12 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
     out.fps            = plan.fps;
     out.duration =
         plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    // When the duration/FPS estimate overstates the actual frame count, never attach
+    // a timestamp for a frame that was not decoded. Keep the existing sample selection.
+    if (planned_samples && static_cast<std::size_t>(scan.sampled_frames) < plan.indices.size()) {
+        out.total_frames = scan.decoded_frames;
+        plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
+    }
     out.indices = std::move(plan.indices);
     return out;
 }
@@ -603,6 +715,13 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
+    // Some FFmpeg builds (the Windows vcpkg tree) ship without the png decoder; the
+    // native path decodes png directly so those builds accept png images too.
+#ifdef NINFER_MEDIA_NATIVE_PNG
+    if (is_png(bytes)) {
+        return decode_png(bytes, policy.max_decoded_pixels);
+    }
+#endif
     Decoder decoder(bytes, policy.max_decoded_pixels);
     int orientation = exif_orientation(bytes);
     if (orientation == 1) {
@@ -622,24 +741,48 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
 }
 
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames) {
+                   int min_frames, int max_frames, FrameSpacing spacing,
+                   const std::function<void(Image&)>& transform, int* planned_samples) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
-    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
+    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames, spacing);
+    if (planned_samples) { *planned_samples = static_cast<int>(plan.indices.size()); }
     Video out;
     out.total_frames = plan.total_frames;
     out.fps          = plan.fps;
     out.duration =
         plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
     out.frames.reserve(plan.indices.size());
-    const VideoScan scan = scan_video(
-        bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, true));
-        });
+    const VideoScan scan = scan_video(bytes, policy, plan,
+                                      [&](Decoder& decoder, const AVFrame* frame, int orientation) {
+                                          Image image = decoder.rgb(frame, orientation, true);
+                                          if (transform) { transform(image); }
+                                          out.frames.push_back(std::move(image));
+                                      });
     out.width   = scan.first_frame.width;
     out.height  = scan.first_frame.height;
+    // When the duration/FPS estimate overstates the actual frame count, never attach
+    // a timestamp for a frame that was not decoded. Keep the existing sample selection.
+    if (planned_samples && static_cast<std::size_t>(scan.sampled_frames) < plan.indices.size()) {
+        out.total_frames = scan.decoded_frames;
+        plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
+    }
     out.indices = std::move(plan.indices);
     return out;
+}
+
+LibraryLogHandler set_library_log_handler(LibraryLogHandler handler) {
+    std::shared_ptr<const LibraryLogHandler> installed;
+    if (handler) { installed = std::make_shared<const LibraryLogHandler>(std::move(handler)); }
+    std::shared_ptr<const LibraryLogHandler> previous;
+    {
+        // FFmpeg's callback changes under the same lock, so concurrent owners cannot leave it
+        // disagreeing with the installed handler.
+        std::lock_guard lock(library_log_mutex);
+        previous = std::exchange(library_log_handler, installed);
+        av_log_set_callback(installed ? forward_library_log : av_log_default_callback);
+    }
+    return previous ? *previous : LibraryLogHandler{};
 }
 
 } // namespace ninfer::media::decode

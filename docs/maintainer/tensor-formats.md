@@ -1,6 +1,6 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the nine persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly twenty persistent numeric tensor formats in five categories.
+NInfer's closed registry has the following persistent numeric formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -17,33 +17,66 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `bf16` | direct floating point | 16 | bfloat16 bit encoding |
 | `fp32` | direct floating point | 32 | IEEE-754 binary32 |
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
+| `fp16` | direct floating point | 16 | IEEE-754 binary16 |
+| `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
 | Canonical name | Code width | Group size | Legal signed codes | Scale | Full-group logical bits/weight |
 |---|---:|---:|---:|---|---:|
+| `q2_g64_fp16` | 2 | 64 | `[-1, 2]`, stored as offset codes `0..3` | one binary16 scale/group | 2.25 |
 | `q4_g64_fp16` | 4 | 64 | `[-8, 7]` | one binary16 scale/group | 4.25 |
 | `q5_g64_fp16` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `q6_g64_fp16` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `q8_g32_fp16` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+| `t2_g128_fp16` | 2 | 128 | `[-1, 1]` | one binary16 scale/group | 2.125 |
 
 The block-scaled floating-point weight format is:
 
 | Canonical name | Code | K group | Block scale | Global field |
 |---|---|---:|---|---|
-| `nvfp4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
+| `nvfp4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor per stacked source matrix |
 
-The row-scaled floating-point weight format is:
+The row-scaled floating-point weight formats are:
 
 | Canonical name | Code | Scale granularity | Scale |
 |---|---|---|---|
 | `fp8_e4m3fn_row_bf16` | E4M3FN, 8 bits/weight | one multiplier per logical row | BF16 |
+| `fp8_e4m3fn_row_fp16` | E4M3FN, 8 bits/weight | one multiplier per logical row | IEEE binary16 |
 
-The GGUF block formats keep a ggml tensor's blocks as the source stored them: `gguf_q8_0`,
-`gguf_q2_k`, `gguf_q4_k`, `gguf_q6_k`, `gguf_iq1_m`, `gguf_iq2_xxs`, `gguf_iq2_xs`, `gguf_iq2_s`,
-`gguf_iq3_xxs`, `gguf_iq3_s` and `gguf_iq4_xs`. Their block bit layout belongs to ggml, not to a
-NInfer codec: the engine never encodes or decodes them outside the multiplication kernels and the
-converter's numpy oracle. [GGUF block formats](gguf-blocks.md) is their reference.
+The group-scaled floating-point weight format is OCP MXFP8:
+
+| Canonical name | Code | K group | Group scale | Full-group logical bits/weight |
+|---|---|---:|---|---:|
+| `mxfp8` | E4M3FN, 8 bits/weight | 32 | one E8M0 exponent byte/group | 8.25 |
+
+GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
+decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
+binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672)):
+
+| Canonical name | ggml type | Block values | Block bytes | Bits/weight |
+|---|---:|---:|---:|---:|
+| `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
+| `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
+| `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
+| `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
+| `gguf_q4_k` | 12 | 256 | 144 | 4.50 |
+| `gguf_q5_k` | 13 | 256 | 176 | 5.50 |
+| `gguf_q6_k` | 14 | 256 | 210 | 6.5625 |
+| `gguf_iq2_xxs` | 16 | 256 | 66 | 2.0625 |
+| `gguf_iq2_xs` | 17 | 256 | 74 | 2.3125 |
+| `gguf_iq3_xxs` | 18 | 256 | 98 | 3.0625 |
+| `gguf_iq1_s` | 19 | 256 | 50 | 1.5625 |
+| `gguf_iq4_nl` | 20 | 32 | 18 | 4.50 |
+| `gguf_iq3_s` | 21 | 256 | 110 | 3.4375 |
+| `gguf_iq2_s` | 22 | 256 | 82 | 2.5625 |
+| `gguf_iq4_xs` | 23 | 256 | 136 | 4.25 |
+| `gguf_iq1_m` | 29 | 256 | 56 | 1.75 |
+| `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
+| `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
+| `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -59,14 +92,14 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `nvfp4` format, and the row-scaled `fp8_e4m3fn_row_bf16` format. It does not
+the block-scaled `nvfp4` format, the row-scaled FP8 formats and the group-scaled `mxfp8` format. It does not
 identify a tensor's model role, physical byte layout, or supported consumer.
 
 ### 2.2 Direct scalar format
 
 A **direct scalar format** assigns one fixed-width logical word to every logical tensor coordinate.
 It defines the value of that word without a group, scale, zero point, or reconstruction step. `bf16`,
-`fp32`, and `int32` are direct scalar formats.
+`fp32`, `int32`, `fp16` and `uint16` are direct scalar formats.
 
 The adjective “direct” does not require a particular physical layout or prohibit a registered
 lossless storage transformation. It means only that layout decoding recovers the original logical
@@ -82,7 +115,7 @@ A **quantization scheme** defines only the persistent logical representation of 
 - the validity rules for codes and scales;
 - the mathematical reconstruction of each represented weight.
 
-The six quantized names above identify schemes in this sense. Their meanings are immutable: a
+The quantized names above identify schemes in this sense. Their meanings are immutable: a
 consumer must not infer a different zero point, scale geometry, code range, or reconstruction rule
 from context.
 
@@ -94,8 +127,10 @@ may preserve an already encoded source or quantize floating-point values.
 
 The built-in `grouped_absmax` method implements the reference encoder in Section 7 for all four
 grouped integer formats. `fp8_row_maxabs` rounds source values to BF16 and quantizes each row to
-E4M3FN codes with a BF16 multiplier. `import_encoded` preserves compatible FP8 or NVFP4 codes,
-scales, and, for NVFP4, the matrix weight divisor. NInfer currently provides no built-in
+E4M3FN codes with a BF16 multiplier. `import_encoded` preserves compatible FP8, NVFP4, T2, native Q2
+or GGUF codes and scales and, for NVFP4, the weight divisor of the row's own source matrix.
+Native `q2_g64_fp16` imports trained GSQ Q2_0 codes; `grouped_absmax` and `grouped_search` refuse
+that target. NInfer currently provides no built-in
 floating-point-to-NVFP4 quantizer.
 
 A recipe can supply a Python callable as its method. Different methods can produce different
@@ -205,6 +240,22 @@ scale, zero point, saturation behavior, sentinel convention, or dependency on th
 type. Requirements such as nonnegativity, vocabulary bounds, or the meaning of `-1` belong to the
 specific tensor role.
 
+#### `fp16`
+
+`fp16` is IEEE-754 binary16: one sign bit at bit 15, a 5-bit exponent at bits 14 through 10 with
+bias 15, and a 10-bit trailing fraction at bits 9 through 0, with the standard binary16 zeros,
+subnormals (the least positive is `2^-24`), normal values, infinities and NaNs. As with BF16, all
+65,536 words are valid at the format layer and a direct layout recovers each word unchanged. The
+converter writes an `fp16` tensor only from FP16 source words or from values FP16 represents
+exactly. The STQ drafter of DeepSeek-V4.1 stores its sign vectors in it.
+
+#### `uint16`
+
+`uint16` is a 16-bit unsigned word, `value = u` for `u` in `[0, 65535]`, with no scale, sign or
+sentinel. It carries words whose meaning belongs to the consuming tensor role: the trellis words of
+an STQ matrix (DeepSeek-V4.1's STQ drafter), which no numeric conversion may produce or change;
+the converter takes them only from unsigned 16-bit source words.
+
 #### Common direct-format rules
 
 For a direct tensor, every logical coordinate owns one independent word of the selected format.
@@ -232,8 +283,11 @@ abbreviations; artifacts store the complete canonical names.
 
 `nvfp4` is a block-scaled floating-point weight representation, not a signed-integer
 `QuantFormat`. For a logical matrix `[N,K]`, every K-axis group contains 16 E2M1 code words and one
-E4M3FN scale word. The representation also contains one FP32 serialized weight divisor `d_w` for
-the complete matrix.
+E4M3FN scale word. The representation also contains one FP32 serialized weight divisor `d_w` per
+source matrix stacked into the plane: a plane quantized as one matrix holds one, and a plane
+assembled from several matrices that were quantized apart holds one for each, covering
+`N / divisors` consecutive rows in the order the sources are stacked. `divisors` is the tensor
+object's member of that name.
 
 An E2M1 word has sign bit 3, exponent bits 2:1, and mantissa bit 0. Positive code words `0..7`
 decode to:
@@ -256,13 +310,13 @@ e == 15, m == 7: NaN
 ```
 
 Stored NVFP4 weight scales admit only sign-zero finite words, including positive zero. Negative
-values, negative zero, and both NaN words are invalid. The serialized binary32 word `d_w` must be
+values, negative zero, and both NaN words are invalid. Every serialized binary32 word of `d_w` must be
 finite and strictly positive.
 
 For code `c[n,k]`, scale word `s[n,g]`, and `g=floor(k/16)`, the exact represented weight is:
 
 ```text
-W[n,k] = decode_e2m1(c[n,k]) * decode_e4m3fn(s[n,g]) / d_w
+W[n,k] = decode_e2m1(c[n,k]) * decode_e4m3fn(s[n,g]) / d_w[floor(n / (N / divisors))]
 ```
 
 `import_encoded` copies all three fields without requantizing or canonicalizing them. Activation
@@ -270,7 +324,7 @@ calibration is not part of this weight format. In particular, a
 site-level input divisor used by an NVFP4 execution path is a separate model-role tensor and cannot
 be inferred from `nvfp4`, its block scales, or `d_w`.
 
-### 3.4 `fp8_e4m3fn_row_bf16`
+### 3.4 Row-scaled FP8
 
 `fp8_e4m3fn_row_bf16` is a rank-two weight matrix `[N,K]` with positive dimensions. Every logical
 weight owns one E4M3FN code word, and every logical row owns one BF16 dequantization multiplier. The
@@ -303,6 +357,49 @@ The format does not define how a floating-point source is assigned a scale or ro
 A recipe either preserves already selected code and scale words exactly or names its
 conversion method. Activation quantization and activation scales are separate compute or runtime-state
 concerns and are not persistent fields of this format.
+
+`fp8_e4m3fn_row_fp16` has the same E4M3FN code rules and multiplier semantics, with an IEEE
+binary16 row scale instead of BF16. Scale sign must be positive, including positive zero;
+subnormals are admitted, negative zero and non-finite scales are refused. A zero scale requires
+only signed-zero codes. Its exact reconstruction uses `exact_binary16_to_binary32(s[n])` in the
+equation above. The supported layout is `row_interleaved_v1`, used for Flash-Next n-gram rows.
+
+The `fp8_row_maxabs` producer first represents inputs as BF16. For FP16 scales it computes
+`binary32(max(abs(row)) / 448)`, rounds to binary16 with ties to even, and rescues a positive
+scale rounded to zero as the smallest binary16 subnormal. An overflowing scale is refused.
+It rounds the reciprocal of the stored scale to FP32, multiplies each BF16 input by that
+reciprocal with an FP32 result, clamps to `[-448,448]`, then rounds to E4M3FN with ties to even.
+All-zero rows use positive-zero codes and scale. Each row is independent of chunk boundaries.
+
+### 3.5 `mxfp8`
+
+`mxfp8` is a rank-two weight matrix `[N,K]` whose rows hold one E4M3FN code word per weight and one
+E8M0 scale byte per group of 32 consecutive columns. The code rules are those of Section 3.4: the
+NaN words `0x7f` and `0xff` are invalid. A scale byte `s` means `2^(s - 127)`; the stored bytes are
+at most 246, so the scale times any code is a finite binary32 value, and 255 (NaN) is invalid. For
+code word `c[n,k]` and scale byte `s[n, floor(k / 32)]`:
+
+```text
+w_hat[n,k] = exact_e4m3fn_to_binary32(c[n,k]) * 2^(s[n, floor(k / 32)] - 127)
+```
+
+The product is exact. Converters write `mxfp8` only where a BF16 source's every value is such a
+product (Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit; there is no
+grouped quantization into it. The supported layout is `row_split_k128_v1` with one-byte scales.
+
+### 3.6 GGUF block formats
+
+A `gguf_*` weight is a row-major `[N,K]` matrix whose rows are `K / block_values` consecutive
+ggml blocks of the named type, each block the byte image of the `block_*` struct of
+`ggml-common.h`. The represented value of every element is what `ggml-quants.c`'s
+`dequantize_row_*` for that type computes from the block: the per-block and per-sub-block scales,
+the grids of the i-quants (`iq2xxs_grid`, `iq3s_grid`, ...), their sign encodings and the
+`IQ1S_DELTA`/`IQ1M_DELTA` offsets are ggml's, unchanged. A row gather or a consecutive row slice
+copies whole rows; nothing in a block is renormalized.
+
+The format fixes the stored weight, not the arithmetic of a product. NInfer's products quantize the
+activation to ggml's `q8_1` numbers (one binary16 scale and one sum per 32 values) as llama.cpp
+does, and accumulate in FP32 (see `src/ops/linear/gguf/`).
 
 ## 4. Grouped signed-integer tensor model
 
@@ -388,7 +485,15 @@ This is not offset binary, sign-magnitude encoding, a codebook index, or an unsi
 zero-point convention. A storage layout may split or reorder the bits, but after layout decoding the
 logical word and signed value must be exactly those defined here.
 
-### 5.2 Q8
+### 5.2 T2
+
+`t2_g128_fp16` stores ternary weights: a 2-bit two's-complement code restricted to `[-1, 1]`, so
+the word `0b10` (`-2`) is outside the valid artifact language, and one binary16 scale per 128
+columns. It is the native representation of ternary checkpoints, whose values are exactly
+`scale * {-1, 0, +1}`; a converter repacks them without rounding. The format is defined only in
+the row-split layout.
+
+### 5.3 Q8
 
 `q8_g32_fp16` uses an 8-bit two's-complement signed code with the deliberately restricted interval
 `[-127, 127]`. The byte pattern `0x80`, which would represent `-128`, is outside the valid artifact
@@ -399,6 +504,20 @@ This restriction is part of the scheme, not an encoder preference. A kernel may 
 signed-byte load because the registered conversion path establishes the code invariant; that
 implementation convenience does not make `-128` legal. The trusted local runtime does not rescan
 the complete Q8 payload solely to prove an invariant already established by its producer.
+
+### 5.4 Q2
+
+`q2_g64_fp16` preserves the GSQ Q2_0 grid: each unsigned stored two-bit word `u` in `0..3`
+represents integer `q = u - 1` in `[-1, 2]`, and each group of 64 values owns one binary16 scale.
+Its exact weight is `(u - 1) * scale`. This offset encoding differs from T2's two's complement;
+all four Q2 words are valid. An encoded import preserves the original code and scale bits while
+moving them from interleaved GGUF blocks into the native row-split planes.
+
+Q2 accepts every finite binary16 scale word, including both signed zeros and subnormals. When
+the scale is zero, any code remains valid and preserves the source representation. These Q2
+rules override the zero-scale restrictions below; infinity and NaN remain invalid. The producer
+does not round, negate or canonicalize imported scales. Floating-point-to-Q2 quantization is
+outside the current conversion contract.
 
 ## 6. Grouped signed-integer scale and reconstruction semantics
 
@@ -411,14 +530,21 @@ codebook.
 A valid scale is either:
 
 - positive zero, binary16 bit pattern `0x0000`; or
-- a finite positive binary16 normal or subnormal number.
+- a finite nonzero binary16 normal or subnormal number of either sign.
 
-Negative finite values, negative zero, positive or negative infinity, and every NaN are invalid.
-Positive binary16 subnormals are valid; consumers must preserve their defined value. In particular,
-the minimum positive binary16 scale is `2^-24`, bit pattern `0x0001`.
+Negative zero, positive or negative infinity, and every NaN are invalid. Binary16 subnormals are
+valid; consumers must preserve their defined value. In particular, the minimum positive binary16
+scale is `2^-24`, bit pattern `0x0001`.
+
+A negative scale is an ordinary multiplier. It lets an encoder use the full code interval for a
+group whose largest-magnitude value is positive: with scale `-m / 8`, a Q4 group maps its largest
+value `m` onto code `-8`, a level no positive scale reaches because `+8` is not a legal Q4 code.
+Negating a group's scale and codes is therefore not an equivalent rewrite. Every consumer applies
+the scale as a signed multiply (Section 6.2) and none may assume its sign: no absolute value, sign
+mask or unsigned reinterpretation of a stored grouped scale.
 
 If a stored scale is positive zero, every logical code in that group must be zero. The converse is
-not required: a valid representation may have a positive scale and all-zero codes. The canonical
+not required: a valid representation may have a nonzero scale and all-zero codes. The canonical
 reference encoder nevertheless emits the unique `scale = +0, codes = 0` representation for an
 all-zero source group.
 
@@ -543,6 +669,18 @@ encoder may emit the same four schemes if all output codes and scales satisfy Se
 
 User recipes select these methods explicitly and record their provenance. An alternative method
 need not match `grouped_absmax` bit for bit. It must produce valid words of the selected format.
+
+The built-in `grouped_search` method (`search_quantize_matrix` in the same module) is one. Each
+group keeps the Section 7.2 result unless a candidate scale has a strictly smaller
+importance-weighted squared reconstruction error `sum_k imp[k] * (w[k] - s * q[k])^2`, with codes
+selected by the Section 7.2 reciprocal multiply. The candidates are 25 multiples (0.70 to 1.18) of
+the max-abs scale `amax / qmax` and of the full-range scale `extreme / qmin`, which maps the group's
+largest-magnitude value onto the most negative code; power-of-two multiples and binary16 neighbours
+of the max-abs scale; and the weighted least-squares scale of the max-abs codes and of the winning
+codes, with their neighbours. Computed candidates round through binary32 to binary16 as in Section
+7.2. Negative candidates compete only when the recipe enables `negative_scales`. The importance
+vector, one weight per input channel, comes from an activation importance matrix
+(`tools/convert/imatrix.py`); without it every channel weighs the same.
 A change to group geometry, scale type, code domain or reconstruction equation requires a different
 numeric format, with its own codec and consumer support.
 
@@ -558,8 +696,8 @@ A conforming producer must:
 - for a quantized format, preserve the logical shape and last-axis group rule;
 - for a grouped signed-integer format, emit one valid binary16 scale per logical group and only
   legal signed codes, including never emitting Q8 `-128`;
-- for `nvfp4`, emit only valid E2M1 code words, nonnegative finite E4M3FN scale words, and one finite
-  positive FP32 weight divisor under Section 3.3;
+- for `nvfp4`, emit only valid E2M1 code words, nonnegative finite E4M3FN scale words, and one
+  finite positive FP32 weight divisor per stacked source matrix under Section 3.3;
 - for `fp8_e4m3fn_row_bf16`, emit only finite E4M3FN code words and valid BF16 row multipliers,
   with signed-zero codes as the only legal codes in a positive-zero-scale row under Section 3.4;
 - record enough conversion provenance for the artifact producer to identify how the values
@@ -586,8 +724,8 @@ The `.ninfer` container and each registered storage layout must:
 - for grouped signed-integer formats, make the number and ownership of logical groups unambiguous
   and reconstruct every signed code and binary16 scale without inference from a kernel
   implementation;
-- for `nvfp4`, reconstruct every E2M1 code word, natural E4M3FN scale word, and the matrix FP32
-  divisor under Section 3.3;
+- for `nvfp4`, reconstruct every E2M1 code word, natural E4M3FN scale word, and the FP32 divisor
+  of the row's own source matrix under Section 3.3;
 - for `fp8_e4m3fn_row_bf16`, reconstruct every E4M3FN code word and its owning BF16 row multiplier
   under Section 3.4;
 - define its canonical physical-padding contents and producer responsibilities, if it materializes
@@ -638,7 +776,7 @@ enum spellings or private kernel layout. The retained codec and encoder evidence
 - Q4, Q5, Q6, and Q8 plane bit order, legal interval endpoints, encoded-size geometry, partial-K zero
   padding, consecutive row views, and arbitrary row gathers;
 - all 16 E2M1 words, all 256 E4M3FN words, NVFP4 scale/divisor validity, the exact divisor-based
-  reconstruction equation, and known block-scale swizzle offsets;
+  reconstruction equation for a plane of one source, and known block-scale swizzle offsets;
 - finite E4M3FN weight-code validity, BF16 row-scale validity, signed-zero rows, exact code/scale
   plane round trips, and the row-multiplier reconstruction equation for
   `fp8_e4m3fn_row_bf16`;

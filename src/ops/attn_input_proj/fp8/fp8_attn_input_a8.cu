@@ -1,7 +1,8 @@
 #include "core/weight.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/attn_input_proj/fp8/fp8_attn_input_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/attn_input_proj/fp8/fp8_attn_input_output.cuh"
 #include "ops/linear/fp8/fp8_a8_mma.cuh"
 #include "ops/linear/fp8/fp8_config.h"
@@ -31,13 +32,18 @@ void launch_mma(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor
         static_cast<__nv_bfloat16*>(v.data),
     };
 
-    static_assert(Schedule::kSharedBytes <= 48 * 1024);
-    fp8_mma_kernel<Geometry, Schedule, FullTokens>
-        <<<blocks, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
-            workspace.codes, workspace.scales, static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const __nv_bfloat16*>(weight.scales), tokens, Fp8IdentityEpilogue{},
-            output);
-    CUDA_CHECK(cudaGetLastError());
+    if constexpr (Schedule::kSharedBytes > 48 * 1024) {
+        raise_dynamic_shared_memory(fp8_mma_kernel<Geometry, Schedule, FullTokens,
+                                                   Fp8IdentityEpilogue, Fp8AttentionInputOutput>,
+                                    Schedule::kSharedBytes);
+    }
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(blocks), dim3(Schedule::kThreads), Schedule::kSharedBytes, stream},
+        fp8_mma_kernel<Geometry, Schedule, FullTokens, Fp8IdentityEpilogue,
+                       Fp8AttentionInputOutput>,
+        workspace.codes, workspace.scales, static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(weight.scales), tokens, Fp8IdentityEpilogue{}, output,
+        Fp8MmaIdentityRows{}));
 }
 
 template <class Schedule>
@@ -52,6 +58,7 @@ void run(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
 
 void fp8_attn_input_a8_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                               Tensor& k, Tensor& v, Fp8A8Workspace workspace, cudaStream_t stream) {
+    require_fp8_a8_card();
     launch_fp8_a8_quantize(x, weight, workspace, stream);
     // This Op owns its tile choices; the generic Linear schedules do not describe four-output
     // projection's short-column cost. All variants share the same activation representation.

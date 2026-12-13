@@ -25,7 +25,8 @@ int main() {
 
     const ninfer::serve::ApiError media_budget = ninfer::serve::request_error_to_api_error(
         ninfer::RequestError(ninfer::RequestErrorKind::MediaBudgetExceeded,
-                             "vision tokens exceed processor budget"));
+                             "the prompt's prepared media reach 2100 MiB, past the media "
+                             "live-byte capacity (--media-live-mib 2048)"));
     failures += check(media_budget.status == 400 && media_budget.code == "media_budget_exceeded",
                       "media resource rejection did not map to HTTP 400");
     const ninfer::serve::ApiError invalid_media = ninfer::serve::request_error_to_api_error(
@@ -41,19 +42,19 @@ int main() {
                   context_limit.message.find("200 tokens") != std::string::npos &&
                   context_limit.message.find("128") != std::string::npos,
               "context rejection lost its HTTP classification or capacity details");
-    const ninfer::serve::ApiError thinking_capacity = ninfer::serve::request_error_to_api_error(
-        ninfer::RequestError(ninfer::RequestErrorKind::ThinkingBudgetCapacityInsufficient,
-                             "thinking control suffix does not fit"));
-    failures += check(thinking_capacity.status == 400 &&
-                          thinking_capacity.code == "thinking_budget_capacity_insufficient" &&
-                          thinking_capacity.param.empty(),
-                      "thinking budget capacity error mapping mismatch");
     const ninfer::serve::ApiError cancelled =
         ninfer::serve::request_error_to_api_error(ninfer::RequestError(
             ninfer::RequestErrorKind::Cancelled, "request cancelled during preparation"));
     failures += check(cancelled.status == 499 && cancelled.code == "client_disconnected" &&
                           cancelled.param.empty(),
                       "preparation cancellation did not retain its HTTP classification");
+
+    const ninfer::serve::ApiError numerical =
+        ninfer::serve::request_error_to_api_error(ninfer::RequestError(
+            ninfer::RequestErrorKind::NumericalFailure, "the model produced non-finite logits"));
+    failures += check(numerical.status == 500 && numerical.type == "server_error" &&
+                          numerical.code == "numerical_failure" && numerical.param.empty(),
+                      "a numerical failure did not map to HTTP 500 numerical_failure");
 
     failures +=
         check(ninfer::serve::matches_bearer_credential("Bearer secret", "secret") &&

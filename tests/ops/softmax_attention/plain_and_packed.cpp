@@ -1,6 +1,7 @@
 #include "ninfer/ops/softmax_attention.h"
 
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
 
@@ -27,7 +28,7 @@ constexpr ops::AttentionHeadGeometry kGeometry{kDim, kHeads, kHeads};
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
     .gross_absolute                  = 1e-3,
-    .gross_relative_to_max_reference = 2.8e-3,
+    .gross_relative_to_max_reference = kBf16GrossRelativeFloor,
 };
 
 std::size_t index_of(int token, int head, int d) {
@@ -44,7 +45,6 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
 void packed_attention_oracle(const std::vector<float>& q, const std::vector<float>& k,
                              const std::vector<float>& v, const std::vector<int>& cu_seqlens,
                              std::vector<double>& out) {
-    // std::sqrt is not constexpr on MSVC.
     const double scale = 1.0 / std::sqrt(72.0);
     out.assign(q.size(), 0.0);
 

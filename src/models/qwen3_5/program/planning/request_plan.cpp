@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/planning/rebuild_work.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/qwen3_5/program/context_work.h"
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -35,12 +36,9 @@ ops::SamplingConfig translate_sampling(const ResolvedSamplingParameters& source)
     out.presence_penalty  = source.presence_penalty;
     out.frequency_penalty = source.frequency_penalty;
     out.seed              = source.seed;
+    out.draw              = source.gumbel ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
     out.token_counts      = nullptr;
     return out;
-}
-
-std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
-    return tokens == 0 ? 0U : 1U + (tokens - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
 }
 
 std::uint64_t segmented_prefill_chunks(std::uint32_t begin, std::uint32_t end,
@@ -84,6 +82,12 @@ runtime::PrefillWork scheduled_prefill_work(std::uint32_t begin, std::uint32_t e
     return work;
 }
 
+// A root admitted on a disk-restorable prefix recomputes that prefix if the restore fails, so its
+// service budget covers the prompt from the start.
+std::uint32_t service_work_base(const AdmissionCandidateImpl& plan) noexcept {
+    return plan.disk_restore_frontier != 0 ? 0U : plan.reuse_base;
+}
+
 std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      std::uint32_t reuse_base, std::uint32_t prefill_chunk,
                                      std::size_t prefill_splits,
@@ -110,8 +114,9 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
     }
     const std::uint64_t suffix = summary.prompt_tokens - segment_begin;
     prefill_units += suffix == 0 ? 1ULL : 1ULL + (suffix - 1ULL) / prefill_chunk;
-    // A shared promotion at the selected reuse base is offered before the ordinary zero/suffix
-    // prefill step. It executes no model work, but it is still one scheduler service unit.
+    // A capture at the selected reuse base (a shared promotion, an endpoint anchor) is offered
+    // before the ordinary zero/suffix prefill step. It executes no model work, but it is still one
+    // scheduler service unit.
     prefill_units += static_cast<std::uint64_t>(
         std::count_if(captures.begin(), captures.end(), [reuse_base](const CaptureGroup& capture) {
             return capture.frontier == reuse_base;
@@ -122,10 +127,27 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
     return prefill_units + decode_units;
 }
 
-std::uint32_t capture_identity_tag(SpeculativeBackend backend, ProposalHead proposal,
-                                   KvCacheStorage storage) noexcept {
-    return static_cast<std::uint32_t>(backend) | (static_cast<std::uint32_t>(proposal) << 8U) |
-           (static_cast<std::uint32_t>(storage) << 16U);
+} // namespace
+
+// The prefill units a branched read's branches take at most: they pack in order into shared passes
+// of prefill_chunk columns and kMaximumPrefillSegments - 1 blocks (the prompt's last chunk may take
+// the remaining segment), and the prompt's last chunk may take a pass of its own before them.
+std::uint64_t branch_service_work(const std::vector<runtime::ReadBranch>* branches,
+                                  std::uint32_t prefill_chunk) noexcept {
+    if (branches == nullptr || branches->empty()) { return 0; }
+    std::uint64_t passes = 1;
+    std::uint32_t tokens = 0, blocks = 0;
+    for (const runtime::ReadBranch& branch : *branches) {
+        const auto length = static_cast<std::uint32_t>(branch.tokens.size());
+        if (blocks != 0 &&
+            (length > prefill_chunk - tokens || blocks == execution::kMaximumPrefillSegments - 1)) {
+            ++passes;
+            tokens = blocks = 0;
+        }
+        tokens += length;
+        ++blocks;
+    }
+    return passes + 1;
 }
 
 runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
@@ -156,6 +178,8 @@ runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
     return scheduled_prefill_work(0, frontier, vision_items, vision_patches, prefill_chunk,
                                   captures, rewrite_frontiers);
 }
+
+namespace {
 
 detail::PhysicalDeviceResources
 convertible_source_resources(detail::PhysicalDeviceResources active,
@@ -206,8 +230,87 @@ detail::PhysicalResources positive_difference(detail::PhysicalResources value,
 
 } // namespace
 
+KVEntitlementShape ProgramImpl::kv_entitlement_shape() const noexcept {
+    return KVEntitlementShape{
+        .capacity = capacity, .draft_window = draft_window, .backend = speculative_backend};
+}
+
+std::uint32_t ProgramImpl::concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept {
+    // A Device KV lease holds a bounded window of the output, not the whole budget, so lanes do
+    // not compete for the pool up front: the remaining context stays the budget.
+    if (context_cache.kv_lease_growth.value_or(false)) {
+        return prompt_tokens == 0 || prompt_tokens > capacity ? 0U
+                                                              : capacity - prompt_tokens + 1U;
+    }
+    // Each lane's fair share of every pool admission reserves from, at the pools' fixed physical
+    // extent: an overlay Vision window's transient loan is not a reason to shrink the budget.
+    const std::uint32_t main_share = decoder->text_kv.page_pool().capacity_pages() / max_concurrency;
+    const qwen3_5::PagedKVCache* backend = backend_kv_cache();
+    const std::uint32_t backend_share =
+        backend != nullptr ? backend->page_pool().capacity_pages() / max_concurrency : 0U;
+    return detail::concurrent_output_budget(kv_entitlement_shape(), main_share, backend_share,
+                                            prompt_tokens, prefix_cache_copy_headroom());
+}
+
+KVPageEntitlement ProgramImpl::prefix_cache_copy_headroom() const noexcept {
+    if (!context_cache.enabled) { return {}; }
+    // A snapshot past a page boundary copies its partial last page into a page of its own, and a
+    // request resuming from it pins that page while it copies the tail into its entitlement.
+    // Neither page is part of an entitlement, so a lane whose entitlement fills its share captures
+    // no such snapshot and resumes from none: a repeated prompt prefills again. Leave one page per
+    // pool for the resume and one for each snapshot a request may capture: hybrid taps, or the
+    // catalog's shared captures, which the per-request candidate ceiling bounds (private anchors
+    // share the active's pages).
+    const std::uint32_t captures =
+        hybrid_ ? hybrid_->taps().max_new_taps
+                : static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest);
+    const std::uint32_t pages = captures + 1U;
+    return KVPageEntitlement{.main_pages    = pages,
+                             .backend_pages = backend_kv_cache() != nullptr ? pages : 0U};
+}
+
+namespace {
+
+std::uint32_t shared_token_prefix(std::span<const TokenId> prompt, std::span<const TokenId> stored) {
+    const std::size_t limit = std::min(prompt.size(), stored.size());
+    std::size_t shared      = 0;
+    while (shared < limit && prompt[shared] == stored[shared]) { ++shared; }
+    return static_cast<std::uint32_t>(shared);
+}
+
+} // namespace
+
+std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner,
+                                                 const PreparedPromptData& prompt) const {
+    if (!valid_continuation(owner)) { return 0; }
+    const SequenceState& sequence = continuation_states[ContractAccess::index(owner)];
+    const std::uint32_t tokens    = shared_token_prefix(prompt.token_ids, sequence.ledger);
+    // Same tokens are not the same history when an earlier turn re-rendered (a stripped
+    // reasoning block, media at another place): the identity chain has to agree as well.
+    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, sequence.ledger,
+                                                        sequence.prefix_identity, tokens)) {
+        return 0;
+    }
+    return tokens;
+}
+
+std::uint32_t ProgramImpl::matched_prefix_tokens(const SharedPrefixHandle& owner,
+                                                 const PreparedPromptData& prompt) const {
+    if (!valid_shared_prefix(owner)) { return 0; }
+    const SharedPrefixState& shared = shared_prefix_states[ContractAccess::index(owner)];
+    if (!shared.identity || shared.identity->prefix_identity() == nullptr) { return 0; }
+    const std::uint32_t tokens = shared_token_prefix(prompt.token_ids, shared.identity->ledger());
+    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, shared.identity->ledger(),
+                                                        *shared.identity->prefix_identity(),
+                                                        tokens)) {
+        return 0;
+    }
+    return tokens;
+}
+
 RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
-                                          const runtime::ResolvedExecutionOptions& options) {
+                                          const runtime::ResolvedExecutionOptions& options,
+                                          std::span<const std::uint32_t> engine_anchors) {
     if (prompt.token_ids.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
     if (prompt.token_ids.size() > capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
@@ -252,20 +355,96 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                                                ? FinishReason::OutputLimit
                                                : FinishReason::ContextCapacity;
     base->sampling                       = translate_sampling(options.sampling);
+    base->grammar                        = options.grammar;
+    base->logprobs                       = options.logprobs;
+    base->readout_tokens                 = options.readout_tokens;
+    if (options.penalized_prompt_tokens > base->summary.prompt_tokens) {
+        throw std::invalid_argument("penalized prompt tokens exceed the prompt");
+    }
+    base->penalized_prompt_tokens = options.penalized_prompt_tokens;
+    for (const TokenId id : base->readout_tokens) {
+        if (id < 0 || id >= execution::dimension(parameters.model.resources().public_token_count)) {
+            throw std::invalid_argument("readout token is outside the public token domain");
+        }
+    }
+    if (ngram_draft_window != 0 && options.speculative_drafting && !prompt.ngram_index) {
+        throw std::invalid_argument("a drafting request needs a prompt prepared for drafting");
+    }
+    base->branches = options.branches;
+    if (base->branches) {
+        if (stage_runtime || prefill_hidden.data == nullptr || !round_host) {
+            throw std::invalid_argument("this Program runs no branched reads");
+        }
+        if (base->branches->empty() || !base->readout_tokens.empty() || base->grammar ||
+            !options.logprobs || options.requested_output_tokens != 1 ||
+            options.speculative_drafting || prompt.has_media() ||
+            options.sampling.temperature > 0.0F || options.sampling.presence_penalty != 0.0F ||
+            options.sampling.frequency_penalty != 0.0F) {
+            throw std::invalid_argument("a branched read is a greedy one-token text read");
+        }
+        for (const runtime::ReadBranch& branch : *base->branches) {
+            if (branch.tokens.empty() || branch.readout_tokens.size() > kMaximumReadoutTokens ||
+                branch.tokens.size() > prefill_chunk) {
+                throw std::invalid_argument("a read branch needs 1 to one prefill chunk of tokens");
+            }
+            for (const TokenId id : branch.tokens) {
+                if (id < 0 ||
+                    id >= execution::dimension(parameters.model.resources().public_token_count)) {
+                    throw std::invalid_argument("branch token is outside the public token domain");
+                }
+            }
+            for (const TokenId id : branch.readout_tokens) {
+                if (id < 0 ||
+                    id >= execution::dimension(parameters.model.resources().public_token_count)) {
+                    throw std::invalid_argument("readout token is outside the public token domain");
+                }
+            }
+        }
+        if (std::uint64_t(base->summary.prompt_tokens) + branch_extent(base->branches.get()) >
+            capacity) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "a branched read's prompt and longest branch exceed the context");
+        }
+    }
+    // A branch block writes its K/V past the prompt frontier: the entitlement covers the longest.
+    const std::uint32_t branch_output =
+        base->branches ? branch_extent(base->branches.get()) + 1U : 0U;
     base->allow_prefix_reuse             = options.allow_prefix_reuse;
+    // A branched read drafts nothing (the Engine turns its drafting off) and publishes no
+    // continuation: its one token follows a branch, not its prompt.
+    base->drafting = options.speculative_drafting || speculative_backend == SpeculativeBackend::None;
     base->summary.publish_continuation =
         options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled;
-    const std::uint32_t reserved_context_tokens =
-        base->summary.prompt_tokens + (base->summary.effective_output_tokens == 0
-                                           ? 0U
-                                           : base->summary.effective_output_tokens - 1U);
-    base->text_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
-    if (speculative_backend == SpeculativeBackend::Mtp) {
-        const std::uint32_t mtp_tokens    = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            capacity, static_cast<std::uint64_t>(reserved_context_tokens) + draft_window - 1ULL));
-        base->backend_kv_page_entitlement = pages_for_tokens(mtp_tokens);
-    } else if (speculative_backend == SpeculativeBackend::DFlash) {
-        base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
+    if (!context_cache.kv_lease_growth.value_or(false)) {
+        // One formula with concurrent_output_budget (planning/output_budget.h).
+        const KVPageEntitlement entitlement =
+            kv_page_entitlement(kv_entitlement_shape(), base->summary.prompt_tokens,
+                                std::max(base->summary.effective_output_tokens, branch_output));
+        base->text_kv_page_entitlement    = entitlement.main_pages;
+        base->backend_kv_page_entitlement = entitlement.backend_pages;
+    } else {
+        // The lease covers a bounded window of the remaining output, not the whole client budget:
+        // a client that asks for far more output than it uses would otherwise hold the cache out
+        // of the pool for the request's whole life. The window is extended at a decode-round
+        // boundary, up to the request's own output ceiling.
+        const std::uint32_t leased_output_tokens =
+            std::min(base->summary.effective_output_tokens, kv_lease_growth_margin_tokens());
+        const std::uint32_t widest             = widest_verify_window();
+        const std::uint32_t main_window_tokens =
+            std::max({leased_output_tokens, widest + 1U, branch_output});
+        base->text_kv_page_entitlement         = kv_pages_for_tokens(
+            std::min(capacity, base->summary.prompt_tokens + main_window_tokens - 1U));
+        if (speculative_backend == SpeculativeBackend::Mtp) {
+            const std::uint32_t backend_window_tokens =
+                std::max(leased_output_tokens,
+                         widest + std::min(draft_window, qwen3_5::kMtpDecodeMaximumDrafts));
+            base->backend_kv_page_entitlement = kv_pages_for_tokens(
+                std::min(capacity, base->summary.prompt_tokens + backend_window_tokens - 1U));
+        } else if (speculative_backend == SpeculativeBackend::DFlash) {
+            const std::uint32_t backend_window_tokens = std::max(leased_output_tokens, widest + 1U);
+            base->backend_kv_page_entitlement         = kv_pages_for_tokens(
+                std::min(capacity, base->summary.prompt_tokens + backend_window_tokens - 1U));
+        }
     }
     detail::PhysicalDeviceResources root_active{
         .active_lanes     = 1,
@@ -289,11 +468,13 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
             if (begin < previous_end) {
                 throw std::invalid_argument("vision item consumer spans overlap");
             }
+            // The CPU residency encodes on host threads, so only the merged extent binds it.
             if (item.merged_count > workspace_plan.vision->max_merged_tokens ||
-                execution::VisionContext::workspace_bytes(
-                    *parameters.model.config().vision, *parameters.vision,
-                    prompt.vision_items[index].patch_count, item.merged_count,
-                    *workspace_plan.vision) > workspace_plan.vision->encode_peak_bytes) {
+                (!parameters.model.cpu_vision() &&
+                 execution::VisionContext::workspace_bytes(
+                     *parameters.model.config().vision, *parameters.vision,
+                     prompt.vision_items[index].patch_count, item.merged_count,
+                     *workspace_plan.vision) > workspace_plan.vision->encode_peak_bytes)) {
                 throw std::invalid_argument("vision item exceeds the Program workspace envelope");
             }
             previous_end = item.token_end;
@@ -320,8 +501,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     }
     if (base->summary.publish_continuation) {
         base->prefix_digests.assign(prompt);
-        base->prefix_identity_tag =
-            capture_identity_tag(speculative_backend, proposal_head, kv_storage);
+        base->prefix_identity_tag = capture_identity_tag();
     }
     if (options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled) {
         const auto add_capture = [&](std::uint32_t frontier, std::uint32_t input_order,
@@ -357,6 +537,14 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                         opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix,
                         opportunity.kind == PromptCacheMarkerKind::PrivateLongAnchor,
                         opportunity.evidence);
+        }
+        // Engine anchors join through the plan's own capture list, so they are merged, ordered,
+        // given an identity and priced like a client marker. A capture added after the plan is
+        // sealed has no identity, and the Engine refuses it.
+        for (const std::uint32_t anchor : engine_anchors) {
+            if (anchor != 0 && anchor < base->summary.prompt_tokens) {
+                add_capture(anchor, 0, std::nullopt, false, true, SharedCandidateEvidence::None);
+            }
         }
         std::sort(base->capture_groups.begin(), base->capture_groups.end(),
                   [](const CaptureGroup& left, const CaptureGroup& right) {
@@ -422,7 +610,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         base->vision_control_plan ? base->vision_control_plan->items.size() : 0ULL;
     base->summary.service_work_quanta =
         projected_service_work(base->summary, 0, prefill_chunk, cold_prefill_splits,
-                               base->capture_groups, prompt.identity.rewrite_execution_frontiers);
+                               base->capture_groups, prompt.identity.rewrite_execution_frontiers) +
+        branch_service_work(base->branches.get(), prefill_chunk);
     base->root_rebuild_work =
         rebuild_work_at_frontier(prompt, base->summary.prompt_tokens, prefill_chunk,
                                  base->capture_groups, prompt.identity.rewrite_execution_frontiers);
@@ -440,7 +629,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
 std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     std::uint32_t lane, const PreparedPromptData& prompt, const RequestBasePlan& base_plan,
     const SequenceState* source, const SharedPrefixState* shared_source,
-    std::optional<runtime::CheckpointRef> checkpoint, bool must_retain_private_source) {
+    std::optional<runtime::CheckpointRef> checkpoint, bool must_retain_private_source,
+    bool is_graft) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     const RequestControl& request = requests[lane];
     if (request.lifecycle != Lifecycle::Empty) {
@@ -452,6 +642,12 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     auto plan                         = std::make_unique<AdmissionCandidateImpl>();
     plan->summary                     = base.summary;
     plan->sampling                    = base.sampling;
+    plan->grammar                     = base.grammar;
+    plan->logprobs                    = base.logprobs;
+    plan->readout_tokens              = base.readout_tokens;
+    plan->penalized_prompt_tokens     = base.penalized_prompt_tokens;
+    plan->branches                    = base.branches;
+    plan->drafting                    = base.drafting;
     plan->text_kv_page_entitlement    = base.text_kv_page_entitlement;
     plan->backend_kv_page_entitlement = base.backend_kv_page_entitlement;
     plan->root_rebuild_work           = base.root_rebuild_work;
@@ -464,28 +660,41 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     if (shared_source != nullptr) {
         const runtime::CheckpointRef selected = *checkpoint;
         plan->selected_checkpoint             = selected;
-        if (selected.kind != runtime::CheckpointKind::SharedStablePrefix || selected.ordinal != 0 ||
-            selected.frontier == 0 || selected.frontier != shared_source->frontier ||
-            !shared_source->identity || !shared_source->kv ||
-            !state_store->valid(shared_source->state)) {
-            throw std::logic_error("catalog shared-prefix summary disagrees with Program state");
+        if (is_graft) {
+            if (selected.kind != runtime::CheckpointKind::SharedStablePrefix ||
+                selected.ordinal != 0 || selected.frontier == 0 ||
+                selected.frontier != shared_source->frontier || !shared_source->kv ||
+                !state_store->valid(shared_source->state)) {
+                throw std::logic_error("graft shared-prefix state is invalid");
+            }
+            plan->reuse       = ReusePath::SharedStablePrefix;
+            plan->reuse_base  = selected.frontier;
+            plan->source_mode = runtime::PrivateSourceMode::Retain;
+        } else {
+            if (selected.kind != runtime::CheckpointKind::SharedStablePrefix ||
+                selected.ordinal != 0 || selected.frontier == 0 ||
+                selected.frontier != shared_source->frontier || !shared_source->identity ||
+                !shared_source->kv || !state_store->valid(shared_source->state)) {
+                throw std::logic_error(
+                    "catalog shared-prefix summary disagrees with Program state");
+            }
+            if (!base.allow_prefix_reuse || !prompt.identity.reusable) { return std::nullopt; }
+            const auto* shared_identity = shared_source->identity->prefix_identity();
+            if (shared_identity == nullptr ||
+                !qwen3_5::detail::prefix_matches(prompt, shared_source->identity->ledger(),
+                                                 *shared_identity, selected.frontier)) {
+                return std::nullopt;
+            }
+            plan->reuse       = ReusePath::SharedStablePrefix;
+            plan->reuse_base  = selected.frontier;
+            plan->source_mode = runtime::PrivateSourceMode::Retain;
         }
-        if (!base.allow_prefix_reuse || !prompt.identity.reusable) { return std::nullopt; }
-        const auto* shared_identity = shared_source->identity->prefix_identity();
-        if (shared_identity == nullptr ||
-            !qwen3_5::detail::prefix_matches(prompt, shared_source->identity->ledger(),
-                                             *shared_identity, selected.frontier)) {
-            return std::nullopt;
-        }
-        plan->reuse       = ReusePath::SharedStablePrefix;
-        plan->reuse_base  = selected.frontier;
-        plan->source_mode = runtime::PrivateSourceMode::Retain;
     } else if (source != nullptr) {
         const runtime::CheckpointRef selected = *checkpoint;
         plan->selected_checkpoint             = selected;
         plan->source_mode                     = must_retain_private_source
-                                                    ? runtime::PrivateSourceMode::Retain
-                                                    : runtime::PrivateSourceMode::ConsumeToActive;
+                                                     ? runtime::PrivateSourceMode::Retain
+                                                     : runtime::PrivateSourceMode::ConsumeToActive;
         if (!base.allow_prefix_reuse || !prompt.identity.reusable) { return std::nullopt; }
         if (selected.kind == runtime::CheckpointKind::SessionEndpoint) {
             if (selected.ordinal != 0) {
@@ -514,9 +723,11 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                                                  selected.frontier)) {
                 return std::nullopt;
             }
-            plan->reuse       = ReusePath::PrivateLongAnchor;
-            plan->reuse_base  = selected.frontier;
-            plan->source_mode = runtime::PrivateSourceMode::Retain;
+            // A retained source keeps its conversation; a consumed one is rewritten from the
+            // anchor, as a rewrite restore is from its checkpoint: its endpoint, rewrite checkpoint
+            // and later anchors go, and the anchor stays a checkpoint of the new lineage.
+            plan->reuse      = ReusePath::PrivateLongAnchor;
+            plan->reuse_base = selected.frontier;
         } else {
             if (selected.ordinal != 0) {
                 throw std::logic_error("private rewrite checkpoint ordinal is invalid");
@@ -566,6 +777,16 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         throw std::logic_error("published DFlash checkpoint is not materializable");
     }
 
+    // A root with no resident prefix may find one on the disk tier. It stays a root, starting
+    // from an empty sequence; the restorable frontier only becomes its reuse base.
+    if (plan->reuse == ReusePath::Root && base.summary.publish_continuation) {
+        if (const std::optional<std::uint32_t> frontier =
+                disk_restorable_frontier(base, prompt, plan->summary.prompt_tokens)) {
+            plan->disk_restore_frontier = *frontier;
+            plan->reuse_base            = *frontier;
+        }
+    }
+
     const std::optional<RewriteCheckpointSpec>& desired = base.rewrite_checkpoint;
     const bool can_retain_rewrite =
         desired && source != nullptr &&
@@ -611,6 +832,9 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                     continue;
                 }
                 unique.push_back(state);
+                // An anchor another owner also references is not part of this lineage's
+                // exclusive entitlement, exactly as in the rewrite-restore branch below.
+                if (!state_exclusive_to_sequence(*source, state)) { continue; }
                 const StateReplicaResidency residency = state_store->residency(state);
                 if (residency == StateReplicaResidency::DeviceOnly ||
                     residency == StateReplicaResidency::Both) {
@@ -623,12 +847,15 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
             }
         }
     }
-    if (source != nullptr && plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive) {
+    if (source != nullptr &&
+        plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive) {
         plan->state_fork_required =
             selected_state_requires_fork(*source, plan->reuse, plan->rewrite_disposition,
                                          plan->selected_checkpoint, plan->reuse_base);
     }
-    if (source != nullptr && is_rewrite_checkpoint_restore(plan->reuse) &&
+    if (source != nullptr &&
+        (is_rewrite_checkpoint_restore(plan->reuse) ||
+         plan->reuse == ReusePath::PrivateLongAnchor) &&
         plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive) {
         std::vector<StateImageHandle> optional_states;
         optional_states.reserve(1U + source->long_anchors.size());
@@ -661,8 +888,21 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         }
     }
 
+    // An endpoint resumed in place moves with the conversation: the request writes its suffix into
+    // the endpoint's own state. A long anchor asked for exactly there is captured before the
+    // suffix is prefilled, the last moment that state exists. Every other capture at or below the
+    // reuse base is the source's own content already.
+    const bool resumes_endpoint_in_place =
+        source != nullptr && plan->reuse == ReusePath::PrivateEndpoint &&
+        plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
+        !plan->state_fork_required;
     plan->capture_groups.reserve(base.capture_groups.size());
     for (CaptureGroup group : base.capture_groups) {
+        if (group.frontier == plan->reuse_base && group.long_anchor && resumes_endpoint_in_place) {
+            group.rewrite.reset();
+            plan->capture_groups.push_back(std::move(group));
+            continue;
+        }
         if (group.frontier <= plan->reuse_base) { continue; }
         if (group.rewrite &&
             (plan->rewrite_disposition !=
@@ -725,8 +965,10 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
 
     const std::size_t prefill_splits = plan->vision ? plan->vision->uses.size() : 0ULL;
     plan->summary.service_work_quanta =
-        projected_service_work(plan->summary, plan->reuse_base, prefill_chunk, prefill_splits,
-                               plan->capture_groups, prompt.identity.rewrite_execution_frontiers);
+        projected_service_work(plan->summary, service_work_base(*plan), prefill_chunk,
+                               prefill_splits, plan->capture_groups,
+                               prompt.identity.rewrite_execution_frontiers) +
+        branch_service_work(plan->branches.get(), prefill_chunk);
     std::uint64_t remaining_vision_items   = 0;
     std::uint64_t remaining_vision_patches = 0;
     if (plan->vision) {
@@ -811,6 +1053,21 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     const detail::PhysicalResources source_resources =
         source != nullptr ? owner_exclusive_resources(*source) : detail::PhysicalResources{};
     plan->source_resources = source_resources;
+    if (plan->disk_restore_frontier != 0) {
+        // Priced as a Host restore of the same prefix, so a resident candidate of similar reach
+        // still wins; the disk read itself is not modeled.
+        add_state_transfer(runtime::ContextTransferDirection::HostToDevice);
+        add_kv_transfer(runtime::ContextResourceClass::MainKV,
+                        runtime::ContextTransferDirection::HostToDevice, *text_kv_pages,
+                        kv_pages_for_tokens(plan->disk_restore_frontier));
+        const std::uint32_t backend_frontier =
+            backend_frontier_at(speculative_backend, plan->disk_restore_frontier);
+        if (backend_kv_pages && backend_frontier != 0) {
+            add_kv_transfer(runtime::ContextResourceClass::BackendKV,
+                            runtime::ContextTransferDirection::HostToDevice, *backend_kv_pages,
+                            kv_pages_for_tokens(backend_frontier));
+        }
+    }
     if (source != nullptr || shared_source != nullptr) {
         const StateImageHandle selected =
             source != nullptr ? selected_state(*source, plan->reuse, plan->selected_checkpoint)
@@ -823,7 +1080,8 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         const bool splits_private_both =
             source != nullptr && selected_state_residency == StateReplicaResidency::Both;
         const bool forks_device_state =
-            (plan->source_mode == runtime::PrivateSourceMode::Retain && !splits_private_both) ||
+            (plan->source_mode == runtime::PrivateSourceMode::Retain &&
+             !splits_private_both) ||
             (plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
              plan->state_fork_required);
         if (is_masked_draft_backend(speculative_backend) && forks_device_state &&
@@ -851,7 +1109,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 partial_tail_cow_required(*backend_kv_addresses, *source_kv->backend,
                                           backend_frontier);
         }
-        const std::uint32_t main_required = pages_for_tokens(plan->reuse_base);
+        const std::uint32_t main_required = kv_pages_for_tokens(plan->reuse_base);
         const std::uint32_t main_device =
             device_kv_prefix_pages(*text_kv_addresses, source_kv->text, plan->reuse_base);
         if (main_device > main_required) {
@@ -869,7 +1127,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                             main_missing, main_contiguous_runs);
         }
         if (source_kv->backend && backend_frontier != 0) {
-            const std::uint32_t backend_required = pages_for_tokens(backend_frontier);
+            const std::uint32_t backend_required = kv_pages_for_tokens(backend_frontier);
             const std::uint32_t backend_device   = device_kv_prefix_pages(
                 *backend_kv_addresses, *source_kv->backend, backend_frontier);
             if (backend_device > backend_required) {
@@ -937,7 +1195,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 },
         };
         detail::PhysicalResources source_replica_additions;
-        const std::uint32_t main_required = pages_for_tokens(plan->reuse_base);
+        const std::uint32_t main_required = kv_pages_for_tokens(plan->reuse_base);
         const std::uint32_t main_device =
             device_kv_prefix_pages(*text_kv_addresses, source_kv->text, plan->reuse_base);
         if (main_device > main_required) {
@@ -946,7 +1204,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         source_replica_additions.device.main_kv_pages = main_required - main_device;
         if (source_kv->backend) {
             const std::uint32_t backend_required =
-                backend_frontier == 0 ? 0U : pages_for_tokens(backend_frontier);
+                backend_frontier == 0 ? 0U : kv_pages_for_tokens(backend_frontier);
             const std::uint32_t backend_device = device_kv_prefix_pages(
                 *backend_kv_addresses, *source_kv->backend, backend_frontier);
             if (backend_device > backend_required) {
@@ -962,10 +1220,10 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 KVAddressSpaceHandle address, std::uint32_t frontier, std::uint32_t active_pages,
                 std::uint32_t missing_source_pages, bool prefix_fork, bool& staged,
                 runtime::ContextResourceClass resource) {
-                const std::uint32_t required = pages_for_tokens(frontier);
+                const std::uint32_t required = kv_pages_for_tokens(frontier);
                 const std::uint64_t final_without_release =
                     static_cast<std::uint64_t>(required) + active_pages;
-                const std::uint32_t capacity = pages.physical_pool().capacity_pages();
+                const std::uint32_t capacity = pages.physical_pool().usable_pages();
                 if (final_without_release <= capacity) { return true; }
                 if (!prefix_fork || frontier == 0 ||
                     frontier % static_cast<std::uint32_t>(kPagedKVPageSize) == 0 ||
@@ -1089,7 +1347,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 frontier % static_cast<std::uint32_t>(kPagedKVPageSize) == 0) {
                 return out;
             }
-            const std::uint32_t required = pages_for_tokens(frontier);
+            const std::uint32_t required = kv_pages_for_tokens(frontier);
             if (required > addresses.mapped_pages(address)) {
                 throw std::logic_error("checkpoint KV requirement exceeds address membership");
             }
@@ -1263,8 +1521,9 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
 
     const std::size_t prefill_splits = plan.vision ? plan.vision->uses.size() : 0ULL;
     plan.summary.service_work_quanta =
-        projected_service_work(plan.summary, plan.reuse_base, prefill_chunk, prefill_splits,
-                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers);
+        projected_service_work(plan.summary, service_work_base(plan), prefill_chunk, prefill_splits,
+                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers) +
+        branch_service_work(plan.branches.get(), prefill_chunk);
     std::uint64_t vision_items   = 0;
     std::uint64_t vision_patches = 0;
     if (plan.vision) {

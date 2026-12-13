@@ -1,11 +1,13 @@
 #include "models/qwen3_5/config.h"
 
 #include "artifact/schema.h"
+#include "models/qwen3_5/draft_config.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 
 namespace ninfer::models::qwen3_5 {
@@ -14,6 +16,12 @@ namespace {
 using artifact::ArtifactError;
 using artifact::Json;
 using artifact::require_members;
+
+// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
+// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
+// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
+// table have these rows, and their sparse acceptance takes the official 248077 tokens).
+constexpr std::uint32_t kOfficialVocabularyRows = 248320;
 
 std::uint32_t integer(const Json& value, std::string_view label, bool positive = true) {
     const auto n = artifact::require_u64(value, label, positive);
@@ -99,54 +107,6 @@ RopeConfig rope(const Json& value, std::uint32_t head_dim) {
     return out;
 }
 
-PrismHadamardConfig prism_hadamard(const Json& value) {
-    require_members(value,
-                    {"version", "transform", "block_size", "sign_mode", "sign_widths", "signs",
-                     "rotated_inputs", "embedding_inverse"},
-                    {}, "prism_hadamard");
-    if (value.at("version") != 1 || value.at("transform") != "normalized-sylvester-walsh-hadamard" ||
-        value.at("sign_mode") != "explicit" ||
-        value.at("block_size") != PrismHadamardConfig::kBlockSize) {
-        throw ArtifactError("prism_hadamard: unsupported version, transform, sign mode or block");
-    }
-    if (!value.at("embedding_inverse").is_boolean()) {
-        throw ArtifactError("prism_hadamard: embedding_inverse must be boolean");
-    }
-    PrismHadamardConfig out;
-    out.embedding_inverse = value.at("embedding_inverse").get<bool>();
-    const auto& widths = value.at("sign_widths");
-    const auto& signs  = value.at("signs");
-    if (!widths.is_array() || widths.empty() || !signs.is_object() ||
-        signs.size() != widths.size()) {
-        throw ArtifactError("prism_hadamard: every sign width needs one sign parameter");
-    }
-    for (const auto& item : widths) {
-        const auto width = artifact::require_u64(item, "prism_hadamard sign width", true);
-        const auto key   = std::to_string(width);
-        if (width % PrismHadamardConfig::kBlockSize || !signs.contains(key) ||
-            !signs.at(key).is_string() ||
-            !out.signs.emplace(width, signs.at(key).get<std::string>()).second) {
-            throw ArtifactError("prism_hadamard: invalid or duplicate sign width " + key);
-        }
-    }
-    static const std::set<std::string_view> kProjections = {
-        "attention/query", "attention/key",  "attention/gate", "attention/value",
-        "attention/output", "gdn/query",     "gdn/key",        "gdn/value",
-        "gdn/z",            "gdn/output",    "mlp/gate",       "mlp/up",
-        "mlp/down",         "output_head"};
-    const auto& rotated = value.at("rotated_inputs");
-    if (!rotated.is_array() || rotated.empty()) {
-        throw ArtifactError("prism_hadamard: rotated_inputs must list projections");
-    }
-    for (const auto& item : rotated) {
-        if (!item.is_string() || !kProjections.contains(item.get<std::string>()) ||
-            !out.rotated_inputs.insert(item.get<std::string>()).second) {
-            throw ArtifactError("prism_hadamard: unknown or repeated rotated input");
-        }
-    }
-    return out;
-}
-
 TextConfig text(const Json& value, bool mtp) {
     require_members(
         value,
@@ -155,8 +115,7 @@ TextConfig text(const Json& value, bool mtp) {
         {"num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
          "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
          "linear_value_head_dim", "linear_conv_kernel_dim", "intermediate_size", "num_experts",
-         "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
-         "prism_hadamard"},
+         "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size"},
         "text config");
     TextConfig out;
     out.architecture = resolve_architecture(
@@ -222,10 +181,115 @@ TextConfig text(const Json& value, bool mtp) {
         }
         out.ffn = DenseConfig{dimension(value, "intermediate_size")};
     }
-    if (value.contains("prism_hadamard")) {
-        out.prism_hadamard = prism_hadamard(value.at("prism_hadamard"));
-    }
     return out;
+}
+
+// The loop adapter's config with the run `options` chooses, and the text model's layers turned
+// into its visits.
+void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& options) {
+    require_members(value,
+                    {"architectures", "core_layers", "coda_lora_layers", "lora_rank", "lora_alpha",
+                     "mixer_rank", "entry_rank", "gate_slots", "trained_passes", "max_passes",
+                     "passes", "loop_cd"},
+                    {}, "loop config");
+    if (architecture(value) != "LoopedQwen3_5Adapter") {
+        throw ArtifactError("unknown loop adapter architecture");
+    }
+    if (text.architecture != Architecture::Qwen3_5 || !text.gdn || !text.attention) {
+        throw ArtifactError("a loop adapter needs Qwen3.5 Dense mathematics");
+    }
+    LoopConfig loop;
+    loop.stored_layers = text.num_hidden_layers;
+    const auto& core   = value.at("core_layers");
+    if (!core.is_array() || core.size() != 2) {
+        throw ArtifactError("loop core_layers must be [begin, end]");
+    }
+    loop.core_begin = integer(core[0], "loop core begin", false);
+    loop.core_end   = integer(core[1], "loop core end");
+    loop.coda_end =
+        loop.core_end + integer(value.at("coda_lora_layers"), "loop coda layers", false);
+    if (loop.core_begin >= loop.core_end || loop.coda_end > loop.stored_layers) {
+        throw ArtifactError("loop core and coda layers lie outside the text model");
+    }
+    loop.lora_rank  = dimension(value, "lora_rank");
+    loop.mixer_rank = dimension(value, "mixer_rank");
+    loop.entry_rank = dimension(value, "entry_rank");
+    for (const auto rank : {loop.lora_rank, loop.mixer_rank, loop.entry_rank}) {
+        if (rank > 128 || rank % 4 != 0) {
+            throw ArtifactError("loop adapter ranks are multiples of four up to 128");
+        }
+    }
+    if (3 * loop.lora_rank > 128) { throw ArtifactError("loop LoRA rank exceeds 40"); }
+    loop.lora_scale     = positive_float(value, "lora_alpha") / static_cast<float>(loop.lora_rank);
+    loop.gate_slots     = dimension(value, "gate_slots");
+    loop.trained_passes = dimension(value, "trained_passes");
+    loop.max_passes     = dimension(value, "max_passes");
+    if (loop.trained_passes < 2 || loop.trained_passes > loop.max_passes ||
+        loop.gate_slots + 1 != loop.max_passes) {
+        throw ArtifactError("loop pass counts are inconsistent");
+    }
+    loop.passes = options.passes != 0 ? options.passes : dimension(value, "passes");
+    if (loop.passes > loop.max_passes) {
+        throw ArtifactError("--loop-passes " + std::to_string(loop.passes) +
+                            " exceeds the adapter's " + std::to_string(loop.max_passes));
+    }
+    const auto& cd = value.at("loop_cd");
+    require_members(cd, {"omega", "reference", "rms_match"}, {}, "LoopCD config");
+    if (!cd.at("omega").is_number() || !cd.at("rms_match").is_boolean()) {
+        throw ArtifactError("LoopCD omega is a number and rms_match a boolean");
+    }
+    const std::string reference = artifact::require_id(cd.at("reference"), "LoopCD reference");
+    if (reference != "previous" && reference != "first") {
+        throw ArtifactError("LoopCD reference is previous or first");
+    }
+    loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
+                                  ? reference == "first"
+                                  : options.cd_reference == LoopCdReference::First;
+    loop.cd_rms_match = cd.at("rms_match").get<bool>();
+    if (options.cd_omega) {
+        if (*options.cd_omega != 0 && loop.passes < 2) {
+            throw ArtifactError("--loop-cd-omega contrasts passes: it needs --loop-passes 2 or more");
+        }
+        loop.cd_omega = *options.cd_omega;
+    } else {
+        loop.cd_omega = loop.passes >= 3 ? cd.at("omega").get<float>() : 0.0F;
+    }
+    if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
+
+    const std::vector<MixerKind> stored = text.layer_types;
+    for (std::uint32_t layer = 0; layer < loop.stored_layers; ++layer) {
+        if (layer < loop.core_begin || layer >= loop.core_end) {
+            if (layer == loop.core_end) {
+                for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                    for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                        loop.visits.push_back({core, pass});
+                    }
+                }
+            }
+            loop.visits.push_back({layer, 0});
+            continue;
+        }
+        loop.visits.push_back({layer, 0});
+    }
+    if (loop.core_end == loop.stored_layers) {
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                loop.visits.push_back({core, pass});
+            }
+        }
+    }
+    text.num_hidden_layers     = static_cast<std::uint32_t>(loop.visits.size());
+    text.full_attention_layers = text.linear_attention_layers = 0;
+    text.layer_types.clear();
+    text.compact_layer_indices.clear();
+    for (const LoopVisit& visit : loop.visits) {
+        const MixerKind kind = stored[visit.layer];
+        text.layer_types.push_back(kind);
+        text.compact_layer_indices.push_back(kind == MixerKind::FullAttention
+                                                 ? text.full_attention_layers++
+                                                 : text.linear_attention_layers++);
+    }
+    text.loop = std::move(loop);
 }
 
 VisionConfig vision(const Json& value) {
@@ -233,12 +297,19 @@ VisionConfig vision(const Json& value) {
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
                      "patch_size", "temporal_patch_size", "spatial_merge_size",
                      "num_position_embeddings"},
-                    {}, "vision config");
+                    {"direct_format"}, "vision config");
     if (value.at("model_type") != "qwen3_5_vision" &&
         value.at("model_type") != "qwen3_5_moe_vision") {
         throw ArtifactError("unknown Vision model_type");
     }
     VisionConfig out;
+    if (value.contains("direct_format")) {
+        if (value.at("direct_format") == "fp32") {
+            out.direct_format = QType::FP32;
+        } else if (value.at("direct_format") != "bf16") {
+            throw ArtifactError("Vision direct_format must be bf16 or fp32");
+        }
+    }
     out.depth                   = dimension(value, "depth");
     out.hidden_size             = dimension(value, "hidden_size");
     out.intermediate_size       = dimension(value, "intermediate_size");
@@ -259,16 +330,15 @@ VisionConfig vision(const Json& value) {
     return out;
 }
 
-DraftConfig draft(const Json& value, const TextConfig& target, DraftBackend backend) {
+DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
     require_members(value,
                     {"architectures", "model_type", "intermediate_size", "num_attention_heads",
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
                     {"sliding_window"}, "draft config");
-    const char* expected_architecture = backend == DraftBackend::DFlash2 ? "DFlash2DraftModel"
-                                        : "DFlashDraftModel";
-    if (architecture(value) != expected_architecture || value.at("model_type") != "qwen3") {
+    if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
+        value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
     }
     DraftConfig out;
@@ -299,65 +369,11 @@ DraftConfig draft(const Json& value, const TextConfig& target, DraftBackend back
         out.sliding_window = dimension(value, "sliding_window");
     }
     const auto& config = value.at("dflash_config");
-    if (backend == DraftBackend::DFlash2) {
+    if (dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {}, "DFlash2 config");
-    } else if (backend == DraftBackend::DSpine) {
-        require_members(config,
-                        {"target_layer_ids", "mask_token_id", "draft_block_causal", "block_size",
-                         "code_bridge"},
-                        {}, "DSpine config");
-        // DSpine serves the causal draft-block forward; the sglang contract keeps every draft
-        // layer on the native sliding window, and the attention Op registers 2048/4096/8192.
-        if (config.at("draft_block_causal") != true) {
-            throw ArtifactError("DSpine requires draft_block_causal");
-        }
-        if (out.layer_types.size() != out.num_hidden_layers ||
-            out.local_layer_count() != out.num_hidden_layers) {
-            throw ArtifactError("DSpine requires every draft layer to be sliding_attention");
-        }
-        if (!out.sliding_window ||
-            (*out.sliding_window != 2048 && *out.sliding_window != 4096 &&
-             *out.sliding_window != 8192)) {
-            throw ArtifactError("DSpine sliding window must be 2048, 4096 or 8192");
-        }
-        DSpineConfig dspine;
-        dspine.block_size = dimension(config, "block_size");
-        if (dspine.block_size < 2 || dspine.block_size > 16) {
-            // The decode frame and the proposal geometry carry at most fifteen drafts.
-            throw ArtifactError("DSpine block size must be in [2,16]");
-        }
-        const auto& bridge = config.at("code_bridge");
-        require_members(bridge, {"code_size", "rank", "eps", "feature_layers", "head_topk"},
-                        {"kappa"}, "DSpine code bridge");
-        dspine.bridge.code_size = dimension(bridge, "code_size");
-        dspine.bridge.rank      = dimension(bridge, "rank");
-        dspine.bridge.eps       = positive_float(bridge, "eps");
-        if (dspine.bridge.eps >= 1) {
-            throw ArtifactError("DSpine code bridge epsilon must be in (0,1)");
-        }
-        if (bridge.contains("kappa")) {
-            dspine.bridge.kappa     = positive_float(bridge, "kappa");
-            dspine.bridge.has_kappa = true;
-        }
-        dspine.bridge.head_topk = dimension(bridge, "head_topk");
-        // The sparse acceptance Op and the candidate ring are sixteen wide; a narrower or wider
-        // refinement width would need its own acceptance profile.
-        if (dspine.bridge.head_topk != 16) {
-            throw ArtifactError("DSpine head_topk must be 16");
-        }
-        const auto& writes = bridge.at("feature_layers");
-        if (!writes.is_array() || writes.size() != out.num_hidden_layers) {
-            throw ArtifactError("DSpine feature_layers must cover every draft layer");
-        }
-        for (std::size_t i = 0; i < writes.size(); ++i) {
-            if (integer(writes[i], "DSpine feature layer", false) != i) {
-                throw ArtifactError("DSpine feature_layers must be 0..layers-1");
-            }
-        }
-        out.dspine = dspine;
+                        {"causal", "target_feature"}, "DFlash2 config");
     } else {
         require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
     }
@@ -377,10 +393,29 @@ DraftConfig draft(const Json& value, const TextConfig& target, DraftBackend back
     if (out.mask_token_id >= target.vocab_size) {
         throw ArtifactError("mask token exceeds target embedding rows");
     }
-    if (backend == DraftBackend::DFlash2) {
+    if (dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};
+        if (config.contains("causal")) {
+            if (!config.at("causal").is_boolean() || !config.at("causal").get<bool>()) {
+                throw ArtifactError("DFlash2 causal must be true when present");
+            }
+            if (out.full_layer_count() != 0) {
+                throw ArtifactError("a causal DFlash2 drafter has sliding-window layers only");
+            }
+            extra.causal = true;
+        }
+        if (config.contains("target_feature")) {
+            const auto& feature = config.at("target_feature");
+            if (!feature.is_string() || (feature.get<std::string>() != "stream_mean" &&
+                                         feature.get<std::string>() != "attention_read")) {
+                throw ArtifactError("DFlash2 target_feature must be stream_mean or attention_read");
+            }
+            if (feature.get<std::string>() == "attention_read") {
+                extra.feature = DFlash2Config::Feature::AttentionRead;
+            }
+        }
         if (target.hidden_size % extra.conv_group_size) {
             throw ArtifactError("DFlash2 conv group does not divide hidden width");
         }
@@ -389,11 +424,85 @@ DraftConfig draft(const Json& value, const TextConfig& target, DraftBackend back
     return out;
 }
 
+// A DSpine drafter's config as the masked-draft machinery reads a DFlash2 one: every layer
+// sliding at the trained window, the same taps and mask token.
+DraftConfig draft(const dspine::Config& value) {
+    DraftConfig out;
+    out.attention               = {value.num_attention_heads, value.num_key_value_heads,
+                                   value.head_dim};
+    out.intermediate_size       = value.intermediate_size;
+    out.num_hidden_layers       = value.num_hidden_layers;
+    out.max_position_embeddings = value.max_position_embeddings;
+    out.rms_norm_eps            = value.rms_norm_eps;
+    out.rope_theta              = value.rope_theta;
+    out.layer_types.assign(value.num_hidden_layers, DraftAttentionKind::SlidingAttention);
+    out.sliding_window   = value.sliding_window;
+    out.target_layer_ids = value.target_layer_ids;
+    out.mask_token_id    = value.mask_token_id;
+    out.dspine           = value;
+    return out;
+}
+
 } // namespace
+
+DraftConfig parse_draft_config(const Json& value, const DraftTarget& target, bool dflash2) {
+    return draft(value, target, dflash2);
+}
+
+VisionConfig parse_vision_config(const artifact::Directory& directory) {
+    return vision(directory.component("vision").config);
+}
 
 std::uint64_t GdnConfig::conv_channels() const {
     return artifact::checked_add(artifact::checked_mul(2, key_width(), "GDN key width"),
                                  value_width(), "GDN convolution channels");
+}
+
+TextConfig tensor_parallel_share(const TextConfig& text, const TensorShare& share) {
+    if (!text.gdn) { throw std::invalid_argument("tensor parallelism supports GDN models"); }
+    if (share.key_head_begin >= share.key_head_end ||
+        share.key_head_end > text.gdn->linear_num_key_heads) {
+        throw std::invalid_argument("a tensor-parallel share lies outside the GDN heads");
+    }
+    const auto* dense = std::get_if<DenseConfig>(&text.ffn);
+    const auto* moe   = std::get_if<MoeConfig>(&text.ffn);
+    const bool divided_columns = moe != nullptr && share.ffn_end > share.ffn_begin;
+    if (dense != nullptr
+            ? share.ffn_begin >= share.ffn_end || share.ffn_end > dense->intermediate_size
+            : share.expert_begin >= share.expert_end || share.expert_end > moe->num_experts ||
+                  (divided_columns &&
+                   (share.expert_begin != 0 || share.expert_end != moe->num_experts ||
+                    share.ffn_end > std::min(moe->moe_intermediate_size,
+                                             moe->shared_expert_intermediate_size)))) {
+        throw std::invalid_argument(
+            "a tensor-parallel share lies outside the FFN rows, experts or expert columns");
+    }
+    if (text.attention && (share.kv_head_begin > share.kv_head_end ||
+                           share.kv_head_end > text.attention->num_key_value_heads)) {
+        throw std::invalid_argument("a tensor-parallel share lies outside the attention heads");
+    }
+    if (share.attention_positions &&
+        (!text.attention || share.kv_head_begin != 0 ||
+         share.kv_head_end != text.attention->num_key_value_heads ||
+         share.query_head_begin >= share.query_head_end ||
+         share.query_head_end > text.attention->num_attention_heads)) {
+        throw std::invalid_argument(
+            "a position-split share must hold every KV head and a run of the query heads");
+    }
+    const std::uint32_t ratio = text.gdn->linear_num_value_heads / text.gdn->linear_num_key_heads;
+    TextConfig out            = text;
+    out.gdn->linear_num_key_heads   = share.key_head_end - share.key_head_begin;
+    out.gdn->linear_num_value_heads = out.gdn->linear_num_key_heads * ratio;
+    if (out.attention) {
+        const std::uint32_t group =
+            text.attention->num_attention_heads / text.attention->num_key_value_heads;
+        out.attention->num_key_value_heads = share.kv_head_end - share.kv_head_begin;
+        out.attention->num_attention_heads = out.attention->num_key_value_heads * group;
+    }
+    if (dense != nullptr) {
+        std::get<DenseConfig>(out.ffn).intermediate_size = share.ffn_end - share.ffn_begin;
+    }
+    return out;
 }
 
 std::uint64_t VisionConfig::patch_width() const {
@@ -427,26 +536,68 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (directory.components.contains("loop")) {
+            apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
+        } else if (!options.loop_depth.defaulted()) {
+            throw ArtifactError("--loop-passes, --loop-cd-omega and --loop-cd-ref need a loop "
+                                "adapter, and this artifact has none");
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
-            require_members(config, {"architectures"}, {}, "MTP config");
+            require_members(config, {"architectures"}, {"hidden_input"}, "MTP config");
+            if (config.contains("hidden_input")) {
+                const std::string input = artifact::require_id(config.at("hidden_input"),
+                                                               "MTP hidden_input");
+                if (input != "pre_norm" && input != "final_norm") {
+                    throw ArtifactError("MTP hidden_input is pre_norm or final_norm");
+                }
+                out.mtp_pre_norm = input == "pre_norm";
+            }
             if (architecture(config) != (out.text.architecture == Architecture::Qwen3_5Moe
                                              ? "Qwen3_5MoeMTP"
                                              : "Qwen3_5MTP")) {
                 throw ArtifactError("MTP architecture differs from target mathematics");
             }
         }
+        if ((options.speculative == SpeculativeBackend::DFlash ||
+             options.speculative == SpeculativeBackend::DFlash2 ||
+             options.speculative == SpeculativeBackend::DSpine) &&
+            out.text.vocab_size != kOfficialVocabularyRows) {
+            throw ArtifactError("--spec " + std::string(options.speculative_component()) +
+                                " drafts over the official " +
+                                std::to_string(kOfficialVocabularyRows) +
+                                "-row vocabulary, and this model's has " +
+                                std::to_string(out.text.vocab_size) +
+                                " rows (a condensed vocabulary): draft with --spec mtp, with or "
+                                "without --lookup-ngram");
+        }
         if (options.speculative == SpeculativeBackend::DFlash ||
-            options.speculative == SpeculativeBackend::DFlash2 ||
-            options.speculative == SpeculativeBackend::DSpine) {
-            const DraftBackend backend = options.speculative == SpeculativeBackend::DFlash2
-                                             ? DraftBackend::DFlash2
-                                         : options.speculative == SpeculativeBackend::DSpine
-                                             ? DraftBackend::DSpine
-                                             : DraftBackend::DFlash;
+            options.speculative == SpeculativeBackend::DFlash2) {
             out.draft = draft(companion(directory, options.speculative_component()).config,
-                              out.text, backend);
+                              {out.text.hidden_size, out.text.vocab_size,
+                               out.text.stored_layers()},
+                              options.speculative == SpeculativeBackend::DFlash2);
+            if (out.draft->dflash2 &&
+                out.draft->dflash2->feature != DFlash2Config::Feature::StreamMean) {
+                throw ArtifactError("a Qwen3.5 target's DFlash2 drafter taps the residual "
+                                    "(target_feature stream_mean): it has no hyper-connection "
+                                    "streams to read");
+            }
+        }
+        if (options.speculative == SpeculativeBackend::DSpine) {
+            const auto drafter = dspine::read_config(options.draft_model);
+            dspine::check_target(drafter, out.text.hidden_size, out.text.vocab_size,
+                                 out.text.stored_layers(),
+                                 architecture_name(out.text.architecture));
+            out.draft = draft(drafter);
+        }
+        // A drafter taps stored layers' outputs; with a loop adapter they leave the residual at
+        // their last visit.
+        if (out.draft && out.text.loop) {
+            for (std::uint32_t& tap : out.draft->target_layer_ids) {
+                tap = out.text.loop->visit_of(tap);
+            }
         }
         return out;
     } catch (const std::exception& error) {

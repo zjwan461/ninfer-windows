@@ -3,7 +3,13 @@
 // Host-only support for the product throughput benchmark. The benchmark itself drives only the
 // public ninfer::Engine API; this file owns its CLI, matrix, statistics, and report schema.
 
-#include "ninfer/types.h"
+#include "ninfer/base.h"
+#include "ninfer/engine_options.h"
+#include "ninfer/kv_cache_storage.h"
+#include "ninfer/model_enums.h"
+#include "ninfer/observability/execution.h"
+#include "ninfer/observability/resources.h"
+#include "ninfer/observability/snapshot.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +21,7 @@
 
 namespace ninfer::bench {
 
-inline constexpr int kSchemaVersion                   = 15;
+inline constexpr int kSchemaVersion                   = 18;
 inline constexpr std::string_view kArtifactType       = "ninfer_bench_report";
 inline constexpr std::string_view kDefaultCorpusPath  = "bench/fixtures/bench_corpus.ids";
 inline constexpr int kDecodeSeedTokens                = 1;
@@ -60,11 +66,21 @@ struct BenchOptions {
     int repetitions = kDefaultRepetitions;
     int warmup      = kDefaultWarmup;
     std::optional<std::uint32_t> max_context;
-    std::uint32_t prefill_chunk = kDefaultPrefillChunk;
+    float rope_yarn_factor      = 1.0F;
+    bool fast_prefill_kernel    = false;
+    std::uint32_t prefill_chunk = 0; // 0: the Engine's automatic chunk
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
+    bool kv_cache_explicit      = false; // --kv-dtype given (else Inkling 2 stores MXFP8)
     SpeculativeOptions speculative;
+    ExpertResidency expert_residency = ExpertResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
+    std::optional<std::uint64_t> expert_cache_bytes;
+    HybridExpertOptions hybrid_experts; // --expert-dma-share, --expert-cpu-threads
     int device            = 0;
-    bool use_cuda_graph   = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
+    bool prefill_a8       = true;
+    bool prefill_cublas   = false;
+    bool prefill_cublas_projections = true;
     bool profile_measured = false;
     OutputFormat output   = OutputFormat::Table;
     std::string output_file;
@@ -102,9 +118,15 @@ struct BenchEnvironment {
     MemorySummary memory;
 
     std::uint32_t max_context   = 0;
-    std::uint32_t prefill_chunk = kDefaultPrefillChunk;
+    float rope_yarn_factor      = 1.0F;
+    std::uint32_t prefill_chunk = 0;
+    bool fast_prefill_kernel    = false;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
+    ExpertResidency expert_residency = ExpertResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
+    // Routed-expert delivery counters over the whole run (warmups included), host/disk only.
+    ExpertResidencyStats experts;
     bool use_cuda_graph                            = true;
     bool decode_graph_primed                       = false;
     std::uint32_t decode_graph_prime_output_tokens = 0;
@@ -126,6 +148,11 @@ void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t co
 std::vector<TokenId> load_corpus_ids(const std::string& path);
 std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prompt);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
+// Records the decode route the Engine runs, from its resolved options (Engine::options()): without
+// --cuda-graph or --no-cuda-graph the Engine decides (host or disk experts on Windows and WSL2
+// decode eagerly). A run with decode tests primes the graph it runs.
+void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
+                         const std::vector<BenchTest>& tests);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative);
 
@@ -145,6 +172,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
 
 std::string json_escape(std::string_view value);
 std::string kv_cache_name(KvCacheStorage storage);
+std::string expert_residency_name(ExpertResidency residency);
 std::string proposal_head_name(ProposalHead head);
 std::uint64_t file_size_or_zero(const std::string& path);
 

@@ -91,14 +91,15 @@ flowchart LR
 对象可以跨越文件边界。它仍是一个对象，其 format/layout 以完整对象的逻辑起点计算。
 分片边界也可以位于某个 plane 内部；读取与复制保持原始字节顺序。
 
-### 2.3 默认 32 GB 分片上限
+### 2.3 默认单文件与显式分片上限
 
-Writer 默认采用 **32 GB = 32,000,000,000 字节**的单文件大小上限，计入文件头、JSON、
-payload 前的对齐区和该文件的 payload。这里 GB 使用十进制单位。
+Writer 默认**不分片**：无论大小，artifact 只生成入口文件，模型所需的一切都在这一个带索引的
+文件中，运行时只读取当前放置所需的对象。
 
-Writer 可接受其他显式上限。上限是生成策略，文件中只保存实际分片结果，reader 按目录读取。
-若 `entry_payload_start + payload_bytes <= limit`，writer 只生成入口文件。
-超过上限时，入口先容纳第一段，剩余数据依次进入续卷。
+只有显式给出单文件大小上限（`--max-file-bytes`）时才分片，例如文件系统或传输限制单文件大小。
+上限计入文件头、JSON、payload 前的对齐区和该文件的 payload。上限是生成策略，文件中只保存
+实际分片结果，reader 按目录读取。若 `entry_payload_start + payload_bytes <= limit`，writer 只
+生成入口文件。超过上限时，入口先容纳第一段，剩余数据依次进入续卷。
 
 对给定的 entry_payload_start，当前 writer 的分片容量为：
 
@@ -183,7 +184,7 @@ Writer 将 `[32,4096)` 写零。Reader 打开续卷时核对 magic、part_index�
 
 | 字段 | 类型 / 必需性 | 含义 |
 |---|---|---|
-| components | Object，必需且含 text | 实际提供的模型组件及精简配置 |
+| components | 非空 Object，必需 | 实际提供的模型组件及精简配置 |
 | objects | 非空 Array<ObjectDescriptor>，必需 | 按逻辑 payload offset 排列的物理对象 |
 | bindings | Object，必需 | 完整逻辑参数名到 Binding 的映射 |
 | uses | Array<Use>，必需 | 按数学使用位置展开的计算许可与辅助输入 |
@@ -196,7 +197,9 @@ Framing 版本已经确定 JSON 语法，根记录直接使用上述字段。完
 ### 4.2 组件记录
 
 `components` 的键是组件 ID。`text` 是主模型；当前可选组件使用 `vision`、`mtp`、`dflash`、
-`dflash2`。新的实际架构或后端可以使用同一记录结构，由对应编译代码解释其 ID 和 config。
+`dflash2`，Qwen3.8-Flash-Next 另有 `ngram`（n-gram 表的描述，见
+[Flash-Next 说明](../qwen3-8-flash-next.md)）。只含 `ngram` 的产物是一张独立的 n-gram 表，没有
+`text`。新的实际架构或后端可以使用同一记录结构，由对应编译代码解释其 ID 和 config。
 
 | 字段 | 类型 / 必需性 | 含义 |
 |---|---|---|
@@ -224,6 +227,23 @@ Target 引用须能找到对应组件，其数学关联由架构 binder 检查�
 组件声明表示产物提供它。启动选项决定本次启用的组件；text、所选组件及其实际共享数据参与
 加载。Writer 对所声明组件的数据完整性负责，binder 对启动所选功能检查数学与数据需求。
 
+### 4.3 组件覆盖层（overlay）
+
+`metadata.overlay` 为 `true` 的产物是组件覆盖层：它不能单独加载，只能附加到一个基础产物上
+（当前为 loop 适配器，`--loop-adapter`，见[Looped Qwen3.8-27B](../looped-qwen.md#running)）。
+`metadata.overlay` 若出现，必须是布尔值。覆盖层另有以下约束：
+
+1. 只有一个文件，没有续卷。
+2. 每个组件都有 target，且 target 不在覆盖层自身之中；它在附加时于基础产物中解析，
+   缺失则失败。
+3. 每个 binding 和 Use 的参数都属于覆盖层自己的组件（以 `组件 ID/` 开头）。
+
+Reader 按顺序合并每个覆盖层：先删除基础产物中同名的组件及其 bindings 和 Uses，再加入覆盖层的
+组件、bindings 和 Uses。覆盖层对象的 ID 加上 `overlay<i>:` 前缀，其逻辑 payload 接在基础
+payload（按 4096 对齐）之后，文件记录使用覆盖层的绝对路径。合并后产物的 artifact_id 由基础
+产物与各覆盖层的 artifact_id 依次组合而成，因此以产物身份为键的缓存把两者区分开；续卷 header
+仍与入口自身的 artifact_id 核对。以普通产物方式打开覆盖层，或把普通产物当作覆盖层附加，都会失败。
+
 ## 5. 物理对象
 
 ### 5.1 Tensor 对象
@@ -237,6 +257,7 @@ Target 引用须能找到对应组件，其数学关联由架构 binder 检查�
 | layout | ID | 第 6 节的布局 |
 | offset | U64 | 对象起点在逻辑 payload 中的字节偏移 |
 | bytes | PositiveU64 | 该对象完整编码的字节数 |
+| divisors | PositiveU64 | 可选，缺省为 1。堆叠进本平面且各自独立量化的源矩阵数量；每个源矩阵各持一个 NVFP4 权重除数，按平面行数均分。仅 `nvfp4` 与 `block_scale_k16_m128x4_v1` 允许大于 1 |
 
 ```json
 {
@@ -313,16 +334,21 @@ group size、scale 类型和解码规则直接由该 codec 定义。
 | bf16 | Bfloat16 原始 word |
 | fp32 | IEEE binary32 原始 word |
 | int32 | 有符号 32-bit 整数 |
+| fp16 | IEEE binary16 原始 word |
+| uint16 | 无符号 16-bit word |
+| q2_g64_fp16 | Offset codes `0..3` represent `[-1,2]`，G64，signed finite FP16 multiplier |
 | q4_g64_fp16 | Signed 4-bit codes，G64，FP16 multiplier |
 | q5_g64_fp16 | Signed 5-bit codes，G64，FP16 multiplier |
 | q6_g64_fp16 | Signed 6-bit codes，G64，FP16 multiplier |
 | q8_g32_fp16 | Codes `[-127,127]`，G32，FP16 multiplier |
+| t2_g128_fp16 | Ternary codes `[-1,1]`，2-bit two's complement，G128，FP16 multiplier |
 | nvfp4 | E2M1 codes、G16 E4M3FN block scale、FP32 weight divisor |
 | fp8_e4m3fn_row_bf16 | E4M3FN codes，每行一个 BF16 multiplier |
+| mxfp8 | E4M3FN codes，每 32 列一个 E8M0 exponent byte |
 
 量化名字末尾的 FP16/BF16 表示 scale 类型。激活计算许可在 uses 中表达。
 Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-formats.md)解释。
-尤其是 NVFP4 的重建采用 `code_value * block_scale / weight_divisor`，逐行 FP8 采用其既定的
+尤其是 NVFP4 的重建采用 `code_value * block_scale / weight_divisor[floor(row / (N / divisors))]`，逐行 FP8 采用其既定的
 `code_value * row_scale` 重建规则。
 
 同一数值含义更换 encoder 或校准过程时，format 名保持相同，生成方法记录在 recipe/provenance。
@@ -331,8 +357,8 @@ Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-fo
 
 | 名称 | 当前允许的 format / shape | 对象对齐 |
 |---|---|---:|
-| contiguous_le_v1 | bf16/fp32/int32，rank 0..16 | 256 |
-| row_split_k128_v1 | q4_g64_fp16、q5_g64_fp16、q6_g64_fp16、q8_g32_fp16，正 rank-2 `[N,K]` | 256 |
+| contiguous_le_v1 | bf16/fp32/int32/fp16/uint16，rank 0..16 | 256 |
+| row_split_k128_v1 | q2_g64_fp16、q4_g64_fp16、q5_g64_fp16、q6_g64_fp16、q8_g32_fp16、t2_g128_fp16、mxfp8，正 rank-2 `[N,K]` | 256 |
 | block_scale_k16_m128x4_v1 | nvfp4，`N%128=0`、`K%64=0` | 256 |
 | row_scale_v1 | fp8_e4m3fn_row_bf16，正 rank-2 `[N,K]` | 256 |
 | raw_bytes_v1 | Resource，非空字节串 | 1 |
@@ -451,6 +477,27 @@ Writer 为需要许可的 projection 使用位置写出明确结果。某个 enc
 检查为正且有限。也可用 Part 引用一个 FP32 向量中的单个元素，保留相同 scalar 含义。
 Auxiliary Binding 的期望 shape、类型和作用由对应使用合同定义。
 
+`hadamard_signs` 标记 Hadamard 旋转的矩阵：Binding 为 `format=bf16, layout=contiguous_le_v1,
+shape=[K]`，K 为该 parameter 的输入宽度且是 1024 的倍数，元素为 +1 或 -1。该用途把存储的矩阵
+乘以 `hadamard_transform(input, signs)`（每个 1024 块先逐元素乘符号，再做归一化 Sylvester
+Walsh-Hadamard 变换）而不是原始输入。同一向量可被任意多个用途引用，loader 只绑定一次。
+执行层只在支持旋转的输入位置接受它；其余位置遇到该辅助输入时拒绝加载。
+
+```json
+{
+  "parameter": "text/layers/0/mlp/down",
+  "input": "text/layers/0/mlp/product",
+  "activation_policy": "A16Only",
+  "auxiliaries": {"hadamard_signs": {"object": "w.hadamard.signs_17408"}}
+}
+```
+
+`input_columns` 标记按置换后的输入列存储的 GGUF 矩阵：Binding 为 `format=int32,
+layout=contiguous_le_v1, shape=[K]`，元素是 0..K-1 的一个排列。该用途的存储列 c 乘以输入元素
+`input_columns[c]`，运行时在量化激活时按此排列读取输入，矩阵本身不重排也不重新量化。同一向量可被
+任意多个用途引用，loader 只绑定一次。目前只有 `gguf_*` 格式的矩阵接受它：llama.cpp 导出 Qwen3.5
+时把 GDN 输出投影的输入列排成 tiled 的 value head 顺序，逐行复制无法还原。
+
 DFlash/DFlash2 的 query K/V 使用 `attention/key`、`attention/value`，context K/V 使用
 `attention/context_key`、`attention/context_value`，各自建立 Binding 和 Use。
 两组绑定可以共享 parent 区域，也可以独立选择表示，见第 12.5 节。
@@ -473,6 +520,12 @@ Weight divisor 和 block scales 属于权重 codec，activation divisor 属于�
 
 这些值全部引用 resource 对象。它们是对象引用，实际资源字节随 artifact 保存。
 Vision 的 processor 资源可放在 vision.resources 中，启用功能时按依赖取得。
+
+Flash-Next's `ngram.resources.hot_profile` optionally names a raw `NFNGHOT1` profile.
+The n-gram model loader interprets its hash fingerprint and frequency-ordered row IDs when
+`ram-hot` selects it; artifact framing only validates the resource reference and stored range.
+The selected table artifact owns this profile. It is not included in `table_sha256`, which
+continues to identify only the encoded table rows.
 
 V3 可以在相应资源对象中承载自定义 chat template。资源保存原始字节，模板的识别与渲染由
 当前 [Frontend](../../src/models/qwen3_5/frontend/chat_template.cpp) 的实际能力决定。
@@ -542,6 +595,11 @@ I/O 层可将这些段继续切成传输块，按原偏移写入同一个目标�
 不参与复制；跨文件数据通过上述范围映射交给 materializer。
 
 Materializer 按实际使用的 parent 去重，安排 device/host backing，再取得 typed view。
+留在 host 的字节（pinned 块中的对象，以及尚未读取的 Host/Registered 对象）先于 device 对象读取：
+各段合并为 4096-byte 对齐的区间，切成 16 MiB 的块，由 8 个线程各自用对齐的 staging 做 direct
+I/O 读取，再复制到目标位置，不经过 page cache。Pinned 块是普通匿名页（`HostPages`），由这些
+复制在多个线程上缺页分配，读完后整体注册一次；`cudaHostAlloc` 在单线程上清零并锁定同样大小的
+内存要慢数倍。Device 对象经 pinned staging 以 direct I/O 上传。
 辅助 scalar、索引等需要 owning Host 值的用途可以按 Binding 读取对应元素区间，保持其数值类型。
 Reader 的 JSON 与符号索引用于冷加载，运行时使用解析后的引用与直接调用。
 
@@ -593,13 +651,13 @@ Norm、embedding、主 head、attention output 与 FFN down 分别绑定其对�
 
 四项资源的长度取自本地已核对的 Qwen3.8 Text 资源。示例 JSON 提供完整目录，资源和权重 payload
 本身不作为文档附件。编码该目录时取 json_bytes=65504，在实际 JSON 后补合法空白，得到
-entry_payload_start=65536。示例默认按 32 GB 上限生成单文件。
+entry_payload_start=65536。示例按默认方式生成单文件。
 
 ### 12.2 同一模型的混合格式与文件分片
 
 [混合格式分片示例](examples/artifact-v3-mixed-sharded.json)沿用上述 config、资源角色和逻辑参数。
 Attention 改为 q4 的 Q/K parent 与 q5 的 gate/V parent；uses 继续采用 A16Only。
-示例显式将文件上限设为 64,000,000 字节以演示分片，生产默认值仍为 32 GB。
+示例显式将文件上限设为 64,000,000 字节以演示分片；默认不分片。
 
 入口 payload_start 同样为 65536，续卷为 4096。Embedding 等对象跨越文件边界；它们的对象
 shape 和 format/layout 保持完整。两份例子的变化分别落在对象表示、Part 引用和 files 表中。

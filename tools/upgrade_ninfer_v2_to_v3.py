@@ -47,6 +47,17 @@ CHUNK = 8 * 1024 * 1024
 WRITEBACK = 64 * 1024 * 1024
 
 
+def drop_cache(fd, offset=0, length=0):
+    # Page-cache advice keeps a 20+ GiB copy from evicting everything else. Windows has no
+    # equivalent call, and the copy is still correct without it.
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+
+
+def datasync(fd):
+    (os.fdatasync if hasattr(os, "fdatasync") else os.fsync)(fd)
+
+
 def align(value, amount=4096):
     return (value + amount - 1) // amount * amount
 
@@ -828,11 +839,8 @@ def upgrade(input_path, output_path):
                             )
                             if not chunk:
                                 raise ValueError("v2 payload ended prematurely")
-                            os.posix_fadvise(
-                                source.fileno(),
-                                source.tell() - len(chunk),
-                                len(chunk),
-                                os.POSIX_FADV_DONTNEED,
+                            drop_cache(
+                                source.fileno(), source.tell() - len(chunk), len(chunk)
                             )
                         elif cursor < template_offset:
                             chunk = bytes(min(remaining, template_offset - cursor))
@@ -845,15 +853,13 @@ def upgrade(input_path, output_path):
                         pending += len(chunk)
                         if pending >= WRITEBACK:
                             output.flush()
-                            os.fdatasync(output.fileno())
-                            os.posix_fadvise(
-                                output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED
-                            )
+                            datasync(output.fileno())
+                            drop_cache(output.fileno())
                             pending = 0
                     output.flush()
-                    os.fdatasync(output.fileno())
-                    os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    datasync(output.fileno())
+                    drop_cache(output.fileno())
+            drop_cache(source.fileno())
         for index in [*range(1, len(targets)), 0]:
             os.link(temporary[index], targets[index])
             published.append(targets[index])

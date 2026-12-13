@@ -4,6 +4,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
@@ -57,19 +58,24 @@ bool prefix_item_count(const std::vector<VisionItem>& items, std::size_t tokens,
 using DigestPair = std::array<std::uint64_t, 2>;
 
 constexpr DigestPair kDigestOffset{1469598103934665603ULL, 7809847782465536322ULL};
-constexpr DigestPair kDigestPrime{1099511628211ULL, 14029467366897019727ULL};
-constexpr std::uint64_t kTokenDigestDomain   = 0x6e696e6665722d74ULL;
+constexpr DigestPair kDigestMultiplier{0x9e3779b97f4a7c15ULL, 0xd6e8feb86659fd93ULL};
 constexpr std::uint64_t kRewriteDigestDomain = 0x6e696e6665722d72ULL;
 constexpr std::uint64_t kVisionDigestDomain  = 0x6e696e6665722d76ULL;
+constexpr std::uint64_t kLoraDigestDomain    = 0x6e696e6665722d6cULL;
+// Tags the first word of a token record. That word has its top 16 bits clear and the domain words
+// above do not, so the word sequence of a prompt is a unique encoding of its records.
+constexpr std::uint64_t kTokenDigestTag = 0x74ULL << 40U;
 
+// Mixes one 64-bit word into each lane: an xor, an odd multiply and an xorshift, each a bijection
+// of the lane, so two prompts that differ in one word always differ afterwards. Word-wise mixing
+// costs a few cycles per word where a byte-wise FNV-1a step cost eight dependent multiplies, which
+// on a 156K-token prompt was 10 ms of every admission (RTX 5060 Ti host, 2026-10-28).
 void mix_digest(DigestPair& digest, std::uint64_t value) noexcept {
     for (std::size_t lane = 0; lane < digest.size(); ++lane) {
         const std::uint64_t lane_value =
             lane == 0 ? value : std::rotl(value ^ 0x9e3779b97f4a7c15ULL, 29);
-        for (std::uint32_t byte = 0; byte < 8; ++byte) {
-            digest[lane] ^= static_cast<std::uint8_t>(lane_value >> (8U * byte));
-            digest[lane] *= kDigestPrime[lane];
-        }
+        std::uint64_t mixed = (digest[lane] ^ lane_value) * kDigestMultiplier[lane];
+        digest[lane]        = mixed ^ (mixed >> 32U);
     }
 }
 
@@ -97,12 +103,11 @@ void append_digest(std::vector<DigestPair>& digests, TokenId token, std::uint8_t
                    const std::array<std::int32_t, 3>& positions,
                    std::span<const std::uint32_t> rewrite_frontiers, std::size_t& next_rewrite) {
     DigestPair digest = digests.back();
-    mix_digest(digest, kTokenDigestDomain);
-    mix_digest(digest, static_cast<std::uint32_t>(token));
-    mix_digest(digest, token_type);
-    for (const std::int32_t position : positions) {
-        mix_digest(digest, static_cast<std::uint32_t>(position));
-    }
+    mix_digest(digest, kTokenDigestTag | (static_cast<std::uint64_t>(token_type) << 32U) |
+                           static_cast<std::uint32_t>(token));
+    mix_digest(digest, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(positions[1])) << 32U) |
+                           static_cast<std::uint32_t>(positions[0]));
+    mix_digest(digest, static_cast<std::uint32_t>(positions[2]));
     const std::size_t frontier = digests.size();
     while (next_rewrite < rewrite_frontiers.size() && rewrite_frontiers[next_rewrite] == frontier) {
         mix_digest(digest, kRewriteDigestDomain);
@@ -142,6 +147,7 @@ void ResidentPrefixIdentity::clear() noexcept {
     for (auto& axis : positions_) { axis.clear(); }
     vision_items_.clear();
     rewrite_execution_frontiers_.clear();
+    lora_key_ = {};
 }
 
 void ResidentPrefixIdentity::assign(const PreparedPromptData& prompt) {
@@ -156,6 +162,7 @@ void ResidentPrefixIdentity::assign(const PreparedPromptData& prompt) {
     }
     vision_items_                = prompt.vision_items;
     rewrite_execution_frontiers_ = prompt.identity.rewrite_execution_frontiers;
+    lora_key_                    = prompt.lora_key;
 }
 
 void ResidentPrefixIdentity::swap(ResidentPrefixIdentity& other) noexcept {
@@ -163,6 +170,7 @@ void ResidentPrefixIdentity::swap(ResidentPrefixIdentity& other) noexcept {
     positions_.swap(other.positions_);
     vision_items_.swap(other.vision_items_);
     rewrite_execution_frontiers_.swap(other.rewrite_execution_frontiers_);
+    lora_key_.swap(other.lora_key_);
 }
 
 void ResidentPrefixIdentity::append_generated(std::size_t count, std::int32_t rope_delta,
@@ -202,7 +210,8 @@ void ResidentPrefixIdentity::append_generated(std::size_t count, std::int32_t ro
 void ResidentPrefixIdentity::restore(std::vector<std::uint8_t> token_types,
                                      std::array<std::vector<std::int32_t>, 3> positions,
                                      std::vector<VisionItem> vision_items,
-                                     std::vector<std::uint32_t> rewrite_execution_frontiers) {
+                                     std::vector<std::uint32_t> rewrite_execution_frontiers,
+                                     std::array<std::uint64_t, 2> lora_key) {
     const std::size_t tokens = token_types.size();
     for (const auto& axis : positions) {
         if (axis.size() != tokens) {
@@ -228,6 +237,7 @@ void ResidentPrefixIdentity::restore(std::vector<std::uint8_t> token_types,
     }
     vision_items_                = std::move(vision_items);
     rewrite_execution_frontiers_ = std::move(rewrite_execution_frontiers);
+    lora_key_                    = lora_key;
 }
 
 void ResidentPrefixIdentity::truncate(std::size_t tokens) {
@@ -252,6 +262,7 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
         prompt.positions.size() != 3 * prompt_tokens) {
         return false;
     }
+    if (count != 0 && prompt.lora_key != lora_key_) { return false; }
     if (!std::equal(prompt.token_types.begin(),
                     prompt.token_types.begin() + static_cast<std::ptrdiff_t>(count),
                     token_types_.begin())) {
@@ -294,6 +305,7 @@ bool ResidentPrefixIdentity::equals(const ResidentPrefixIdentity& other) const {
 bool ResidentPrefixIdentity::prefix_equals(const ResidentPrefixIdentity& other,
                                            std::size_t count) const {
     if (count > size() || count > other.size() ||
+        (count != 0 && lora_key_ != other.lora_key_) ||
         !std::equal(token_types_.begin(), token_types_.begin() + static_cast<std::ptrdiff_t>(count),
                     other.token_types_.begin())) {
         return false;
@@ -348,7 +360,14 @@ void PrefixShortlistDigests::assign(const PreparedPromptData& prompt) {
     }
     digests_.clear();
     reserve(tokens);
-    digests_.push_back(kDigestOffset);
+    // The adapter scales the prompt runs under seed every frontier's digest.
+    DigestPair seed = kDigestOffset;
+    if (prompt.lora_key != std::array<std::uint64_t, 2>{}) {
+        mix_digest(seed, kLoraDigestDomain);
+        mix_digest(seed, prompt.lora_key[0]);
+        mix_digest(seed, prompt.lora_key[1]);
+    }
+    digests_.push_back(seed);
     std::size_t next_rewrite = 0;
     std::size_t next_vision  = 0;
     std::size_t next_vision_end =
@@ -423,20 +442,6 @@ void PrefixShortlistDigests::append_generated(std::span<const TokenId> tokens,
     }
 }
 
-void PrefixShortlistDigests::truncate(std::size_t tokens) {
-    if (digests_.empty() || tokens > size()) {
-        throw std::out_of_range("cannot extend prefix shortlist by truncation");
-    }
-    digests_.resize(tokens + 1U);
-}
-
-std::array<std::uint64_t, 2> PrefixShortlistDigests::at(std::size_t frontier) const {
-    if (digests_.empty() || frontier > size()) {
-        throw std::out_of_range("prefix shortlist frontier exceeds resident identity");
-    }
-    return digests_[frontier];
-}
-
 void PrefixShortlistDigests::restore(std::vector<std::array<std::uint64_t, 2>> image) {
     if (image.empty() || image.front() != kDigestOffset) {
         throw std::invalid_argument("restored prefix shortlist image has no digest seed");
@@ -449,6 +454,20 @@ void PrefixShortlistDigests::restore(std::vector<std::array<std::uint64_t, 2>> i
         }
     }
     digests_ = std::move(image);
+}
+
+void PrefixShortlistDigests::truncate(std::size_t tokens) {
+    if (digests_.empty() || tokens > size()) {
+        throw std::out_of_range("cannot extend prefix shortlist by truncation");
+    }
+    digests_.resize(tokens + 1U);
+}
+
+std::array<std::uint64_t, 2> PrefixShortlistDigests::at(std::size_t frontier) const {
+    if (digests_.empty() || frontier > size()) {
+        throw std::out_of_range("prefix shortlist frontier exceeds resident identity");
+    }
+    return digests_[frontier];
 }
 
 bool prefix_matches(const PreparedPromptData& prompt, std::span<const TokenId> resident_tokens,

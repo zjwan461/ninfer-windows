@@ -4,7 +4,8 @@
 //   ./ninfer_sampling_select_bench --mtp --mode stochastic --mtp-k 5
 //   ./ninfer_sampling_select_bench --dflash2 --drafts 15 --batch 8 --mode stochastic --extent 15
 //   ./ninfer_sampling_select_bench --matrix
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
@@ -59,7 +60,7 @@ struct Options {
 
 void usage(const char* argv0) {
     std::printf("usage: %s [--sample|--mtp|--dflash2|--matrix] [--mode greedy|stochastic] "
-                "[--batch 1..8] [--mtp-k 1..5] [--drafts 1..15] [--extent 0..K] [--top-k 1..20] "
+                "[--batch 1..8] [--mtp-k 1..15] [--drafts 1..15] [--extent 0..K] [--top-k 1..20] "
                 "[--no-counts] [--general] [--mixed] [--reject-at J] [--warmup N] [--repeat N] "
                 "[--graph-calls N]\n",
                 argv0);
@@ -145,8 +146,8 @@ Options parse_args(int argc, char** argv) {
     if (options.dflash2 && (options.sample || options.mtp)) {
         throw std::invalid_argument("--dflash2 cannot be combined with --sample or --mtp");
     }
-    if (options.mtp_k < 1 || options.mtp_k > 5) {
-        throw std::invalid_argument("--mtp-k must be in [1,5]");
+    if (options.mtp_k < 1 || options.mtp_k > 15) {
+        throw std::invalid_argument("--mtp-k must be in [1,15]");
     }
     if (options.batch < 1 || options.batch > 8) {
         throw std::invalid_argument("--batch must be in [1,8]");
@@ -297,14 +298,14 @@ void run_mtp(DeviceBuffer& logits, DeviceBuffer& counts, int k, Mode mode, bool 
     Tensor tnum(num.p, DType::I32, {1});
     Tensor taccepted(accepted.p, DType::I32, {1});
     WorkspaceArena workspace(
-        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(kTokenDomain, k, k, 1, 1));
+        ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(kTokenDomain, k, k, 1, 1));
     const auto* config_ptr = static_cast<const ops::SamplingConfig*>(config.p);
 
     const double bytes  = mode == Mode::Greedy ? static_cast<double>((k + 1) * 4 + k * 4)
                                                : stochastic_payload_bytes(k + 1, counts_active);
     const Result result = bench_loop(
         [&](cudaStream_t stream) {
-            ops::speculative_accept_greedy_drafts(ttargets, tlogits, tdrafts, textent, tlength,
+            ops::speculative_accept_coupled_drafts(ttargets, tlogits, tdrafts, textent, tlength,
                                                   ttoken, tsampled, tnum, taccepted, kTokenDomain,
                                                   config_ptr, workspace, stream);
         },

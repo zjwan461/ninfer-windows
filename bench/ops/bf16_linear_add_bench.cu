@@ -3,7 +3,8 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
 
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "direct_bf16_weight.cuh"
 #include "ninfer_bench_common.h"
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
@@ -30,8 +31,8 @@ namespace {
 
 constexpr std::int32_t kRows               = 5120;
 constexpr std::int32_t kHidden             = 6144;
-constexpr double kRtx5090DramGBs           = 1792.0;
-constexpr double kRtx5090SustainedReadGBs  = 1674.5;
+const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
+const double kRtx5090SustainedReadGBs = bench::device_specs().sustained_read_gbs;
 constexpr double kRtx5090DenseBf16Tflops   = 209.5;
 constexpr std::uint64_t kDefaultFlushBytes = 256ULL << 20;
 constexpr int kDefaultWarmup               = 3;
@@ -338,10 +339,15 @@ int main(int argc, char** argv) {
                 const auto launch = [&](cudaStream_t launch_stream) {
                     launch_route(route, x, weight.weight, out, workspace, launch_stream);
                 };
+                const auto prepare = [&](cudaStream_t launch_stream) {
+                    CUDA_CHECK(cudaMemsetAsync(out.data, 0,
+                                               2ULL * static_cast<std::uint64_t>(kRows) * tokens,
+                                               launch_stream));
+                };
                 Result result =
                     make_result(route_name(route, tokens), tokens,
-                                bench::measure_cold_launch(launch, flush, stream, options.warmup,
-                                                           options.repeat),
+                                bench::measure_cold_launch_prepared(prepare, launch, flush, stream,
+                                                                    options.warmup, options.repeat),
                                 weight.model_weight_bytes());
                 print_result(result);
                 results.push_back(std::move(result));

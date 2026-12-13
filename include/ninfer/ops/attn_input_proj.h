@@ -1,9 +1,10 @@
 #pragma once
 
-#include "core/weight.h"
+#include "core/graph_branch.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/rmsnorm.h"
+#include "core/weight.h"
+#include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/weight_input.h"
 
 #include <cuda_runtime.h>
 
@@ -35,18 +36,21 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      cudaStream_t stream);
 
-// The paired Q4/Q5 form under the pair's common activation permission. With AllowA8, widths of
-// at least 129 columns quantize x per token and 64-column group to int8 (see
-// docs/maintainer/op-development.md, section 6.4) and take their
-// scratch from `workspace`; narrower widths are the A16 form.
+/**
+ * Policy-bearing split form. AllowA8Int admits the integer-activation route for the registered
+ * Q4 plus Q5 [7168,5120] pair at full prefill tiles (T a positive multiple of 128) and for the T2
+ * [7168,5120] pair at 1..192 tokens (the small-T kernel) and above (padded inside); every
+ * other width, shape or policy takes the A16 schedules. Size the transient storage with
+ * attn_input_proj_split_workspace_capacity_bytes().
+ */
 void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
 
-[[nodiscard]] std::size_t
-attn_input_proj_workspace_capacity_bytes(QType query_key_qtype, QType gate_value_qtype,
-                                         std::int32_t input_rows, LinearPolicy policy,
-                                         std::int32_t min_tokens, std::int32_t max_tokens);
+[[nodiscard]] std::size_t attn_input_proj_split_workspace_capacity_bytes(
+    QType query_key_qtype, std::int32_t query_key_rows, QType gate_value_qtype,
+    std::int32_t gate_value_rows, std::int32_t input_rows, LinearPolicy policy,
+    std::int32_t min_tokens, std::int32_t max_tokens);
 
 /**
  * Computes the single-parent Q/K/output-gate/V projection.
@@ -93,27 +97,62 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
                      WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * RMSNorm-input form of the single-parent projection. For the raw BF16 rows x [5120,T]:
- *
- *   n[:,t] = rmsnorm(x, norm)[:,t]            (RmsNormPrologue, rmsnorm() semantics)
- *   q/k/gate/v[:,t] = linear(n[:,t], parent rows) as in the single-parent form.
- *
- * Registered for the T5_G128_FP16 TernaryRowK128 parent `[14336,5120]` (rows query 6144, key
- * 1024, gate 6144, value 1024) under AllowA8/AllowA4, as reported by
- * attn_input_proj_accepts_rmsnorm(); other parents use rmsnorm() followed by the single-parent
- * form. n is private arithmetic, not a semantic rounding boundary: the route normalizes,
- * rotates and quantizes each row to int8 in one kernel without rounding n to BF16. The oracle
- * evaluates n naively in FP64 from the represented x and norm weight, then every projection in
- * FP64; the four BF16 outputs are compared under the A8 criterion. Tensor shapes, output order,
- * non-overlap and the workspace (attn_input_proj_workspace_capacity_bytes() of the parent)
- * match the single-parent form; x is only read.
+ * Whether the single-parent NVFP4 [14336,5120] projection takes a fused norm+projection route.
+ * T==1 and T>=4 under AllowA4; T==2,3 deliberately stay unfused (a fused norm+SIMT variant
+ * measured a regression), as do other policies and token counts.
+ * This is a host-side route predicate. A true result does not validate the weight payload.
  */
-[[nodiscard]] bool attn_input_proj_accepts_rmsnorm(QType parent_qtype, LinearPolicy policy);
+[[nodiscard]] bool attn_input_proj_fused_rmsnorm_nvfp4_eligible(const Weight& weight,
+                                                                LinearPolicy policy,
+                                                                std::int32_t tokens);
 
-void attn_input_proj(const Tensor& x, const RmsNormPrologue& norm,
-                     const Weight& query_key_gate_value_weight, Tensor& q, Tensor& gate, Tensor& k,
-                     Tensor& v, LinearPolicy policy, WorkspaceArena& workspace,
-                     cudaStream_t stream);
+/**
+ * Computes the Offset RMSNorm and single-parent NVFP4 Q/K/output-gate/V projection together.
+ * residual is contiguous BF16 [5120,T], norm_weight is contiguous BF16 [5120], and q/gate are
+ * contiguous BF16 [6144,T] while k/v are contiguous BF16 [1024,T]. The parent must be NVFP4
+ * BlockScaleK16M128x4 [14336,5120] under AllowA4. T==1 fuses the norm into the A16 GEMV
+ * consumer, 4<=T<1024 into the RowMajor quantizer + MMA-band consumer, and T>=1024 into the
+ * Tiled quantizer + TMA consumer; T==2,3 throw and use the unfused path. The input norm uses
+ * rsqrtf(sum(x*x)/5120 + eps) and multiplies each element by norm_weight + 1, rounding to
+ * BF16 before the consumer reads it. The exact-byte oracle is Offset rmsnorm() into BF16
+ * storage, then the same-route ordinary projection. It uses the same caller-owned workspace
+ * capacity as attn_input_proj_workspace_capacity_bytes() for this parent and T; the workspace
+ * must not overlap any input, weight, or output. No hidden tensor is written.
+ * The Op has no persistent state side effect.
+ */
+void attn_input_proj_fused_rmsnorm_nvfp4(const Tensor& residual, const Tensor& norm_weight,
+                                         float eps, const Weight& projection_weight, Tensor& q,
+                                         Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                                         WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Whether the integer-activation NVFP4 route takes the fused norm for this parent at this width.
+ * The answer is the device profile's `nvfp4_int8/attn_input` band: true exactly when the unified
+ * chain's mainloop answers the call, which is the only chain that carries the fused edge. The
+ * own chain (MMQ/MMVQ) stays on the standalone pair at every width.
+ * Every width the unified route answers qualifies: the fused edge writes per-32 activation groups,
+ * which is the plane both chains rescale against.
+ */
+[[nodiscard]] bool attn_input_proj_fused_rmsnorm_int8_eligible(const Weight& weight,
+                                                               LinearPolicy policy,
+                                                               std::int32_t tokens);
+
+/**
+ * Computes the Offset RMSNorm and the int8 Q/K/output-gate/V projection with one activation pass:
+ * a single kernel turns the residual row into the per-32 s8 codes and FP32 scales the grouped or
+ * narrow mainloop then consumes, replacing this route's separate quantise launch and the model
+ * layer's separate rmsnorm. Same shapes, same policy domain and same workspace capacity as
+ * attn_input_proj_fused_rmsnorm_nvfp4, restricted to AllowNvfp4Int8 where the band says unified.
+ * Bit-for-bit the composition of Offset rmsnorm() into BF16 storage followed by that route's own
+ * per-32 quantiser: the norm half reproduces the D=5120 launcher's pair ownership, accumulation
+ * order, reduction and single BF16 rounding, and the quantise half calls the group function both
+ * chains already share. No hidden tensor is written and no plane layout is shared with the own
+ * chain, whose interleaved MMQ plane this entry refuses.
+ */
+void attn_input_proj_fused_rmsnorm_int8(const Tensor& residual, const Tensor& norm_weight,
+                                        float eps, const Weight& projection_weight, Tensor& q,
+                                        Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                                        WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Applies the A16-only single-parent Q/K/output-gate/V projection without transient workspace.
@@ -132,5 +171,23 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
  */
 void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k,
                      Tensor& v, cudaStream_t stream);
+
+/**
+ * Part form: query, gate, key and value are parts (see PartProjectionWeights; outputs 0 = q,
+ * 1 = gate, 2 = k, 3 = v). GGUF parents, each block type its own, project through the GGUF linear
+ * routes against one q8_1 quantization of x per activation layout; BF16 and row-split Q4/Q5/Q6/Q8
+ * parts each through Linear. `vector_input`, when given, is x's GGUF q8_1 vector activation in the
+ * form ops::gguf_vector_input names for every part: GGUF parts that read it take it instead of
+ * quantizing x. `gate_branch`, when given, takes the gate's GGUF products that read `vector_input`
+ * on a capturing stream (a GraphBranch forked from the projection's start); the caller joins it
+ * before it reads gate and keeps `vector_input` unchanged until then.
+ */
+void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& q,
+                     Tensor& gate, Tensor& k, Tensor& v, WorkspaceArena& workspace,
+                     cudaStream_t stream, const void* vector_input = nullptr,
+                     GraphBranch* gate_branch = nullptr);
+
+[[nodiscard]] std::size_t attn_input_proj_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
 
 } // namespace ninfer::ops

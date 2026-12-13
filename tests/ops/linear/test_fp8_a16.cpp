@@ -1,6 +1,8 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/sm70/sm70_project.h"
 
 #include <array>
 #include <exception>
@@ -16,22 +18,25 @@ using namespace ninfer::test::linear;
 std::vector<Invocation> a16_capacity_calls() {
     std::vector<Invocation> calls;
     for (int t = 1; t <= 33; ++t) calls.push_back({t});
+    for (int t : {63, 64, 65, 95, 96, 97, 127, 128, 129, 512, 1024}) calls.push_back({t});
     for (int t : {3, 7, 11, 15, 19, 23, 25, 33})
         calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
     calls.push_back({1, CallForm::A16Convenience});
+    for (int t : {64, 97, 129})
+        calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
     return calls;
 }
 
 int run_fp8_a16() {
     const auto attn_invocations = a16_capacity_calls();
     int failures                = run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                                            {14336, 5120, 811U, Comparison::Sampled, true, attn_invocations});
+                                            {14336, 5120, 811U, Comparison::SampledRows, true, attn_invocations});
     const auto gdn_invocations  = a16_capacity_calls();
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                          {16384, 5120, 817U, Comparison::Sampled, true, gdn_invocations});
+                          {16384, 5120, 817U, Comparison::SampledRows, true, gdn_invocations});
     const auto mlp_invocations = a16_capacity_calls();
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                          {34816, 5120, 821U, Comparison::Sampled, true, mlp_invocations});
+                          {34816, 5120, 821U, Comparison::SampledRows, true, mlp_invocations});
     std::vector<Invocation> vocabulary_invocations{
         Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
         Invocation{8, CallForm::Policy, ops::LinearPolicy::AllowA8},
@@ -62,8 +67,12 @@ int run_fp8_a16() {
         vocabulary_invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only});
     for (int t : {7, 25, 41, 65, 128})
         vocabulary_invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
-    failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                          {248320, 5120, 823U, Comparison::Sampled, true, vocabulary_invocations});
+    // The vocabulary head in BF16 and as the FP32 logits the sampler reads.
+    for (const DType out : {DType::BF16, DType::FP32}) {
+        failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
+                              {248320, 5120, 823U, Comparison::SampledRows, true,
+                               vocabulary_invocations, ActivationSigns::Centered, out});
+    }
     constexpr std::array vocabulary_policies{
         ops::LinearPolicy::A16Only,
         ops::LinearPolicy::AllowA8,
@@ -73,7 +82,12 @@ int run_fp8_a16() {
         try {
             const std::size_t capacity = ops::linear_workspace_capacity_bytes(
                 QType::FP8_E4M3FN_ROW_BF16, 248320, 5120, policy, 1, 2048);
-            if (capacity != 0) {
+            // sm_70's wide route is the one A16 route that holds workspace (ops/linear/sm70).
+            const std::size_t expected =
+                ops::detail::sm70::takes(2048)
+                    ? ops::detail::sm70::workspace_bytes(248320, 5120, 2048)
+                    : 0;
+            if (capacity != expected) {
                 std::cerr << "FP8 vocabulary A16 route reported nonzero workspace\n";
                 ++failures;
             }
@@ -84,11 +98,11 @@ int run_fp8_a16() {
     }
     const auto residual6144_invocations = a16_capacity_calls();
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                          {5120, 6144, 827U, Comparison::Sampled, true, residual6144_invocations});
+                          {5120, 6144, 827U, Comparison::SampledRows, true, residual6144_invocations});
     const auto residual17408_invocations = a16_capacity_calls();
     failures +=
         run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
-                  {5120, 17408, 829U, Comparison::Sampled, true, residual17408_invocations});
+                  {5120, 17408, 829U, Comparison::SampledRows, true, residual17408_invocations});
 
     auto packed = make_fp8_weight(14336, 5120, 831U);
     try {

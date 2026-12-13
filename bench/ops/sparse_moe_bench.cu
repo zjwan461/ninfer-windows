@@ -1,13 +1,15 @@
 // Cold-cache benchmark for the public SparseMoe contract.
 //
-// The benchmark deliberately knows nothing about decode, small-T, prefill,
-// private plans, or kernel candidates. Production dispatch remains entirely
-// behind ninfer::ops::sparse_moe().
+// Default measurements use the public Op. --candidate opts into internal laboratory
+// dispatch for crossover comparisons; it does not change production policy.
 
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ops/sparse_moe/laboratory.h"
 
 #include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 
@@ -46,6 +48,7 @@ enum class CodecProfile : std::uint8_t {
     Q4Q5,
     Q4Q6,
     Q8Q8,
+    Nvfp4,
 };
 
 enum class ExpertDistribution : std::uint8_t {
@@ -79,6 +82,7 @@ struct TokenSweep {
 
 struct Options {
     std::string codec = "q4-q5";
+    ops::detail::SparseMoeCandidate candidate = ops::detail::SparseMoeCandidate::Automatic;
     TokenSweep tokens;
     ExpertDistribution distribution = ExpertDistribution::TraceLike;
     Execution execution             = Execution::Graph;
@@ -104,6 +108,7 @@ struct Stats {
 
 struct Result {
     CodecProfile codec;
+    ops::detail::SparseMoeCandidate candidate;
     std::int32_t tokens;
     ExpertDistribution distribution;
     std::uint32_t seed;
@@ -123,12 +128,23 @@ const char* codec_name(CodecProfile profile) {
         return "q4-q6";
     case CodecProfile::Q8Q8:
         return "q8-q8";
+    case CodecProfile::Nvfp4:
+        return "nvfp4";
     }
     return "unknown";
 }
 
 QType gate_codec(CodecProfile profile) {
-    return profile == CodecProfile::Q8Q8 ? QType::Q8_G32_FP16 : QType::Q4_G64_FP16;
+    switch (profile) {
+    case CodecProfile::Q4Q5:
+    case CodecProfile::Q4Q6:
+        return QType::Q4_G64_FP16;
+    case CodecProfile::Q8Q8:
+        return QType::Q8_G32_FP16;
+    case CodecProfile::Nvfp4:
+        return QType::NVFP4;
+    }
+    throw std::logic_error("unknown SparseMoe codec profile");
 }
 
 QType down_codec(CodecProfile profile) {
@@ -139,8 +155,16 @@ QType down_codec(CodecProfile profile) {
         return QType::Q6_G64_FP16;
     case CodecProfile::Q8Q8:
         return QType::Q8_G32_FP16;
+    case CodecProfile::Nvfp4:
+        return QType::NVFP4;
     }
     throw std::logic_error("unknown SparseMoe codec profile");
+}
+
+// The shared expert follows the routed codec only where a profile stores all four matrices one
+// way. The row-split profiles keep it at Q8 whatever they route with.
+QType shared_codec(CodecProfile profile) {
+    return profile == CodecProfile::Nvfp4 ? QType::NVFP4 : QType::Q8_G32_FP16;
 }
 
 const char* distribution_name(ExpertDistribution distribution) {
@@ -170,6 +194,11 @@ const char* execution_name(Execution execution) {
 const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "cold" : "warm"; }
 
 std::uint64_t packed_weight_bytes(QType qtype, std::int32_t rows, std::int32_t columns) {
+    if (qtype == QType::NVFP4) {
+        // Four bits of code plus one e4m3 byte per sixteen values.
+        const std::uint64_t elements = static_cast<std::uint64_t>(rows) * columns;
+        return elements / 2 + elements / 16;
+    }
     const std::int32_t group   = qtype == QType::Q8_G32_FP16 ? 32 : 64;
     const std::uint64_t groups = static_cast<std::uint64_t>(rows) * columns / group;
     const std::uint64_t low    = qtype == QType::Q8_G32_FP16
@@ -182,9 +211,10 @@ std::uint64_t packed_weight_bytes(QType qtype, std::int32_t rows, std::int32_t c
 }
 
 double unique_weight_bytes(const Result& result) {
+    const QType shared        = shared_codec(result.codec);
     const std::uint64_t fixed = static_cast<std::uint64_t>(kRouterRows) * kHidden * 2 +
-                                packed_weight_bytes(QType::Q8_G32_FP16, 1024, kHidden) +
-                                packed_weight_bytes(QType::Q8_G32_FP16, kHidden, kIntermediate);
+                                packed_weight_bytes(shared, 1024, kHidden) +
+                                packed_weight_bytes(shared, kHidden, kIntermediate);
     const std::uint64_t per_expert =
         packed_weight_bytes(gate_codec(result.codec), 1024, kHidden) +
         packed_weight_bytes(down_codec(result.codec), kHidden, kIntermediate);
@@ -286,11 +316,14 @@ void usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n\n"
                  "Public workload:\n"
-                 "  --codec q4-q5|q4-q6|q8-q8|all  Routed weight profile (default q4-q5).\n"
+                 "  --codec q4-q5|q4-q6|q8-q8|nvfp4|all  Expert weight profile (default "
+                 "q4-q5).\n"
                  "  --tokens T                       Exact token extent (default 1).\n"
                  "  --sweep START:END[:STEP]         Public token-extent sweep.\n"
                  "  --distribution trace-like|independent|same\n"
                  "  --seed N                         Fixture seed.\n\n"
+                 "Laboratory selection (default auto):\n"
+                 "  --candidate auto|decode|small-t|prefill|prefill-narrow|prefill-wide\n"
                  "Measurement:\n"
                  "  --execution graph|eager|both     Default graph.\n"
                  "  --cache cold|warm|both           Default both; cold is authoritative.\n"
@@ -314,6 +347,8 @@ Options parse_options(int argc, char** argv) {
         };
         if (argument == "--codec") {
             options.codec = next("codec");
+        } else if (argument == "--candidate") {
+            options.candidate = ops::detail::parse_sparse_moe_candidate(next("candidate"));
         } else if (argument == "--tokens") {
             const std::int32_t tokens = parse_positive_i32(next("tokens"), "tokens");
             options.tokens            = {tokens, tokens, 1};
@@ -356,8 +391,8 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--tokens and --sweep are mutually exclusive");
     }
     if (options.codec != "q4-q5" && options.codec != "q4-q6" && options.codec != "q8-q8" &&
-        options.codec != "all") {
-        throw std::invalid_argument("--codec must be q4-q5, q4-q6, q8-q8, or all");
+        options.codec != "nvfp4" && options.codec != "all") {
+        throw std::invalid_argument("--codec must be q4-q5, q4-q6, q8-q8, nvfp4, or all");
     }
     if (options.repeat <= 0) { throw std::invalid_argument("--repeat must be positive"); }
     if (options.flush_bytes > std::numeric_limits<std::size_t>::max()) {
@@ -367,10 +402,13 @@ Options parse_options(int argc, char** argv) {
 }
 
 std::vector<CodecProfile> selected_profiles(const std::string& codec) {
-    if (codec == "all") { return {CodecProfile::Q4Q5, CodecProfile::Q4Q6, CodecProfile::Q8Q8}; }
+    if (codec == "all") {
+        return {CodecProfile::Q4Q5, CodecProfile::Q4Q6, CodecProfile::Q8Q8, CodecProfile::Nvfp4};
+    }
     if (codec == "q4-q5") return {CodecProfile::Q4Q5};
     if (codec == "q4-q6") return {CodecProfile::Q4Q6};
-    return {CodecProfile::Q8Q8};
+    if (codec == "q8-q8") return {CodecProfile::Q8Q8};
+    return {CodecProfile::Nvfp4};
 }
 
 std::vector<std::int32_t> selected_tokens(const TokenSweep& sweep) {
@@ -501,20 +539,28 @@ Weight dense_weight(void* data, std::int32_t rows, std::int32_t columns) {
     return result;
 }
 
+// `divisor_rows` is the artifact's own stride for that bank: gate and up are quantised apart, so
+// the routed gate/up plane carries one divisor per 512 rows, and routed down one per 2048. A shared
+// bank is one matrix and keeps a single divisor. Only NVFP4 stores divisors at all.
+bench::PackedQuantizedWeight make_expert_plane(QType qtype, std::int32_t n, std::int32_t k,
+                                               std::uint64_t seed, std::int32_t divisor_rows = 0) {
+    return qtype == QType::NVFP4 ? bench::make_nvfp4_weight(n, k, divisor_rows, seed)
+                                 : bench::make_row_split_weight(qtype, n, k, k, seed);
+}
+
 class BenchmarkWeights {
 public:
     BenchmarkWeights(CodecProfile profile, std::uint32_t seed, std::size_t flush_bytes)
         : router_(static_cast<std::size_t>(kRouterRows) * kHidden * 2),
-          routed_gate_(bench::make_row_split_weight(
-              gate_codec(profile), kExperts * 1024, kHidden, kHidden,
-              {static_cast<std::uint8_t>(0x31U ^ seed), 0xa5, 0x1401})),
-          routed_down_(bench::make_row_split_weight(
-              down_codec(profile), kExperts * kHidden, kIntermediate, kIntermediate,
-              {static_cast<std::uint8_t>(0x59U ^ (seed >> 8)), 0x6d, 0x1403})),
-          shared_gate_(bench::make_row_split_weight(QType::Q8_G32_FP16, 1024, kHidden, kHidden,
-                                                    {0x27, 0x00, 0x1405})),
-          shared_down_(bench::make_row_split_weight(QType::Q8_G32_FP16, kHidden, kIntermediate,
-                                                    kIntermediate, {0x73, 0x00, 0x1407})),
+          routed_gate_(
+              make_expert_plane(gate_codec(profile), kExperts * 1024, kHidden, 0x31U ^ seed, 512)),
+          routed_down_(make_expert_plane(down_codec(profile), kExperts * kHidden, kIntermediate,
+                                         0x59U ^ (static_cast<std::uint64_t>(seed) << 8),
+                                         kIntermediate * 4)),
+          shared_gate_(make_expert_plane(shared_codec(profile), 1024, kHidden,
+                                         0x27U ^ (static_cast<std::uint64_t>(seed) << 16))),
+          shared_down_(make_expert_plane(shared_codec(profile), kHidden, kIntermediate,
+                                         0x73U ^ (static_cast<std::uint64_t>(seed) << 24))),
           flush_(flush_bytes) {
         std::vector<std::uint16_t> router(static_cast<std::size_t>(kRouterRows) * kHidden,
                                           bench::f32_to_bf16(0.0F));
@@ -523,7 +569,6 @@ public:
         }
         router[static_cast<std::size_t>(kExperts) * kHidden + kExperts] = bench::f32_to_bf16(4.0F);
         router_.copy_from_host(router.data(), router_.bytes);
-        CUDA_CHECK(cudaMemset(flush_.p, 0xa5, flush_.bytes));
 
         weights_ = {
             dense_weight(router_.p, kRouterRows, kHidden),
@@ -537,9 +582,7 @@ public:
 
     [[nodiscard]] const ops::SparseMoeWeights& weights() const noexcept { return weights_; }
 
-    void flush(cudaStream_t stream) {
-        CUDA_CHECK(cudaMemsetAsync(flush_.p, 0xa5, flush_.bytes, stream));
-    }
+    void flush(cudaStream_t stream) { bench::flush_l2(flush_, stream); }
 
 private:
     DeviceBuffer router_;
@@ -554,13 +597,14 @@ private:
 class BenchmarkState {
 public:
     BenchmarkState(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
-                   ExpertDistribution distribution, std::uint32_t seed)
-        : fixture_(fixture), route_pattern_(make_route_pattern(tokens, distribution, seed)),
+                   ExpertDistribution distribution, std::uint32_t seed,
+                   ops::detail::SparseMoeCandidate candidate)
+        : fixture_(fixture), candidate_(candidate), route_pattern_(make_route_pattern(tokens, distribution, seed)),
           input_(static_cast<std::size_t>(tokens) * kHidden * 2),
           residual_(static_cast<std::size_t>(tokens) * kHidden * 2),
           destination_(static_cast<std::size_t>(tokens) * kHidden * 2),
-          workspace_bytes_(ops::sparse_moe_workspace_capacity_bytes(
-              gate_codec(profile), down_codec(profile), tokens, tokens)),
+          workspace_bytes_(ops::detail::sparse_moe_candidate_workspace_bytes(
+              gate_codec(profile), down_codec(profile), tokens, candidate)),
           workspace_(workspace_bytes_) {
         std::vector<std::uint16_t> input(static_cast<std::size_t>(tokens) * kHidden);
         std::vector<std::uint16_t> residual(static_cast<std::size_t>(tokens) * kHidden);
@@ -605,12 +649,18 @@ public:
     }
 
     void launch(cudaStream_t stream) {
-        ops::sparse_moe(x_, fixture_.weights(), ops::SparseMoeEpilogue::AddResidual,
-                        destination_tensor_, workspace_, stream);
+        if (candidate_ == ops::detail::SparseMoeCandidate::Automatic) {
+            ops::sparse_moe(x_, fixture_.weights(), ops::SparseMoeEpilogue::AddResidual,
+                            destination_tensor_, workspace_, stream);
+        } else {
+            ops::detail::sparse_moe_candidate(x_, fixture_.weights(), ops::SparseMoeEpilogue::AddResidual,
+                                              destination_tensor_, candidate_, workspace_, stream);
+        }
     }
 
 private:
     BenchmarkWeights& fixture_;
+    ops::detail::SparseMoeCandidate candidate_;
     RoutePattern route_pattern_;
     DeviceBuffer input_;
     DeviceBuffer residual_;
@@ -732,7 +782,7 @@ Stats measure_graph(BenchmarkState& state, const BodyTimedGraph& graph, CacheSta
 
 std::vector<Result> run_point(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
                               const Options& options, cudaStream_t stream) {
-    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed);
+    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed, options.candidate);
 
     // Match the production graph lifecycle: materialize eagerly, capture from a
     // reset state, instantiate, then prime one replay before configured warmup.
@@ -758,7 +808,7 @@ std::vector<Result> run_point(BenchmarkWeights& fixture, CodecProfile profile, s
                 execution == Execution::Graph
                     ? measure_graph(state, graph, cache, stream, options.warmup, options.repeat)
                     : measure_eager(state, cache, stream, options.warmup, options.repeat);
-            results.push_back({profile, tokens, options.distribution, options.seed,
+            results.push_back({profile, options.candidate, tokens, options.distribution, options.seed,
                                pattern.unique_experts, pattern.adjacent_overlap, execution, cache,
                                stats, state.workspace_bytes()});
         }
@@ -771,10 +821,11 @@ void print_result(const Result& result, double peak_memory_gbps) {
     const double useful_weight_gbps    = unique_weight_bytes(result) / seconds / 1.0e9;
     const double useful_weight_percent = 100.0 * useful_weight_gbps / peak_memory_gbps;
     const double tflops                = logical_flops(result.tokens) / seconds / 1.0e12;
-    std::printf("%-6s T=%-5d %-11s U=%-3d ov=%4.1f %-12s %-4s "
+    std::printf("%-6s candidate=%-14s T=%-5d %-11s U=%-3d ov=%4.1f %-12s %-4s "
                 "median=%8.3f us min=%8.3f us p95=%8.3f us "
                 "unique_weight=%7.1f GB/s (%4.1f%% peak) logical=%6.2f TFLOP/s workspace=%zu\n",
-                codec_name(result.codec), result.tokens, distribution_name(result.distribution),
+                codec_name(result.codec), ops::detail::sparse_moe_candidate_name(result.candidate).data(),
+                result.tokens, distribution_name(result.distribution),
                 result.unique_experts, result.adjacent_overlap, execution_name(result.execution),
                 cache_name(result.cache), result.stats.median_us, result.stats.min_us,
                 result.stats.p95_us, useful_weight_gbps, useful_weight_percent, tflops,
@@ -793,14 +844,15 @@ void write_csv(const std::string& path, const std::vector<Result>& results, cons
     int runtime = 0;
     CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
     const double peak_memory_gbps = theoretical_memory_gbps(context.device);
-    stream << "codec,tokens,distribution,seed,unique_experts,adjacent_overlap,execution,"
+    stream << "codec,candidate,tokens,distribution,seed,unique_experts,adjacent_overlap,execution,"
               "timed_scope,cache,median_us,min_us,p95_us,unique_weight_gbps,"
               "unique_weight_peak_percent,logical_tflops,workspace_bytes,warmup,repeat,"
               "flush_bytes,build_type,gpu,cuda_runtime\n";
     for (const Result& result : results) {
         const double seconds            = result.stats.median_us * 1.0e-6;
         const double useful_weight_gbps = unique_weight_bytes(result) / seconds / 1.0e9;
-        stream << codec_name(result.codec) << ',' << result.tokens << ','
+        stream << codec_name(result.codec) << ',' << ops::detail::sparse_moe_candidate_name(result.candidate)
+               << ',' << result.tokens << ','
                << distribution_name(result.distribution) << ',' << result.seed << ','
                << result.unique_experts << ',' << result.adjacent_overlap << ','
                << execution_name(result.execution) << ",full_sparse_moe_device_body,"

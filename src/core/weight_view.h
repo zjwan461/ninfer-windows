@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -41,22 +43,36 @@ struct WeightGeometry {
     std::uint64_t code_bytes_per_row  = 0;
     std::uint64_t high_bytes_per_row  = 0;
     std::uint64_t scale_bytes_per_row = 0;
+    std::uint64_t row_stride_bytes    = 0; // nonzero when codes and scales share each row
     std::uint64_t code_bytes          = 0;
     std::uint64_t high_offset         = 0;
     std::uint64_t high_bytes          = 0;
     std::uint64_t scale_offset        = 0;
     std::uint64_t scale_bytes         = 0;
     std::uint64_t divisor_offset      = 0;
+    std::uint64_t divisor_count       = 1;
 };
 
 [[nodiscard]] WeightGeometry weight_geometry(QType format, QuantLayout layout,
-                                             std::span<const std::uint64_t> shape);
+                                             std::span<const std::uint64_t> shape,
+                                             std::uint64_t divisors = 1);
 [[nodiscard]] std::uint64_t weight_element_count(std::span<const std::uint64_t> shape);
+
+// RowSplitPanel is a permutation of RowSplit's bytes, so every byte-counting question about the
+// two has the same answer. Ask this rather than comparing against RowSplit, or the panel layout
+// silently falls through to "unknown layout".
+[[nodiscard]] constexpr bool is_row_split(QuantLayout layout) {
+    return layout == QuantLayout::RowSplit || layout == QuantLayout::RowSplitPanel;
+}
 
 struct WeightParent {
     WeightGeometry geometry;
     const std::byte* data      = nullptr;
     float weight_scale_divisor = 0.0F;
+    // Format stored in the artifact. It differs from geometry.format only when the object was
+    // transcoded to a narrower grouped format at load; identities that describe the artifact's
+    // representation (such as the prefill measurement signature) read this one.
+    std::optional<QType> stored_format;
 };
 
 struct WeightRegion {

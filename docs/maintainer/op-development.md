@@ -268,6 +268,13 @@ policy, template instantiation, and launch-error handling. Launcher headers are 
 contract headers, models, product code, permanent tests, and public benchmarks do not include
 them.
 
+A launch with more than 48 KiB of dynamic shared memory first calls
+`raise_dynamic_shared_memory(kernel, bytes)` (`src/core/device.h`), in the function that launches
+the kernel or in a helper templated on the kernel pointer. CUDA 13's nvcc gives every translation
+unit its own copy of a template kernel, each with its own attributes. The pointer that raises the
+limit must therefore be the pointer the launch uses. A once-only flag keyed by a type or held in a
+header's function-local static raises the limit of one copy only.
+
 ### 4.3 Kernel and common facilities
 
 The kernel layer owns `__global__` functions and Op-local `__device__` computation. A kernel may
@@ -280,6 +287,82 @@ warp, and MMA facilities. They are not a second semantic catalog and are not inc
 A family may share private launch or computation bodies across related Ops. Each owning Op still
 defines its output mapping, observable fusion boundary, validation, and dispatch; sharing does not
 create a model-callable private backend.
+
+#### Programmatic dependent launch
+
+Decode-round kernels may be launched through `pdl::launch_consumer()` (`src/core/pdl.cuh`). While
+the stream captures a CUDA Graph, such a launch becomes a programmatic dependent of the preceding
+kernel node; an eager launch is an ordinary stream-ordered launch. Programmatic launch needs sm_90 or
+newer: the compatibility path (`NINFER_SM8X_COMPAT`) compiles it out unless a `120a` build sets
+`NINFER_PDL=ON`, and every call below is then a plain stream-ordered launch. A kernel launched this way calls
+`pdl::enter()` or `pdl::enter_streaming()` in every thread before any access except reads of
+immutable weights, including before an early return, so completion of its grid implies completion
+of everything upstream. Short kernels use `enter()`, which lets the next node begin launching as
+soon as the grid is resident when the grid covers at most half the SMs. A wider short grid lets it
+launch only as its CTAs exit: a dependent launched beside it gets only the SMs it leaves free, and a
+streaming consumer smaller than one wave packs onto them. Behind the 136-CTA quantize of its
+17408-column input, the one-wave NVFP4 MLP down projection ran about 50 % longer that way at four
+concurrent requests. Kernels that stream most of their bytes in a main loop use
+`enter_streaming()` and call `pdl::trigger_dependents()` after that loop (or rely on the trigger at
+exit): an entry-time trigger lets later nodes occupy SMs and prefetch weights while the loop is
+still streaming, which measured about 10 % slower on the RTX 5090 DFlash2 round. A streaming kernel
+may stage its first weight tiles into shared memory before the wait, but only through a row map
+that reads no memory: a routed launch's work list, token map and expert rows are producer output,
+so such a kernel waits before it reads them. Attention over the KV cache
+stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
+
+The Gemma 4, Flint, Inkling 2 and Flash-Next kernels and the GGUF vector products are compiled for
+every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
+instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
+attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those four executors open the scope around their
+decode-graph captures (Flash-Next's also runs Qwen4-35B-A3B, Edge0 and dense Qwen4); Qwen3.5-core
+and DeepSeek-V4.1 open none, and their launches stay ordinary: with a scope around its decode
+capture, Qwen3.8-27B in IQ3_S decoded at 107.4 instead of 112.5 tok/s on an RTX 5090. Short kernels
+call `pdl::arch_enter_glue()`, the release rule of `enter()`;
+kernels that stream weights or the KV cache call `pdl::arch_enter()`, which only waits: the release
+instruction compiled into a GGUF expert product slowed it by about 15 % on an RTX 5090, also where
+its branch was not taken. A vector product launched as a dependent reads the first weight lines of
+each warp's rows into L2 before it waits. On an RTX 5090 the scoped launches took greedy decode from
+199.4 to 216.0 tok/s on Inkling 2 without drafts, from 371.1 to 382.7 on Gemma 4 26B-A4B with MTP
+and from 334.9 to 358.0 on Flint, with the same tokens. Behind kernels that release it only at their
+exit, the vector product's early start measured slower: Qwen3.8-27B decoded at 104.9 instead of
+105.7 tok/s.
+
+A chain of kernels that each stream weights uses three more forms of that file. Such a kernel loads
+its first weights with `pdl::arch_load_weights()` (immutable data, so ahead of the wait; the sm_90+
+images load through the coherent path, `ld.global.cg`, which measured 2.4% faster under the chain
+than the read-only path) and then calls `pdl::arch_wait_release()`: from there the preceding grid's
+writes are visible, and the next captured kernel may become resident and load its own weights while
+this one computes. A short kernel between two streaming ones calls `pdl::arch_release_wait()`, so
+the kernel after it loads its weights while the kernel before it still runs; the RMSNorm kernels do
+so outside the native routes, and without their release Qwen4-35B-A3B's NVFP4 conversion decoded at
+317.4-317.7 instead of 320.0 tok/s on an RTX 5090. What an earlier kernel of the step wrote is read
+after the wait, through `pdl::arch_coherent(pointer)` where the pointer is a kernel parameter.
+Flash-Next's decode kernels form such a chain: the hyper-connection products, the router, the Q8
+projections of up to eight tokens, the convolution, the recurrence and the expert kernels.
+
+`pdl::launch_arch_if()` makes the dependency a condition of the call, for a kernel whose early
+start pays only before some consumers. In a call of several tokens Flash-Next's router and its
+hyper-connection normalisation always start under the kernel before them; in a call of one token
+the router does so before the fused GGUF expert kernels, which wait for the routes before they read
+anything, and the normalisation before Q8_0 down rows. On an RTX 5090, Qwen4-35B-A3B decoded one
+token a step at 314.6 tok/s with the router as a dependent and 311.0 without on UD-IQ4_XS, and at
+334.3 and 338.3 on its NVFP4 conversion, whose tensor-core expert kernels load weights ahead of
+their wait; the normalisation as a dependent gave 315.9 against 319.7 before BF16 down rows and
+338.4 against 338.3 before Q8_0 ones. With MTP drafts, every launch as a dependent was 1.1-1.6%
+faster than the one-token choice.
+
+#### TMA pipeline stages
+
+The consumer warps of a TMA-pipelined kernel return each stage to its producer through
+`cta_mbarrier_release_stage()` (`src/ops/common/mbarrier.cuh`) after their last read of it. The
+refill is an async-proxy write. A bare `mbarrier.arrive` does not order it after the warp's
+`ldmatrix` and `ld.shared` reads, and ptxas issues such an arrive while those reads are still
+pending, so the refill can overwrite bytes a lane has not read. The helper's proxy fence orders the
+reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong values in one warp's
+rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
+streams of one card and compares each output with the same call run alone.
 
 ## 5. State, workspace, naming, and dependencies
 
@@ -362,7 +445,10 @@ The owning family registers its implementation in `src/ops/<family>/sources.cmak
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
 even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
 `ninfer_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
-`ninfer_nvfp4_non_rdc` from their owning manifests. Shape files retain their `.cpp` or `.cu`
+`ninfer_nvfp4_non_rdc` from their owning manifests. The FP8 A8, NVFP4 W4A4/A4, fast NVFP4 prompt
+and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
+for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
+other cards before a launch. Shape files retain their `.cpp` or `.cu`
 language and separate translation units. See [Build system](build-system.md) for the target policy.
 
 ## 6. Qualification
@@ -443,31 +529,6 @@ Different production routes use different criteria only when their arithmetic or
 profiles differ materially. Widening a criterion requires a numerical reason and requalification
 of its complete affected domain; one failing implementation is not sufficient justification.
 
-### 6.4 Documented activation quantization: Q4/Q5 A8
-
-The Q4/Q5 RowSplit prefill GEMMs (`linear_swiglu` Q4, `linear_add` Q5, the paired Q4/Q5
-`gdn_input_proj` and `attn_input_proj`) have an A8 profile whose activation quantization is part of
-the Op contract rather than a private choice. When every use of the weight grants `AllowA8` and the
-width is at least 129 columns, the Op computes, for each token and 64-column group of `x` (aligned
-with the weights' 64-value groups):
-
-- `amax = max |x|`, `scale = amax / 127`, `q = rint(x * (127 / amax))` clamped to `[-127, 127]`,
-  in IEEE FP32 with round-to-nearest-even; an all-zero group has scale 0 and codes 0;
-- the output from `sum_g (w_scale_g * scale_g) * sum(c * q)`, the weight codes `c` taken exactly.
-
-Narrower widths (decode, MTP and DFlash2 verification, batched decode) keep the A16 routes, and
-`A16Only` weights never quantize. The oracle of this profile applies exactly that quantization to
-the represented activation (`tests/ops/a8_g64_reference.h`) and multiplies it with the independently
-decoded weights in FP64, so the profile keeps its family's A16 criterion: only FP32 accumulation and
-the output rounding remain. Its suites cover both sides of the 129-column boundary, one and several
-token tiles, a partial last tile and captured replays.
-
-The composite `rmsnorm_swiglu_mlp` registers the Q4/Q5 dense MLP under this profile as exactly the
-composition `rmsnorm`, `linear_swiglu`, `linear_add`: the quantized activations are those of the
-BF16 values the composed Ops would store, so it may quantize them where they are produced (the
-RMSNorm row kernel, the gate/up epilogue) instead of storing them. Its suite checks the FP64 oracle
-of that composition and bitwise equality with the composed Ops on both sides of the boundary.
-
 ## 7. Performance evidence
 
 An Op microbenchmark measures the public semantic operation at an exact shape, format, layout,
@@ -479,11 +540,11 @@ A long-lived Op benchmark calls the public contract and, when applicable, its pu
 capacity query. It does not include private implementation headers, call private launchers, expose
 candidate or kernel forcing, or duplicate candidate legality and production dispatch tables.
 
-The sole standing exception is `ninfer_gated_delta_net_bench --chunked-only --breakdown`: the
-complete chunked pipeline is still measured through the public Op, while the benchmark may call
-exactly its three intrinsic `prepare_wy_wu`, `state_passing`, and `output` stage launchers for
-algorithm-stage attribution. It may not call the private complete-pipeline launcher or any other
-private launcher.
+The Gated DeltaNet benchmark is an explicit exception: `--running` measures the public Op and
+uses its workspace capacity query, while `--breakdown`, with `--chunked-only` (the chunked route
+with pre-normalized BF16 Q/K), may call the chunked algorithm's `prepare_wy_wu`, `state_passing`
+and `output` stage launchers with their private workspace layout. These controls qualify the
+production prefill decomposition and do not change decode or ReplaySSM.
 
 Candidate comparison is task-local development work. A temporary sweep may call private launchers
 and encode the exact overlapping candidate domains needed for a decision. Measure candidates under
@@ -546,8 +607,11 @@ implementations, accepting justified tile/CTA-wave steps. A permissive activatio
 identify the arithmetic actually executed, so use the selected implementation's precision when
 interpreting throughput against a hardware peak.
 
-[Linear tuning and performance reports](linear-tuning.md) defines the Linear-specific T ranges,
-priority points, specialization tradeoffs, and final report format.
+For Linear and related token projections the latency-sensitive interval is `1 <= T <= 128` (sixteen
+verification columns for each of eight requests), with `T = 512` and `T = 1024` as the bulk anchors;
+other extents take the broad routes and get supporting measurements where a transition warrants
+them. Each card's choice between interchangeable schedules comes from its
+[device profile](../device-profiles.md).
 
 Choose the development surface from the requested complete Op. A related simple Op can help
 isolate shared computation when that answers a live design question, but completing a separate

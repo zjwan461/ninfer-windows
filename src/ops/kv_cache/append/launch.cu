@@ -1,8 +1,9 @@
 #include "ops/kv_cache/append/launch.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/math.h"
 #include "ops/kv_cache/append/kernel.cuh"
+#include "ops/kv_cache/plane_types.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -16,12 +17,14 @@ template <typename Geometry, typename CacheView, typename Metadata>
 void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, CacheView cache,
                  Metadata metadata, cudaStream_t stream) {
     const auto tokens = static_cast<std::int32_t>(k.ne[2]);
+    // A batched view's sequences, one grid row each; the page kernels take one sequence.
+    const auto sequences = static_cast<unsigned>(k.ne[3]);
     Tensor& cache_k   = cache.k_pages;
     Tensor& cache_v   = cache.v_pages;
     if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
-        if (tokens >= 128 && Geometry::KVHeads == 2) {
+        if (tokens >= 128 && Geometry::KVHeads <= 2 && sequences == 1) {
             constexpr int TokensPerTile = 8;
             const int max_tiles         = div_up(tokens + TokensPerTile - 1, TokensPerTile);
             const dim3 fill_grid(static_cast<unsigned>(max_tiles),
@@ -40,7 +43,8 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
             const std::int64_t fill_units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
             const int fill_grid =
                 static_cast<int>(div_up(fill_units, static_cast<std::int64_t>(FillWarps)));
-            kv_cache_append_full_fp8_kernel<Geometry, Metadata><<<fill_grid, kBlock, 0, stream>>>(
+            kv_cache_append_full_fp8_kernel<Geometry, Metadata>
+                <<<dim3(fill_grid, sequences), kBlock, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(k.data),
                 static_cast<const __nv_bfloat16*>(v.data),
                 static_cast<const std::int32_t*>(positions.data), metadata,
@@ -51,56 +55,54 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (kv_storage_is_int8_family(cache.storage)) {
-        const KvForkModeFlags mode = kv_fork_mode_flags(cache.storage);
+    if (kv_cache_is_int8_family(cache.storage)) {
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
-        const auto launch_fill = [&]<bool PackedV, bool RotateK, bool RotateV, bool PackedK,
-                                     bool E8Lattice, bool E8Root>() {
-            if (tokens >= 32) {
+        // A U8 value plane is the packed signed int4 coding (rk8v4, rk4v4, rk4v4-e8); a U8 key
+        // plane is a packed key coding, told apart by storage. Otherwise the plane is plain INT8.
+        const bool packed_values = cache.v_pages.dtype == DType::U8;
+        const auto issue         = [&]<bool PackedValues, KvKeyCoding Keys>() {
+            if (tokens >= 128 && Geometry::KVHeads <= 2 && sequences == 1) {
                 constexpr int TokensPerTile = 8;
-                const int max_tiles = static_cast<int>(div_up(tokens + TokensPerTile, TokensPerTile));
+                const int max_tiles         = div_up(tokens + TokensPerTile - 1, TokensPerTile);
                 const dim3 fill_grid(static_cast<unsigned>(max_tiles),
-                                     static_cast<unsigned>(Geometry::KVHeads),
-                                     static_cast<unsigned>(kKVCacheInt8Groups));
-                kv_cache_append_full_i8_page_kernel<Geometry, PackedV, RotateK, RotateV, PackedK,
-                                                    E8Lattice, E8Root, Metadata>
+                                     static_cast<unsigned>(Geometry::KVHeads));
+                kv_cache_append_full_i8_page_kernel<Geometry, Metadata, PackedValues, Keys>
                     <<<fill_grid, kBlock, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(k.data),
                         static_cast<const __nv_bfloat16*>(v.data),
                         static_cast<const std::int32_t*>(positions.data), metadata,
                         static_cast<std::int8_t*>(cache_k.data),
-                        static_cast<std::uint8_t*>(cache_v.data),
+                        static_cast<std::int8_t*>(cache_v.data),
                         static_cast<__half*>(cache_k_scale.data),
                         static_cast<__half*>(cache_v_scale.data), tokens);
             } else {
                 constexpr int FillWarps = kBlock / 32;
                 const std::int64_t fill_units =
-                    static_cast<std::int64_t>(tokens) * Geometry::KVHeads * kKVCacheInt8Groups;
+                    static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
                 const int fill_grid =
                     static_cast<int>(div_up(fill_units, static_cast<std::int64_t>(FillWarps)));
-                kv_cache_append_full_i8_kernel<Geometry, PackedV, RotateK, RotateV, PackedK,
-                                               E8Lattice, E8Root, Metadata>
-                    <<<fill_grid, kBlock, 0, stream>>>(
+                kv_cache_append_full_i8_kernel<Geometry, Metadata, PackedValues, Keys>
+                    <<<dim3(fill_grid, sequences), kBlock, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(k.data),
                         static_cast<const __nv_bfloat16*>(v.data),
                         static_cast<const std::int32_t*>(positions.data), metadata,
                         static_cast<std::int8_t*>(cache_k.data),
-                        static_cast<std::uint8_t*>(cache_v.data),
+                        static_cast<std::int8_t*>(cache_v.data),
                         static_cast<__half*>(cache_k_scale.data),
                         static_cast<__half*>(cache_v_scale.data), tokens);
             }
         };
-        if (mode.e8_root) {
-            launch_fill.template operator()<true, true, true, false, false, true>();
-        } else if (mode.e8_lattice) {
-            launch_fill.template operator()<true, true, true, true, true, false>();
-        } else if (mode.packed_k) {
-            launch_fill.template operator()<true, true, true, true, false, false>();
-        } else if (mode.packed_v) {
-            launch_fill.template operator()<true, true, true, false, false, false>();
+        if (cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
+            issue.template operator()<true, KvKeyCoding::Lloyd4>();
+        } else if (cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8) {
+            issue.template operator()<true, KvKeyCoding::Int4E8>();
+        } else if (cache.storage == KvCacheStorage::RotatedE8RootKeyInt4Value) {
+            issue.template operator()<true, KvKeyCoding::RootE8>();
+        } else if (packed_values) {
+            issue.template operator()<true, KvKeyCoding::Int8>();
         } else {
-            launch_fill.template operator()<false, false, false, false, false, false>();
+            issue.template operator()<false, KvKeyCoding::Int8>();
         }
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -111,11 +113,44 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     const std::int64_t elements = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
                                   (kKVCacheAppendFullHeadDim / VecElems);
     const int fill_grid = static_cast<int>(div_up(elements, static_cast<std::int64_t>(Block)));
-    kv_cache_append_full_bf16_kernel<Geometry, Metadata><<<fill_grid, Block, 0, stream>>>(
+    if (cache.storage == KvCacheStorage::Float16) {
+        using Stored = KvKeyCodeT<KvCacheStorage::Float16>;
+        kv_cache_append_full_16bit_kernel<Geometry, Metadata, float, Stored>
+            <<<dim3(fill_grid, sequences), Block, 0, stream>>>(
+                static_cast<const float*>(k.data), static_cast<const float*>(v.data),
+                static_cast<const std::int32_t*>(positions.data), metadata,
+                static_cast<Stored*>(cache_k.data), static_cast<Stored*>(cache_v.data), tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    using CacheKey   = KvKeyCodeT<KvCacheStorage::BFloat16>;
+    using CacheValue = KvValueCodeT<KvCacheStorage::BFloat16>;
+    assert_kv_code_planes<KvCacheStorage::BFloat16, CacheKey, CacheValue>();
+    kv_cache_append_full_16bit_kernel<Geometry, Metadata>
+        <<<dim3(fill_grid, sequences), Block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
         static_cast<const std::int32_t*>(positions.data), metadata,
-        static_cast<__nv_bfloat16*>(cache_k.data), static_cast<__half*>(cache_v.data), tokens);
+        static_cast<CacheKey*>(cache_k.data), static_cast<CacheValue*>(cache_v.data), tokens);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// The prefix copies' registered KV head counts (k.ne[1]): 8 (Flash-Next's DFlash2 drafter), 2
+// (Qwen4-35B-A3B's) and 4.
+template <typename Body>
+void with_prefix_heads(std::int64_t heads, Body&& body) {
+    switch (heads) {
+    case 2:
+        body.template operator()<2>();
+        return;
+    case 4:
+        body.template operator()<4>();
+        return;
+    case 8:
+        body.template operator()<8>();
+        return;
+    default:
+        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4 or 8");
+    }
 }
 
 void validate_plan(const Tensor& k, const KVCacheAppendPrefixPlan& plan) {
@@ -130,8 +165,10 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
                   const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
     validate_plan(k, plan);
     if (plan.max_count == 0) return;
-    auto* cache_k       = static_cast<__nv_bfloat16*>(cache.k_pages.data);
-    auto* cache_v       = static_cast<__half*>(cache.v_pages.data);
+    assert_kv_code_planes<KvCacheStorage::BFloat16, KvKeyCodeT<KvCacheStorage::BFloat16>,
+                          KvValueCodeT<KvCacheStorage::BFloat16>>();
+    auto* cache_k       = static_cast<KvKeyCodeT<KvCacheStorage::BFloat16>*>(cache.k_pages.data);
+    auto* cache_v       = static_cast<KvValueCodeT<KvCacheStorage::BFloat16>*>(cache.v_pages.data);
     const auto* input_k = static_cast<const __nv_bfloat16*>(k.data);
     const auto* input_v = static_cast<const __nv_bfloat16*>(v.data);
     const auto* pos     = static_cast<const std::int32_t*>(positions.data);
@@ -139,10 +176,13 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
     const auto* rows    = static_cast<const std::int32_t*>(table_rows.data);
     const auto* tables  = static_cast<const std::int32_t*>(cache.block_tables.data);
 
-    const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
-    kv_cache_append_prefix_paged_kernel<<<grid, kBlock, 0, stream>>>(
-        input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
-        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    with_prefix_heads(k.ne[1], [&]<int Heads>() {
+        constexpr int TokensPerBlock = kBlock / (Heads * 8);
+        const dim3 grid(1 + (plan.max_count - 1) / TokensPerBlock, k.ne[3], 1);
+        kv_cache_append_prefix_paged_kernel<Heads><<<grid, kBlock, 0, stream>>>(
+            input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
+            cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -152,7 +192,7 @@ void launch_cyclic_profile(const Tensor& k, const Tensor& v, const Tensor& posit
                            const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
     if (plan.max_count == 0) return;
     auto* cache_k       = static_cast<__nv_bfloat16*>(cache.k.data);
-    auto* cache_v       = static_cast<__half*>(cache.v.data);
+    auto* cache_v       = static_cast<__nv_bfloat16*>(cache.v.data);
     const auto* input_k = static_cast<const __nv_bfloat16*>(k.data);
     const auto* input_v = static_cast<const __nv_bfloat16*>(v.data);
     const auto* pos     = static_cast<const std::int32_t*>(positions.data);
@@ -161,11 +201,13 @@ void launch_cyclic_profile(const Tensor& k, const Tensor& v, const Tensor& posit
     const int padded    = static_cast<int>(cache.padded_capacity);
 
     const auto launch = [&]<int Threads>() {
-        constexpr int UnitsPerToken = 128;
-        const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
-        kv_cache_append_prefix_cyclic_kernel<Capacity, Threads>
-            <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
-                                           plan.min_count, plan.max_count, plan.tokens, padded);
+        with_prefix_heads(k.ne[1], [&]<int Heads>() {
+            constexpr int UnitsPerToken = Heads * 16;
+            const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
+            kv_cache_append_prefix_cyclic_kernel<Capacity, Threads, Heads>
+                <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
+                                               plan.min_count, plan.max_count, plan.tokens, padded);
+        });
         CUDA_CHECK(cudaGetLastError());
     };
     // A half-token per CTA exposes enough independent copies for decode prefixes. At
@@ -188,7 +230,6 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
         launch_cyclic_profile<4096>(k, v, positions, counts, lanes, cache, plan, stream);
         return;
     case 8192:
-        // The DSpine draft's native window is 8192.
         launch_cyclic_profile<8192>(k, v, positions, counts, lanes, cache, plan, stream);
         return;
     default:
@@ -200,17 +241,33 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
 
 void kv_cache_append_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                             PagedKVLayerView cache, cudaStream_t stream) {
-    const PagedKVDirectMetadata metadata{static_cast<const std::int32_t*>(cache.block_table.data)};
-    if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-        launch_full<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
+    if (cache.storage == KvCacheStorage::Bf16Packed) {
+        kv_cache_append_bf16p_launch(k, v, positions, cache, stream);
         return;
     }
-    launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+    if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
+        kv_cache_append_k8v4_launch(k, v, positions, cache, stream);
+        return;
+    }
+    if (cache.storage == KvCacheStorage::Nvfp4Group16) {
+        kv_cache_append_nvfp4_launch(k, v, positions, cache, stream);
+        return;
+    }
+    const PagedKVDirectMetadata metadata{static_cast<const std::int32_t*>(cache.block_table.data),
+                                         cache.page_stride, cache.page_residue};
+    with_kv_append_geometry(k.ne[1], [&]<typename Geometry>() {
+        launch_full<Geometry>(k, v, positions, cache, metadata, stream);
+    });
 }
 
 void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                   const Tensor& valid_columns, const Tensor& table_rows,
                                   PagedKVBatchLayerView cache, cudaStream_t stream) {
+    if (cache.storage == KvCacheStorage::Bf16Packed) {
+        kv_cache_append_bf16p_batch_launch(k, v, positions, valid_columns, table_rows, cache,
+                                           stream);
+        return;
+    }
     if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         kv_cache_append_k8v4_batch_launch(k, v, positions, valid_columns, table_rows, cache,
                                           stream);
@@ -228,12 +285,12 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
                 Masked ? static_cast<const std::int32_t*>(valid_columns.data) : nullptr,
             .table_rows   = static_cast<const std::int32_t*>(table_rows.data),
             .table_stride = cache.block_tables.ne[0],
+            .page_stride  = cache.page_stride,
+            .page_residue = cache.page_residue,
         };
-        if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-            launch_full<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
-            return;
-        }
-        launch_full<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+        with_kv_append_geometry(k.ne[1], [&]<typename Geometry>() {
+            launch_full<Geometry>(k, v, positions, cache, metadata, stream);
+        });
     };
     if (valid_columns.data == nullptr) {
         launch.template operator()<false>();

@@ -1,61 +1,77 @@
-add_executable(ninfer
-  cli/main.cpp
-  cli/options.cpp)
-ninfer_internal_includes(ninfer)
-target_link_libraries(ninfer PRIVATE
-  ninfer_engine
-  ninfer_product_logging
-  ninfer_product_prompt_input)
-
-add_executable(ninfer-serve serve/main.cpp)
-ninfer_internal_includes(ninfer-serve)
-target_link_libraries(ninfer-serve PRIVATE ninfer_serve ninfer_product_logging)
-
-# Fork-local server launchers. The fork ships one launcher per compile-time SM profile
-# (start-bonsai-rtx4090.bat / start-qwen38-rtx4090.bat for 128 SMs, the -rtx4080s pair for 80, the
-# -rtx5060ti pair for 36), so stage the pair matching this build's NINFER_TARGET_SM_COUNT next to
-# the server binary: the launchers resolve `%~dp0ninfer-serve.exe`, and their only difference is
-# the prefill chunk the matching wave geometry wants. They are fork conveniences that may be
-# absent (e.g. a clean upstream checkout), so guard on existence instead of failing configure
-# when they are missing.
-if(NINFER_TARGET_SM_COUNT EQUAL 128)
-  set(NINFER_LAUNCHER_PROFILE rtx4090)
-elseif(NINFER_TARGET_SM_COUNT EQUAL 80)
-  set(NINFER_LAUNCHER_PROFILE rtx4080s)
-elseif(NINFER_TARGET_SM_COUNT EQUAL 36)
-  set(NINFER_LAUNCHER_PROFILE rtx5060ti)
-else()
-  # 128, 80 and 36 are the qualified profiles; another legal SM count gets no launcher.
-  set(NINFER_LAUNCHER_PROFILE "")
+if(NINFER_SHARED_RUNTIME)
+  include(${PROJECT_SOURCE_DIR}/cmake/NinferRuntime.cmake)
+endif()
+# Every program links the whole kernel image (~0.5 GB per architecture). NINFER_MULTICALL links the
+# five into one executable, ninfer-multicall (cmake/NinferBundles.cmake), with each program name a
+# symlink to it beside it: the container image carries the kernels once instead of five times.
+option(NINFER_MULTICALL
+       "Link ninfer, ninfer-serve, ninfer-calibrate, ninfer-perplexity and ninfer-ngram-profile into one multi-call executable"
+       OFF)
+if(NINFER_MULTICALL AND NINFER_SHARED_RUNTIME)
+  message(FATAL_ERROR "NINFER_MULTICALL and NINFER_SHARED_RUNTIME are mutually exclusive")
+endif()
+if(NINFER_MULTICALL)
+  if(WIN32)
+    message(FATAL_ERROR "NINFER_MULTICALL names its programs with symlinks; it is for Linux")
+  endif()
+  include(${PROJECT_SOURCE_DIR}/cmake/NinferBundles.cmake)
 endif()
 
-if(NINFER_LAUNCHER_PROFILE)
-  foreach(ninfer_launcher_model IN ITEMS bonsai qwen38)
-    set(ninfer_launcher
-        "${PROJECT_SOURCE_DIR}/start-${ninfer_launcher_model}-${NINFER_LAUNCHER_PROFILE}.bat")
-    if(EXISTS "${ninfer_launcher}")
-      add_custom_command(TARGET ninfer-serve POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ninfer_launcher}"
-                "$<TARGET_FILE_DIR:ninfer-serve>"
-        COMMENT "Staging ${ninfer_launcher} next to the server binary")
-    endif()
+# ninfer_app(<name> <bundle program> [BUILD_ID] SOURCES ... LIBRARIES ...): <name> as an executable,
+# or with NINFER_MULTICALL as <bundle program> of ninfer-multicall, run under <name>.
+function(ninfer_app name program)
+  cmake_parse_arguments(PARSE_ARGV 2 arg "BUILD_ID" "" "SOURCES;LIBRARIES")
+  if(NINFER_SHARED_RUNTIME)
+    ninfer_runtime_program(${name} ${program} SOURCES ${arg_SOURCES} LIBRARIES ${arg_LIBRARIES})
+    set(target ${program})
+  elseif(NINFER_MULTICALL)
+    ninfer_bundle_program(ninfer-multicall ${program} COMMAND ${name}
+      SOURCES ${arg_SOURCES} LIBRARIES ${arg_LIBRARIES})
+    set(target ${program})
+  else()
+    add_executable(${name} ${arg_SOURCES})
+    target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
+    ninfer_stage_runtime_dlls(${name})
+    set(target ${name})
+  endif()
+  ninfer_internal_includes(${target})
+  if(arg_BUILD_ID)
+    ninfer_stamp_build_id(${target})
+  endif()
+endfunction()
+
+ninfer_app(ninfer ninfer_app_cli BUILD_ID
+  SOURCES cli/main.cpp cli/options.cpp
+  LIBRARIES ninfer_engine ninfer_product_logging ninfer_product_prompt_input
+            ninfer_product_launch_config ninfer_product_hub)
+ninfer_app(ninfer-serve ninfer_app_serve BUILD_ID
+  SOURCES serve/main.cpp
+  LIBRARIES ninfer_serve ninfer_product_logging ninfer_product_hub)
+ninfer_app(ninfer-calibrate ninfer_app_calibrate
+  SOURCES calibrate/main.cpp
+  LIBRARIES ninfer_calibration ninfer_runtime_support ninfer_product_launch_config)
+ninfer_app(ninfer-perplexity ninfer_app_perplexity BUILD_ID
+  SOURCES perplexity/main.cpp perplexity/corpus.cpp perplexity/evaluation.cpp
+  LIBRARIES ninfer_engine ninfer_product_logging ninfer_product_launch_config ninfer_product_hub
+            ninfer::json)
+ninfer_app(ninfer-ngram-profile ninfer_app_ngram_profile
+  SOURCES ngram_profile/main.cpp
+  LIBRARIES ninfer_model_runtime ninfer_product_prompt_input ninfer_product_launch_config
+            ninfer_product_hub ninfer::json)
+
+if(NINFER_MULTICALL)
+  ninfer_finalize_bundle(ninfer-multicall)
+  foreach(name IN ITEMS ninfer ninfer-serve ninfer-calibrate ninfer-perplexity ninfer-ngram-profile)
+    add_custom_command(TARGET ninfer-multicall POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink ninfer-multicall
+              $<TARGET_FILE_DIR:ninfer-multicall>/${name})
   endforeach()
 endif()
 
-add_executable(ninfer-perplexity
-  perplexity/main.cpp
-  perplexity/corpus.cpp
-  perplexity/evaluation.cpp)
-ninfer_internal_includes(ninfer-perplexity)
-target_link_libraries(ninfer-perplexity PRIVATE
-  ninfer_engine ninfer_product_logging ninfer::json)
-
-# The product entry points rebuild their UTF-8 argv from the wide command line so non-ASCII
-# arguments survive ingress; `CommandLineToArgvW` comes from shell32.
-if(WIN32)
-  foreach(ninfer_cli_target IN ITEMS ninfer ninfer-serve ninfer-perplexity)
-    if(TARGET ${ninfer_cli_target})
-      target_link_libraries(${ninfer_cli_target} PRIVATE shell32)
-    endif()
+if(WIN32 AND NINFER_DIRECTSTORAGE AND NOT NINFER_SHARED_RUNTIME)
+  foreach(app IN ITEMS ninfer ninfer-serve)
+    add_custom_command(TARGET ${app} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NINFER_DIRECTSTORAGE_DLLS}
+              $<TARGET_FILE_DIR:${app}>)
   endforeach()
 endif()

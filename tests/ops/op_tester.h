@@ -15,7 +15,11 @@
 //                                op_bf16_criterion());
 
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "core/tensor.h" // ninfer::DType, ninfer::Tensor (for op call sites)
+#include "cuda_availability.h"
+#include "ops/common/device_tier.h"
+#include "ops/linear/nvfp4/nvfp4_int8_route.h"
 #include "ops/op_check.h"
 
 #include <cuda_runtime.h>
@@ -29,6 +33,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -55,11 +60,58 @@ inline void cuda_synchronize(cudaStream_t stream) {
     cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
 }
 
+// FP8 A8 and NVFP4 A4 execution issue tensor-core instructions that exist only on sm_100a /
+// sm_120a and have no Ampere fallback, so those translation units are compiled out under
+// NINFER_SM8X_COMPAT and their entry points throw instead. A 120a build on that path still
+// compiles both (NINFER_SM120_FP8, NINFER_SM120_NVFP4); a build of several architectures with
+// 120a runs them on the cards that run its 120a code only, and its entry points throw the same
+// refusal on the others (ops/common/blackwell_routes.h).
+inline bool a8_execution_available() {
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8)
+    return false;
+#else
+    return ops::current_device_blackwell();
+#endif
+}
+
+inline bool a4_execution_available() {
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_NVFP4)
+    return false;
+#else
+    return ops::current_device_blackwell();
+#endif
+}
+
+// True when an exception is one of the A8/A4 units refusing to run because the current card does
+// not run the code they need. Where those kernels run the answer is always false, so such a throw
+// still fails the test.
+inline bool unsupported_arch_refusal(const std::exception& error) {
+    if (a8_execution_available() && a4_execution_available()) { return false; }
+    return std::string_view(error.what()).find("requires an sm_") != std::string_view::npos;
+}
+
+// Runs one Op test case, reporting an unsupported-architecture refusal as a skip rather than a
+// failure. Whether a given shape actually takes the A8/A4 route is the plan's decision and the
+// threshold differs per Op, so the test asks the engine instead of restating those rules: only a
+// case the engine really refused is skipped, and every case that resolves to the A16 route still
+// runs and is checked.
+template <typename Case>
+int run_case_allowing_arch_skip(std::string_view label, Case&& body) {
+    if (a8_execution_available() && a4_execution_available()) { return body(); }
+    try {
+        return body();
+    } catch (const std::exception& error) {
+        if (!unsupported_arch_refusal(error)) { throw; }
+        std::cout << "SKIP " << label << ": " << error.what() << "\n";
+        return 0;
+    }
+}
+
 inline bool cuda_unavailable() {
     int n               = 0;
     const cudaError_t e = cudaGetDeviceCount(&n);
     if (e == cudaSuccess) { return n == 0; }
-    if (e == cudaErrorNoDevice || e == cudaErrorInsufficientDriver) { return true; }
+    if (cuda_unavailable(e)) { return true; }
     throw std::runtime_error(std::string("cudaGetDeviceCount: ") + cudaGetErrorString(e));
 }
 
@@ -266,6 +318,9 @@ public:
             cuda_check(cudaMemset(data(), byte_value, payload_bytes_),
                        "cudaMemset guarded payload");
         }
+        // See DeviceBuffer::fill in src/core/arena.cu: a device memset runs on the legacy stream
+        // and non-blocking streams do not wait for it.
+        cuda_check(cudaStreamSynchronize(nullptr), "guarded fill completion");
     }
 
     void copy_from_host(const void* source, std::size_t count, std::size_t byte_offset = 0) {
@@ -274,6 +329,9 @@ public:
         auto* destination = static_cast<std::uint8_t*>(data()) + byte_offset;
         cuda_check(cudaMemcpy(destination, source, count, cudaMemcpyHostToDevice),
                    "cudaMemcpy host-to-guarded-device");
+        // See DeviceBuffer::copy_from_host in src/core/arena.cu: a pageable H2D returns before
+        // the DMA lands, and the DMA rides the legacy stream.
+        cuda_check(cudaStreamSynchronize(nullptr), "host-to-guarded-device completion");
     }
 
     void copy_to_host(void* destination, std::size_t count, std::size_t byte_offset = 0) const {
@@ -359,5 +417,24 @@ inline int verify_reduction(std::string_view label, std::span<const double> got,
               << " reference=" << stats.reference_at_maximum << '\n';
     return 1;
 }
+
+// Pin the NVFP4 int8 wide mainloop for one scope. Two reasons a harness needs it rather than the
+// route table alone: (1) the table is what the device profile calibrates, so a case can hold the
+// table's answer while still asking for the other mainloop; (2) the narrow band below the crossover,
+// which runs the legacy chain's port or the unified chain's own narrow kernel by the same answer. So
+// a profile that claims an integer-quantized activation path has to say which kernel it means;
+// otherwise the harness moves with the table and reports green for a kernel that never ran.
+// Nesting-safe: whatever was in force is restored on scope exit.
+class ScopedNvfp4Int8Mainloop {
+public:
+    explicit ScopedNvfp4Int8Mainloop(ops::detail::Nvfp4Int8Mainloop mainloop)
+        : previous_(ops::detail::force_nvfp4_int8_mainloop(mainloop)) {}
+    ~ScopedNvfp4Int8Mainloop() { ops::detail::force_nvfp4_int8_mainloop(previous_); }
+    ScopedNvfp4Int8Mainloop(const ScopedNvfp4Int8Mainloop&)            = delete;
+    ScopedNvfp4Int8Mainloop& operator=(const ScopedNvfp4Int8Mainloop&) = delete;
+
+private:
+    std::optional<ops::detail::Nvfp4Int8Mainloop> previous_;
+};
 
 } // namespace ninfer::test

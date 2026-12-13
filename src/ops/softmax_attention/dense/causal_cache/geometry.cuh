@@ -1,62 +1,70 @@
 #pragma once
 
-#include "core/device.h" // kTargetSmCount
-#include "ops/softmax_attention/common/head_mapping.cuh"
+#include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops {
 
-// The small-T partial kernels run two CTAs per SM and their grid is (KVHeads, splits, batch), so
-// one resident wave on the build's target device is 2 * SMs / KVHeads splits. Upstream's literal
-// cap of 85 splits was one wave of the RTX 5090's 170 SMs (4 KV heads x 85 = 340 = 2 x 170); on
-// the RTX 4090 it launched 340 CTAs into 256 slots, a second wave at one-third occupancy at every
-// depth that reached the cap (design 9.1, 128K decode profile). The fork therefore caps at two
-// waves, but two waves are not enough on a narrow card: a split can stage at most 3968 keys, so
-// staging the full 262144-key context needs at least 67 splits. The cap is the larger of the
-// historical two waves and the whole-wave rounding of those 67 splits:
-//   RTX 4090        (128 SM, 4 KV) 2 waves = 128 splits, required 128 -> 128 (unchanged)
-//   RTX 4080 SUPER  ( 80 SM, 4 KV) 2 waves =  80 splits, required  80 ->  80 (unchanged)
-//   RTX 5060 Ti     ( 36 SM, 4 KV) 2 waves =  36 splits, required  72 ->  72 (4 waves)
-// The host split policy (small_t.cu) and the device mirror (small_t.cuh) both use these
-// definitions.
-inline constexpr int kCausalSmallTCtasPerSm       = 2;
-inline constexpr int kCausalSmallTMaxKeysPerSplit = 3968;
-inline constexpr int kCausalSmallTMaxKeys         = 262144;
-inline constexpr int kCausalSmallTRequiredSplits =
-    (kCausalSmallTMaxKeys + kCausalSmallTMaxKeysPerSplit - 1) / kCausalSmallTMaxKeysPerSplit;
+// The head dimension of every causal attention geometry.
+inline constexpr int kCausalHeadDim = 256;
 
-template <int QHeadsValue, int KVHeadsValue, int SmallTSplitScaleValue>
-struct CausalAttentionGeometry : AttentionHeadMapping<QHeadsValue, KVHeadsValue> {
-    static_assert(SmallTSplitScaleValue > 0);
+// A causal attention geometry fixes the query heads per KV head (GroupSize) and the small-T split
+// scale at compile time. How many KV heads a call attends with is a run-time count: the model's,
+// or a tensor-parallel rank's run of them, at most ModelKVHeads. Every kernel takes it from its
+// launch grid, which spans the call's KV heads (small-T partials, packed-GQA prompts) or query
+// heads (reductions, prompts, merges). ModelQHeads names the model geometry whose device-profile
+// routes a call takes.
+template <int GroupSizeValue, int ModelKVHeadsValue, int SmallTSplitScaleValue>
+struct CausalAttentionGeometry {
+    static_assert(GroupSizeValue > 0 && ModelKVHeadsValue > 0 && SmallTSplitScaleValue > 0);
 
+    static constexpr int GroupSize           = GroupSizeValue;
+    static constexpr int ModelKVHeads        = ModelKVHeadsValue;
+    static constexpr int ModelQHeads         = GroupSize * ModelKVHeads;
     static constexpr int SmallTSplitScale    = SmallTSplitScaleValue;
-    static constexpr int SmallTWaveSplits    = kCausalSmallTCtasPerSm * kTargetSmCount / KVHeadsValue;
-    static constexpr int SmallTRequiredSplits =
-        (kCausalSmallTRequiredSplits + SmallTWaveSplits - 1) / SmallTWaveSplits * SmallTWaveSplits;
-    static constexpr int SmallTMaximumSplits =
-        SmallTRequiredSplits > 2 * SmallTWaveSplits ? SmallTRequiredSplits : 2 * SmallTWaveSplits;
-    static_assert(SmallTWaveSplits % SmallTSplitScale == 0);
-    static_assert(SmallTMaximumSplits * kCausalSmallTMaxKeysPerSplit >= kCausalSmallTMaxKeys);
+    static constexpr int SmallTMaximumSplits = 85 * SmallTSplitScale;
 };
 
-// The two asserts inside CausalAttentionGeometry constrain kTargetSmCount indirectly. Make the
-// valid domain explicit so a misconfigured NINFER_TARGET_SM_COUNT fails here with a clear
-// message instead of deep inside a template instantiation: even (D256H16Kv2 needs
-// SmallTWaveSplits = kTargetSmCount to be divisible by its split scale of 2) and >= 32. At every
-// even count in that domain the split cap derived above stages kCausalSmallTMaxKeys keys; the
-// build-time check in CMakeLists.txt mirrors the same range.
-static_assert(kTargetSmCount % 2 == 0 && kTargetSmCount >= 32,
-              "kTargetSmCount must be even and >= 32 so both head geometries can stage "
-              "kCausalSmallTMaxKeys keys");
+using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
+using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
 
-// Rounds a split count past one wave up to whole waves, then applies the cap.
-template <typename Geometry>
-__host__ __device__ constexpr int causal_small_t_wave_splits(int splits) {
-    constexpr int kWave = Geometry::SmallTWaveSplits;
-    if (splits > kWave) { splits = (splits + kWave - 1) / kWave * kWave; }
-    return splits < Geometry::SmallTMaximumSplits ? splits : Geometry::SmallTMaximumSplits;
+// Whether `query_heads` over `kv_heads` is one of those geometries or a run of its KV heads.
+[[nodiscard]] constexpr bool causal_attention_geometry_supported(std::int32_t query_heads,
+                                                                 std::int32_t kv_heads) {
+    if (kv_heads <= 0 || query_heads % kv_heads != 0) { return false; }
+    const std::int32_t group = query_heads / kv_heads;
+    return (group == CausalD256H24Kv4::GroupSize && kv_heads <= CausalD256H24Kv4::ModelKVHeads) ||
+           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads);
 }
 
-using CausalD256H24Kv4 = CausalAttentionGeometry<24, 4, 1>;
-using CausalD256H16Kv2 = CausalAttentionGeometry<16, 2, 2>;
+// Calls `f.template operator()<Geometry>()` with the geometry of `query_heads` over `kv_heads`.
+// Throws for any other pair.
+template <typename F>
+decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_heads, F&& f) {
+    if (!causal_attention_geometry_supported(query_heads, kv_heads)) {
+        throw std::invalid_argument("causal attention: unsupported head geometry");
+    }
+    if (query_heads / kv_heads == CausalD256H24Kv4::GroupSize) {
+        return f.template operator()<CausalD256H24Kv4>();
+    }
+    return f.template operator()<CausalD256H16Kv2>();
+}
+
+// The same for a call named by its query heads alone. A call holds whole groups of query heads, and
+// the geometries' counts (6, 12, 18 or 24, and 8 or 16) do not overlap.
+template <typename F>
+decltype(auto) with_causal_query_geometry(std::int32_t query_heads, F&& f) {
+    const std::int32_t group = query_heads % CausalD256H24Kv4::GroupSize == 0
+                                   ? CausalD256H24Kv4::GroupSize
+                                   : CausalD256H16Kv2::GroupSize;
+    return with_causal_geometry(query_heads, query_heads / group, static_cast<F&&>(f));
+}
+
+// The query heads of the model whose geometry a call with `query_heads` takes: a tensor-parallel
+// share takes its model's measured routes, chunks and tiles.
+[[nodiscard]] inline std::int32_t causal_attention_model_query_heads(std::int32_t query_heads) {
+    return with_causal_query_geometry(query_heads,
+                                      []<typename Geometry>() { return Geometry::ModelQHeads; });
+}
 
 } // namespace ninfer::ops

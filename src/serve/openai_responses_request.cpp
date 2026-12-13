@@ -1,3 +1,4 @@
+#include "serve/structured_output.h"
 #include "serve/openai_responses.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
@@ -21,13 +22,28 @@ void require_object(const Json& value, std::string_view name = "request body") {
     if (!value.is_object()) { bad_request(std::string(name) + " must be a JSON object"); }
 }
 
+void require_string_hint(const Json& body, const char* key, std::size_t max_bytes = 0) {
+    if (!body.contains(key) || body.at(key).is_null()) { return; }
+    if (!body.at(key).is_string()) { bad_request(std::string(key) + " must be a string", key); }
+    if (max_bytes != 0 && body.at(key).get_ref<const std::string&>().size() > max_bytes) {
+        bad_request(std::string(key) + " exceeds its maximum length", key, "invalid_value");
+    }
+}
+
 std::string require_function_name(const Json& object, const char* param) {
     if (!object.contains("name") || !object.at("name").is_string()) {
-        bad_request("function name must be a string", param);
+        bad_request("function name must be a string, got " +
+                        std::string(object.contains("name")
+                                        ? request_json_type_name(object.at("name"))
+                                        : "no name field"),
+                    param);
     }
     const std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, 64)) {
-        bad_request("function name must match [A-Za-z0-9_-]{1,64}", param);
+    if (!valid_tool_name(name, kMaximumToolNameLength)) {
+        bad_request("function name '" + ascii_preview(name) + "' (" +
+                        std::to_string(name.size()) + " bytes) must match [A-Za-z0-9_-]{1," +
+                        std::to_string(kMaximumToolNameLength) + "}",
+                    param);
     }
     return name;
 }
@@ -35,23 +51,34 @@ std::string require_function_name(const Json& object, const char* param) {
 std::optional<std::string> optional_namespace_name(const Json& object, const char* param) {
     if (!object.contains("namespace") || object.at("namespace").is_null()) { return std::nullopt; }
     if (!object.at("namespace").is_string()) {
-        bad_request("function namespace must be a string or null", param);
+        bad_request("function namespace must be a string or null, got " +
+                        std::string(request_json_type_name(object.at("namespace"))),
+                    param);
     }
     const std::string name = object.at("namespace").get<std::string>();
-    if (!valid_tool_name(name, 64)) {
-        bad_request("function namespace must match [A-Za-z0-9_-]{1,64}", param,
-                    "invalid_tool_name");
+    if (!valid_tool_name(name, kMaximumToolNameLength)) {
+        bad_request("function namespace '" + ascii_preview(name) + "' (" +
+                        std::to_string(name.size()) + " bytes) must match [A-Za-z0-9_-]{1," +
+                        std::to_string(kMaximumToolNameLength) + "}",
+                    param, "invalid_tool_name");
     }
     return name;
 }
 
 std::string require_namespace_tool_name(const Json& object) {
     if (!object.contains("name") || !object.at("name").is_string()) {
-        bad_request("namespace name must be a string", "tools");
+        bad_request("namespace name must be a string, got " +
+                        std::string(object.contains("name")
+                                        ? request_json_type_name(object.at("name"))
+                                        : "no name field"),
+                    "tools");
     }
     const std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, 64)) {
-        bad_request("namespace name must match [A-Za-z0-9_-]{1,64}", "tools", "invalid_tool_name");
+    if (!valid_tool_name(name, kMaximumToolNameLength)) {
+        bad_request("namespace name '" + ascii_preview(name) + "' (" +
+                        std::to_string(name.size()) + " bytes) must match [A-Za-z0-9_-]{1," +
+                        std::to_string(kMaximumToolNameLength) + "}",
+                    "tools", "invalid_tool_name");
     }
     return name;
 }
@@ -68,9 +95,10 @@ std::string lower_function_identity(
     const char* param) {
     const std::string engine_name =
         identity.wire_namespace ? *identity.wire_namespace + "__" + identity.name : identity.name;
-    if (!valid_tool_name(engine_name, 64)) {
+    if (!valid_tool_name(engine_name, kMaximumToolNameLength)) {
         bad_request("flattened function identity '" + engine_name +
-                        "' exceeds the Engine tool-name contract [A-Za-z0-9_-]{1,64}",
+                        "' exceeds the Engine tool-name contract [A-Za-z0-9_-]{1," +
+                        std::to_string(kMaximumToolNameLength) + "}",
                     param, "invalid_tool_name");
     }
     const auto [position, inserted] = identities.emplace(engine_name, identity);
@@ -97,7 +125,8 @@ std::string item_id(const Json& item, const char* prefix) {
     return item.at("id").get<std::string>();
 }
 
-ninfer::product::media_acquire::Source parse_image_source(const Json& part) {
+// `image` receives the part's detail.
+ninfer::product::media_acquire::Source parse_image_source(const Json& part, ContentPart& image) {
     if (part.contains("file_id") && !part.at("file_id").is_null()) {
         bad_request("input_image.file_id requires a Files API, which NInfer does not provide",
                     "input", "file_inputs_not_supported");
@@ -110,10 +139,10 @@ ninfer::product::media_acquire::Source parse_image_source(const Json& part) {
         if (!part.at("detail").is_string()) {
             bad_request("input_image.detail must be a string", "input");
         }
-        if (part.at("detail").get<std::string>() != "auto") {
-            bad_request("only input_image detail 'auto' is supported", "input",
-                        "image_detail_not_supported");
-        }
+        const std::string detail = part.at("detail").get<std::string>();
+        const auto parsed        = parse_image_detail(detail);
+        image.image_detail       = parsed.value_or(ninfer::ImageDetail::Auto);
+        if (!parsed) { image.unknown_image_detail = detail; }
     }
 
     ninfer::product::media_acquire::Source source;
@@ -237,11 +266,12 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
         ContentPart part;
         part.kind     = ContentKind::Image;
         part.type_raw = type;
-        part.source   = parse_image_source(value);
+        part.source   = parse_image_source(value, part);
         apply_shared_breakpoint(part, value, breakpoint_count);
+        Json canonical{{"type", "input_image"},
+                       {"image_url", value.at("image_url")},
+                       {"detail", image_detail_name(part.image_detail)}};
         parsed.turn.content.push_back(std::move(part));
-        Json canonical{
-            {"type", "input_image"}, {"image_url", value.at("image_url")}, {"detail", "auto"}};
         if (value.contains("prompt_cache_breakpoint")) {
             canonical["prompt_cache_breakpoint"] = value.at("prompt_cache_breakpoint");
         }
@@ -343,13 +373,16 @@ std::string parse_reasoning_item(const Json& item, Json& canonical) {
         !item.at("summary").is_array()) {
         bad_request("reasoning summary must be an array", "input");
     }
-    if (!item.contains("content") || !item.at("content").is_array()) {
-        bad_request("reasoning Item must contain a content array", "input");
+    // content is optional on the wire: a client that replays only summary or encrypted content
+    // omits it.
+    const bool has_content = item.contains("content") && !item.at("content").is_null();
+    if (has_content && !item.at("content").is_array()) {
+        bad_request("reasoning content must be an array", "input");
     }
 
     std::string text;
     Json content = Json::array();
-    for (const Json& part : item.at("content")) {
+    for (const Json& part : has_content ? item.at("content") : Json::array()) {
         if (!part.is_object() || !part.contains("type") || !part.at("type").is_string() ||
             part.at("type").get<std::string>() != "reasoning_text" || !part.contains("text") ||
             !part.at("text").is_string()) {
@@ -387,12 +420,24 @@ void reject_nonnull_unknown_members(const Json& object,
     }
 }
 
+// `async:false` is the ordinary synchronous function contract; `async:true` asks for a
+// non-blocking call/result protocol that the turn-based tool loop does not provide.
+void reject_async_function(const Json& item, const char* param) {
+    if (!item.contains("async") || item.at("async").is_null()) { return; }
+    if (!item.at("async").is_boolean()) { bad_request("async must be a boolean", param); }
+    if (item.at("async").get<bool>()) {
+        bad_request("asynchronous function calls are not supported", param,
+                    "async_tools_not_supported");
+    }
+}
+
 ToolCall parse_function_call_item(
     const Json& item, Json& canonical,
     std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities) {
     static const std::unordered_set<std::string> allowed = {
-        "id", "type", "call_id", "name", "arguments", "status", "caller", "namespace"};
+        "id", "type", "call_id", "name", "arguments", "status", "caller", "namespace", "async"};
     reject_nonnull_unknown_members(item, allowed, "input");
+    reject_async_function(item, "input");
     if (item.contains("caller") && !item.at("caller").is_null()) {
         bad_request("function_call.caller is not supported", "input",
                     "tool_relationship_not_supported");
@@ -493,7 +538,7 @@ ChatTurn parse_function_call_output_item(
                 ContentPart part;
                 part.kind     = ContentKind::Image;
                 part.type_raw = type;
-                part.source   = parse_image_source(value);
+                part.source   = parse_image_source(value, part);
                 apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
             } else if (type == "input_file") {
@@ -529,13 +574,13 @@ enum class AssistantInputPhase {
 
 [[noreturn]] void invalid_assistant_history(std::size_t index, std::string message) {
     bad_request("input Item " + std::to_string(index) + " " + std::move(message) +
-                    "; supported assistant Item order is reasoning, message content, then "
+                    "; supported assistant Item order is reasoning and message content, then "
                     "function calls",
                 "input", "invalid_assistant_history");
 }
 
 struct AssistantInputRun {
-    AssistantInputRun() { reset(); }
+    explicit AssistantInputRun(bool lenient) : lenient_(lenient) { reset(); }
 
     void append_reasoning(std::string reasoning, std::size_t index) {
         switch (phase) {
@@ -544,11 +589,19 @@ struct AssistantInputRun {
             phase                  = AssistantInputPhase::Reasoning;
             return;
         case AssistantInputPhase::Reasoning:
-            invalid_assistant_history(index, "reasoning cannot follow another reasoning Item");
         case AssistantInputPhase::Content:
-            invalid_assistant_history(index, "reasoning cannot follow assistant message content");
+            // A response whose model reasoned after its content streams a reasoning Item after the
+            // message (and content after that in another message): the Items return its reasoning
+            // and its content in pieces, which join in order, as the response's own texts did.
+            turn.reasoning_content += reasoning;
+            return;
         case AssistantInputPhase::Calls:
-            invalid_assistant_history(index, "reasoning cannot follow function_call Items");
+            if (!lenient_) {
+                invalid_assistant_history(index, "reasoning cannot follow function_call Items");
+            }
+            if (!turn.reasoning_content.empty()) { turn.reasoning_content += "\n\n"; }
+            turn.reasoning_content += reasoning;
+            return;
         }
         throw std::logic_error("unreachable assistant input phase");
     }
@@ -558,8 +611,15 @@ struct AssistantInputRun {
             throw std::logic_error("assistant input run received a non-assistant message");
         }
         if (phase == AssistantInputPhase::Calls) {
-            invalid_assistant_history(
-                index, "assistant message content cannot follow function_call Items");
+            if (!lenient_) {
+                invalid_assistant_history(
+                    index, "assistant message content cannot follow function_call Items");
+            }
+            // The turn renders its content before its calls, so later calls still join it.
+            turn.content.insert(turn.content.end(),
+                                std::make_move_iterator(message.content.begin()),
+                                std::make_move_iterator(message.content.end()));
+            return;
         }
         turn.content.insert(turn.content.end(), std::make_move_iterator(message.content.begin()),
                             std::make_move_iterator(message.content.end()));
@@ -588,10 +648,12 @@ private:
 
     ChatTurn turn;
     AssistantInputPhase phase = AssistantInputPhase::Empty;
+    bool lenient_             = false;
 };
 
 void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
-                 std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities) {
+                 std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
+                 bool lenient_assistant_history) {
     Json values;
     if (input.is_string()) {
         values = Json::array({Json{{"type", "message"}, {"role", "user"}, {"content", input}}});
@@ -601,7 +663,7 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
         bad_request("input must be a string or an array of Items", "input");
     }
 
-    AssistantInputRun assistant;
+    AssistantInputRun assistant(lenient_assistant_history);
     std::size_t breakpoint_count = 0;
     std::unordered_set<std::string> item_ids;
     for (std::size_t index = 0; index < values.size(); ++index) {
@@ -673,9 +735,10 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
                     std::string_view namespace_description,
                     std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities) {
     static const std::unordered_set<std::string> allowed_members = {
-        "type",          "name",         "description", "parameters", "strict", "allowed_callers",
-        "defer_loading", "output_schema"};
+        "type",          "name",          "description", "parameters", "strict", "allowed_callers",
+        "defer_loading", "output_schema", "async"};
     reject_nonnull_unknown_members(item, allowed_members, "tools");
+    reject_async_function(item, "tools");
 
     const OpenAIResponsesFunctionIdentity identity{.name = require_function_name(item, "tools"),
                                                    .wire_namespace = std::move(wire_namespace)};
@@ -710,11 +773,7 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
         if (!item.at("strict").is_boolean()) {
             bad_request("function strict must be a boolean", "tools");
         }
-        if (item.at("strict").get<bool>()) {
-            bad_request("strict function schema enforcement requires constrained decoding, "
-                        "which the Engine does not provide",
-                        "tools", "strict_tools_not_supported");
-        }
+        parsed.definition.strict = item.at("strict").get<bool>();
     }
     if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {
         if (!item.at("defer_loading").is_boolean()) {
@@ -751,7 +810,7 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
     parsed.canonical                    = {{"type", "function"},
                                            {"name", identity.name},
                                            {"parameters", parameters},
-                                           {"strict", false}};
+                                           {"strict", parsed.definition.strict}};
     if (!function_description.empty()) {
         parsed.canonical["description"] = std::move(function_description);
     }
@@ -792,6 +851,10 @@ void parse_tools(const Json& body, ParsedPromptFields& out) {
             continue;
         }
         if (type != "namespace") {
+            // Hosted tools are the server's to execute, and NInfer has no executor for any of
+            // them. Drop the declaration instead of failing the request: the model is never told
+            // the tool exists, and the client was never going to run it either.
+            if (is_hosted_openai_tool_type(type)) { continue; }
             bad_request("tool type '" + type +
                             "' requires an executor that NInfer does not provide",
                         "tools", "tool_type_not_supported");
@@ -835,15 +898,29 @@ void parse_tools(const Json& body, ParsedPromptFields& out) {
     }
 }
 
+// A forced choice is executed by writing the call opener into the generation prompt, and that
+// opener carries the function name. One callable tool determines the name; several leave it to the
+// model, which is the part NInfer cannot constrain.
+void force_single_callable_tool(ParsedPromptFields& out, const std::string& request) {
+    std::vector<ToolDefinition>& tools = out.prompt.generation.tools;
+    if (tools.empty()) { bad_request(request + " requires at least one tool", "tool_choice"); }
+    if (tools.size() != 1) {
+        bad_request(request + " over several tools leaves the function to the model, which NInfer "
+                              "cannot constrain; name the function instead",
+                    "tool_choice", "tool_choice_not_supported");
+    }
+    out.prompt.generation.tool_choice.forced_name = tools.front().name;
+}
+
 void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
     static const std::unordered_set<std::string> allowed_choice = {"type", "mode", "tools"};
     reject_nonnull_unknown_members(choice, allowed_choice, "tool_choice");
     if (!choice.contains("mode") || !choice.at("mode").is_string()) {
         bad_request("allowed_tools tool_choice must contain a string mode", "tool_choice");
     }
-    if (choice.at("mode").get<std::string>() != "auto") {
-        bad_request("allowed_tools mode 'required' cannot be enforced", "tool_choice",
-                    "tool_choice_not_supported");
+    const std::string allowed_mode = choice.at("mode").get<std::string>();
+    if (allowed_mode != "auto" && allowed_mode != "required") {
+        bad_request("allowed_tools mode must be 'auto' or 'required'", "tool_choice");
     }
     if (!choice.contains("tools") || !choice.at("tools").is_array()) {
         bad_request("allowed_tools tool_choice must contain a tools array", "tool_choice");
@@ -879,6 +956,9 @@ void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
         if (selected.contains(tool.name)) { effective.push_back(std::move(tool)); }
     }
     out.prompt.generation.tools = std::move(effective);
+    if (allowed_mode == "required") {
+        force_single_callable_tool(out, "allowed_tools mode 'required'");
+    }
 }
 
 void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
@@ -894,8 +974,8 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
         } else if (value == "none") {
             out.prompt.generation.tool_choice.mode = ToolChoiceMode::None;
         } else if (value == "required") {
-            bad_request("tool_choice 'required' cannot be guaranteed by the Engine", "tool_choice",
-                        "tool_choice_not_supported");
+            out.prompt.generation.tool_choice.mode = ToolChoiceMode::Auto;
+            force_single_callable_tool(out, "tool_choice 'required'");
         } else {
             bad_request("tool_choice must be 'auto', 'none', or a supported object", "tool_choice");
         }
@@ -905,8 +985,30 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
     if (!choice.is_object() || !choice.contains("type") || !choice.at("type").is_string()) {
         bad_request("tool_choice must be a string or typed object", "tool_choice");
     }
-    if (choice.at("type").get<std::string>() != "allowed_tools") {
-        bad_request("named or hosted tool_choice cannot be enforced", "tool_choice",
+    const std::string choice_type = choice.at("type").get<std::string>();
+    if (choice_type == "function") {
+        static const std::unordered_set<std::string> allowed_named = {"type", "name", "namespace"};
+        reject_nonnull_unknown_members(choice, allowed_named, "tool_choice");
+        const OpenAIResponsesFunctionIdentity identity = function_identity(choice, "tool_choice");
+        const std::string name =
+            lower_function_identity(identity, out.tool_identities, "tool_choice");
+        const bool declared =
+            std::any_of(out.prompt.generation.tools.begin(), out.prompt.generation.tools.end(),
+                        [&](const ToolDefinition& tool) { return tool.name == name; });
+        if (!declared) {
+            const std::string wire_name = identity.wire_namespace
+                                              ? *identity.wire_namespace + "." + identity.name
+                                              : identity.name;
+            bad_request("tool_choice names undeclared function '" + wire_name + "'", "tool_choice",
+                        "invalid_tool_choice");
+        }
+        out.prompt.generation.tool_choice.mode        = ToolChoiceMode::Auto;
+        out.prompt.generation.tool_choice.forced_name = name;
+        out.wire_tool_choice                          = choice;
+        return;
+    }
+    if (choice_type != "allowed_tools") {
+        bad_request("hosted tool_choice cannot be enforced", "tool_choice",
                     "tool_choice_not_supported");
     }
     filter_allowed_tools(choice, out);
@@ -920,13 +1022,33 @@ void parse_reasoning(const Json& body, OpenAIResponsesPromptRequest& out) {
     static const std::unordered_set<std::string> allowed = {"effort", "context", "summary",
                                                             "generate_summary", "mode"};
     reject_nonnull_unknown_members(reasoning, allowed, "reasoning");
-    for (const char* key : {"context", "summary", "generate_summary", "mode"}) {
+    for (const char* key : {"context", "mode"}) {
         if (reasoning.contains(key) && !reasoning.at(key).is_null()) {
             bad_request("reasoning." + std::string(key) +
                             " changes reasoning input or output and is not supported",
                         "reasoning", "reasoning_option_not_supported");
         }
     }
+    // summary and its deprecated alias generate_summary ask for a summary of the reasoning. NInfer
+    // has no summarizer: a valid value requests the fixed protocol placeholder summary, without
+    // changing model execution, and is echoed in the response.
+    std::optional<std::string> summary_style;
+    for (const char* key : {"summary", "generate_summary"}) {
+        if (!reasoning.contains(key) || reasoning.at(key).is_null()) { continue; }
+        const std::string param = "reasoning." + std::string(key);
+        const Json& member      = reasoning.at(key);
+        const std::string value = member.is_string() ? member.get<std::string>() : std::string();
+        if (value != "auto" && value != "concise" && value != "detailed") {
+            bad_request(param + " must be one of auto, concise, or detailed", param,
+                        "invalid_value");
+        }
+        if (summary_style && *summary_style != value) {
+            bad_request("reasoning.summary and reasoning.generate_summary conflict", param,
+                        "invalid_value");
+        }
+        summary_style = value;
+    }
+    out.reasoning_summary = summary_style;
     if (!reasoning.contains("effort") || reasoning.at("effort").is_null()) { return; }
     if (!reasoning.at("effort").is_string()) {
         bad_request("reasoning.effort must be a string", "reasoning");
@@ -941,7 +1063,7 @@ void parse_reasoning(const Json& body, OpenAIResponsesPromptRequest& out) {
     out.generation.reasoning_effort = *effort;
 }
 
-void parse_text(const Json& body) {
+void parse_text(const Json& body, OpenAIResponsesPromptRequest& prompt) {
     if (!body.contains("text") || body.at("text").is_null()) { return; }
     const Json& text = body.at("text");
     if (!text.is_object()) { bad_request("text must be an object", "text"); }
@@ -949,14 +1071,9 @@ void parse_text(const Json& body) {
     reject_nonnull_unknown_members(text, allowed, "text");
     if (text.contains("format") && !text.at("format").is_null()) {
         const Json& format = text.at("format");
-        if (!format.is_object() || !format.contains("type") || !format.at("type").is_string()) {
-            bad_request("text.format must be a typed object", "text");
-        }
-        if (format.at("type").get<std::string>() != "text" || format.size() != 1) {
-            bad_request("structured text output requires constrained decoding, which the Engine "
-                        "does not provide",
-                        "text", "structured_outputs_not_supported");
-        }
+        prompt.generation.structured_output = parse_structured_output(format, false, "text.format");
+        prompt.generation.structured_output_param = "text.format";
+        prompt.text_format                  = format;
     }
     if (text.contains("verbosity") && !text.at("verbosity").is_null()) {
         if (!text.at("verbosity").is_string()) {
@@ -1019,7 +1136,9 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     }
     out.prompt.model = body.at("model").get<std::string>();
     if (body.contains("input") && !body.at("input").is_null()) {
-        parse_input(body.at("input"), out.prompt, out.tool_identities);
+        parse_input(body.at("input"), out.prompt, out.tool_identities,
+                    limits.lenient_assistant_history);
+        settle_image_details(out.prompt.input_turns, limits, "input", "input_image.detail");
     }
     if (body.contains("instructions") && !body.at("instructions").is_null()) {
         if (!body.at("instructions").is_string()) {
@@ -1038,16 +1157,15 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     parse_tools(body, out);
     parse_tool_choice(body, out);
     out.parallel_tool_calls = optional_bool(body, "parallel_tool_calls", true);
-    if (!out.parallel_tool_calls && out.prompt.generation.uses_tools()) {
-        bad_request("parallel_tool_calls=false cannot be guaranteed when callable tools are "
-                    "present",
-                    "parallel_tool_calls", "parallel_tool_calls_not_supported");
-    }
+    // Honoured by trimming the response to one tool call rather than refused; see the chat parser.
+    out.prompt.generation.parallel_tool_calls = out.parallel_tool_calls;
     parse_reasoning(body, out.prompt);
-    parse_text(body);
+    parse_text(body, out.prompt);
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);
-    out.prompt.generation.max_tokens = limits.default_max_tokens;
+    out.prompt.generation.graft = parse_graft_field(body);
+    out.prompt.generation.lora  = parse_lora_field(body);
+    apply_default_output_limit(out.prompt.generation, limits);
     return out;
 }
 
@@ -1069,6 +1187,40 @@ void validate_metadata(const Json& body, nlohmann::json& metadata) {
     metadata = body.at("metadata");
 }
 
+// Returns the validated prompt_cache_key, if any. It identifies a client-managed conversation
+// lineage for cache retention purposes; it is independent of `store` (response-object
+// persistence) and of prompt_cache_options.mode (explicit shared-prefix breakpoints).
+std::optional<std::string> parse_prompt_cache_hints(const Json& body) {
+    require_string_hint(body, "prompt_cache_key", ninfer::kMaximumContextCacheSessionKeyBytes);
+    require_string_hint(body, "safety_identifier", 128);
+    require_string_hint(body, "user");
+    std::optional<std::string> prompt_cache_key;
+    if (body.contains("prompt_cache_key") && !body.at("prompt_cache_key").is_null()) {
+        prompt_cache_key = body.at("prompt_cache_key").get<std::string>();
+        if (prompt_cache_key->empty()) {
+            bad_request("prompt_cache_key must not be empty", "prompt_cache_key");
+        }
+    }
+
+    if (body.contains("prompt_cache_retention") && !body.at("prompt_cache_retention").is_null()) {
+        if (!body.at("prompt_cache_retention").is_string()) {
+            bad_request("prompt_cache_retention must be a string", "prompt_cache_retention");
+        }
+        const std::string value = body.at("prompt_cache_retention").get<std::string>();
+        if (value != "in_memory" && value != "24h") {
+            bad_request("prompt_cache_retention must be 'in_memory' or '24h'",
+                        "prompt_cache_retention");
+        }
+    }
+    // prompt_cache_options.mode/ttl validation lives solely in
+    // parse_openai_prompt_cache_policy() (see openai_common.cpp), which every caller of this
+    // function also invokes. That parser is intentionally forward-compatible: it ignores
+    // unrecognized members instead of rejecting them, so a client sending a newer hint this
+    // fork doesn't understand yet still gets served. Re-validating here would just re-enforce
+    // the stricter, non-forward-compatible behavior this function no longer owns.
+    return prompt_cache_key;
+}
+
 void reject_unsupported_platform_fields(const Json& body) {
     const struct {
         const char* field;
@@ -1081,6 +1233,8 @@ void reject_unsupported_platform_fields(const Json& body) {
          "prompt requires an OpenAI prompt-template resource"},
         {"context_management", "context_management_not_supported",
          "context_management requires an API compaction pipeline"},
+        {"access_programs", "access_programs_not_supported",
+         "access_programs requires an OpenAI program-access resource"},
         {"moderation", "moderation_not_supported",
          "moderation changes request acceptance and output but no moderator is configured"},
     };
@@ -1093,20 +1247,26 @@ void reject_unsupported_platform_fields(const Json& body) {
 }
 
 void validate_common_top_level(const Json& body, bool create) {
-    static const std::unordered_set<std::string> create_fields = {"background",
+    static const std::unordered_set<std::string> create_fields = {"access_programs",
+                                                                  "background",
+                                                                  "bad_words",
+                                                                  "banned_scripts",
                                                                   "chat_template_kwargs",
                                                                   "client_metadata",
                                                                   "context_management",
                                                                   "conversation",
+                                                                  "graft",
                                                                   "include",
                                                                   "input",
                                                                   "instructions",
+                                                                  "lora",
                                                                   "max_output_tokens",
                                                                   "max_tool_calls",
                                                                   "metadata",
                                                                   "model",
                                                                   "moderation",
                                                                   "parallel_tool_calls",
+                                                                  "post_thinking",
                                                                   "previous_response_id",
                                                                   "preserve_thinking",
                                                                   "prompt",
@@ -1121,6 +1281,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "stream_options",
                                                                   "temperature",
                                                                   "text",
+                                                                  "thinking_budget",
                                                                   "tool_choice",
                                                                   "tools",
                                                                   "top_logprobs",
@@ -1129,8 +1290,10 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "user"};
     static const std::unordered_set<std::string> count_fields  = {"chat_template_kwargs",
                                                                   "conversation",
+                                                                  "graft",
                                                                   "input",
                                                                   "instructions",
+                                                                  "lora",
                                                                   "model",
                                                                   "parallel_tool_calls",
                                                                   "personality",
@@ -1157,18 +1320,31 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     require_object(body);
     validate_common_top_level(body, true);
     reject_unsupported_platform_fields(body);
-    const OpenAIPromptCachePolicy cache_policy = parse_openai_prompt_cache_policy(body);
+    std::optional<std::string> prompt_cache_key = parse_prompt_cache_hints(body);
+    const OpenAIPromptCachePolicy cache_policy   = parse_openai_prompt_cache_policy(body);
 
     ParsedPromptFields parsed = parse_prompt_fields(body, limits);
     apply_openai_prompt_cache_policy(parsed.prompt.generation, cache_policy);
     OpenAIResponsesCreateRequest out;
-    out.prompt              = std::move(parsed.prompt);
-    out.tools               = std::move(parsed.wire_tools);
-    out.tool_choice         = std::move(parsed.wire_tool_choice);
-    out.tool_identities     = std::move(parsed.tool_identities);
-    out.parallel_tool_calls = parsed.parallel_tool_calls;
-    out.store               = optional_bool(body, "store", true);
-    out.stream              = optional_bool(body, "stream", false);
+    out.prompt                  = std::move(parsed.prompt);
+    out.prompt.prompt_cache_key = std::move(prompt_cache_key);
+    // Anthropic clients get a private long-anchor checkpoint at the prompt end whenever they send
+    // cache_control:ephemeral (anthropic_messages_request.cpp), so a growing tool-calling exchange
+    // -- many requests, no new user turn between them -- keeps a resumable point past the single
+    // automatic TurnClosure boundary (which sits before the *last user message*, not the latest
+    // request). The Responses API has no equivalent client-supplied marker, so grant the same
+    // opportunity whenever the client has signaled caching intent via prompt_cache_key.
+    out.prompt.generation.private_cache_boundary_at_prompt_end =
+        out.prompt.prompt_cache_key.has_value();
+    out.tools                   = std::move(parsed.wire_tools);
+    out.tool_choice             = std::move(parsed.wire_tool_choice);
+    out.tool_identities         = std::move(parsed.tool_identities);
+    out.parallel_tool_calls     = parsed.parallel_tool_calls;
+    out.store                   = optional_bool(body, "store", true);
+    out.stream                  = optional_bool(body, "stream", false);
+    out.prompt.generation.thinking_budget = parse_thinking_budget_field(body);
+    out.prompt.generation.bad_words       = parse_bad_words_field(body);
+    out.prompt.generation.banned_scripts  = parse_banned_scripts_field(body);
     validate_metadata(body, out.metadata);
 
     // Codex attaches per-request tracing information here. It is an opaque client hint and has no
@@ -1187,12 +1363,20 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
                         "background_not_supported");
         }
     }
-    if (body.contains("include") && !body.at("include").is_null()) {
+    bool logprobs_requested = false;
+    if (body.contains("include")) {
         if (!body.at("include").is_array()) { bad_request("include must be an array", "include"); }
-        if (!body.at("include").empty()) {
-            bad_request("the requested additional response fields have no available response "
-                        "representation",
-                        "include", "include_not_supported");
+        for (const Json& field : body.at("include")) {
+            if (!field.is_string()) { bad_request("include entries must be strings", "include"); }
+            const std::string value = field.get<std::string>();
+            if (value == "reasoning.encrypted_content") {
+                out.include_reasoning_encrypted_content = true;
+            } else if (value == "message.output_text.logprobs") {
+                logprobs_requested = true;
+            } else {
+                bad_request("additional response field '" + value + "' is not supported", "include",
+                            "include_not_supported");
+            }
         }
     }
     if (body.contains("stream_options") && !body.at("stream_options").is_null()) {
@@ -1222,11 +1406,10 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
         if (*top_logprobs < 0 || *top_logprobs > 20) {
             bad_request("top_logprobs must be in [0,20]", "top_logprobs");
         }
-        if (*top_logprobs != 0) {
-            bad_request("the Engine does not return token log probabilities", "top_logprobs",
-                        "logprobs_not_supported");
-        }
+        out.prompt.generation.top_logprobs = *top_logprobs;
+        if (*top_logprobs != 0) { logprobs_requested = true; }
     }
+    out.prompt.generation.logprobs = logprobs_requested;
     if (const std::optional<int> max_tool_calls = optional_int(body, "max_tool_calls")) {
         if (*max_tool_calls < 0) {
             bad_request("max_tool_calls must be non-negative", "max_tool_calls");
@@ -1235,21 +1418,21 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     }
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {
-        if (*temperature < 0.0 || *temperature > 2.0) {
-            bad_request("temperature must be in [0,2]", "temperature");
-        }
+        if (*temperature < 0.0) { bad_request("temperature must not be negative", "temperature"); }
         out.prompt.generation.sampling.temperature = *temperature;
     }
     if (const std::optional<double> top_p = optional_number(body, "top_p")) {
         if (*top_p < 0.0 || *top_p > 1.0) { bad_request("top_p must be in [0,1]", "top_p"); }
         out.prompt.generation.sampling.top_p = *top_p;
     }
+    out.prompt.generation.post_thinking = parse_post_thinking(body);
     if (const std::optional<int> max_output = optional_int(body, "max_output_tokens")) {
         if (*max_output < 0) {
             bad_request("max_output_tokens must be non-negative", "max_output_tokens");
         }
-        out.requested_max_output_tokens  = *max_output;
-        out.prompt.generation.max_tokens = *max_output;
+        out.requested_max_output_tokens            = *max_output;
+        out.prompt.generation.max_tokens           = *max_output;
+        out.prompt.generation.derive_output_budget = false;
     }
     return out;
 }

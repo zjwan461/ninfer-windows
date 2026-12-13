@@ -1,4 +1,4 @@
-"""Q4/Q5/Q6/Q8 bit planes and exact row_split_k128_v1 layout transforms."""
+"""Grouped integer bit planes and exact row_split_k128_v1 layout transforms."""
 
 from __future__ import annotations
 
@@ -62,9 +62,36 @@ def _pack_high_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:
     return out
 
 
+def _pack_two_bit(codes: torch.Tensor) -> torch.Tensor:
+    groups, group_size = codes.shape
+    unsigned = codes.to(torch.int16) & 0x03
+    packed = (
+        unsigned[:, 0::4]
+        | (unsigned[:, 1::4] << 2)
+        | (unsigned[:, 2::4] << 4)
+        | (unsigned[:, 3::4] << 6)
+    )
+    return packed.to(torch.uint8).reshape(groups, group_size // 4)
+
+
+def _unpack_two_bit(packed: torch.Tensor, group_size: int) -> torch.Tensor:
+    groups = packed.shape[0]
+    unsigned = torch.empty((groups, group_size), dtype=torch.int16, device=packed.device)
+    unsigned[:, 0::4] = packed & 0x03
+    unsigned[:, 1::4] = (packed >> 2) & 0x03
+    unsigned[:, 2::4] = (packed >> 4) & 0x03
+    unsigned[:, 3::4] = (packed >> 6) & 0x03
+    return unsigned
+
+
 def _pack_codes(
     codes: torch.Tensor, spec: QuantFormat
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if spec.bits == 2:
+        return (
+            _pack_two_bit(codes + spec.code_bias),
+            torch.empty((codes.shape[0], 0), dtype=torch.uint8, device=codes.device),
+        )
     if spec.bits == 8:
         return (
             codes.contiguous().view(torch.uint8),
@@ -95,6 +122,8 @@ def encode_row_split(
     spec = _format(format)
     if not isinstance(spec, QuantFormat):
         raise ValueError("row-split encoding requires a grouped quantized format")
+    if spec.name == "mxfp8":
+        raise ValueError("mxfp8 rows are E4M3 codes with E8M0 scales: write them packed")
     geometry = row_split_geometry(spec, shape)
     expected_codes = (geometry.n, geometry.groups_per_row, spec.group_size)
     expected_scales = (geometry.n, geometry.groups_per_row)
@@ -104,6 +133,10 @@ def encode_row_split(
         raise TypeError(f"scales must be float16 with shape {expected_scales}")
     if codes.device != scales.device:
         raise ValueError("codes and scales must be on the same device")
+    if spec.code_bias and bool(((codes < spec.qmin) | (codes > spec.qmax)).any()):
+        raise ValueError("Q2 codes must be in [-1, 2]")
+    if spec.code_bias and not bool(torch.isfinite(scales).all()):
+        raise ValueError("Q2 scales must be finite binary16 words")
     grouped = codes.reshape(-1, spec.group_size)
     base, high = _pack_codes(grouped, spec)
     planes = RowPlanes(
@@ -352,7 +385,7 @@ def _high_indices(
         if device_index is None
         else torch.device(device_type, device_index)
     )
-    if bits in (4, 8):
+    if bits in (2, 4, 8):
         empty = torch.empty(0, dtype=torch.long, device=device)
         return empty, empty
     bit_positions = torch.arange(group_size, device=device, dtype=torch.long) * (
@@ -379,6 +412,13 @@ def _unpack_codes(
         )
         return scales, codes
     packed = planes.base.reshape(groups, geometry.base_bytes_per_group).to(torch.int16)
+    if spec.bits == 2:
+        unsigned = _unpack_two_bit(packed, spec.group_size)
+        codes = (unsigned - spec.code_bias if spec.code_bias else
+                 torch.where((unsigned & 2) != 0, unsigned - 4, unsigned))
+        return scales, codes.to(torch.int8).reshape(
+            geometry.n, geometry.groups_per_row, spec.group_size
+        )
     low = torch.empty(
         (groups, spec.group_size), dtype=torch.int16, device=packed.device
     )
@@ -421,6 +461,8 @@ def decode_row_split_codes(
     spec = _format(format)
     if not isinstance(spec, QuantFormat):
         raise ValueError("row-split decoding requires a grouped quantized format")
+    if spec.name == "mxfp8":
+        raise ValueError("mxfp8 rows hold E4M3 codes, not signed integer codes")
     geometry = row_split_geometry(spec, shape)
     planes = _planes_on_device(source, geometry, torch.device(device))
     return _unpack_codes(planes, spec, geometry)
@@ -435,6 +477,19 @@ def _low_g64(base: torch.Tensor, groups: int) -> torch.Tensor:
     return torch.stack((packed & 0x0F, (packed >> 4) & 0x0F), dim=-1).reshape(
         groups, 64
     )
+
+
+def _dequant2(base, _high, scale, _byte_indices, _shifts):
+    scales = _scales(scale)
+    unsigned = _unpack_two_bit(base.reshape(scales.numel(), 32).to(torch.int16), 128)
+    codes = torch.where((unsigned & 2) != 0, unsigned - 4, unsigned).float()
+    return (codes * scales).to(torch.bfloat16)
+
+
+def _dequant_q2_g64(base, _high, scale, _byte_indices, _shifts):
+    scales = _scales(scale)
+    unsigned = _unpack_two_bit(base.reshape(scales.numel(), 16).to(torch.int16), 64)
+    return ((unsigned.float() - 1.0) * scales).to(torch.bfloat16)
 
 
 def _dequant4(base, _high, scale, _byte_indices, _shifts):
@@ -473,6 +528,8 @@ def _dequant8(base, _high, scale, _byte_indices, _shifts):
 
 
 _EAGER_DEQUANTIZERS = {
+    "q2_g64_fp16": _dequant_q2_g64,
+    2: _dequant2,
     4: _dequant4,
     5: _dequant5,
     6: _dequant6,
@@ -480,9 +537,9 @@ _EAGER_DEQUANTIZERS = {
 }
 
 
-@lru_cache(maxsize=4)
-def _compiled_dequantizer(bits: int):
-    return torch.compile(_EAGER_DEQUANTIZERS[bits], dynamic=True, fullgraph=True)
+@lru_cache(maxsize=6)
+def _compiled_dequantizer(key: int | str):
+    return torch.compile(_EAGER_DEQUANTIZERS[key], dynamic=True, fullgraph=True)
 
 
 def dequantize_row_split(
@@ -504,14 +561,22 @@ def dequantize_row_split(
     geometry = row_split_geometry(spec, shape)
     target = torch.device(device)
     planes = _planes_on_device(source, geometry, target)
+    if spec.name == "mxfp8":
+        assert isinstance(planes.base, torch.Tensor)
+        assert isinstance(planes.scale, torch.Tensor)
+        codes = planes.base.view(torch.float8_e4m3fn).reshape(geometry.n, -1, spec.group_size)
+        exponents = planes.scale.view(torch.uint8).reshape(geometry.n, -1, 1).to(torch.int32)
+        physical = torch.ldexp(codes.float(), exponents - 127).reshape(geometry.n, geometry.k_pad)
+        return physical[:, : geometry.k].to(dtype)
     if dtype == torch.bfloat16:
         byte_indices, shifts = _high_indices(
             target.type, target.index, spec.bits, spec.group_size
         )
+        key = spec.name if spec.code_bias else spec.bits
         function = (
-            _compiled_dequantizer(spec.bits)
+            _compiled_dequantizer(key)
             if compiled and target.type == "cuda"
-            else _EAGER_DEQUANTIZERS[spec.bits]
+            else _EAGER_DEQUANTIZERS[key]
         )
         assert isinstance(planes.base, torch.Tensor)
         assert isinstance(planes.high, torch.Tensor)

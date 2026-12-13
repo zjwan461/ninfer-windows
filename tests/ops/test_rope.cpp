@@ -1,15 +1,20 @@
+#include "core/device_launch.h"
 #include "core/device.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/rope.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -24,6 +29,7 @@ constexpr float kVisionTheta = 10'000.0F;
 // RoPE BF16 profile therefore bounds each output by the FP64 norm of its public input pair rather
 // than by the cancelled output value.
 constexpr double kRopePointwisePairRtol = 6.9e-3;
+constexpr double kRopeFp32Roundoff      = 8 * std::numeric_limits<float>::epsilon();
 
 struct Geometry {
     const char* label;
@@ -32,7 +38,115 @@ struct Geometry {
     int axes;
     int tokens;
     float theta;
+    // Above one: YaRN over a native window of native_context positions.
+    float yarn_factor  = 1.0F;
+    int native_context = 0;
+    // Above one: linear position interpolation past interpolation_threshold.
+    float interpolation_factor  = 1.0F;
+    int interpolation_threshold = 0;
+
+    [[nodiscard]] ops::RopeYarn yarn() const {
+        return {yarn_factor, static_cast<std::uint32_t>(native_context), interpolation_factor,
+                static_cast<std::uint32_t>(interpolation_threshold)};
+    }
+
+    [[nodiscard]] double rotated_position(int position) const {
+        if (!(interpolation_factor > 1.0F) || position <= interpolation_threshold) {
+            return position;
+        }
+        return interpolation_threshold +
+               static_cast<double>(position - interpolation_threshold) / interpolation_factor;
+    }
 };
+
+// Hugging Face's `yarn` inverse frequency with beta_fast=32 and beta_slow=1: the correction range
+// is where a wavelength fits between 32 times and once into the native window, rounded outward, and
+// the interpolated frequency theta^(-2i/R)/s blends in linearly across it by pair index.
+double yarn_frequency(const Geometry& geometry, int pair, double frequency) {
+    if (!(geometry.yarn_factor > 1.0F)) { return frequency; }
+    constexpr double kPi  = 3.14159265358979323846;
+    const double dim      = geometry.rotary_dim;
+    const auto correction = [&](double rotations) {
+        return dim *
+               std::log(static_cast<double>(geometry.native_context) / (rotations * 2.0 * kPi)) /
+               (2.0 * std::log(static_cast<double>(geometry.theta)));
+    };
+    const double lo = std::max(std::floor(correction(32.0)), 0.0);
+    double hi       = std::min(std::ceil(correction(1.0)), dim - 1.0);
+    if (hi == lo) { hi += 0.001; }
+    const double ramp = std::clamp((pair - lo) / (hi - lo), 0.0, 1.0);
+    return frequency / geometry.yarn_factor * ramp + frequency * (1.0 - ramp);
+}
+
+double yarn_attention_factor(const Geometry& geometry) {
+    return geometry.yarn_factor > 1.0F
+               ? 0.1 * std::log(static_cast<double>(geometry.yarn_factor)) + 1.0
+               : 1.0;
+}
+
+// rope_yarn_frequencies over a schedule theta^(-2i/dim) of `pairs` rotated pairs against the
+// oracle above with that dim: Qwen's quarter-head rotation (64 dims, 32 pairs), Gemma 4's
+// proportional RoPE (the 512-wide head, its first 64 pairs) and the unscaled factor of one.
+int run_frequency_case(const char* label, int dim, int pairs, float theta, float factor,
+                       int native) {
+    const Geometry geometry{label, dim, dim, 1, 1, theta, factor, native};
+    const ops::RopeYarnFrequencies got =
+        ops::rope_yarn_frequencies(dim, pairs, theta, geometry.yarn());
+    int failures = 0;
+    if (got.pairs != pairs) {
+        std::cerr << "FAIL " << label << ": pairs " << got.pairs << " != " << pairs << '\n';
+        ++failures;
+    }
+    for (int pair = 0; pair < pairs; ++pair) {
+        const double plain     = std::pow(static_cast<double>(theta), -2.0 * pair / dim);
+        const double expected  = yarn_frequency(geometry, pair, plain);
+        const double tolerance = 2e-7 * expected;
+        if (std::fabs(static_cast<double>(got.inverse_frequency[pair]) - expected) > tolerance) {
+            std::cerr << "FAIL " << label << ": pair " << pair << " frequency "
+                      << got.inverse_frequency[pair] << " != " << expected << '\n';
+            ++failures;
+        }
+    }
+    for (int pair = pairs; pair < 128; ++pair) {
+        if (got.inverse_frequency[pair] != 0.0F) {
+            std::cerr << "FAIL " << label << ": pair " << pair << " past the schedule is set\n";
+            ++failures;
+            break;
+        }
+    }
+    const double attention = yarn_attention_factor(geometry);
+    if (std::fabs(static_cast<double>(got.attention_factor) - attention) > 1e-6) {
+        std::cerr << "FAIL " << label << ": attention factor " << got.attention_factor
+                  << " != " << attention << '\n';
+        ++failures;
+    }
+    return failures;
+}
+
+int run_frequency_refusals() {
+    int failures = 0;
+    const auto refused = [&](const char* label, auto&& call) {
+        try {
+            call();
+            std::cerr << "FAIL rope_yarn_frequencies accepts " << label << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    };
+    const ops::RopeYarn yarn{2.0F, 262'144};
+    refused("more pairs than dim/2", [&] { (void)ops::rope_yarn_frequencies(64, 33, 1e7F, yarn); });
+    refused("an odd dim", [&] { (void)ops::rope_yarn_frequencies(65, 32, 1e7F, yarn); });
+    refused("past 128 pairs", [&] { (void)ops::rope_yarn_frequencies(512, 129, 1e6F, yarn); });
+    refused("a factor below one", [&] {
+        (void)ops::rope_yarn_frequencies(64, 32, 1e7F, ops::RopeYarn{0.5F, 262'144});
+    });
+    refused("no native window", [&] {
+        (void)ops::rope_yarn_frequencies(64, 32, 1e7F, ops::RopeYarn{2.0F, 0});
+    });
+    refused("position interpolation", [&] {
+        (void)ops::rope_yarn_frequencies(64, 32, 1e7F, ops::RopeYarn{1.0F, 262'144, 2.0F, 4096});
+    });
+    return failures;
+}
 
 std::size_t dense_elements(int head_dim, int heads, int tokens) {
     return static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(heads) *
@@ -73,7 +187,7 @@ std::vector<int> make_positions(int axes, int tokens, int first_position) {
     return positions;
 }
 
-// This is the sole RoPE oracle. It consumes the exact logical BF16 values represented by the
+// This is the sole RoPE oracle. It consumes the exact logical floating values represented by the
 // public input and evaluates the documented split-half rotation naively in FP64. It does not
 // reproduce output storage rounding, production staging, coefficient tables, range reduction,
 // kernel split, or reduction order.
@@ -93,13 +207,14 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
                 }
-                const double frequency = std::pow(static_cast<double>(geometry.theta), exponent);
+                const double frequency = yarn_frequency(
+                    geometry, pair, std::pow(static_cast<double>(geometry.theta), exponent));
                 const double phase =
-                    static_cast<double>(
+                    geometry.rotated_position(
                         positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
                     frequency;
-                const double cosine  = std::cos(phase);
-                const double sine    = std::sin(phase);
+                const double cosine  = std::cos(phase) * yarn_attention_factor(geometry);
+                const double sine    = std::sin(phase) * yarn_attention_factor(geometry);
                 const std::size_t lo = dense_index(geometry.head_dim, heads, token, head, pair);
                 const std::size_t hi =
                     dense_index(geometry.head_dim, heads, token, head, pair + half);
@@ -270,7 +385,8 @@ int run_pair_case(const Geometry& geometry, int q_heads, int k_heads, int first_
     q_tensor.nb[2] = static_cast<std::int64_t>(q_stride) * sizeof(std::uint16_t);
     k_tensor.nb[2] = static_cast<std::int64_t>(k_stride) * sizeof(std::uint16_t);
 
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor, nullptr);
+    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, geometry.yarn(), q_tensor,
+              k_tensor, nullptr);
     cuda_synchronize();
 
     if (graph) {
@@ -279,7 +395,8 @@ int run_pair_case(const Geometry& geometry, int q_heads, int k_heads, int first_
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor, stream);
+        ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, geometry.yarn(), q_tensor,
+                  k_tensor, stream);
         CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
         CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
         for (int replay = 0; replay < 2; ++replay) {
@@ -341,7 +458,8 @@ int run_single_case(const Geometry& geometry, int heads, int first_position, int
     Tensor position_tensor(position_device.data(), DType::I32, {geometry.tokens, geometry.axes});
     Tensor tensor(device.data(), DType::BF16, {geometry.head_dim, heads, geometry.tokens});
     tensor.nb[2] = static_cast<std::int64_t>(token_stride) * sizeof(std::uint16_t);
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, tensor, nullptr);
+    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, geometry.yarn(), tensor,
+              nullptr);
     cuda_synchronize();
 
     const auto got          = from_device<std::uint16_t>(device.data(), storage.size());
@@ -359,6 +477,89 @@ int run_single_case(const Geometry& geometry, int heads, int first_position, int
     failures += device.verify_guards((label + " guards").c_str());
     failures += position_device.verify_guards((label + " position guards").c_str());
     return failures;
+}
+
+// float_phase: the angle is the one the BF16 query kernels turn by, the correctly rounded float
+// frequency times the float position, rounded to float, so keys and queries agree at any position;
+// only sin, cos and the products round after it.
+int run_fp32_case(const Geometry& geometry, int heads, int first_position,
+                  bool float_phase = false) {
+    const int dense = geometry.head_dim * heads, stride = dense + 8;
+    std::vector<float> input(dense_elements(geometry.head_dim, heads, geometry.tokens));
+    fill_uniform(input, 0x3011U, -4.f, 4.f);
+    input[geometry.rotary_dim] = -0.f;
+    std::vector<float> storage(std::size_t(stride) * geometry.tokens, 123.125f);
+    for (int t = 0; t < geometry.tokens; ++t)
+        std::copy_n(input.data() + std::size_t(t) * dense, dense,
+                    storage.data() + std::size_t(t) * stride);
+    const auto positions = make_positions(geometry.axes, geometry.tokens, first_position);
+    const auto expected  = rope_oracle(input, positions, geometry, heads);
+    GuardedDeviceBuffer dx(storage.size() * sizeof(float)), dp(positions.size() * sizeof(int));
+    dx.copy_from_host(storage.data(), dx.bytes());
+    dp.copy_from_host(positions.data(), dp.bytes());
+    const Tensor p(dp.data(), DType::I32, {geometry.tokens, geometry.axes});
+    Tensor x(dx.data(), DType::FP32, {geometry.head_dim, heads, geometry.tokens});
+    x.nb[2] = stride * sizeof(float);
+    DeviceContext device;
+    DecodeGraphDefinition definition;
+    definition.capture(device.stream, [&] {
+        ops::rope(p, geometry.rotary_dim, geometry.theta, geometry.yarn(), x, device.stream);
+    });
+    DecodeGraphExecutable graph;
+    graph.instantiate(definition);
+    graph.launch(device.stream);
+    cuda_synchronize(device.stream);
+    const auto got = from_device<float>(dx.data(), storage.size());
+    int failures   = 0;
+    for (int t = 0; t < geometry.tokens; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            for (int d = 0; d < geometry.head_dim; ++d) {
+                const auto at      = dense_index(geometry.head_dim, heads, t, h, d);
+                const float actual = got[std::size_t(t) * stride + h * geometry.head_dim + d];
+                if (d >= geometry.rotary_dim) {
+                    if (std::bit_cast<std::uint32_t>(actual) !=
+                        std::bit_cast<std::uint32_t>(input[at]))
+                        ++failures;
+                    continue;
+                }
+                const int pair         = d % (geometry.rotary_dim / 2);
+                const auto lo          = dense_index(geometry.head_dim, heads, t, h, pair);
+                const auto hi          = lo + geometry.rotary_dim / 2;
+                const int axis         = geometry.axes == 3 ? pair % 3 : 0;
+                if (float_phase) {
+                    const auto frequency = static_cast<float>(
+                        std::pow(double(geometry.theta), -2.0 * pair / geometry.rotary_dim));
+                    const double phi = static_cast<float>(
+                        static_cast<float>(positions[axis * geometry.tokens + t]) * frequency);
+                    const double x = input[lo], y = input[hi];
+                    const double want = d < geometry.rotary_dim / 2
+                                            ? x * std::cos(phi) - y * std::sin(phi)
+                                            : y * std::cos(phi) + x * std::sin(phi);
+                    if (!std::isfinite(actual) ||
+                        std::abs(actual - want) > kRopeFp32Roundoff * std::hypot(x, y))
+                        ++failures;
+                    continue;
+                }
+                const double frequency = yarn_frequency(
+                    geometry, pair,
+                    std::pow(double(geometry.theta), -2.0 * pair / geometry.rotary_dim));
+                const double phase =
+                    geometry.rotated_position(positions[axis * geometry.tokens + t]) * frequency;
+                // Float frequency/phase rounding grows with absolute position; cancellation is
+                // bounded by the input pair norm rather than by a near-zero rotated coordinate.
+                const double bound = kRopeFp32Roundoff * (1 + std::abs(phase)) *
+                                     std::hypot(input[lo], input[hi]) *
+                                     yarn_attention_factor(geometry);
+                if (!std::isfinite(actual) || std::abs(actual - expected[at]) > bound) ++failures;
+            }
+        }
+        for (int d = dense; d < stride; ++d)
+            if (got[std::size_t(t) * stride + d] != 123.125f) ++failures;
+    }
+    failures += verify_exact("rope FP32 positions", from_device<int>(dp.data(), positions.size()),
+                             positions);
+    if (failures) std::cerr << geometry.label << " FP32 failures=" << failures << '\n';
+    return failures + dx.verify_guards("rope FP32") + dp.verify_guards("rope FP32 positions");
 }
 
 int run_vision_packed_case() {
@@ -449,6 +650,23 @@ int main() {
 
     int failures = 0;
 
+    for (int axes : {1, 3}) {
+        failures += run_single_case(
+            {"Flash-Next TP Q YaRN", 256, 64, axes, 9, kTextTheta, 2.25f, 262144}, 12, 4096);
+        failures += run_single_case(
+            {"Flash-Next TP K YaRN", 256, 64, axes, 9, kTextTheta, 2.25f, 262144}, 1, 4096);
+        for (int tokens : {1, 8, 9, 128})
+            failures += run_fp32_case({"Flash-Next K", 256, 64, axes, tokens, kTextTheta}, 2, 31);
+        failures += run_fp32_case({"Flash-Next K long", 256, 64, axes, 9, kTextTheta}, 1, 200000);
+        failures += run_fp32_case({"Flash-Next K query angles", 256, 64, axes, 9, kTextTheta}, 2,
+                                  262130, true);
+        failures += run_fp32_case(
+            {"Flash-Next K YaRN", 256, 64, axes, 9, kTextTheta, 2.25f, 262144}, 2, 4096);
+        failures += run_fp32_case(
+            {"Flash-Next K interpolation", 256, 64, axes, 9, kTextTheta, 1.f, 0, 2.f, 4096}, 1,
+            4089);
+    }
+
     // Text pair form: both registered checkpoint geometries, decode/prefill, and 1-D/MRoPE.
     for (int axes : {1, 3}) {
         for (int width : {2, 7, 16}) {
@@ -465,11 +683,76 @@ int main() {
         run_pair_case({"35b text native-context tail", 256, 64, 1, 7, kTextTheta}, 16, 2, 262'137);
     failures += run_pair_case({"35b text mrope", 256, 64, 3, 7, kTextTheta}, 16, 2, 2048, 16, 8);
 
+    // YaRN at four times a 262,144-token window, for both head geometries, 1-D and MRoPE, and the
+    // single-tensor form. Positions stay low: the phase is formed in FP32 as in the unscaled table.
+    failures +=
+        run_pair_case({"27b text yarn", 256, 64, 1, 128, kTextTheta, 4.0F, 262'144}, 24, 4, 4096);
+    failures += run_pair_case({"27b text mrope yarn", 256, 64, 3, 7, kTextTheta, 4.0F, 262'144}, 24,
+                              4, 2048);
+    failures += run_pair_case({"35b text yarn", 256, 64, 1, 5, kTextTheta, 2.5F, 262'144}, 16, 2,
+                              31, 16, 8);
+    failures +=
+        run_single_case({"27b mtp k yarn", 256, 64, 1, 128, kTextTheta, 4.0F, 262'144}, 4, 8192);
+    // Qwen3.8-Flash-Next under YaRN rotates its 24 query and 2 key heads with the single-tensor
+    // form, 1-D and MRoPE, at the factor of its 589,824-token window over 262,144.
+    failures +=
+        run_single_case({"flash q yarn", 256, 64, 1, 128, kTextTheta, 2.25F, 262'144}, 24, 4096);
+    failures +=
+        run_single_case({"flash k yarn", 256, 64, 1, 128, kTextTheta, 2.25F, 262'144}, 2, 4096);
+    failures += run_single_case({"flash q mrope yarn", 256, 64, 3, 7, kTextTheta, 2.25F, 262'144},
+                                24, 2048);
+    failures += run_single_case({"flash k mrope yarn", 256, 64, 3, 7, kTextTheta, 2.25F, 262'144},
+                                2, 2048);
+    // Tensor-parallel shares under YaRN rotate run-time head counts: Qwen3.8-27B's 24/4 heads
+    // split 3:1 (18/3 and 6/1) and evenly (12/2), Qwen3.6-35B's 16/2 split evenly (8/1), in the
+    // pair form and the single-tensor form, 1-D and MRoPE, decode and prompt widths.
+    for (int axes : {1, 3}) {
+        for (const auto& [q_heads, k_heads] :
+             {std::pair{18, 3}, std::pair{12, 2}, std::pair{6, 1}, std::pair{8, 1}}) {
+            const std::string label = "tp share yarn " + std::to_string(q_heads) + "/" +
+                                      std::to_string(k_heads);
+            failures += run_pair_case(
+                {label.c_str(), 256, 64, axes, 1, kTextTheta, 4.0F, 262'144}, q_heads, k_heads, 31);
+            failures += run_pair_case(
+                {label.c_str(), 256, 64, axes, 128, kTextTheta, 4.0F, 262'144}, q_heads, k_heads,
+                4096, 16, 8);
+        }
+        for (int heads : {18, 12, 8, 6, 1}) {
+            const std::string label = "tp share yarn single " + std::to_string(heads);
+            failures += run_single_case(
+                {label.c_str(), 256, 64, axes, 9, kTextTheta, 4.0F, 262'144}, heads, 8192, 8);
+        }
+    }
+
+    // Linear position interpolation past a threshold the positions cross, 1-D, MRoPE and the
+    // single-tensor form: positions up to the threshold keep their angles.
+    failures += run_pair_case(
+        {"27b text interpolation", 256, 64, 1, 128, kTextTheta, 1.0F, 0, 2.5F, 2048}, 24, 4, 2000);
+    failures += run_pair_case(
+        {"27b text mrope interpolation", 256, 64, 3, 7, kTextTheta, 1.0F, 0, 3.0F, 2050}, 24, 4,
+        2048);
+    failures += run_single_case(
+        {"27b mtp k interpolation", 256, 64, 1, 128, kTextTheta, 1.0F, 0, 2.0F, 8200}, 4, 8192);
+
     // MTP bulk K append uses the single-tensor form; proposal tail uses the pair form above.
     failures += run_single_case({"27b mtp k mrope", 256, 64, 3, 128, kTextTheta}, 4, 8192);
     failures += run_single_case({"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
     failures += run_vision_packed_case();
+
+    // The frequency schedules the in-kernel rotations take: Flash-Next's indexer at Qwen's quarter
+    // head, Gemma 4's full-attention blocks at their proportional schedule, and factor one.
+    failures += run_frequency_case("qwen indexer yarn frequencies", 64, 32, kTextTheta, 2.25F,
+                                   262'144);
+    failures += run_frequency_case("qwen yarn frequencies factor 4", 64, 32, kTextTheta, 4.0F,
+                                   262'144);
+    failures += run_frequency_case("gemma 4 proportional yarn frequencies", 512, 64, 1.0e6F,
+                                   2.0F, 262'144);
+    failures += run_frequency_case("gemma 4 proportional yarn frequencies factor 4", 512, 64,
+                                   1.0e6F, 4.0F, 262'144);
+    failures += run_frequency_case("gemma 4 proportional unscaled", 512, 64, 1.0e6F, 1.0F,
+                                   262'144);
+    failures += run_frequency_refusals();
 
     // DFlash proposal consumes 2..16 tokens; context append uses the single-K form.
     failures += run_pair_case({"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32, 8, 262'128);

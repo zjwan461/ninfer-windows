@@ -51,7 +51,7 @@ void require_tensor_layout(const Tensor& tensor, const char* label, std::int32_t
         tensor.ne[3] != 1) {
         throw std::invalid_argument(std::string("rope: invalid ") + label + " shape");
     }
-    constexpr std::int64_t elem = 2;
+    const std::int64_t elem = dtype_size(tensor.dtype);
     if (tensor.nb[0] != elem || tensor.nb[1] != elem * head_dim ||
         tensor.nb[2] < elem * static_cast<std::int64_t>(head_dim) * heads ||
         (tensor.nb[2] % elem) != 0) {
@@ -96,10 +96,32 @@ void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
     }
 }
 
+void require_yarn(const RopeYarn& yarn, int axes, int rotary_dim, std::int32_t head_dim) {
+    if (!yarn.active()) { return; }
+    if (yarn.factor > 1.0F && (!std::isfinite(yarn.factor) || yarn.native_context == 0)) {
+        throw std::invalid_argument("rope: YaRN needs a finite factor and a native context");
+    }
+    if (!std::isfinite(yarn.interpolation_factor)) {
+        throw std::invalid_argument("rope: position interpolation needs a finite factor");
+    }
+    if (axes == 2 || head_dim != kTextHeadDim || rotary_dim != 64) {
+        throw std::invalid_argument("rope: YaRN applies to the D256/R64 Text table only");
+    }
+}
+
 } // namespace
 
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
           cudaStream_t stream) {
+    rope(positions, rotary_dim, theta, RopeYarn{}, q, k, stream);
+}
+
+void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaStream_t stream) {
+    rope(positions, rotary_dim, theta, RopeYarn{}, x, stream);
+}
+
+void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& yarn, Tensor& q,
+          Tensor& k, cudaStream_t stream) {
     require_common(positions, rotary_dim, theta);
     if (q.dtype != DType::BF16 || k.dtype != DType::BF16) {
         throw std::invalid_argument("rope: q/k must be BF16");
@@ -113,6 +135,7 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
     const std::int32_t q_heads  = q.ne[1];
     const std::int32_t k_heads  = k.ne[1];
     require_model_mode(axes, rotary_dim, head_dim);
+    require_yarn(yarn, axes, rotary_dim, head_dim);
     require_tensor_layout(q, "q", head_dim, q_heads, tokens);
     require_tensor_layout(k, "k", head_dim, k_heads, tokens);
     if (q_numel == 0) { return; }
@@ -120,24 +143,31 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
     if (q.data == nullptr || k.data == nullptr) {
         throw std::invalid_argument("rope: q/k data must be non-null");
     }
-    detail::rope_launch(positions, rotary_dim, theta, q, k, stream);
+    detail::rope_launch(positions, rotary_dim, theta, yarn, q, k, stream);
 }
 
-void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaStream_t stream) {
+void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& yarn, Tensor& x,
+          cudaStream_t stream) {
     require_common(positions, rotary_dim, theta);
-    if (x.dtype != DType::BF16) { throw std::invalid_argument("rope: tensor must be BF16"); }
+    if (x.dtype != DType::BF16 && x.dtype != DType::FP32) {
+        throw std::invalid_argument("rope: tensor must be BF16 or FP32");
+    }
     (void)numel_allow_zero(positions, "positions");
     const std::int64_t x_numel  = numel_allow_zero(x, "tensor");
     const std::int32_t tokens   = x.ne[2];
     const int axes              = position_axes(positions, tokens);
     const std::int32_t head_dim = axes == 2 ? kVisionDim : x.ne[0];
     const std::int32_t heads    = x.ne[1];
+    if (x.dtype == DType::FP32 && (head_dim != kTextHeadDim || rotary_dim != 64 || axes == 2)) {
+        throw std::invalid_argument("rope: FP32 covers D256/R64 Text only");
+    }
     require_model_mode(axes, rotary_dim, head_dim);
+    require_yarn(yarn, axes, rotary_dim, head_dim);
     require_tensor_layout(x, "tensor", head_dim, heads, tokens);
     if (x_numel == 0) { return; }
     require_positions_storage(positions);
     if (x.data == nullptr) { throw std::invalid_argument("rope: tensor data must be non-null"); }
-    detail::rope_single_launch(positions, rotary_dim, theta, x, stream);
+    detail::rope_single_launch(positions, rotary_dim, theta, yarn, x, stream);
 }
 
 } // namespace ninfer::ops

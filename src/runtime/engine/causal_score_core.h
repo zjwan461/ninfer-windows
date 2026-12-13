@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/device.h"
-#include "ninfer/types.h"
+#include "core/device_wait.h"
+#include "ninfer/observability/resources.h"
+#include "ninfer/observability/snapshot.h"
 #include "runtime/engine/kv_capacity.h"
 
 #include <condition_variable>
@@ -10,6 +12,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -30,7 +33,9 @@ public:
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
+            std::optional<DeviceWaitWatch> watched;
             try {
+                watched.emplace(device_, "scoring worker");
                 device_.bind_to_current_thread();
                 startup.set_value();
             } catch (...) {
@@ -48,12 +53,17 @@ public:
     }
 
     ~CausalScoreCore() noexcept {
+        stop();
+        if (worker_.joinable()) { worker_.join(); }
+    }
+
+    // Refuses new calls; a call already accepted still completes.
+    void stop() noexcept {
         {
             std::lock_guard lock(queue_mutex_);
             stopping_ = true;
         }
         queue_cv_.notify_all();
-        if (worker_.joinable()) { worker_.join(); }
     }
 
     CausalScoreCore(const CausalScoreCore&)            = delete;
@@ -95,19 +105,21 @@ public:
         return out;
     }
 
-    // The scoring core has no failure latch of its own - a failed score throws to its
-    // caller rather than latching - so it is healthy until it is stopping.
-    [[nodiscard]] bool healthy() const noexcept {
-        std::lock_guard lock(queue_mutex_);
-        return !stopping_;
+    [[nodiscard]] RuntimeStats runtime_stats() const noexcept {
+        std::scoped_lock lock(execution_mutex_);
+        RuntimeStats out;
+        if constexpr (requires { instance_.program->expert_residency_stats(); }) {
+            out.experts = instance_.program->expert_residency_stats();
+        }
+        return out;
     }
-
-    [[nodiscard]] RuntimeStats runtime_stats() const noexcept { return {}; }
 
     [[nodiscard]] bool is_available() const {
         std::lock_guard lock(queue_mutex_);
         return !stopping_;
     }
+
+    [[nodiscard]] bool has_failed() const noexcept { return false; }
 
     void reset_memory_peaks() noexcept {
         try {

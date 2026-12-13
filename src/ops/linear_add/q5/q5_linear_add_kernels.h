@@ -2,7 +2,6 @@
 
 #include "core/weight.h"
 #include "core/tensor.h"
-#include "ops/common/rowsplit_a8_quantize.h"
 
 #include <cuda_runtime.h>
 
@@ -10,21 +9,44 @@ namespace ninfer::ops::detail {
 
 void q5_linear_add_split2_exact_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                        cudaStream_t stream);
-// T = 1..16 tensor-core split-K route (TileCols - 8 < T for its 8- or 16-column tile).
-void q5_linear_add_ksplit_mma_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                     cudaStream_t stream);
+void q5_linear_add_small_t_mma_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                      cudaStream_t stream);
 void q5_linear_add_mma_r64_c16_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                       cudaStream_t stream);
 void q5_linear_add_mma_r64_c24_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                      cudaStream_t stream);
+void q5_linear_add_mma_r64_c32_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                      cudaStream_t stream);
+void q5_linear_add_mma_r64_c64_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                       cudaStream_t stream);
 void q5_linear_add_mma_r64_c32_s3_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          cudaStream_t stream);
 void q5_linear_add_mma_r64_c32_s4_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          cudaStream_t stream);
-void q5_linear_add_mma_pipelined_r128_c64_launch(const Tensor& x, const Weight& w,
-                                                 Tensor& residual_out, cudaStream_t stream);
-// The pipelined tile over an A8 activation (quantized x of the same K and T).
-void q5_linear_add_a8_mma_pipelined_r128_c64_launch(const A8G64Activation& x, const Weight& w,
-                                                    Tensor& residual_out, cudaStream_t stream);
+void q5_linear_add_mma_r64_c128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                       cudaStream_t stream);
+
+// Upstream's launches over the unified templates (q5_linear_add_unified.cu).
+void q5_linear_add_unified_split2_exact_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void q5_linear_add_unified_sliced_r16_t8_launch(const Tensor&, const Weight&, Tensor&,
+                                                cudaStream_t);
+void q5_linear_add_unified_sliced_r16_t16_launch(const Tensor&, const Weight&, Tensor&,
+                                                 cudaStream_t);
+void q5_linear_add_unified_sliced_r16_t24_launch(const Tensor&, const Weight&, Tensor&,
+                                                 cudaStream_t);
+void q5_linear_add_unified_sliced_r32_t32_w4_s2_launch(const Tensor&, const Weight&, Tensor&,
+                                                       cudaStream_t);
+void q5_linear_add_unified_sliced_r32_t24_pairwise_launch(const Tensor&, const Weight&, Tensor&,
+                                                          cudaStream_t);
+void q5_linear_add_unified_sliced_r32_t32_w4_s1_launch(const Tensor&, const Weight&, Tensor&,
+                                                       cudaStream_t);
+void q5_linear_add_unified_sliced_r32_t32_w2_s2_launch(const Tensor&, const Weight&, Tensor&,
+                                                       cudaStream_t);
+void q5_linear_add_unified_sliced_r32_t64_w2_s1_launch(const Tensor&, const Weight&, Tensor&,
+                                                       cudaStream_t);
+void q5_linear_add_unified_mma_r32_t32_k128_launch(const Tensor&, const Weight&, Tensor&,
+                                                   cudaStream_t);
+void q5_linear_add_unified_mma_r32_t128_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void q5_linear_add_unified_mma_r64_t128_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
 } // namespace ninfer::ops::detail

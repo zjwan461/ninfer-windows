@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/types_fwd.h"
 #include "serve/request_events.h"
 
 #include <cstdint>
@@ -25,9 +26,6 @@ struct OperationalRecord {
     std::string message;
 };
 
-// Human-readable finish reason, shared by the console log and the monitor.
-[[nodiscard]] const char* finish_reason_name(ninfer::FinishReason reason) noexcept;
-
 [[nodiscard]] OperationalRecord render_request_start(const RequestLogContext& context);
 [[nodiscard]] OperationalRecord render_request_rejected(const RequestRejectionLogContext& context);
 [[nodiscard]] OperationalRecord render_request_done(const RequestLogContext& context,
@@ -39,6 +37,12 @@ render_tool_call_fallback(const RequestLogContext& context, const GenerationOutc
 [[nodiscard]] OperationalRecord render_response_failure(std::uint64_t request_id,
                                                         const RequestFailure& failure);
 [[nodiscard]] OperationalRecord render_throughput(const ThroughputReport& report);
+
+// Process-wide switch for colouring the operational stats lines. The serve sets this
+// from --log-colours (default off) before logging starts; the [timestamp] [level]
+// prefix rendered by the sink pattern stays plain.
+void set_operational_log_colours(bool enabled);
+[[nodiscard]] bool operational_log_colours_enabled();
 
 class OperationalLog {
 public:
@@ -53,6 +57,12 @@ public:
     void http_failure(std::string_view endpoint, const RequestFailure& failure,
                       std::string_view request_id = {}) const;
     void engine_capacity(const GenerationService& service) const;
+    void slot_saved(std::uint32_t slot, std::string_view filename,
+                    const ninfer::SlotSaveResult& result) const;
+    void slot_restored(std::uint32_t slot, std::string_view filename,
+                       const ninfer::SlotRestoreResult& result) const;
+    void slot_erased(std::uint32_t slot, std::uint32_t tokens) const;
+    void slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const;
     void warmup_started() const;
     void warmup_complete(double seconds) const;
     void warmup_failure(double seconds, std::string_view detail) const;
@@ -60,11 +70,16 @@ public:
     void listen_failure(std::string_view host, int port) const;
     void server_ready(std::string_view host, int port, std::string_view model_id,
                       bool auth_enabled) const;
+    // The URLs to open: a wildcard bind address is not a destination a browser accepts, so it is
+    // announced through loopback, followed by the WebUI when one is served and the API base.
+    void server_urls(std::string_view host, int port, bool webui) const;
     void server_stopped() const;
+    void engine_failure() const;
     void server_failure(bool serving, std::string_view detail) const;
+    // Writes a record rendered elsewhere, such as the stop policy's (serve/stop_control.h).
+    void write(OperationalRecord record) const;
 
 private:
-    void write(OperationalRecord record) const;
 
     std::shared_ptr<spdlog::logger> logger_;
 };

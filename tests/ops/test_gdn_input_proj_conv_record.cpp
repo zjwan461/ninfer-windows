@@ -1,5 +1,7 @@
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
@@ -11,8 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -23,6 +27,36 @@ namespace {
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
+
+int test_record_capacity_domain() {
+    int failures       = 0;
+    const auto rejects = [&](auto&& query) {
+        try {
+            (void)query();
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find("B/T domain") != std::string_view::npos) {
+                return;
+            }
+        }
+        std::cerr << "record workspace did not reject unsupported B/T domain\n";
+        ++failures;
+    };
+    for (const auto [batch, width] : {std::pair{2, 17}, {8, 32}, {2, 64}, {1, 65}, {1, 1}}) {
+        for (int values : {4096, 6144}) {
+            rejects([&] {
+                return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                    kQueryRows, kKeyRows, values, batch, width, width);
+            });
+        }
+        for (auto qtype : {QType::NVFP4, QType::FP8_E4M3FN_ROW_BF16}) {
+            rejects([&] {
+                return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                    qtype, 16384, 5120, ops::LinearPolicy::A16Only, batch, width, width);
+            });
+        }
+    }
+    return failures;
+}
 
 std::vector<std::uint16_t> make_bf16_bits(std::size_t elements, std::uint32_t seed, float low,
                                           float high) {
@@ -173,7 +207,9 @@ int run_case(std::string_view label, std::int32_t hidden, std::int32_t value_row
     launch();
     CUDA_CHECK(cudaStreamSynchronize(stream));
     auto activation_bits = bf16_bits(activation);
-    if (width == 2 || width == 9 || width == 16) {
+    if (width == 2 || width == 9 || width == 10 || width == 16) {
+        // 2 is the bottom of the Q5 parent's split4 band, 9 the count that used to be its top, 10 the
+        // count that is its top now, and 16 a grouped representative extent.
         cudaGraph_t graph;
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -264,10 +300,11 @@ int run_q4_q5() {
     const auto run = [&](std::int32_t width, std::int32_t batch, std::vector<std::int32_t> valid,
                          std::uint32_t seed) {
         const std::size_t snapshot_bytes =
-            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                kQueryRows, kKeyRows, kValueRows, batch, width, width);
-        const std::size_t record_bytes = ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-            kQueryRows, kKeyRows, kValueRows, batch, width, width);
+            ops::gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
+                QType::Q4_G64_FP16, QType::Q5_G64_FP16, batch, width, width);
+        const std::size_t record_bytes =
+            ops::gdn_input_proj_split_conv_record_workspace_capacity_bytes(
+                QType::Q4_G64_FP16, QType::Q5_G64_FP16, batch, width, width);
         return run_case(
             "Q4/Q5 B=" + std::to_string(batch) + " T=" + std::to_string(width), kHidden, kValueRows,
             kZRows, width, batch, std::move(valid), snapshot_bytes, record_bytes,
@@ -293,8 +330,70 @@ int run_q4_q5() {
     }
     failures += run(5, 3, {5, 3, 1}, 1491U);
     failures += run(4, 4, {4, 3, 2, 1}, 1492U);
+    // R7-review trial: the batched organisation whose aggregate column count is 8, which is inside the
+    // range the fused template covers when the request is read from the flattened token axis. The dense
+    // case checks the history reload at the request boundary, and the masked one additionally puts an
+    // invalid tail in the second request, so the boundary is checked next to a zeroed column.
+    failures += run(4, 2, {}, 1493U);
+    failures += run(4, 2, {4, 2}, 1494U);
+    for (int width = 17; width <= 64; ++width) {
+        failures += run(width, 1, {}, 2400U + width);
+        failures += run(width, 1, {width / 2}, 2450U + width);
+    }
     failures += qk.verify_preserved("Q4 record qk weight");
     failures += value_z.verify_preserved("Q5 record value/z weight");
+    return failures;
+}
+
+// The ternary pair under both policies: A16 and the integer-activation routes, whose records must
+// stay bit-identical to a snapshot run under the same policy.
+int run_t2() {
+    constexpr std::int32_t kHidden    = 5120;
+    constexpr std::int32_t kValueRows = 6144;
+    constexpr std::int32_t kZRows     = 6144;
+    DevicePackedWeight qk(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 4096, kHidden, 1411U));
+    DevicePackedWeight value_z(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 12288, kHidden, 1413U));
+
+    int failures   = 0;
+    const auto run = [&](ops::LinearPolicy policy, std::int32_t width, std::int32_t batch,
+                         std::vector<std::int32_t> valid, std::uint32_t seed) {
+        const std::size_t snapshot_bytes =
+            ops::gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
+                QType::T2_G128_FP16, QType::T2_G128_FP16, policy, batch, width, width);
+        const std::size_t record_bytes =
+            ops::gdn_input_proj_split_conv_record_workspace_capacity_bytes(
+                QType::T2_G128_FP16, QType::T2_G128_FP16, policy, batch, width, width);
+        const std::string tag = policy == ops::LinearPolicy::A16Only ? "T2 A16" : "T2 A8I";
+        return run_case(
+            tag + " B=" + std::to_string(batch) + " T=" + std::to_string(width), kHidden,
+            kValueRows, kZRows, width, batch, std::move(valid), snapshot_bytes, record_bytes,
+            [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid_columns,
+                const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
+                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                ops::gdn_input_proj_conv_snapshot(x, qk.view(), value_z.view(), conv, state,
+                                                  valid_columns, initial, snapshot_base, q, k, v, z,
+                                                  policy, workspace, stream);
+            },
+            [&](const Tensor& x, const Tensor& conv, const Tensor& state,
+                const Tensor& valid_columns, const Tensor& initial, Tensor& record, Tensor& q,
+                Tensor& k, Tensor& v, Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                ops::gdn_input_proj_conv_record(x, qk.view(), value_z.view(), conv, state,
+                                                valid_columns, initial, record, q, k, v, z, policy,
+                                                workspace, stream);
+            },
+            seed);
+    };
+    for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8Int}) {
+        for (int width : {2, 4, 8, 16}) {
+            failures += run(policy, width, 1, {}, 1420U + width);
+            failures += run(policy, width, 8, ragged(width, 8), 1460U + width);
+        }
+        failures += run(policy, 5, 3, {5, 3, 1}, 1493U);
+    }
+    failures += qk.verify_preserved("T2 record qk weight");
+    failures += value_z.verify_preserved("T2 record value/z weight");
     return failures;
 }
 
@@ -334,6 +433,10 @@ int run_q8() {
     failures += run(2, 1, {1}, 1511U);
     failures += run(16, 1, {}, 1521U);
     failures += run(16, 8, {16, 13, 9, 7, 5, 3, 2, 1}, 1531U);
+    for (int width = 17; width <= 64; ++width) {
+        failures += run(width, 1, {}, 2500U + width);
+        failures += run(width, 1, {width / 2}, 2550U + width);
+    }
     failures += parent.verify_preserved("Q8 record parent weight");
     return failures;
 }
@@ -378,13 +481,27 @@ int run_nvfp4() {
             },
             seed);
     };
+    // AllowA4 has no route on sm_86; the wrapper skips only genuine engine refusals, so the
+    // A16 half of this sweep is still checked in full.
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA4}) {
-#ifdef NINFER_SM86
-        if (policy == ops::LinearPolicy::AllowA4) continue; // no A4 tensor cores on sm_86/sm_89
-#endif
+        const std::string tag = policy == ops::LinearPolicy::A16Only
+                                    ? "gdn_input_proj_conv_record NVFP4 A16"
+                                    : "gdn_input_proj_conv_record NVFP4 A4";
         for (int width = 2; width <= 16; ++width) {
-            failures += run(width, 1, {}, policy, 1600U + width);
-            failures += run(width, 8, ragged(width, 8), policy, 1650U + width);
+            failures += run_case_allowing_arch_skip(tag + " W=" + std::to_string(width), [&] {
+                return run(width, 1, {}, policy, 1600U + width);
+            });
+            failures += run_case_allowing_arch_skip(tag + " ragged W=" + std::to_string(width), [&] {
+                return run(width, 8, ragged(width, 8), policy, 1650U + width);
+            });
+        }
+        for (int width = 17; width <= 64; ++width) {
+            failures += run_case_allowing_arch_skip(tag + " W=" + std::to_string(width), [&] {
+                return run(width, 1, {}, policy, 2600U + width);
+            });
+            failures += run_case_allowing_arch_skip(tag + " half W=" + std::to_string(width), [&] {
+                return run(width, 1, {width / 2}, policy, 2650U + width);
+            });
         }
     }
     failures += parent.verify_preserved("NVFP4 record parent weight");
@@ -423,12 +540,29 @@ int run_fp8() {
         quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, 1701U));
     int failures = 0;
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+        const std::string tag = policy == ops::LinearPolicy::A16Only
+                                    ? "gdn_input_proj_conv_record FP8 A16"
+                                    : "gdn_input_proj_conv_record FP8 A8";
         for (int width = 2; width <= 16; ++width) {
-            failures += run_fp8_case(parent, width, 1, {}, policy, 1700U + width);
-            failures += run_fp8_case(parent, width, 8, ragged(width, 8), policy, 1750U + width);
+            failures += run_case_allowing_arch_skip(tag + " W=" + std::to_string(width), [&] {
+                return run_fp8_case(parent, width, 1, {}, policy, 1700U + width);
+            });
+            failures += run_case_allowing_arch_skip(tag + " ragged W=" + std::to_string(width), [&] {
+                return run_fp8_case(parent, width, 8, ragged(width, 8), policy, 1750U + width);
+            });
         }
         for (int batch : {2, 3, 4}) {
-            failures += run_fp8_case(parent, 4, batch, ragged(4, batch), policy, 1810U + batch);
+            failures += run_case_allowing_arch_skip(tag + " B=" + std::to_string(batch), [&] {
+                return run_fp8_case(parent, 4, batch, ragged(4, batch), policy, 1810U + batch);
+            });
+        }
+        for (int width = 17; width <= 64; ++width) {
+            failures += run_case_allowing_arch_skip(tag + " W=" + std::to_string(width), [&] {
+                return run_fp8_case(parent, width, 1, {}, policy, 2700U + width);
+            });
+            failures += run_case_allowing_arch_skip(tag + " half W=" + std::to_string(width), [&] {
+                return run_fp8_case(parent, width, 1, {width / 2}, policy, 2750U + width);
+            });
         }
     }
     failures += parent.verify_preserved("FP8 record parent weight");
@@ -443,8 +577,9 @@ int main() {
         return 77;
     }
 
-    int failures = 0;
+    int failures = test_record_capacity_domain();
     failures += run_q4_q5();
+    failures += run_t2();
     failures += run_q8();
     failures += run_nvfp4();
     failures += run_fp8();

@@ -1,7 +1,13 @@
+#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/gdn_gating_proj.h"
+#include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/weight_input.h"
 
+#include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 
@@ -12,7 +18,9 @@
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -31,12 +39,24 @@ constexpr Geometry kQwen27{"qwen3_6_27b", 5120, 48, false};
 constexpr Geometry kQwen38Parent{"qwen3_8_27b_parent", 5120, 48, true};
 constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
 
-constexpr ReductionCriterion kGdnProjectionFp32{/*relative_l2=*/1.4e-6,
+#if defined(NINFER_SFU_SOFTPLUS) && NINFER_SFU_SOFTPLUS
+// The SFU softplus carries lg2.approx's error, about 2e-6 of the result.
+constexpr ReductionCriterion kGdnProjectionFp32{/*relative_l2=*/4.0e-6,
                                                 /*gross_absolute=*/5.0e-7,
-                                                /*gross_relative_to_max_reference=*/2.5e-6};
+                                                /*gross_relative_to_max_reference=*/5.0e-6};
+#else
+// Sized for the unsplit MMA route, the least accurate registered projection route: it chains all
+// 320 K tiles into one fp32 accumulator where a split-K route chains K/SplitK and reduces across
+// the grid, so its rounding error measures 5-8x theirs. It covers T >= 4097 everywhere, and the
+// planner also falls back to it when a split cooperative grid exceeds device residency: on an
+// 82-SM laptop RTX 5090 that is T = 1024, whose split8 grid of 192 CTAs does not fit 164.
+constexpr ReductionCriterion kGdnProjectionFp32{/*relative_l2=*/2.0e-6,
+                                                /*gross_absolute=*/5.0e-7,
+                                                /*gross_relative_to_max_reference=*/5.0e-6};
+#endif
 constexpr ReductionCriterion kGdnNormOutputBf16{/*relative_l2=*/1.75e-3,
                                                 /*gross_absolute=*/1.0e-4,
-                                                /*gross_relative_to_max_reference=*/4.0e-3};
+                                                /*gross_relative_to_max_reference=*/kBf16GrossRelativeFloor};
 // FP32 public controls permit 16-bit private operands/materialization. The gross cap includes
 // propagated BF16 staging error; relative L2 remains the accuracy gate for the full formula.
 constexpr ReductionCriterion kGdnNormControlFp32{/*relative_l2=*/8.0e-4,
@@ -452,7 +472,7 @@ int run_norm_projection_case(const Geometry& geometry, std::int32_t tokens, std:
 }
 
 int verify_workspace_capacity_contract(const Geometry& geometry,
-                                       std::initializer_list<std::int32_t> route_endpoints) {
+                                       const std::vector<std::int32_t>& route_endpoints) {
     const std::int32_t last = *std::max_element(route_endpoints.begin(), route_endpoints.end());
     const std::size_t interval =
         ops::gdn_gating_proj_workspace_capacity_bytes(geometry.heads, geometry.hidden, 1, last);
@@ -482,7 +502,347 @@ int verify_workspace_capacity_contract(const Geometry& geometry,
     return failures;
 }
 
+// Both sides of every width where this device's plan changes schedule, with the interval's ends.
+std::vector<std::int32_t> plan_endpoints(const Geometry& geometry, std::int32_t sm_count,
+                                         std::int32_t last) {
+    const auto schedule = [&](std::int32_t cols) {
+        return ninfer::ops::detail::bf16_gdn_gating_resolve_plan(
+                   {geometry.heads, geometry.hidden, cols}, sm_count)
+            .schedule;
+    };
+    std::vector<std::int32_t> endpoints{1, last};
+    for (std::int32_t cols = 2; cols <= last; ++cols) {
+        if (schedule(cols) != schedule(cols - 1)) {
+            endpoints.push_back(cols - 1);
+            endpoints.push_back(cols);
+        }
+    }
+    return endpoints;
+}
+
+// Which schedule the projection gets on devices with different SM counts. The route table was
+// tuned on 82 SMs and its cooperative schedules need their whole grid resident, so a smaller device
+// (a 48-SM RTX A4000), or one whose SMs hold fewer CTAs, must fall through to a less-split schedule
+// while a route that fits is kept exactly.
+namespace sm_count_routes {
+
+using ninfer::ops::detail::Bf16GdnGatingPlan;
+using Id = ninfer::ops::detail::Bf16GdnGatingScheduleId;
+
+int failures = 0;
+
+void check(bool condition, const std::string& what) {
+    if (!condition) {
+        std::cerr << "FAIL: " << what << '\n';
+        ++failures;
+    }
+}
+
+struct Geometry {
+    const char* label;
+    std::int32_t heads;
+    std::int32_t rows;
+    std::int32_t tile_cols;
+    std::int32_t row_tiles;
+};
+
+constexpr Geometry k27{"27B", 48, 5120, 128, 3};
+constexpr Geometry k35{"35B-A3B", 32, 2048, 64, 2};
+
+// The tuned table on 82 SMs, restated from the tuning notes rather than read back from the code.
+Id tuned(const Geometry& g, std::int32_t cols) {
+    if (g.heads == 48) {
+        if (cols == 1) { return Id::GemvPairedRows; }
+        if (cols <= 8) { return Id::SmallTSplit10; }
+        if (cols <= 768) { return Id::MmaCooperativeSplit8; }
+        if (cols <= 1664) { return Id::MmaCooperativeSplit4; }
+        if (cols <= 3456) { return Id::MmaCooperativeSplit2; }
+        return Id::MmaUnsplit;
+    }
+    if (cols <= 127) { return Id::MmaCooperativeSplit16; }
+    if (cols <= 960) { return Id::MmaCooperativeSplit8; }
+    if (cols <= 1920) { return Id::MmaCooperativeSplit4; }
+    if (cols <= 3904) { return Id::MmaCooperativeSplit2; }
+    return Id::MmaUnsplit;
+}
+
+std::int32_t split_of(Id schedule) {
+    switch (schedule) {
+    case Id::MmaCooperativeSplit32: return 32;
+    case Id::MmaCooperativeSplit16: return 16;
+    case Id::MmaCooperativeSplit8: return 8;
+    case Id::MmaCooperativeSplit4: return 4;
+    case Id::MmaCooperativeSplit2: return 2;
+    default: return 0; // not cooperative
+    }
+}
+
+// Resident CTAs per SM of each cooperative schedule on this device: the compiled kernels'
+// occupancy, which the plan reads too (two 27B CTAs and two to four 35B ones on sm_86, fewer on a
+// Turing SM's 64 KiB of shared memory).
+std::int32_t ctas_per_sm(const Geometry& g, Id schedule) {
+    return ninfer::ops::detail::bf16_gdn_gating_proj_mma_resident_ctas_per_sm(g.heads == 32,
+                                                                              split_of(schedule));
+}
+
+bool grid_fits(const Geometry& g, Id schedule, std::int32_t cols, std::int32_t sms) {
+    const std::int32_t split = split_of(schedule);
+    if (split == 0) { return true; }
+    const std::int64_t grid =
+        static_cast<std::int64_t>((cols + g.tile_cols - 1) / g.tile_cols) * g.row_tiles * split;
+    return grid <= static_cast<std::int64_t>(ctas_per_sm(g, schedule)) * sms;
+}
+
+int verify_plan_across_sm_counts() {
+    constexpr std::int32_t kWidths = 6000;
+    // 82 SMs is the device the table was tuned on: where this device's occupancy holds a tuned
+    // route there (every width on sm_86), the plan must keep it.
+    constexpr std::int32_t kSmCounts[] = {84, 82, 72, 68, 48, 40, 30, 28};
+    // The tuned occupancy, restated from the tuning notes: on an sm_86 part the compiled kernels
+    // must still hold it, or the tuned table no longer fits the device it was tuned on.
+    int device = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+        major == 8 && minor == 6) {
+        for (const Id schedule :
+             {Id::MmaCooperativeSplit8, Id::MmaCooperativeSplit4, Id::MmaCooperativeSplit2}) {
+            check(ctas_per_sm(k27, schedule) == 2, "27B: sm_86 occupancy of a cooperative split");
+        }
+        check(ctas_per_sm(k35, Id::MmaCooperativeSplit32) == 2, "35B: sm_86 split-32 occupancy");
+        check(ctas_per_sm(k35, Id::MmaCooperativeSplit16) == 4, "35B: sm_86 split-16 occupancy");
+        for (const Id schedule :
+             {Id::MmaCooperativeSplit8, Id::MmaCooperativeSplit4, Id::MmaCooperativeSplit2}) {
+            check(ctas_per_sm(k35, schedule) == 3, "35B: sm_86 occupancy of a cooperative split");
+        }
+    }
+    for (const Geometry& g : {k27, k35}) {
+        // A device with fewer SMs never gets a grid it cannot hold, and only leaves the tuned route
+        // when that route does not fit, moving to a schedule that splits K no more.
+        for (const std::int32_t sms : kSmCounts) {
+            for (std::int32_t cols = 1; cols <= kWidths; ++cols) {
+                const Bf16GdnGatingPlan plan = ninfer::ops::detail::bf16_gdn_gating_resolve_plan(
+                    {g.heads, g.rows, cols}, sms);
+                const std::string where = std::string(g.label) + ": " + std::to_string(sms) +
+                                          " SMs, " + std::to_string(cols) + " columns";
+                check(grid_fits(g, plan.schedule, cols, sms), where + " got a grid that is not resident");
+                const Id preferred = tuned(g, cols);
+                if (grid_fits(g, preferred, cols, sms)) {
+                    check(plan.schedule == preferred, where + " left a tuned route that fits");
+                } else {
+                    check(split_of(plan.schedule) < split_of(preferred),
+                          where + " did not move to a less-split schedule");
+                }
+            }
+        }
+        // Naming a schedule that does not fit is an error, not a silent substitution.
+        bool threw = false;
+        try {
+            (void)ninfer::ops::detail::bf16_gdn_gating_resolve_candidate(
+                Id::MmaCooperativeSplit8, {g.heads, g.rows, 1024}, 30);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, std::string(g.label) + ": an over-large candidate was accepted");
+    }
+    // The 35B's decode and verification calls take the fused SIMT route (one CTA a head) on every
+    // device; wider ones run the norm first and keep the gating's resident plan.
+    using NormId = ninfer::ops::detail::Bf16GdnNormGatingScheduleId;
+    for (const std::int32_t sms : kSmCounts) {
+        for (std::int32_t cols = 1; cols <= 64; ++cols) {
+            const auto plan = ninfer::ops::detail::bf16_gdn_norm_gating_resolve_plan(
+                {k35.heads, k35.rows, cols}, sms);
+            const std::string where = "35B norm gating: " + std::to_string(sms) + " SMs, " +
+                                      std::to_string(cols) + " columns";
+            const bool simt         = cols <= ninfer::ops::detail::kFusedSimt35Columns;
+            check(plan.schedule == (simt ? NormId::FusedSimt35 : NormId::Composed),
+                  where + " chose the wrong route");
+            check(grid_fits(k35, plan.control.schedule, cols, sms),
+                  where + " got a control grid that is not resident");
+        }
+    }
+    if (failures != 0) { std::cerr << failures << " gating plan failures\n"; }
+    return failures;
+}
+
+} // namespace sm_count_routes
+
 } // namespace
+
+// gdn_norm_gating_proj_rotated must write g and beta word for word as gdn_norm_gating_proj does,
+// and h as gdn_norm_gating_proj followed by hadamard_transform, on every norm/control route.
+int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution) {
+    constexpr float kEps               = 1.0e-6f;
+    const Geometry& geometry           = kQwen27;
+    const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
+    const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
+    std::vector<float> x(h_elements), norm_weight(geometry.hidden), signs(geometry.hidden);
+    std::vector<float> a_weight(std::size_t(geometry.heads) * geometry.hidden),
+        b_weight(a_weight.size());
+    std::vector<float> a_log(geometry.heads), dt_bias(geometry.heads);
+    fill_uniform(x, seed, -1.0f, 1.0f);
+    fill_uniform(norm_weight, seed + 1, -0.2f, 0.2f);
+    fill_uniform(a_weight, seed + 2, -0.015f, 0.015f);
+    fill_uniform(b_weight, seed + 3, -0.015f, 0.015f);
+    fill_uniform(a_log, seed + 4, -2.0f, 1.0f);
+    fill_uniform(dt_bias, seed + 5, -1.0f, 1.0f);
+    fill_uniform(signs, seed + 6, -1.0f, 1.0f);
+    for (auto& sign : signs) sign = sign < 0.0f ? -1.0f : 1.0f;
+    round_to_bf16(x);
+    round_to_bf16(norm_weight);
+    round_to_bf16(a_weight);
+    round_to_bf16(b_weight);
+    DeviceBuffer device_x     = to_device(bf16_bits(x)),
+                 device_norm  = to_device(bf16_bits(norm_weight)),
+                 device_a     = to_device(bf16_bits(a_weight)),
+                 device_b     = to_device(bf16_bits(b_weight)),
+                 device_signs = to_device(bf16_bits(signs)), device_a_log = to_device(a_log),
+                 device_dt_bias = to_device(dt_bias);
+    DeviceBuffer h_primal(h_elements * 2), h_composed(h_elements * 2),
+        g_primal(control_elements * 4), beta_primal(control_elements * 4);
+    GuardedDeviceBuffer h_rotated(h_elements * 2), g_rotated(control_elements * 4),
+        beta_rotated(control_elements * 4);
+    h_rotated.fill(0xff);
+    g_rotated.fill(0xff);
+    beta_rotated.fill(0xff);
+    Tensor tx(device_x.p, DType::BF16, {geometry.hidden, tokens}),
+        tn(device_norm.p, DType::BF16, {geometry.hidden}),
+        ts(device_signs.p, DType::BF16, {geometry.hidden}),
+        ta(device_a_log.p, DType::FP32, {geometry.heads}),
+        td(device_dt_bias.p, DType::FP32, {geometry.heads});
+    Tensor thp(h_primal.p, DType::BF16, {geometry.hidden, tokens}),
+        thc(h_composed.p, DType::BF16, {geometry.hidden, tokens}),
+        tgp(g_primal.p, DType::FP32, {geometry.heads, tokens}),
+        tbp(beta_primal.p, DType::FP32, {geometry.heads, tokens});
+    Tensor thr(h_rotated.data(), DType::BF16, {geometry.hidden, tokens}),
+        tgr(g_rotated.data(), DType::FP32, {geometry.heads, tokens}),
+        tbr(beta_rotated.data(), DType::FP32, {geometry.heads, tokens});
+    const auto wa = bf16_weight(device_a.p, geometry.heads, geometry.hidden);
+    const auto wb = bf16_weight(device_b.p, geometry.heads, geometry.hidden);
+    const auto capacity =
+        std::max<std::size_t>(ops::gdn_norm_gating_proj_workspace_capacity_bytes(
+                                  geometry.heads, geometry.hidden, tokens, tokens),
+                              256);
+    DeviceBuffer scratch(capacity);
+    WorkspaceArena workspace(DeviceSpan{scratch.p, capacity});
+    ops::gdn_norm_gating_proj(tx, tn, kEps, wa, wb, ta, td, workspace, thp, tgp, tbp, execution);
+    ops::hadamard_transform(thp, ts, false, thc, execution.stream);
+    ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, thr, tgr, tbr,
+                                      execution);
+    cuda_synchronize(execution.stream);
+    const std::string label = "gdn_norm_gating_proj_rotated T=" + std::to_string(tokens);
+    int failures            = verify_exact((label + " h").c_str(),
+                                           from_device<std::uint16_t>(h_rotated.data(), h_elements),
+                                           from_device<std::uint16_t>(h_composed, h_elements));
+    failures += verify_exact((label + " g").c_str(),
+                             from_device<std::uint32_t>(g_rotated.data(), control_elements),
+                             from_device<std::uint32_t>(g_primal, control_elements));
+    failures += verify_exact((label + " beta").c_str(),
+                             from_device<std::uint32_t>(beta_rotated.data(), control_elements),
+                             from_device<std::uint32_t>(beta_primal, control_elements));
+    failures += h_rotated.verify_guards(label + " h guards");
+    return failures;
+}
+
+// A non-null vector_input leaves h, g and beta word for word as they are without it, and holds
+// exactly the q8_1 vector activation gguf::quantize_vector_activation makes of that h, in the
+// planar or the transposed form, on the fused route and on the routes that quantize the h they
+// wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis. A parent
+// geometry runs the overload of one [a; b] parent weight (the 35B's storage), never rotated.
+int run_vector_input_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
+                          DeviceExecutionView execution, bool rotated, bool transposed) {
+    constexpr float kEps               = 1.0e-6f;
+    const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
+    const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
+    std::vector<float> x(h_elements), norm_weight(geometry.hidden);
+    std::vector<float> a_weight(std::size_t(geometry.heads) * geometry.hidden),
+        b_weight(a_weight.size());
+    std::vector<float> a_log(geometry.heads), dt_bias(geometry.heads);
+    fill_uniform(x, seed, -1.0f, 1.0f);
+    fill_uniform(norm_weight, seed + 1, -0.2f, 0.2f);
+    fill_uniform(a_weight, seed + 2, -0.015f, 0.015f);
+    fill_uniform(b_weight, seed + 3, -0.015f, 0.015f);
+    fill_uniform(a_log, seed + 4, -2.0f, 1.0f);
+    fill_uniform(dt_bias, seed + 5, -1.0f, 1.0f);
+    std::vector<float> signs(geometry.hidden);
+    fill_uniform(signs, seed + 6, -1.0f, 1.0f);
+    for (float& sign : signs) sign = sign < 0.0f ? -1.0f : 1.0f;
+    // A zero block (d = 0) and one value far above the rest of its block.
+    std::fill(x.begin(), x.begin() + 32, 0.0f);
+    x[100] = 900.0f;
+    round_to_bf16(x);
+    round_to_bf16(norm_weight);
+    round_to_bf16(a_weight);
+    round_to_bf16(b_weight);
+    auto parent_bits         = bf16_bits(a_weight);
+    const auto b_weight_bits = bf16_bits(b_weight);
+    parent_bits.insert(parent_bits.end(), b_weight_bits.begin(), b_weight_bits.end());
+    DeviceBuffer device_x = to_device(bf16_bits(x)), device_norm = to_device(bf16_bits(norm_weight)),
+                 device_a = to_device(bf16_bits(a_weight)), device_b = to_device(b_weight_bits),
+                 device_parent = to_device(parent_bits), device_a_log = to_device(a_log),
+                 device_dt_bias = to_device(dt_bias), device_signs = to_device(bf16_bits(signs));
+    DeviceBuffer h_plain(h_elements * 2), g_plain(control_elements * 4),
+        beta_plain(control_elements * 4), h_vector(h_elements * 2), g_vector(control_elements * 4),
+        beta_vector(control_elements * 4);
+    const std::size_t q8_bytes = ops::gguf::vector_activation_bytes(geometry.hidden, tokens);
+    GuardedDeviceBuffer q8(q8_bytes);
+    DeviceBuffer q8_reference(q8_bytes);
+    q8.fill(0xff);
+    Tensor tx(device_x.p, DType::BF16, {geometry.hidden, tokens}),
+        tn(device_norm.p, DType::BF16, {geometry.hidden}),
+        ta(device_a_log.p, DType::FP32, {geometry.heads}),
+        td(device_dt_bias.p, DType::FP32, {geometry.heads});
+    Tensor thp(h_plain.p, DType::BF16, {geometry.hidden, tokens}),
+        tgp(g_plain.p, DType::FP32, {geometry.heads, tokens}),
+        tbp(beta_plain.p, DType::FP32, {geometry.heads, tokens});
+    Tensor thv(h_vector.p, DType::BF16, {geometry.hidden, tokens}),
+        tgv(g_vector.p, DType::FP32, {geometry.heads, tokens}),
+        tbv(beta_vector.p, DType::FP32, {geometry.heads, tokens});
+    const auto wa = bf16_weight(device_a.p, geometry.heads, geometry.hidden);
+    const auto wb = bf16_weight(device_b.p, geometry.heads, geometry.hidden);
+    const auto wab = bf16_weight(device_parent.p, 2 * geometry.heads, geometry.hidden);
+    const auto capacity =
+        std::max<std::size_t>(ops::gdn_norm_gating_proj_workspace_capacity_bytes(
+                                  geometry.heads, geometry.hidden, tokens, tokens),
+                              256);
+    DeviceBuffer scratch(capacity);
+    WorkspaceArena workspace(DeviceSpan{scratch.p, capacity});
+    const Tensor ts(device_signs.p, DType::BF16, {geometry.hidden});
+    const auto run = [&](Tensor& h, Tensor& g, Tensor& beta, void* vector_input) {
+        if (geometry.parent_weight) {
+            ops::gdn_norm_gating_proj(tx, tn, kEps, wab, ta, td, workspace, h, g, beta, execution,
+                                      vector_input, transposed);
+        } else if (rotated) {
+            ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, h, g,
+                                              beta, execution, vector_input, transposed);
+        } else {
+            ops::gdn_norm_gating_proj(tx, tn, kEps, wa, wb, ta, td, workspace, h, g, beta,
+                                      execution, vector_input, transposed);
+        }
+    };
+    run(thp, tgp, tbp, nullptr);
+    ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h_plain.p),
+                                          geometry.hidden, tokens, nullptr, q8_reference.p,
+                                          execution.stream, transposed);
+    run(thv, tgv, tbv, q8.data());
+    cuda_synchronize(execution.stream);
+    const std::string label = std::string(geometry.label) +
+                              (rotated ? " gdn_norm_gating_proj_rotated" : " gdn_norm_gating_proj") +
+                              " vector input T=" + std::to_string(tokens) +
+                              (transposed ? " transposed" : "");
+    int failures = verify_exact((label + " h").c_str(), from_device<std::uint16_t>(h_vector, h_elements),
+                                from_device<std::uint16_t>(h_plain, h_elements));
+    failures += verify_exact((label + " g").c_str(),
+                             from_device<std::uint32_t>(g_vector, control_elements),
+                             from_device<std::uint32_t>(g_plain, control_elements));
+    failures += verify_exact((label + " beta").c_str(),
+                             from_device<std::uint32_t>(beta_vector, control_elements),
+                             from_device<std::uint32_t>(beta_plain, control_elements));
+    failures += verify_exact((label + " q8").c_str(), from_device<std::uint8_t>(q8.data(), q8_bytes),
+                             from_device<std::uint8_t>(q8_reference, q8_bytes));
+    failures += q8.verify_guards(label + " q8 guards");
+    return failures;
+}
 
 int main() {
     if (cuda_unavailable()) {
@@ -493,17 +853,18 @@ int main() {
     DeviceContext device;
     const DeviceExecutionView execution{nullptr, device.multiprocessor_count()};
     const DeviceExecutionView norm_execution{device.stream, device.multiprocessor_count()};
-    int failures = 0;
-    failures += verify_workspace_capacity_contract(kQwen27, {1, 8, 1280, 2688, 2689});
-    failures += verify_workspace_capacity_contract(kQwen35, {1, 127, 1024, 2048, 4096, 4097});
+    int failures = sm_count_routes::verify_plan_across_sm_counts();
+    // Both sides of each route boundary of this device's plan (768/769, 1664/1665 and 3456/3457 on
+    // an 82-SM sm_86 part; residency moves them with the SM count and the SM's occupancy).
+    failures += verify_workspace_capacity_contract(
+        kQwen27, plan_endpoints(kQwen27, device.multiprocessor_count(), 3457));
+    failures += verify_workspace_capacity_contract(
+        kQwen35, plan_endpoints(kQwen35, device.multiprocessor_count(), 3905));
 
     // Every registered 27B projection route, including predicated and full token tiles, and both
-    // sides of each sm_89 route boundary. T=2689 (the MmaUnsplit onset) is exercised for
-    // launch legality by T=4097 instead: directly at the onset the unsplit single sequential
-    // FP32 accumulation misses the 1.4e-6 relative_l2 criterion by about 1e-5, the same known
-    // issue the sm_86 retune documents at its own onset. No serve configuration reaches the
-    // unsplit region: the largest legal prefill chunk (2688) still routes to split2.
-    for (const std::int32_t tokens : {1, 8, 9, 1024, 1280, 1281, 2048, 2688, 4097}) {
+    // sides of each sm_86 residency boundary (768/769, 1664/1665, 3456/3457).
+    for (const std::int32_t tokens :
+         {1, 8, 9, 768, 769, 1024, 1664, 1665, 2049, 3456, 3457, 4097}) {
         failures += run_projection_case(kQwen27, tokens,
                                         0x1000u + static_cast<std::uint32_t>(tokens), execution);
     }
@@ -541,6 +902,22 @@ int main() {
     for (int tokens : {2, 8, 15, 127, 128, 1024, 1025, 2048, 2049, 4097})
         failures += run_norm_projection_case(kQwen35, tokens, 0x7800u + tokens, norm_execution,
                                              tokens == 15);
+
+    for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
+        failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
+    // T 1 and 2 take the fused routes' one- and two-token tiles, 3 and 8 their two-token tile with
+    // a partial last one, 64 a route that quantizes the h it wrote; the 35B has no rotated form.
+    for (const Geometry* geometry : {&kQwen27, &kQwen35}) {
+        for (int tokens : {1, 2, 3, 8, 64}) {
+            for (const bool rotated : {false, true}) {
+                if (rotated && geometry->parent_weight) continue;
+                for (const bool transposed : {false, true}) {
+                    failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
+                                                      norm_execution, rotated, transposed);
+                }
+            }
+        }
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating_proj correctness\n";
     return failures == 0 ? 0 : 1;

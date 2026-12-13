@@ -1,7 +1,8 @@
 #include "core/weight.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_output.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_mma.cuh"
@@ -29,11 +30,15 @@ void launch_gemm(const Weight& weight, Tensor& qkv, Tensor& z, Nvfp4W4a4Workspac
                     (tokens + Schedule::kBlockM - 1) / Schedule::kBlockM);
     const Nvfp4W4a4MaterializedActivation activation{workspace.codes, workspace.scales};
     const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
-    nvfp4_w4a4_mma_kernel<Geometry, Schedule><<<grid, Schedule::kThreads, 0, stream>>>(
+    constexpr auto kernel =
+        nvfp4_w4a4_mma_kernel<Geometry, Schedule, Nvfp4IdentityEpilogue, Nvfp4GdnInputOutput>;
+    const std::size_t shared_bytes = nvfp4_w4a4_shared_bytes<Schedule, kernel>();
+    kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
         activation, static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), tokens, alpha, Nvfp4IdentityEpilogue{},
         Nvfp4GdnInputOutput{static_cast<__nv_bfloat16*>(qkv.data),
-                            static_cast<__nv_bfloat16*>(z.data)});
+                            static_cast<__nv_bfloat16*>(z.data)},
+        Nvfp4W4a4IdentityRows{}, Nvfp4W4a4IdentityTokens{}, Nvfp4W4a4MmaRasterRowFast{});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -41,6 +46,7 @@ void launch_gemm(const Weight& weight, Tensor& qkv, Tensor& z, Nvfp4W4a4Workspac
 
 void nvfp4_gdn_input_w4a4_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                  Nvfp4W4a4Workspace workspace, cudaStream_t stream) {
+    require_nvfp4_a4_card();
     const std::int32_t tokens = x.ne[1];
     launch_nvfp4_w4a4_quantize(
         x, weight, workspace,

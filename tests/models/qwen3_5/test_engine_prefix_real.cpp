@@ -1,20 +1,37 @@
+#include "guarded_main.h"
+#include "speculative_graft.h"
 #include "ninfer/engine.h"
+#include "runtime/engine/worker_fault.h"
 
+#include <chrono>
+#include <array>
+#include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <mutex>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <algorithm>
 #include <vector>
 
 namespace {
+
+// The anchor-spacing option only exists from the spacing commit on. Setting it through this
+// helper lets the same scenarios build against the pre-fix tree for an A/B baseline, where the
+// spacing silently stays at the old last-L rule.
+template <class CacheOptions>
+void set_anchor_spacing(CacheOptions& cache, std::uint32_t spacing) {
+    if constexpr (requires { cache.long_anchor_min_spacing_tokens; }) {
+        cache.long_anchor_min_spacing_tokens = spacing;
+    }
+}
 
 ninfer::EngineOptions engine_options(const char* artifact) {
     ninfer::EngineOptions options;
@@ -32,23 +49,6 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     return options;
 }
 
-// Fork-local: NINFER_PREFIX_REAL_KV_DTYPE selects the KV-cache storage every engine under test
-// uses (default fp8, upstream's choice). The production mode is rk4v4-e8, whose small-T decode
-// path no unit test covers, so the GPU window runs this E2E on it.
-ninfer::KvCacheStorage kv_cache_under_test() {
-    const char* value = std::getenv("NINFER_PREFIX_REAL_KV_DTYPE");
-    if (value == nullptr || *value == '\0') { return ninfer::KvCacheStorage::Fp8E4M3Row256; }
-    const std::string_view text(value);
-    if (text == "bf16") { return ninfer::KvCacheStorage::BFloat16; }
-    if (text == "int8") { return ninfer::KvCacheStorage::Int8Group64; }
-    if (text == "fp8") { return ninfer::KvCacheStorage::Fp8E4M3Row256; }
-    if (text == "rk8v4") { return ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    if (text == "rk4v4") { return ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
-    if (text == "rk4v4-e8") { return ninfer::KvCacheStorage::RK4V4E8; }
-    if (text == "rk2v4-e8") { return ninfer::KvCacheStorage::RK2V4E8; }
-    throw std::invalid_argument("NINFER_PREFIX_REAL_KV_DTYPE: unknown KV-cache storage");
-}
-
 ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
     ninfer::EngineOptions options;
     options.artifact_path                        = artifact;
@@ -60,7 +60,9 @@ ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
     options.speculative.proposal_head            = ninfer::ProposalHead::Optimized;
     options.max_concurrency                      = 1;
     options.max_pending_requests                 = 1;
-    options.context_cache.device_state_slots     = 1;
+    // This fixture asserts a complete Host restore. Extra Device checkpoint slots can leave the
+    // selected endpoint resident and turn the pressure request into a different valid scenario.
+    options.context_cache.device_state_slots     = 0;
     options.context_cache.host_state_slots       = 2;
     options.context_cache.host_kv_capacity_bytes = 256ULL << 20;
     options.context_cache.max_private_continuations         = 2;
@@ -114,7 +116,7 @@ ninfer::EngineOptions shared_rewrite_materialization_engine_options(const char* 
     options.max_context                      = 100000;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(100000);
     options.prefill_chunk                    = 1024;
-    options.kv_cache                         = kv_cache_under_test();
+    options.kv_cache                         = ninfer::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend              = ninfer::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens         = 3;
     options.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
@@ -126,28 +128,6 @@ ninfer::EngineOptions shared_rewrite_materialization_engine_options(const char* 
     options.context_cache.max_private_continuations         = 2;
     options.context_cache.max_shared_prefixes               = 2;
     options.context_cache.max_long_anchors_per_continuation = 0;
-    return options;
-}
-
-ninfer::EngineOptions shared_release_source_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
-    options.artifact_path                        = artifact;
-    options.max_context                          = 1024;
-    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(1024);
-    options.prefill_chunk                        = 256;
-    options.kv_cache                             = kv_cache_under_test();
-    options.speculative.backend                  = ninfer::SpeculativeBackend::None;
-    options.max_concurrency                      = 4;
-    options.max_pending_requests                 = 16;
-    // Deliberately generous: the private source must be removable only through the shared-prefix
-    // release path, never through State or KV pressure.
-    // Mirrors the deployed serve configuration that wedged.
-    options.context_cache.device_state_slots     = 4;
-    options.context_cache.host_state_slots       = 8;
-    options.context_cache.host_kv_capacity_bytes = 512ULL << 20;
-    options.context_cache.max_private_continuations         = 8;
-    options.context_cache.max_shared_prefixes               = 4;
-    options.context_cache.max_long_anchors_per_continuation = 2;
     return options;
 }
 
@@ -166,6 +146,41 @@ ninfer::EngineOptions private_long_anchor_engine_options(const char* artifact) {
     options.context_cache.max_private_continuations         = 2;
     options.context_cache.max_shared_prefixes               = 0;
     options.context_cache.max_long_anchors_per_continuation = 1;
+    return options;
+}
+
+ninfer::EngineOptions automatic_long_anchor_engine_options(const char* artifact) {
+    ninfer::EngineOptions options            = private_long_anchor_engine_options(artifact);
+    options.context_cache.device_state_slots = 8;
+    options.context_cache.max_long_anchors_per_continuation = 2;
+    options.context_cache.automatic_long_anchors            = true;
+    // The scenario's messages are a few dozen tokens; disable the anchor spacing so both
+    // interior boundaries are anchored, as the scenario asserts.
+    set_anchor_spacing(options.context_cache, 0);
+    // Written against releasing the checkpoint a conversation diverged from, which this line keeps
+    // opt-in: without it the second branch's endpoint keeps its value and the third branch is
+    // prefilled from Root instead of resuming from the shared anchor.
+    options.context_cache.release_diverged_checkpoints = true;
+    return options;
+}
+
+ninfer::EngineOptions salvage_mid_prefill_engine_options(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path = artifact;
+    options.max_context   = 8192;
+    options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+    // One 1024-token chunk commits exactly kSalvageMinFrontier, so a cancel sampled at the
+    // first chunk boundary lands mid-prefill at a salvage-eligible frontier.
+    options.prefill_chunk                                   = 1024;
+    options.speculative.backend                             = ninfer::SpeculativeBackend::None;
+    options.max_concurrency                                 = 1;
+    options.max_pending_requests                            = 1;
+    options.context_cache.device_state_slots                = 8;
+    options.context_cache.host_state_slots                  = 0;
+    options.context_cache.host_kv_capacity_bytes            = 0;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = 0;
+    options.context_cache.max_long_anchors_per_continuation = 0;
     return options;
 }
 
@@ -215,7 +230,7 @@ ninfer::EngineOptions pressure_resume_engine_options(const char* artifact) {
     options.max_context                      = 8192;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(8192);
     options.prefill_chunk                    = 1024;
-    options.kv_cache                         = kv_cache_under_test();
+    options.kv_cache                         = ninfer::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend              = ninfer::SpeculativeBackend::None;
     options.max_concurrency                  = 2;
     options.max_pending_requests             = 2;
@@ -234,7 +249,7 @@ ninfer::EngineOptions private_checkpoint_pressure_engine_options(const char* art
     options.max_context                      = 8192;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(16384);
     options.prefill_chunk                    = 1024;
-    options.kv_cache                         = kv_cache_under_test();
+    options.kv_cache                         = ninfer::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend              = ninfer::SpeculativeBackend::None;
     options.max_concurrency                  = 2;
     options.max_pending_requests             = 2;
@@ -244,6 +259,35 @@ ninfer::EngineOptions private_checkpoint_pressure_engine_options(const char* art
     options.context_cache.max_private_continuations         = 4;
     options.context_cache.max_shared_prefixes               = 0;
     options.context_cache.max_long_anchors_per_continuation = 0;
+    return options;
+}
+
+// Small device KV capacity so a handful of retained private prefixes overflow the cache and
+// force pressure eviction. No host fallback: retained prefixes must be evicted, not spilled.
+ninfer::EngineOptions recency_retention_engine_options(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path = artifact;
+    options.max_context   = 4096;
+    // KV-capacity pressure (not the conversation cap) is what the retention order governs. A safe,
+    // known-valid capacity (4096 page groups) that the five long retained prefixes overflow, so
+    // eviction is driven by KV capacity through the value-based planner.
+    options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    options.kv_cache                         = ninfer::KvCacheStorage::Fp8E4M3Row256;
+    options.prefill_chunk                    = 256;
+    options.speculative.backend              = ninfer::SpeculativeBackend::None;
+    options.max_concurrency                  = 1;
+    options.max_pending_requests             = 1;
+    // Enough Device state slots for every conversation's checkpoints, so KV capacity forces the
+    // evictions: a private checkpoint that finds the state pool full reclaims an idle
+    // conversation itself, which would decide the scenario before KV pressure does.
+    options.context_cache.device_state_slots                = 16;
+    options.context_cache.host_state_slots                  = 0;
+    options.context_cache.host_kv_capacity_bytes            = 0;
+    options.context_cache.max_private_continuations         = 8;
+    options.context_cache.max_shared_prefixes               = 0;
+    options.context_cache.max_long_anchors_per_continuation = 0;
+    // The scenario exercises the recency-ordered escape hatch, which is opt-in here.
+    options.context_cache.recency_eviction = true;
     return options;
 }
 
@@ -271,14 +315,117 @@ ninfer::PromptInput chinese_chat(bool enable_thinking) {
     return input;
 }
 
+struct RegisteredFrontendGoldens {
+    std::uint32_t thinking_tokens;
+    std::uint32_t no_thinking_tokens;
+    ninfer::PrefixReusePath host_restore_path;
+};
+
+std::optional<RegisteredFrontendGoldens> registered_frontend_goldens(
+    std::string_view model_name) {
+    if (model_name == "qwen3.6-27b") {
+        return RegisteredFrontendGoldens{16, 18, ninfer::PrefixReusePath::PrivateTurnClosure};
+    }
+    // The host-restore scenario edits the replayed reply so that it diverges from the endpoint;
+    // Qwen3.8 then restores from the turn closure, as Qwen3.6 does.
+    if (model_name == "qwen3.8-27b") {
+        return RegisteredFrontendGoldens{58, 18, ninfer::PrefixReusePath::PrivateTurnClosure};
+    }
+    return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Realistic agent-scenario helpers: long multi-turn OpenAI-chat conversations with a leading
+// system prompt and a fixed tool set (the shared stable prefix), a growing conversation with tool
+// calls, thinking enabled and preserved, streaming. These helpers build that shape with small
+// caches so the caching fixes (shared replacement, #251 reclaim, recency-ordered retention,
+// cost-scaled search budget, checkpoint eviction, stats publication) are exercised under
+// contention.
+
+ninfer::EngineOptions agent_engine_options(const char* artifact, std::uint32_t shared_prefixes,
+                                           std::uint32_t private_continuations,
+                                           std::uint32_t device_slots, std::uint32_t kv_capacity) {
+    ninfer::EngineOptions options;
+    options.artifact_path             = artifact;
+    options.max_context               = 4096;
+    options.kv_capacity               = ninfer::KvCapacityPolicy::explicit_capacity(kv_capacity);
+    options.prefill_chunk             = 256;
+    options.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens  = 3;
+    options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+    options.max_concurrency           = 2;
+    options.max_pending_requests      = 2;
+    options.context_cache.device_state_slots                = device_slots;
+    options.context_cache.host_state_slots                  = 8;
+    options.context_cache.host_kv_capacity_bytes            = 256ULL << 20;
+    options.context_cache.max_private_continuations         = private_continuations;
+    options.context_cache.max_shared_prefixes               = shared_prefixes;
+    options.context_cache.max_long_anchors_per_continuation = 0;
+    // The agent scenarios were written against recency eviction, the cost-scaled admission search
+    // and growing Device KV leases, which this line keeps opt-in.
+    options.context_cache.recency_eviction          = true;
+    options.context_cache.thorough_admission_search = true;
+    options.context_cache.kv_lease_growth           = true;
+    return options;
+}
+
+std::string agent_tool_json(std::string_view name, std::string_view description) {
+    std::string json = "{\"type\":\"function\",\"function\":{\"name\":\"";
+    json += name;
+    json += "\",\"description\":\"";
+    json += description;
+    json += "\",\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}"
+            "},\"required\":[\"value\"]}}}";
+    return json;
+}
+
+ninfer::ChatMessage agent_text_message(ninfer::ChatRole role, std::string text) {
+    ninfer::ChatMessage message;
+    message.role = role;
+    message.parts.push_back(ninfer::MessagePart{
+        .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+    return message;
+}
+
+// Builds a realistic agent prompt: a leading System message + the tool definitions (the shared
+// stable prefix, marked at the ToolBoundary after the last tool) + a multi-turn conversation.
+// Thinking is on and preserved, mirroring the production agent.
+ninfer::PromptInput agent_prompt(std::string system, std::vector<std::string> tools,
+                                 std::vector<ninfer::ChatMessage> conversation,
+                                 bool enable_thinking) {
+    ninfer::PromptInput input;
+    input.messages.push_back(agent_text_message(ninfer::ChatRole::System, std::move(system)));
+    for (auto& turn : conversation) { input.messages.push_back(std::move(turn)); }
+    input.options.enable_thinking   = enable_thinking;
+    input.options.preserve_thinking = true;
+    for (auto& tool : tools) { input.options.tool_jsons.push_back(std::move(tool)); }
+    input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+        .kind             = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence         = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .location         = ninfer::PromptCacheMarkerLocation::ToolBoundary,
+        .after_tool_count = static_cast<std::uint32_t>(tools.size()),
+    });
+    input.context_cache.session_key = "agent-session";
+    input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+    return input;
+}
+
 int exercise_registered_frontend(const ninfer::Engine& engine) {
-    const std::uint32_t thinking    = engine.count_tokens(chinese_chat(true));
-    const std::uint32_t no_thinking = engine.count_tokens(chinese_chat(false));
-    // Upstream artifacts render 16/18; fork artifacts carry the Qwen3.8 chat template, whose
-    // thinking flavor injects a default system prompt (58/18).
-    if ((thinking != 16 && thinking != 58) || no_thinking != 18) {
-        std::cerr << "registered tokenizer/chat template changed the prompt goldens: thinking="
-                  << thinking << " no_thinking=" << no_thinking << '\n';
+    const auto thinking_tokens    = engine.count_tokens(chinese_chat(true));
+    const auto no_thinking_tokens = engine.count_tokens(chinese_chat(false));
+    const auto model_name         = engine.load_summary().model_name;
+    const auto goldens            = registered_frontend_goldens(model_name);
+    if (!goldens) {
+        std::cerr << "registered tokenizer/chat template has no prompt golden: model="
+                  << model_name << '\n';
+        return 1;
+    }
+    if (thinking_tokens != goldens->thinking_tokens ||
+        no_thinking_tokens != goldens->no_thinking_tokens) {
+        std::cerr << "registered tokenizer/chat template changed a prompt golden: model="
+                  << model_name << " thinking=" << thinking_tokens << "/"
+                  << goldens->thinking_tokens << " no_thinking=" << no_thinking_tokens << "/"
+                  << goldens->no_thinking_tokens << '\n';
         return 1;
     }
     return 0;
@@ -503,6 +650,12 @@ int exercise_prefix(ninfer::Engine& engine) {
 
 int exercise_host_restore(const char* artifact) {
     ninfer::Engine engine(host_restore_engine_options(artifact));
+    const auto model_name = engine.load_summary().model_name;
+    const auto goldens    = registered_frontend_goldens(model_name);
+    if (!goldens) {
+        std::cerr << "Host-restore fixture has no reuse-path golden: model=" << model_name << '\n';
+        return 1;
+    }
     auto options = [](std::uint32_t outputs, bool reuse) {
         ninfer::RequestOptions request;
         request.execution.requested_output_tokens = outputs;
@@ -523,10 +676,6 @@ int exercise_host_restore(const char* artifact) {
         ninfer::PromptInput input;
         input.messages.push_back(std::move(message));
         input.options.enable_thinking   = false;
-        // Pin the rewritten-history form: templates whose default preserves thinking (Qwen3.8)
-        // re-render the retained turn exactly, so the Device-resident endpoint would be selected
-        // instead of the Host-demoted TurnClosure this scenario restores.
-        input.options.preserve_thinking = false;
         input.context_cache.session_key = "host-restore-real";
         input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
         return input;
@@ -539,12 +688,19 @@ int exercise_host_restore(const char* artifact) {
         return 1;
     }
 
+    // Whether the retained reply re-renders byte-identically, making the longer endpoint reusable
+    // instead of the turn closure, depends on the chat template, so each model names its path.
     ninfer::PromptInput continuation = retained_input();
     ninfer::ChatMessage assistant;
     assistant.role              = ninfer::ChatRole::Assistant;
     assistant.reasoning_content = retained.reasoning;
-    assistant.parts.push_back(ninfer::MessagePart{
-        .kind = ninfer::MessagePartKind::Text, .text = retained.content, .media = {}});
+    // The replayed reply diverges from its first generated token on purpose. Qwen3.8's template
+    // re-renders a non-thinking reply token for token, so a replay that keeps the generated tokens
+    // as its prefix correctly reuses the whole endpoint and never reaches the turn-closure
+    // checkpoint this scenario restores from Host.
+    assistant.parts.push_back(ninfer::MessagePart{.kind  = ninfer::MessagePartKind::Text,
+                                                  .text  = "Edited reply. " + retained.content,
+                                                  .media = {}});
     continuation.messages.push_back(std::move(assistant));
     ninfer::ChatMessage followup;
     followup.role = ninfer::ChatRole::User;
@@ -572,25 +728,133 @@ int exercise_host_restore(const char* artifact) {
         engine.generate(engine.prepare(std::move(continuation)), options(2, true));
     const ninfer::RuntimeStats after_restore = engine.runtime_stats();
     if (restored.generated_token_ids.size() != 2 ||
-        restored.prefix_reuse_path != ninfer::PrefixReusePath::PrivateTurnClosure ||
+        restored.prefix_reuse_path != goldens->host_restore_path ||
         restored.reused_prompt_tokens == 0 ||
         after_restore.state_h2d_count <= after_pressure.state_h2d_count ||
         after_restore.main_kv_h2d_pages <= after_pressure.main_kv_h2d_pages ||
         after_restore.backend_kv_h2d_pages <= after_pressure.backend_kv_h2d_pages) {
         std::cerr << "Complete MTP checkpoint was not materialized from Host: path="
-                  << static_cast<int>(restored.prefix_reuse_path)
+                  << static_cast<int>(restored.prefix_reuse_path) << '/'
+                  << static_cast<int>(goldens->host_restore_path)
                   << " reused=" << restored.reused_prompt_tokens
                   << " outputs=" << restored.generated_token_ids.size()
-                  << " state=" << after_restore.state_h2d_count
-                  << " main=" << after_restore.main_kv_h2d_pages
-                  << " backend=" << after_restore.backend_kv_h2d_pages
+                  << " state_d2h=" << before_pressure.state_d2h_count << '/'
+                  << after_pressure.state_d2h_count << '/' << after_restore.state_d2h_count
+                  << " state_h2d=" << before_pressure.state_h2d_count << '/'
+                  << after_pressure.state_h2d_count << '/' << after_restore.state_h2d_count
+                  << " state_d2d=" << before_pressure.state_d2d_count << '/'
+                  << after_pressure.state_d2d_count << '/' << after_restore.state_d2d_count
+                  << " slots=" << after_pressure.device_state_occupied_slots << ':'
+                  << after_pressure.host_state_occupied_slots << '/'
+                  << after_restore.device_state_occupied_slots << ':'
+                  << after_restore.host_state_occupied_slots
+                  << " main=" << after_pressure.main_kv_h2d_pages << '/'
+                  << after_restore.main_kv_h2d_pages
+                  << " backend=" << after_pressure.backend_kv_h2d_pages << '/'
+                  << after_restore.backend_kv_h2d_pages
+                  << " host_kv=" << after_pressure.host_kv_occupied_bytes << '/'
+                  << after_restore.host_kv_occupied_bytes
                   << " degraded=" << after_restore.pressure_private_owners_degraded
-                  << " evicted=" << after_restore.pressure_private_owners_evicted << '\n';
+                  << " evicted=" << after_restore.pressure_private_owners_evicted
+                  << " | pressure d2h state=" << after_pressure.state_d2h_count
+                  << " main=" << after_pressure.main_kv_d2h_pages
+                  << " backend=" << after_pressure.backend_kv_d2h_pages
+                  << " | source prompt=" << retained.prompt.prompt_tokens
+                  << " pressure prompt=" << pressure_result.prompt.prompt_tokens
+                  << " restored prompt=" << restored.prompt.prompt_tokens << '\n';
         return 1;
     }
 
     // The uncached pressure request and checkpoint resume use different valid prefill splits, so
     // the pressure result is a completion and transfer trigger rather than an exact-token oracle.
+    return 0;
+}
+
+// A conversation finished while resident must reach the disk tier at the orderly stop: the first
+// Engine's teardown writes its catalogued continuation, and a second Engine with restore enabled
+// must seed the follow-up from it instead of re-prefilling.
+int exercise_disk_kv_shutdown_restore(const char* artifact) {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("ninfer_disk_kv_shutdown_" + std::to_string(std::random_device{}()));
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{root};
+    std::error_code create_error;
+    std::filesystem::create_directories(root, create_error);
+    if (create_error) {
+        std::cerr << "disk KV shutdown: could not create the tier directory: "
+                  << create_error.message() << '\n';
+        return 1;
+    }
+    auto options = [&](bool restore) {
+        ninfer::EngineOptions value;
+        value.artifact_path                    = artifact;
+        value.max_context                      = 512;
+        value.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(512);
+        value.prefill_chunk                    = 256;
+        value.speculative.backend              = ninfer::SpeculativeBackend::Mtp;
+        value.speculative.draft_tokens         = 3;
+        value.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
+        value.max_concurrency                  = 1;
+        value.max_pending_requests             = 1;
+        value.context_cache.device_state_slots = 1;
+        value.context_cache.disk_kv_path       = root;
+        value.context_cache.disk_kv_restore    = restore;
+        return value;
+    };
+    auto request_options = [] {
+        ninfer::RequestOptions value;
+        value.execution.requested_output_tokens = 5;
+        value.execution.sampling.temperature    = 0.0F;
+        value.execution.allow_prefix_reuse      = true;
+        value.stop.include_model_defaults       = false;
+        return value;
+    };
+
+    const std::vector<ninfer::TokenId> prompt{248045, 846, 198, 5834, 248046, 198};
+    std::vector<ninfer::TokenId> first_generated;
+    std::uint32_t first_prompt_tokens = 0;
+    {
+        ninfer::Engine engine(options(false));
+        const ninfer::GenerationResult first =
+            engine.generate(engine.prepare_tokens(prompt), request_options());
+        if (first.generated_token_ids.size() != 5) {
+            std::cerr << "disk KV shutdown: source request did not generate five tokens\n";
+            return 1;
+        }
+        first_generated     = first.generated_token_ids;
+        first_prompt_tokens = first.prompt.prompt_tokens;
+    }
+    // The scope end is the orderly stop: the still-resident continuation must be written before
+    // its memory is released, or the second Engine finds an empty tier.
+
+    std::vector<ninfer::TokenId> continuation = prompt;
+    continuation.insert(continuation.end(), first_generated.begin(), first_generated.end());
+    continuation.push_back(198);
+
+    {
+        ninfer::Engine engine(options(true));
+        const ninfer::GenerationResult restored =
+            engine.generate(engine.prepare_tokens(continuation), request_options());
+        // The final sampled token was never executed, so the stored continuation stops one
+        // short of the full ledger: the follow-up re-executes that last token.
+        const std::uint32_t expected_reuse = first_prompt_tokens + first_generated.size() - 1U;
+        if (restored.reused_prompt_tokens != expected_reuse ||
+            restored.prefix_reuse_path != ninfer::PrefixReusePath::Root ||
+            restored.generated_token_ids.size() != 5) {
+            std::cerr << "disk KV shutdown: the resident continuation was not restorable after "
+                         "restart: reused="
+                      << restored.reused_prompt_tokens << '/' << expected_reuse << " path="
+                      << static_cast<int>(restored.prefix_reuse_path) << " outputs="
+                      << restored.generated_token_ids.size() << '\n';
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -749,12 +1013,94 @@ int exercise_shared_replacement_and_full_capacity_reuse(const char* artifact) {
     return 0;
 }
 
+// Issue #251: the shared stable-prefix catalog saturated by automatic (marker-free) traffic.
+// With max_shared_prefixes == 1, a second automatic prefix can only be catalogued by reclaiming
+// the first; without that reclamation the second is dropped and its shared-prefix reuse freezes
+// for the life of the engine. Both prefixes here carry no cache marker, so they are
+// automatic-evidence (not explicit-credit) -- the exact traffic the reclaim path serves.
+int exercise_shared_saturation_reclaim(const char* artifact) {
+    std::cout << "shared-saturation-reclaim: two automatic prefixes against a 1-slot catalog\n";
+    ninfer::EngineOptions engine_options = shared_replacement_engine_options(artifact);
+    engine_options.max_context           = 1024;
+    engine_options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(1024);
+    engine_options.context_cache.max_private_continuations = 1;
+    ninfer::Engine engine(std::move(engine_options));
+    ninfer::RequestOptions capture_request;
+    capture_request.execution.requested_output_tokens = 1;
+    capture_request.execution.sampling.temperature    = 0.0F;
+    capture_request.execution.allow_prefix_reuse      = true;
+    capture_request.stop.include_model_defaults       = false;
+
+    const auto plain_prompt = [](std::string text) {
+        ninfer::PromptInput input;
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        input.messages.push_back(std::move(user));
+        input.options.enable_thinking = false;
+        input.context_cache.retention = ninfer::CacheRetentionHint::Disposable;
+        return input;
+    };
+
+    std::string prefix_a;
+    for (std::uint32_t index = 0; index < 40; ++index) { prefix_a += "alpha-stable "; }
+    std::string prefix_b;
+    for (std::uint32_t index = 0; index < 40; ++index) { prefix_b += "bravo-stable "; }
+
+    const auto gen = [&](const std::string& text) {
+        return engine.generate(engine.prepare(plain_prompt(text)), capture_request);
+    };
+
+    // Prefix A captures and becomes the single shared catalog entry.
+    (void)gen(prefix_a);
+    (void)gen(prefix_a);
+    (void)gen("private filler endpoint one.");
+    const auto a_reuse = gen(prefix_a);
+    if (a_reuse.prefix_reuse_path != ninfer::PrefixReusePath::SharedStablePrefix ||
+        a_reuse.reused_prompt_tokens == 0) {
+        std::cerr << "shared-saturation: first automatic prefix did not reach the shared catalog: "
+                  << "path=" << static_cast<int>(a_reuse.prefix_reuse_path)
+                  << " reused=" << a_reuse.reused_prompt_tokens << '\n';
+        return 1;
+    }
+
+    // The catalog is now full. Prefix B (also automatic) can only be catalogued by reclaiming A;
+    // without the reclaim B is dropped and its shared-prefix reuse freezes (issue #251).
+    const ninfer::RuntimeStats before_b = engine.runtime_stats();
+    (void)gen(prefix_b);
+    (void)gen(prefix_b);
+    (void)gen("private filler endpoint two.");
+    const auto b_reuse                 = gen(prefix_b);
+    const ninfer::RuntimeStats after_b = engine.runtime_stats();
+
+    if (b_reuse.prefix_reuse_path != ninfer::PrefixReusePath::SharedStablePrefix ||
+        b_reuse.reused_prompt_tokens == 0) {
+        std::cerr << "shared-saturation: second automatic prefix froze out after catalog "
+                  << "saturation (issue #251): path=" << static_cast<int>(b_reuse.prefix_reuse_path)
+                  << " reused=" << b_reuse.reused_prompt_tokens
+                  << " shared_evicted=" << after_b.pressure_shared_owners_evicted << '\n';
+        return 1;
+    }
+    if (after_b.pressure_shared_owners_evicted <= before_b.pressure_shared_owners_evicted) {
+        std::cerr << "shared-saturation: no shared entry was reclaimed to make room for the "
+                  << "second automatic prefix: shared_evicted="
+                  << after_b.pressure_shared_owners_evicted << '\n';
+        return 1;
+    }
+    std::cout << "shared-saturation-reclaim: OK -- second automatic prefix reclaimed the first\n";
+    return 0;
+}
+
 int exercise_anthropic_prefix_regression(const char* artifact) {
     ninfer::Engine engine(anthropic_prefix_regression_engine_options(artifact));
+    // The default catalog holds every shared candidate one request can prepare: the explicit
+    // markers plus the Engine-automatic tool, instruction and full-prompt candidates.
     if (!engine.options().context_cache.max_shared_prefixes ||
         *engine.options().context_cache.max_shared_prefixes !=
-            ninfer::kMaximumExplicitPromptCacheMarkers) {
-        std::cerr << "single-concurrency Engine did not expose four default shared prefixes\n";
+            ninfer::kMaximumPreparedPromptCacheCandidatesPerRequest) {
+        std::cerr << "single-concurrency Engine did not size its default shared catalog for one "
+                     "request's full candidate set\n";
         return 1;
     }
 
@@ -1059,6 +1405,919 @@ int exercise_shared_rewrite_materialization(const char* artifact) {
     return 0;
 }
 
+// A consumed private endpoint whose long anchor aliases a StateImage another owner also holds
+// must not count that image in its active entitlement. Two conversations share a system prompt and
+// each places an explicit long anchor on the system boundary, where it aliases the structural
+// shared-prefix image; one lane with one spare Device state slot forces anchors onto the Host.
+// Counting the shared anchor made start_request's actual-vs-expected invariant throw (or the
+// state reservation raise bad_alloc) and latched the Engine within a few turns.
+int exercise_shared_anchor_entitlement(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 1024;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
+    options.prefill_chunk                        = 256;
+    options.speculative.backend                  = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens             = 3;
+    options.speculative.proposal_head            = ninfer::ProposalHead::Optimized;
+    options.max_concurrency                      = 1;
+    options.max_pending_requests                 = 1;
+    options.context_cache.device_state_slots     = 1;
+    options.context_cache.host_state_slots       = 4;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = 4;
+    options.context_cache.max_long_anchors_per_continuation = 2;
+    ninfer::Engine engine(std::move(options));
+
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    std::string system =
+        "You are a careful engineering assistant. Follow the house style: short sentences, units "
+        "on every number, and name the assumption behind every estimate.";
+    for (int line = 0; line < 12; ++line) {
+        system += " Rule " + std::to_string(line) +
+                  ": prefer measured figures to recalled ones, and say which you used.";
+    }
+    const auto conversation = [&](const std::vector<std::string>& turns) {
+        ninfer::PromptInput prompt;
+        ninfer::ChatMessage head;
+        head.role = ninfer::ChatRole::System;
+        head.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = system, .media = {}});
+        prompt.messages.push_back(std::move(head));
+        for (std::size_t index = 0; index < turns.size(); ++index) {
+            ninfer::ChatMessage message;
+            message.role = index % 2 == 0 ? ninfer::ChatRole::User : ninfer::ChatRole::Assistant;
+            message.parts.push_back(ninfer::MessagePart{
+                .kind = ninfer::MessagePartKind::Text, .text = turns[index], .media = {}});
+            prompt.messages.push_back(std::move(message));
+        }
+        prompt.options.enable_thinking = false;
+        prompt.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count = 1,
+            .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+        });
+        return prompt;
+    };
+
+    std::array<std::vector<std::string>, 2> turns{
+        std::vector<std::string>{"Plan a three-day walking route through the lake district."},
+        std::vector<std::string>{"Summarise the trade-offs between paged and contiguous KV."}};
+    std::uint32_t reused_requests = 0;
+    for (std::uint32_t round = 0; round < 5; ++round) {
+        for (std::size_t lineage = 0; lineage < turns.size(); ++lineage) {
+            const ninfer::GenerationResult result =
+                engine.generate(engine.prepare(conversation(turns[lineage])), request);
+            if (result.generated_token_ids.size() != 1) {
+                std::cerr << "shared-anchor request generated no token: round=" << round
+                          << " lineage=" << lineage << "\n";
+                return 1;
+            }
+            if (result.reused_prompt_tokens != 0) { ++reused_requests; }
+            turns[lineage].push_back("Answer " + std::to_string(round) + " for lineage " +
+                                     std::to_string(lineage) + ", with enough detail to fill a page.");
+            turns[lineage].push_back("Continue with part " + std::to_string(round + 1) + ".");
+        }
+    }
+    const ninfer::RuntimeStats stats = engine.runtime_stats();
+    if (!engine.is_available() || reused_requests == 0 || stats.state_d2h_count == 0) {
+        std::cerr << "shared-anchor scenario did not exercise reuse under Host pressure: reused="
+                  << reused_requests << " state_d2h=" << stats.state_d2h_count << "\n";
+        return 1;
+    }
+    return 0;
+}
+
+ninfer::EngineOptions automatic_anchor_engine_options(const char* artifact,
+                                                      std::uint32_t device_state_slots,
+                                                      std::uint32_t host_state_slots,
+                                                      std::uint32_t shared_prefixes,
+                                                      bool automatic_anchors) {
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 1024;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
+    options.prefill_chunk                        = 256;
+    options.speculative.backend                  = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens             = 3;
+    options.speculative.proposal_head            = ninfer::ProposalHead::Optimized;
+    options.max_concurrency                      = 1;
+    options.max_pending_requests                 = 1;
+    options.context_cache.device_state_slots     = device_state_slots;
+    options.context_cache.host_state_slots       = host_state_slots;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = shared_prefixes;
+    // Every boundary of these short turns joins the grid: no spacing, and room for an anchor at
+    // each of the last interior boundaries.
+    options.context_cache.max_long_anchors_per_continuation = 4;
+    options.context_cache.automatic_long_anchors            = automatic_anchors;
+    options.context_cache.long_anchor_min_spacing_tokens    = 0;
+    return options;
+}
+
+// Turns alternate User/Assistant; with `leading_system` the first turn is the System message and
+// the alternation starts after it.
+ninfer::PromptInput automatic_anchor_conversation(const std::vector<std::string>& turns,
+                                                  bool leading_system = false) {
+    ninfer::PromptInput prompt;
+    for (std::size_t index = 0; index < turns.size(); ++index) {
+        ninfer::ChatMessage message;
+        const std::size_t turn = leading_system ? index - 1U : index;
+        message.role           = leading_system && index == 0 ? ninfer::ChatRole::System
+                                 : turn % 2 == 0              ? ninfer::ChatRole::User
+                                                              : ninfer::ChatRole::Assistant;
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = turns[index], .media = {}});
+        prompt.messages.push_back(std::move(message));
+    }
+    prompt.options.enable_thinking = false;
+    return prompt;
+}
+
+// Chat Completions and Anthropic requests carry no PrivateLongAnchor marker; with
+// --auto-long-anchors the Engine places anchors at message boundaries itself. An edit below the rewrite checkpoint must then restore
+// at the anchor under the edit; with automatic anchors off the same edit has no such candidate.
+// A second phase interleaves two growing conversations behind one common system prompt on one lane
+// with a one-slot Device state pool and shared prefixes enabled. The automatic anchor after the
+// system message then lands on the structural shared-prefix frontier and aliases its StateImage,
+// anchors are demoted to Host, and a consumed endpoint carries an anchor another owner also
+// references - the shape that latched the engine through a miscounted active entitlement.
+int exercise_automatic_private_anchors(const char* artifact) {
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    const std::vector<std::string> original{
+        "Describe the layout of a small workshop with a bench, a lathe and a drill press.",
+        "The bench runs along the north wall, the lathe sits under the window and the drill "
+        "press stands by the door.",
+        "Where should the dust extractor go so it reaches all three machines?",
+        "Put it in the north-east corner with a manifold running to each machine.",
+        "How long should the ducting be?"};
+    std::vector<std::string> edited = original;
+    edited[3] = "Mount it on the ceiling above the lathe and drop hoses to each machine.";
+
+    const auto edit_reuse = [&](bool automatic_anchors, ninfer::GenerationResult& out) {
+        ninfer::Engine engine(automatic_anchor_engine_options(artifact, 4, 4, 0, automatic_anchors));
+        const ninfer::GenerationResult first =
+            engine.generate(engine.prepare(automatic_anchor_conversation(original)), request);
+        if (first.generated_token_ids.size() != 1) { return false; }
+        out = engine.generate(engine.prepare(automatic_anchor_conversation(edited)), request);
+        return out.generated_token_ids.size() == 1;
+    };
+    ninfer::GenerationResult anchored;
+    ninfer::GenerationResult control;
+    if (!edit_reuse(true, anchored) || !edit_reuse(false, control)) {
+        std::cerr << "automatic-anchor conversation did not generate\n";
+        return 1;
+    }
+    if (anchored.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+        anchored.reused_prompt_tokens == 0 ||
+        anchored.reused_prompt_tokens >= anchored.prompt.prompt_tokens ||
+        control.reused_prompt_tokens >= anchored.reused_prompt_tokens) {
+        std::cerr << "automatic long anchor did not restore below the edit: anchored_path="
+                  << static_cast<int>(anchored.prefix_reuse_path)
+                  << " anchored_reused=" << anchored.reused_prompt_tokens
+                  << " control_path=" << static_cast<int>(control.prefix_reuse_path)
+                  << " control_reused=" << control.reused_prompt_tokens
+                  << " prompt=" << anchored.prompt.prompt_tokens << '\n';
+        return 1;
+    }
+
+    ninfer::Engine engine(automatic_anchor_engine_options(artifact, 1, 4, 4, true));
+    std::string system =
+        "You are a careful engineering assistant. Follow the house style: short sentences, units "
+        "on every number, and name the assumption behind every estimate.";
+    for (int line = 0; line < 12; ++line) {
+        system += " Rule " + std::to_string(line) +
+                  ": prefer measured figures to recalled ones, and say which you used.";
+    }
+    std::array<std::vector<std::string>, 2> conversations{
+        std::vector<std::string>{system,
+                                 "Plan a three-day walking route through the lake district."},
+        std::vector<std::string>{system,
+                                 "Summarise the trade-offs between paged and contiguous KV."}};
+    for (std::uint32_t round = 0; round < 5; ++round) {
+        for (std::size_t lineage = 0; lineage < conversations.size(); ++lineage) {
+            std::vector<std::string>& turns = conversations[lineage];
+            const ninfer::GenerationResult result = engine.generate(
+                engine.prepare(automatic_anchor_conversation(turns, true)), request);
+            if (result.generated_token_ids.size() != 1 || !engine.is_available()) {
+                std::cerr << "interleaved automatic-anchor conversation failed: round=" << round
+                          << " lineage=" << lineage << '\n';
+                return 1;
+            }
+            turns.push_back("Answer " + std::to_string(round) + " for lineage " +
+                            std::to_string(lineage) + ", with enough detail to fill a page.");
+            turns.push_back("Continue with part " + std::to_string(round + 1) + ".");
+        }
+    }
+    return 0;
+}
+
+ninfer::EngineOptions slot_engine_options(const char* artifact, bool auto_save,
+                                           std::vector<ninfer::SlotAutoSaveEvent>* events,
+                                           std::mutex* events_mutex) {
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 1024;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
+    options.prefill_chunk                        = 256;
+    options.speculative.backend                  = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens             = 3;
+    options.speculative.proposal_head            = ninfer::ProposalHead::Optimized;
+    options.max_concurrency                      = 1;
+    options.max_pending_requests                 = 1;
+    options.context_cache.device_state_slots     = 2;
+    options.context_cache.host_state_slots       = 2;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    // One private cell, so every unrelated conversation evicts the retained one.
+    options.context_cache.max_private_continuations         = 1;
+    options.context_cache.max_shared_prefixes               = 0;
+    options.context_cache.max_long_anchors_per_continuation = 2;
+    options.slot_auto_save.enabled                          = auto_save;
+    if (events != nullptr) {
+        options.slot_auto_save.listener = [events, events_mutex](const ninfer::SlotAutoSaveEvent& e) {
+            std::scoped_lock lock(*events_mutex);
+            events->push_back(e);
+        };
+    }
+    return options;
+}
+
+ninfer::PromptInput slot_conversation(const std::vector<std::string>& turns) {
+    ninfer::PromptInput prompt;
+    for (std::size_t index = 0; index < turns.size(); ++index) {
+        ninfer::ChatMessage message;
+        message.role = index % 2 == 0 ? ninfer::ChatRole::User : ninfer::ChatRole::Assistant;
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = turns[index], .media = {}});
+        prompt.messages.push_back(std::move(message));
+    }
+    prompt.options.enable_thinking = false;
+    return prompt;
+}
+
+// Conversations recorded from a ninfer-serve run against qwen3_8_27b: one large conversation and
+// three small ones with different system prompts, each reply replayed verbatim as the next turn's
+// assistant message, visited round-robin. A client that replays a reply exactly is what makes every
+// follow-up reuse the previous endpoint; replies produced by another artifact would not match, so
+// the scenario checks that it reached endpoint reuse instead of passing without exercising the bug.
+struct RecordedTurn {
+    ninfer::ChatRole role;
+    std::string_view text;
+};
+
+const std::vector<RecordedTurn>& recorded_lineage_0() {
+    static const std::vector<RecordedTurn> turns{
+        {ninfer::ChatRole::System, R"FX(You are the big agent. Answer tersely.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 0 visit 0. Review this log and summarise the faults in one line.
+impeller nut engine quill housing idler fulcrum hinge trunnion bracket nozzle gasket idler bearing bracket eccentric.
+pawl anchor fulcrum rotor orifice outrigger gasket union bearing bearing bearing trunnion linkage anchor bracket nozzle.
+eccentric bearing knuckle orifice fulcrum idler mandrel orifice washer orifice orifice governor spindle bearing detent mandrel.
+trunnion gasket lever sprocket spindle housing valve jib eccentric jib manifold tappet spindle outrigger idler jib.
+coupling outrigger cable hinge piston coupling detent lever yoke mandrel yoke flange fulcrum jib gasket keeper.
+knuckle coupling yoke idler bearing hinge cable tappet ratchet outrigger outrigger coupling trunnion keeper keeper jib.
+orifice anchor manifold linkage mandrel orifice coupling jib washer nut washer governor rotor mandrel pawl anchor.
+bracket jib impeller knuckle mandrel nozzle eccentric damper hinge yoke nut mandrel manifold jib detent idler.
+washer detent washer anchor linkage linkage ratchet ratchet valve governor pawl bearing orifice sprocket lever mandrel.
+outrigger lever flange mandrel quill cable engine flange bearing fulcrum anchor rotor piston rotor housing ratchet.
+lever washer spindle engine keeper keeper quill knuckle keeper rotor trunnion spindle governor union idler hinge.
+housing bearing tappet bracket valve detent manifold quill gasket quill jib nozzle pawl eccentric bearing orifice.
+bearing coupling journal cable keeper fulcrum jib eccentric linkage orifice sprocket knuckle fulcrum orifice knuckle trunnion.
+bearing coupling nut union sprocket eccentric damper tappet impeller nozzle damper tappet engine engine tappet tappet.
+keeper detent nut quill impeller anchor mandrel cable outrigger nozzle nut governor keeper ratchet jib cable.
+bracket manifold washer gasket nozzle nut eccentric outrigger manifold idler gasket bracket spindle jib idler bearing.
+union ratchet coupling spindle bearing keeper manifold union nut impeller valve eccentric nozzle rotor gasket bracket.
+mandrel washer linkage idler linkage piston engine cable flange impeller keeper keeper linkage nozzle rotor valve.
+pawl jib quill yoke valve valve housing spindle piston pawl idler impeller.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains no faults, as it consists solely of a list of mechanical component)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 0 visit 1. Review this log and summarise the faults in one line.
+outrigger mandrel gasket union cable detent engine bracket journal impeller valve housing ratchet outrigger bracket engine.
+nut mandrel orifice nut flange rotor yoke spindle nut linkage housing governor rotor gasket cable spindle.
+anchor ratchet anchor flange detent housing cable manifold.)FX"},
+    };
+    return turns;
+}
+
+const std::vector<RecordedTurn>& recorded_lineage_1() {
+    static const std::vector<RecordedTurn> turns{
+        {ninfer::ChatRole::System, R"FX(You are small agent 1. Tersely.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 1 visit 0. Review this log and summarise the faults in one line.
+journal governor governor lever coupling washer eccentric jib housing linkage housing flange governor quill damper trunnion.
+nozzle valve orifice tappet nozzle lever journal manifold washer yoke sprocket detent nozzle coupling governor mandrel.
+rotor bracket keeper trunnion sprocket housing lever anchor pawl coupling journal nut keeper manifold keeper bearing.
+piston fulcrum.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log lists only component names without any recorded errors, failures, or operational data)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 1 visit 1. Review this log and summarise the faults in one line.
+sprocket bracket impeller ratchet mandrel damper pawl piston ratchet jib spindle outrigger valve knuckle valve linkage.
+yoke hinge coupling damper.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains only a list of component names with no recorded faults or errors.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 1 visit 2. Review this log and summarise the faults in one line.
+gasket tappet trunnion eccentric quill piston eccentric jib idler outrigger quill journal damper outrigger union keeper.
+damper rotor housing damper.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log lists only component names with no recorded faults or errors.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 1 visit 3. Review this log and summarise the faults in one line.
+pawl orifice tappet knuckle ratchet nozzle trunnion nut washer valve governor anchor housing hinge manifold knuckle.
+housing pawl nozzle cable.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log lists only component names with no recorded faults or errors.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 1 visit 4. Review this log and summarise the faults in one line.
+bracket gasket coupling journal ratchet trunnion hinge linkage cable fulcrum keeper damper hinge damper manifold piston.
+keeper gasket cable impeller.)FX"},
+    };
+    return turns;
+}
+
+const std::vector<RecordedTurn>& recorded_lineage_2() {
+    static const std::vector<RecordedTurn> turns{
+        {ninfer::ChatRole::System, R"FX(You are small agent 2. Tersely.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 2 visit 0. Review this log and summarise the faults in one line.
+outrigger manifold linkage washer governor damper jib nozzle pawl orifice spindle idler nozzle valve fulcrum engine.
+quill manifold keeper flange fulcrum linkage yoke manifold hinge union piston sprocket coupling eccentric nozzle engine.
+eccentric governor tappet nozzle housing trunnion ratchet valve rotor coupling bracket orifice eccentric engine coupling detent.
+anchor governor.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains no faults, only a list of mechanical component names.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 2 visit 1. Review this log and summarise the faults in one line.
+nozzle linkage gasket washer bearing yoke yoke anchor quill nut journal cable eccentric lever rotor engine.
+journal coupling yoke trunnion.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains no faults, only a list of mechanical component names.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 2 visit 2. Review this log and summarise the faults in one line.
+nut hinge keeper idler jib tappet lever knuckle anchor flange engine cable nut washer linkage fulcrum.
+housing ratchet pawl governor.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains no faults, only a list of mechanical component names.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 2 visit 3. Review this log and summarise the faults in one line.
+sprocket impeller lever manifold mandrel fulcrum impeller flange journal tappet valve bracket engine damper mandrel mandrel.
+washer governor damper manifold.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(The log contains no faults, only a list of mechanical component names.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 2 visit 4. Review this log and summarise the faults in one line.
+rotor union flange rotor journal quill governor nozzle eccentric housing knuckle union piston gasket rotor trunnion.
+lever anchor anchor sprocket.)FX"},
+    };
+    return turns;
+}
+
+const std::vector<RecordedTurn>& recorded_lineage_3() {
+    static const std::vector<RecordedTurn> turns{
+        {ninfer::ChatRole::System, R"FX(You are small agent 3. Tersely.)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 3 visit 0. Review this log and summarise the faults in one line.
+journal ratchet washer keeper mandrel pawl lever bracket spindle ratchet eccentric nut outrigger cable knuckle linkage.
+ratchet knuckle lever bracket fulcrum orifice jib impeller flange damper lever pawl nut fulcrum jib orifice.
+knuckle knuckle journal idler ratchet detent sprocket hinge engine piston ratchet flange valve bracket manifold jib.
+eccentric pawl.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(Recurring faults involve ratchets, levers, brackets, and knuckles)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 3 visit 1. Review this log and summarise the faults in one line.
+eccentric coupling impeller keeper yoke nozzle engine outrigger piston sprocket spindle eccentric impeller mandrel ratchet fulcrum.
+rotor union sprocket hinge.)FX"},
+        {ninfer::ChatRole::Assistant,
+         R"FX(Faults center on eccentrics, impellers, sprockets, and)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 3 visit 2. Review this log and summarise the faults in one line.
+sprocket linkage fulcrum sprocket jib nozzle coupling piston nozzle pawl outrigger linkage ratchet keeper linkage yoke.
+knuckle damper coupling housing.)FX"},
+        {ninfer::ChatRole::Assistant, R"FX(Faults involve sprockets, linkages, nozzles)FX"},
+        {ninfer::ChatRole::User,
+         R"FX(Agent 3 visit 3. Review this log and summarise the faults in one line.
+hinge lever tappet engine knuckle bracket quill detent lever nozzle union fulcrum manifold keeper orifice knuckle.
+detent impeller journal pawl.)FX"},
+    };
+    return turns;
+}
+
+// (lineage, number of leading turns sent), in request order.
+constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 16> kRecordedSchedule{{{0, 2},
+                                                                                   {1, 2},
+                                                                                   {2, 2},
+                                                                                   {3, 2},
+                                                                                   {1, 4},
+                                                                                   {2, 4},
+                                                                                   {3, 4},
+                                                                                   {1, 6},
+                                                                                   {2, 6},
+                                                                                   {3, 6},
+                                                                                   {0, 4},
+                                                                                   {1, 8},
+                                                                                   {2, 8},
+                                                                                   {3, 8},
+                                                                                   {1, 10},
+                                                                                   {2, 10}}};
+
+// A consumed endpoint carries its lineage's long anchors with it. An anchor that aliases another
+// owner's StateImage (the automatic anchor after the leading system message lands on the structural
+// shared-prefix frontier) is not exclusive when the request is planned; if the pressure target then
+// evicts that owner, the anchor becomes exclusive to the consumed lineage and must be part of its
+// active entitlement. The projection missed it, so the committed sequence owned more StateImages
+// than it had reserved and the Engine reported a worker failure ("materialized sequence does not
+// match its active entitlement" / "sequence StateImage entitlement is inconsistent"), dropping the
+// whole context cache with it. The recorded visits run under a tiny state and Host KV budget, so
+// every follow-up consumes an endpoint while its neighbours are demoted or evicted. Each follow-up
+// sends the replies this artifact actually generated in place of the recorded ones, which another
+// artifact or route set would not reproduce token for token, so its prompt extends the endpoint.
+int exercise_endpoint_adopts_unaliased_anchor(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path                    = artifact;
+    options.max_context                      = 2048;
+    options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(2048);
+    options.kv_cache                         = ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    options.max_concurrency                  = 2;
+    options.max_pending_requests             = 2;
+    options.context_cache.device_state_slots = 2;
+    options.context_cache.host_state_slots   = 6;
+    options.context_cache.host_kv_capacity_bytes            = std::size_t{8} << 20U;
+    options.context_cache.max_private_continuations         = 6;
+    options.context_cache.max_shared_prefixes               = 4;
+    options.context_cache.max_long_anchors_per_continuation = 2;
+    options.context_cache.automatic_long_anchors            = true;
+    ninfer::Engine engine(std::move(options));
+
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 16;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    const std::array<const std::vector<RecordedTurn>*, 4> lineages{
+        &recorded_lineage_0(), &recorded_lineage_1(), &recorded_lineage_2(), &recorded_lineage_3()};
+    std::array<std::vector<std::string>, 4> replies;
+    std::uint32_t endpoint_reuses = 0;
+    for (std::size_t number = 0; number < kRecordedSchedule.size(); ++number) {
+        const auto [lineage, turn_count] = kRecordedSchedule[number];
+        ninfer::PromptInput prompt;
+        std::size_t reply = 0;
+        for (std::size_t turn = 0; turn < turn_count; ++turn) {
+            ninfer::ChatMessage message;
+            message.role = (*lineages[lineage])[turn].role;
+            const bool generated =
+                message.role == ninfer::ChatRole::Assistant && reply < replies[lineage].size();
+            message.parts.push_back(ninfer::MessagePart{
+                .kind  = ninfer::MessagePartKind::Text,
+                .text  = generated ? replies[lineage][reply]
+                                   : std::string((*lineages[lineage])[turn].text),
+                .media = {}});
+            if (message.role == ninfer::ChatRole::Assistant) { ++reply; }
+            prompt.messages.push_back(std::move(message));
+        }
+        prompt.options.enable_thinking = false;
+        try {
+            const ninfer::GenerationResult result =
+                engine.generate(engine.prepare(std::move(prompt)), request);
+            if (result.prefix_reuse_path == ninfer::PrefixReusePath::PrivateEndpoint) {
+                ++endpoint_reuses;
+            }
+            replies[lineage].push_back(result.content);
+        } catch (const std::exception& error) {
+            std::cerr << "anchor-adoption request " << number + 1U << " of "
+                      << kRecordedSchedule.size() << " failed: " << error.what() << '\n';
+            return 1;
+        }
+        if (!engine.is_available()) {
+            std::cerr << "Engine became unavailable at anchor-adoption request " << number + 1U
+                      << '\n';
+            return 1;
+        }
+    }
+    const ninfer::RuntimeStats stats = engine.runtime_stats();
+    if (endpoint_reuses < 8 ||
+        stats.pressure_private_owners_degraded + stats.pressure_private_owners_evicted == 0) {
+        std::cerr << "anchor-adoption scenario did not exercise endpoint reuse under pressure: "
+                     "endpoint_reuses="
+                  << endpoint_reuses
+                  << " private_degraded=" << stats.pressure_private_owners_degraded
+                  << " private_evicted=" << stats.pressure_private_owners_evicted << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+// A saved session restored into a fresh Engine must behave exactly like the warm session it was
+// saved from: the continuation reuses the restored prefix, and greedy output matches a control
+// Engine that never evicted it token for token. Digest preconditions, corrupt files, and the
+// auto-save spill on involuntary eviction are checked on the same artifact.
+int exercise_slot_persistence(const char* artifact) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "ninfer-slot-persistence-test";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    const std::string file = (directory / "session.bin").string();
+
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 12;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    const std::vector<std::string> first{
+        "List three uses for a lathe in a small workshop, one line each."};
+    const auto second_turn = [&](const ninfer::GenerationResult& reply) {
+        std::vector<std::string> turns = first;
+        turns.push_back(reply.content);
+        turns.push_back("Which of those needs the most care with tool speed?");
+        return turns;
+    };
+
+    // Control: the warm session continues without ever leaving the device.
+    std::vector<ninfer::TokenId> control_tokens;
+    {
+        ninfer::Engine control(slot_engine_options(artifact, false, nullptr, nullptr));
+        const ninfer::GenerationResult reply =
+            control.generate(control.prepare(slot_conversation(first)), request);
+        const ninfer::GenerationResult next =
+            control.generate(control.prepare(slot_conversation(second_turn(reply))), request);
+        control_tokens = next.generated_token_ids;
+        if (next.reused_prompt_tokens == 0) {
+            std::cerr << "control continuation did not reuse its warm session\n";
+            return 1;
+        }
+    }
+
+    std::mutex events_mutex;
+    std::vector<ninfer::SlotAutoSaveEvent> events;
+    std::string saved_digest;
+    std::uint32_t saved_tokens = 0;
+    std::vector<std::string> continued;
+    {
+        ninfer::Engine engine(slot_engine_options(artifact, true, &events, &events_mutex));
+        const ninfer::GenerationResult reply =
+            engine.generate(engine.prepare(slot_conversation(first)), request);
+        if (reply.slot < 0 || reply.session_digest.size() != 16) {
+            std::cerr << "retained session reported no slot identity: slot=" << reply.slot << '\n';
+            return 1;
+        }
+        const auto states = engine.slot_states();
+        if (states.size() != 1 || !states[0].retained ||
+            states[0].session_digest != reply.session_digest || states[0].checkpoints.empty() ||
+            states[0].checkpoints.back().frontier + 1U != states[0].prompt_tokens) {
+            std::cerr << "slot listing does not describe the retained session\n";
+            return 1;
+        }
+        bool mismatch_refused = false;
+        try {
+            (void)engine.save_slot(static_cast<std::uint32_t>(reply.slot), file,
+                                   "0000000000000000");
+        } catch (const ninfer::SlotSessionMismatch&) { mismatch_refused = true; }
+        if (!mismatch_refused) {
+            std::cerr << "save accepted a mismatched if_digest\n";
+            return 1;
+        }
+        const ninfer::SlotSaveResult saved = engine.save_slot(
+            static_cast<std::uint32_t>(reply.slot), file, reply.session_digest);
+        if (saved.session_digest != reply.session_digest || saved.tokens != states[0].prompt_tokens ||
+            saved.bytes == 0 || std::filesystem::file_size(file) != saved.bytes) {
+            std::cerr << "save reported an inconsistent snapshot\n";
+            return 1;
+        }
+        saved_digest = saved.session_digest;
+        saved_tokens = saved.tokens;
+        continued    = second_turn(reply);
+
+        // Grow the bound session one turn, then let an unrelated conversation evict it: the
+        // auto-save must write the deeper session back to the bound file.
+        const ninfer::GenerationResult grown =
+            engine.generate(engine.prepare(slot_conversation(continued)), request);
+        (void)engine.generate(
+            engine.prepare(slot_conversation({"Name a hardwood that turns well on a lathe."})),
+            request);
+        const ninfer::SlotRestoreResult reread = engine.restore_slot(0, file);
+        std::scoped_lock lock(events_mutex);
+        if (events.size() != 1 || !events[0].error.empty() || events[0].skipped_behind_tokens ||
+            events[0].tokens <= saved_tokens || reread.session_digest != grown.session_digest ||
+            reread.tokens != events[0].tokens) {
+            std::cerr << "eviction did not auto-save the grown session: events=" << events.size()
+                      << " spilled=" << (events.empty() ? 0U : events[0].tokens)
+                      << " saved=" << saved_tokens << '\n';
+            return 1;
+        }
+    }
+
+    // Restore the explicit first-turn snapshot into a fresh Engine and continue it.
+    const std::string first_file = (directory / "first.bin").string();
+    {
+        ninfer::Engine writer(slot_engine_options(artifact, false, nullptr, nullptr));
+        const ninfer::GenerationResult reply =
+            writer.generate(writer.prepare(slot_conversation(first)), request);
+        const ninfer::SlotSaveResult saved =
+            writer.save_slot(static_cast<std::uint32_t>(reply.slot), first_file);
+        if (saved.session_digest != saved_digest) {
+            std::cerr << "the same first turn produced a different session digest\n";
+            return 1;
+        }
+    }
+    ninfer::Engine engine(slot_engine_options(artifact, false, nullptr, nullptr));
+    {
+        std::ofstream corrupt((directory / "corrupt.bin").string(), std::ios::binary);
+        corrupt << "not a snapshot";
+    }
+    bool corrupt_refused = false;
+    try {
+        (void)engine.restore_slot(0, (directory / "corrupt.bin").string());
+    } catch (const std::invalid_argument&) { corrupt_refused = true; }
+    if (!corrupt_refused) {
+        std::cerr << "restore accepted a corrupt snapshot\n";
+        return 1;
+    }
+    const ninfer::SlotRestoreResult restored = engine.restore_slot(0, first_file);
+    if (restored.session_digest != saved_digest || restored.tokens != saved_tokens) {
+        std::cerr << "restore did not reproduce the saved session\n";
+        return 1;
+    }
+    const ninfer::GenerationResult next =
+        engine.generate(engine.prepare(slot_conversation(continued)), request);
+    if (next.reused_prompt_tokens == 0 || next.generated_token_ids != control_tokens) {
+        std::cerr << "restored continuation diverged from the warm control: reused="
+                  << next.reused_prompt_tokens << " tokens=" << next.generated_token_ids.size()
+                  << "/" << control_tokens.size() << '\n';
+        return 1;
+    }
+    bool erase_refused = false;
+    try {
+        (void)engine.erase_slot(0, "0000000000000000");
+    } catch (const ninfer::SlotSessionMismatch&) { erase_refused = true; }
+    const std::uint32_t erased = engine.erase_slot(0, next.session_digest);
+    if (!erase_refused || erased == 0 || engine.slot_states()[0].retained) {
+        std::cerr << "erase did not honor its digest precondition or leave the slot vacant\n";
+        return 1;
+    }
+    std::filesystem::remove_all(directory);
+    return 0;
+}
+
+// A host-side failure in the worker must fail only the request it touched, keep the FIFO queue,
+// and leave the Engine serving; the third consecutive failure latches it. Failures are armed
+// through the worker-fault seam and thrown after a prefill unit has executed, so each recovery
+// releases a lane holding live KV pages and state. The conversations share a system prompt and
+// place long anchors on it under Host pressure, so the cache the recovery clears is non-trivial.
+// With NINFER_TEST_GRAFT set, the startup-pinned graft the recovery also releases must be
+// reinstalled: a grafted request after the failures starts from the graft, as before them.
+int exercise_worker_failure_recovery(const char* artifact) {
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 1024;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
+    options.prefill_chunk                        = 256;
+    options.speculative.backend                  = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens             = 3;
+    options.speculative.proposal_head            = ninfer::ProposalHead::Optimized;
+    options.max_concurrency                      = 1;
+    options.max_pending_requests                 = 1;
+    options.context_cache.device_state_slots     = 1;
+    options.context_cache.host_state_slots       = 4;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = 4;
+    options.context_cache.max_long_anchors_per_continuation = 2;
+    // The armed failure is an invariant failure; recovering from it is opt-in.
+    options.recover_invariant_failures = true;
+    ninfer::test::add_test_graft(options);
+    ninfer::Engine engine(std::move(options));
+
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    const auto grafted = [&]() -> std::optional<ninfer::GenerationResult> {
+        if (!ninfer::test::graft_configured()) { return std::nullopt; }
+        ninfer::PromptInput input;
+        input.messages.push_back(ninfer::ChatMessage{
+            .role = ninfer::ChatRole::User, .parts = {ninfer::MessagePart{.text = "Who are you?"}}});
+        input.options.graft = "g";
+        ninfer::RequestOptions graft_request = request;
+        graft_request.execution.requested_output_tokens = 8;
+        return engine.generate(engine.prepare(std::move(input)), graft_request);
+    };
+    const std::optional<ninfer::GenerationResult> graft_before = grafted();
+    if (graft_before && graft_before->reused_prompt_tokens == 0) {
+        std::cerr << "grafted request did not start from the graft\n";
+        return 1;
+    }
+
+    std::string system =
+        "You are a careful engineering assistant. Follow the house style: short sentences, units "
+        "on every number, and name the assumption behind every estimate.";
+    for (int line = 0; line < 12; ++line) {
+        system += " Rule " + std::to_string(line) +
+                  ": prefer measured figures to recalled ones, and say which you used.";
+    }
+    const auto conversation = [&](const std::vector<std::string>& turns) {
+        ninfer::PromptInput prompt;
+        ninfer::ChatMessage head;
+        head.role = ninfer::ChatRole::System;
+        head.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = system, .media = {}});
+        prompt.messages.push_back(std::move(head));
+        for (std::size_t index = 0; index < turns.size(); ++index) {
+            ninfer::ChatMessage message;
+            message.role = index % 2 == 0 ? ninfer::ChatRole::User : ninfer::ChatRole::Assistant;
+            message.parts.push_back(ninfer::MessagePart{
+                .kind = ninfer::MessagePartKind::Text, .text = turns[index], .media = {}});
+            prompt.messages.push_back(std::move(message));
+        }
+        prompt.options.enable_thinking = false;
+        prompt.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count = 1,
+            .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+        });
+        return prompt;
+    };
+
+    enum class Outcome { Served, Failed, Unavailable, Malformed };
+    const auto wait_for = [](ninfer::GenerationHandle& handle) {
+        try {
+            const ninfer::GenerationResult result = handle.wait();
+            return result.generated_token_ids.size() == 1 ? Outcome::Served : Outcome::Malformed;
+        } catch (const ninfer::RequestError& error) {
+            return error.kind() == ninfer::RequestErrorKind::Unavailable ? Outcome::Unavailable
+                                                                         : Outcome::Failed;
+        } catch (const std::exception&) { return Outcome::Failed; }
+    };
+
+    std::array<std::vector<std::string>, 2> turns{
+        std::vector<std::string>{"Plan a three-day walking route through the lake district."},
+        std::vector<std::string>{"Summarise the trade-offs between paged and contiguous KV."}};
+    const auto grow = [&](std::uint32_t round) {
+        for (std::size_t lineage = 0; lineage < turns.size(); ++lineage) {
+            turns[lineage].push_back("Answer " + std::to_string(round) + " for lineage " +
+                                     std::to_string(lineage) + ", with enough detail to fill a page.");
+            turns[lineage].push_back("Continue with part " + std::to_string(round + 1) + ".");
+        }
+    };
+
+    // Recovery: one failure per round, with the second conversation queued behind it. The rounds
+    // outnumber the consecutive-failure limit and still recover, because each successful unit of
+    // the served request resets the streak.
+    constexpr std::uint32_t kConsecutiveRecoveries = 8; // EngineCore::kOomMaxRecoveries
+    constexpr std::uint32_t kRecoveryRounds        = kConsecutiveRecoveries + 1U;
+    for (std::uint32_t round = 0; round < kRecoveryRounds; ++round) {
+        ninfer::runtime::arm_worker_failures(1);
+        ninfer::GenerationHandle first =
+            engine.submit(engine.prepare(conversation(turns[0])), request);
+        ninfer::GenerationHandle second =
+            engine.submit(engine.prepare(conversation(turns[1])), request);
+        const Outcome first_outcome  = wait_for(first);
+        const Outcome second_outcome = wait_for(second);
+        if (first_outcome != Outcome::Failed || second_outcome != Outcome::Served ||
+            !engine.is_available()) {
+            ninfer::runtime::arm_worker_failures(0);
+            std::cerr << "worker-recovery round " << round
+                      << ": first=" << static_cast<int>(first_outcome)
+                      << " second=" << static_cast<int>(second_outcome)
+                      << " available=" << engine.is_available() << "\n";
+            return 1;
+        }
+        grow(round);
+    }
+    const std::uint64_t recoveries = engine.runtime_stats().engine_recoveries;
+    if (recoveries != kRecoveryRounds) {
+        std::cerr << "worker recovery accounting is inconsistent: recoveries=" << recoveries
+                  << "\n";
+        return 1;
+    }
+    if (graft_before) {
+        const std::optional<ninfer::GenerationResult> graft_after = grafted();
+        if (graft_after->reused_prompt_tokens != graft_before->reused_prompt_tokens ||
+            graft_after->generated_token_ids != graft_before->generated_token_ids) {
+            std::cerr << "the pinned graft was not reinstalled by recovery: reused before="
+                      << graft_before->reused_prompt_tokens
+                      << " after=" << graft_after->reused_prompt_tokens << "\n";
+            return 1;
+        }
+    }
+
+    // Numerical failures (non-finite logits). During generation only the row's request ends: no
+    // recovery runs and the prefix cache still serves the conversation. At the end of a prompt
+    // nothing vouches for what the pass cached, so the Engine recovers and serves the next request.
+    {
+        const auto numerical = [](ninfer::GenerationHandle& handle) {
+            try {
+                (void)handle.wait();
+                return false;
+            } catch (const ninfer::RequestError& error) {
+                return error.kind() == ninfer::RequestErrorKind::NumericalFailure;
+            } catch (const std::exception&) { return false; }
+        };
+        ninfer::RequestOptions longer                = request;
+        longer.execution.requested_output_tokens     = 8;
+        const ninfer::GenerationResult warm =
+            engine.generate(engine.prepare(conversation(turns[0])), longer);
+        const ninfer::GenerationResult again =
+            engine.generate(engine.prepare(conversation(turns[0])), longer);
+        const std::uint64_t before_decode = engine.runtime_stats().engine_recoveries;
+        ninfer::runtime::arm_decode_numerical_faults(1);
+        ninfer::GenerationHandle decode_fault =
+            engine.submit(engine.prepare(conversation(turns[0])), longer);
+        const bool decode_failed = numerical(decode_fault);
+        ninfer::runtime::arm_decode_numerical_faults(0);
+        const bool decode_available = engine.is_available();
+        const std::uint64_t after_decode = engine.runtime_stats().engine_recoveries;
+        const ninfer::GenerationResult after =
+            engine.generate(engine.prepare(conversation(turns[0])), longer);
+        if (!decode_failed || !decode_available || after_decode != before_decode ||
+            warm.generated_token_ids.size() != 8 ||
+            again.generated_token_ids != warm.generated_token_ids ||
+            after.generated_token_ids != warm.generated_token_ids ||
+            again.reused_prompt_tokens == 0 ||
+            after.reused_prompt_tokens < again.reused_prompt_tokens) {
+            std::cerr << "a numerical failure while generating did not end one request only: "
+                      << "failed=" << decode_failed << " available=" << decode_available
+                      << " recoveries=" << (after_decode - before_decode)
+                      << " reused again=" << again.reused_prompt_tokens
+                      << " after=" << after.reused_prompt_tokens << " same="
+                      << (after.generated_token_ids == warm.generated_token_ids) << "\n";
+            return 1;
+        }
+        ninfer::runtime::arm_prefill_numerical_faults(1);
+        ninfer::GenerationHandle prefill_fault =
+            engine.submit(engine.prepare(conversation(turns[1])), request);
+        const bool prefill_failed = numerical(prefill_fault);
+        ninfer::runtime::arm_prefill_numerical_faults(0);
+        const std::uint64_t after_prefill = engine.runtime_stats().engine_recoveries;
+        ninfer::GenerationHandle served =
+            engine.submit(engine.prepare(conversation(turns[0])), longer);
+        ninfer::GenerationResult recovered;
+        try {
+            recovered = served.wait();
+        } catch (const std::exception&) {}
+        if (!prefill_failed || after_prefill != after_decode + 1U || !engine.is_available() ||
+            recovered.generated_token_ids != warm.generated_token_ids ||
+            recovered.reused_prompt_tokens >= again.reused_prompt_tokens) {
+            std::cerr << "a numerical failure at the end of a prompt did not recover the Engine: "
+                      << "failed=" << prefill_failed
+                      << " recoveries=" << (after_prefill - after_decode)
+                      << " available=" << engine.is_available()
+                      << " reused=" << recovered.reused_prompt_tokens << " same="
+                      << (recovered.generated_token_ids == warm.generated_token_ids) << "\n";
+            return 1;
+        }
+        std::cout << "numerical-failure: decode ended one request (reused "
+                  << after.reused_prompt_tokens << " after it), prompt fault recovered (reused "
+                  << recovered.reused_prompt_tokens << ")\n";
+    }
+    const std::uint64_t before_streak = engine.runtime_stats().engine_recoveries;
+
+    // Latch: consecutive failures with no successful unit between them. The first
+    // kConsecutiveRecoveries recover; the next latches, and the Engine then refuses work.
+    ninfer::runtime::arm_worker_failures(kConsecutiveRecoveries + 1U);
+    std::array<Outcome, kConsecutiveRecoveries + 1U> streak{};
+    for (std::size_t index = 0; index < streak.size(); ++index) {
+        ninfer::GenerationHandle handle =
+            engine.submit(engine.prepare(conversation(turns[index % 2])), request);
+        streak[index] = wait_for(handle);
+    }
+    ninfer::runtime::arm_worker_failures(0);
+    const std::uint64_t streak_recoveries =
+        engine.runtime_stats().engine_recoveries - before_streak;
+    bool recovered_prefix = true;
+    for (std::size_t index = 0; index < kConsecutiveRecoveries; ++index) {
+        recovered_prefix = recovered_prefix && streak[index] == Outcome::Failed;
+    }
+    if (!recovered_prefix || streak.back() == Outcome::Served ||
+        streak_recoveries != kConsecutiveRecoveries || engine.is_available()) {
+        std::cerr << "consecutive worker failures did not latch after the recovery limit: last="
+                  << static_cast<int>(streak.back()) << " recoveries=" << streak_recoveries
+                  << " available=" << engine.is_available() << "\n";
+        return 1;
+    }
+    std::cout << "worker-failure-recovery: recoveries=" << recoveries
+              << " queued_served=" << kRecoveryRounds
+              << " latched_after=" << (kConsecutiveRecoveries + 1U)
+              << " graft_reinstalled=" << (graft_before ? "yes" : "not configured") << "\n";
+    return 0;
+}
+
 int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
     ninfer::Engine engine(private_long_anchor_engine_options(artifact));
 
@@ -1144,56 +2403,20 @@ int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
     return 0;
 }
 
-// Engine-automatic private long anchors, and their bound. The production failure was that no
-// HTTP request can place a PrivateLongAnchor marker, so long_anchors was always empty and a
-// rewrite below the rewrite checkpoint had no reuse candidate (path=root, full re-prefill).
-// ContextCacheHints::automatic_private_anchors makes the Frontend propose anchors itself. But
-// retention still evicts the SHALLOWEST anchor when the set is full, so coverage reaches back
-// exactly max_long_anchors_per_continuation message boundaries and no further: a shallow tail
-// rewrite reuses, a rewrite deeper than the cap still falls to root, and raising the cap (and
-// the automatic count with it) is what extends the reach. This exercise asserts all three.
-int automatic_anchor_case(const char* artifact, std::uint32_t cap, std::uint32_t rewrite_index,
-                          ninfer::PrefixReusePath expected, const char* label) {
-    ninfer::EngineOptions options = private_long_anchor_engine_options(artifact);
-    options.max_context                                     = 1024;
-    options.kv_capacity                                     = ninfer::KvCapacityPolicy::explicit_capacity(1024);
-    options.context_cache.max_long_anchors_per_continuation = cap;
-    options.context_cache.max_private_continuations         = 2;
-    // One continuation may hold endpoint + rewrite + cap anchors; the active lane needs its own.
-    options.context_cache.device_state_slots = 4U + 2U * cap;
-    options.context_cache.host_state_slots   = 4U + 2U * cap;
-    ninfer::Engine engine(std::move(options));
+int exercise_engine_automatic_long_anchor_capture(const char* artifact) {
+    ninfer::Engine engine(automatic_long_anchor_engine_options(artifact));
 
-    // Six short user messages. Automatic anchors land at the boundaries after messages 1..5;
-    // the count equals the cap, so cap=2 retains the two deepest (after messages 4 and 5) and
-    // cap=5 retains every interior boundary. Message index `rewrite_index` is changed in the
-    // second request; message index i diverges at the boundary after i messages, which cap
-    // covers only when cap >= 6 - i.
-    const auto messages = [](std::uint32_t rewrite_index) {
-        std::vector<std::string> turns = {
-            "Stable shared opening that every later request keeps verbatim.",
-            "First follow-up message in the conversation body.",
-            "Second follow-up message in the conversation body.",
-            "Third follow-up message in the conversation body.",
-            "Fourth follow-up message in the conversation body.",
-            "Fifth and final follow-up message in the conversation body."};
-        if (rewrite_index != 0 && rewrite_index < turns.size()) {
-            turns[rewrite_index] = "A rewritten message that diverges from the retained history.";
-        }
-        return turns;
-    };
-    const auto prompt = [&](std::uint32_t rewrite_index, std::uint32_t anchors) {
-        ninfer::PromptInput input;
-        for (std::string& text : messages(rewrite_index)) {
+    const auto input = [](std::vector<std::string> turns) {
+        ninfer::PromptInput prompt;
+        for (std::string& text : turns) {
             ninfer::ChatMessage message;
             message.role = ninfer::ChatRole::User;
             message.parts.push_back(ninfer::MessagePart{
                 .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
-            input.messages.push_back(std::move(message));
+            prompt.messages.push_back(std::move(message));
         }
-        input.options.enable_thinking                 = false;
-        input.context_cache.automatic_private_anchors = anchors;
-        return input;
+        prompt.options.enable_thinking = false;
+        return prompt;
     };
     ninfer::RequestOptions request;
     request.execution.requested_output_tokens = 1;
@@ -1201,58 +2424,383 @@ int automatic_anchor_case(const char* artifact, std::uint32_t cap, std::uint32_t
     request.execution.allow_prefix_reuse      = true;
     request.stop.include_model_defaults       = false;
 
-    // Establish the continuation from Root, with anchors at the last `cap` boundaries.
-    const ninfer::GenerationResult source =
-        engine.generate(engine.prepare(prompt(0, cap)), request);
+    constexpr std::string_view stable =
+        "This is the stable conversation prefix retained for a later branch.";
+    constexpr std::string_view branch = "Continue through the shared middle branch.";
+
+    // No markers anywhere: the engine synthesizes the anchors at the last two message
+    // boundaries of each request, so the first request must complete from Root and leave
+    // the middle-boundary anchor behind for the later branches.
+    const ninfer::GenerationResult source = engine.generate(
+        engine.prepare(input({std::string(stable), std::string(branch), "First unique suffix."})),
+        request);
     if (source.generated_token_ids.size() != 1 ||
         source.prefix_reuse_path != ninfer::PrefixReusePath::Root) {
-        std::cerr << label << ": source did not complete from Root (path="
-                  << static_cast<int>(source.prefix_reuse_path) << ")\n";
+        std::cerr << "first engine-automatic long-anchor capture did not complete from Root\n";
         return 1;
     }
 
-    const ninfer::GenerationResult rewritten =
-        engine.generate(engine.prepare(prompt(rewrite_index, cap)), request);
-    if (rewritten.generated_token_ids.size() != 1 || rewritten.prefix_reuse_path != expected) {
-        const ninfer::RuntimeStats stats = engine.runtime_stats();
-        std::cerr << label << ": expected path " << static_cast<int>(expected) << ", got "
-                  << static_cast<int>(rewritten.prefix_reuse_path)
-                  << " (reused=" << rewritten.reused_prompt_tokens
-                  << " prompt=" << rewritten.prompt.prompt_tokens
-                  << " captures=" << stats.active_captures_completed << ")\n";
+    const auto followup = [&](std::string_view suffix) {
+        ninfer::PromptInput prompt =
+            input({std::string(stable), std::string(branch), std::string(suffix)});
+        prompt.context_cache.session_key = "engine-automatic-long-anchor";
+        prompt.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+        return engine.generate(engine.prepare(std::move(prompt)), request);
+    };
+    const ninfer::GenerationResult second = followup("Second unique suffix.");
+    if (second.generated_token_ids.size() != 1 ||
+        second.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+        second.reused_prompt_tokens == 0 ||
+        second.reused_prompt_tokens >= second.prompt.prompt_tokens) {
+        std::cerr << "engine-automatic long anchor was not selected: path="
+                  << static_cast<int>(second.prefix_reuse_path)
+                  << " reused=" << second.reused_prompt_tokens
+                  << " prompt=" << second.prompt.prompt_tokens << '\n';
         return 1;
     }
-    if (expected == ninfer::PrefixReusePath::PrivateLongAnchor &&
-        (rewritten.reused_prompt_tokens == 0 ||
-         rewritten.reused_prompt_tokens >= rewritten.prompt.prompt_tokens)) {
-        std::cerr << label << ": anchor reuse was empty or total (reused="
-                  << rewritten.reused_prompt_tokens << " prompt=" << rewritten.prompt.prompt_tokens
-                  << ")\n";
+    // The third branch shares only the middle boundary with the first request; it must resume
+    // from the same retained anchor rather than from the second request's deeper state.
+    const ninfer::GenerationResult third = followup("Third unique suffix.");
+    if (third.generated_token_ids.size() != 1 ||
+        third.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+        third.reused_prompt_tokens != second.reused_prompt_tokens) {
+        std::cerr << "engine-automatic long anchor did not serve the third branch: path="
+                  << static_cast<int>(third.prefix_reuse_path)
+                  << " second_reused=" << second.reused_prompt_tokens
+                  << " third_reused=" << third.reused_prompt_tokens << '\n';
         return 1;
     }
     return 0;
 }
 
-int exercise_automatic_private_anchors(const char* artifact) {
-    // Shallow rewrite (message 4 of 6) at the default cap of 2: covered, restores at an anchor.
-    if (const int r = automatic_anchor_case(artifact, 2, 4, ninfer::PrefixReusePath::PrivateLongAnchor,
-                                            "cap=2 shallow rewrite");
-        r != 0) {
-        return r;
+ninfer::EngineOptions endpoint_anchor_engine_options(const char* artifact,
+                                                     std::uint32_t device_state_slots,
+                                                     bool endpoint_anchors, bool mtp) {
+    ninfer::EngineOptions options;
+    options.artifact_path = artifact;
+    options.max_context   = 4096;
+    options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    options.prefill_chunk = 512;
+    if (mtp) {
+        options.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens  = 3;
+        options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+    } else {
+        options.speculative.backend = ninfer::SpeculativeBackend::None;
     }
-    // Deep rewrite (message 1 of 6) at cap 2: beyond the two retained tail anchors, so it falls
-    // to Root. This is the honest bound - the automatic anchors do not cover arbitrary depth.
-    if (const int r = automatic_anchor_case(artifact, 2, 1, ninfer::PrefixReusePath::Root,
-                                            "cap=2 deep rewrite");
-        r != 0) {
-        return r;
+    options.max_concurrency                         = 1;
+    options.max_pending_requests                    = 1;
+    options.context_cache.device_state_slots        = device_state_slots;
+    options.context_cache.host_state_slots          = 4;
+    options.context_cache.host_kv_capacity_bytes    = 256ULL << 20;
+    options.context_cache.max_private_continuations = 2;
+    options.context_cache.max_shared_prefixes       = 0;
+    options.context_cache.endpoint_anchors          = endpoint_anchors;
+    return options;
+}
+
+// Endpoint anchors. A request that resumes a conversation at its endpoint and extends it keeps
+// that endpoint as a long anchor, captured from the resumed state before its new turn is
+// prefilled. A later request that diverges right after it -- another reply to the same answer --
+// resumes from the anchor instead of from root and generates exactly what a request resuming the
+// untouched endpoint generates; the continued turn itself generates what it does without the
+// anchor. Both with a Device pool that holds the anchor and with one the endpoint and the turn
+// closure already fill (C=1, H=1), where the anchor becomes a Host copy; with and without MTP.
+int exercise_endpoint_anchor_sibling(const char* artifact) {
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 12;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    // A first turn long enough that the endpoint after its reply lies more than the 1024-token
+    // minimum gain above root.
+    std::string notes = "Read these workshop notes and keep them in mind.\n";
+    for (std::uint32_t index = 0; index < 120; ++index) {
+        notes += "Note " + std::to_string(index) +
+                 ": the lathe was serviced and its belt tension was recorded.\n";
     }
-    // The same deep rewrite with the cap (and the automatic count) raised to 5 retains every
-    // interior boundary, so the anchor below the edit survives and reuse is restored.
-    if (const int r = automatic_anchor_case(artifact, 5, 1, ninfer::PrefixReusePath::PrivateLongAnchor,
-                                            "cap=5 deep rewrite");
-        r != 0) {
-        return r;
+    const std::vector<std::string> first{notes};
+    const auto next_turn = [&](const ninfer::GenerationResult& reply, const char* question) {
+        std::vector<std::string> turns = first;
+        turns.push_back(reply.content);
+        turns.emplace_back(question);
+        return slot_conversation(turns);
+    };
+    constexpr const char* kContinued = "Which note mentions the belt tension first?";
+    constexpr const char* kSibling   = "Summarize the notes in one sentence.";
+
+    for (const bool mtp : {false, true}) {
+        // Controls without endpoint anchors: each turn resumes from the first reply's endpoint.
+        std::vector<ninfer::TokenId> control_continued;
+        std::vector<ninfer::TokenId> control_sibling;
+        std::uint32_t endpoint = 0;
+        for (const bool sibling : {false, true}) {
+            ninfer::Engine control(endpoint_anchor_engine_options(artifact, 4, false, mtp));
+            const ninfer::GenerationResult reply =
+                control.generate(control.prepare(slot_conversation(first)), request);
+            const ninfer::GenerationResult next = control.generate(
+                control.prepare(next_turn(reply, sibling ? kSibling : kContinued)), request);
+            if (next.prefix_reuse_path != ninfer::PrefixReusePath::PrivateEndpoint ||
+                next.reused_prompt_tokens < 1024) {
+                std::cerr << "endpoint-anchor control did not resume the first reply's endpoint: "
+                             "path="
+                          << static_cast<int>(next.prefix_reuse_path)
+                          << " reused=" << next.reused_prompt_tokens << '\n';
+                return 1;
+            }
+            (sibling ? control_sibling : control_continued) = next.generated_token_ids;
+            endpoint                                        = next.reused_prompt_tokens;
+        }
+
+        for (const std::uint32_t device_state_slots : {4U, 1U}) {
+            ninfer::Engine engine(
+                endpoint_anchor_engine_options(artifact, device_state_slots, true, mtp));
+            const ninfer::GenerationResult reply =
+                engine.generate(engine.prepare(slot_conversation(first)), request);
+            const ninfer::RuntimeStats before = engine.runtime_stats();
+            const ninfer::GenerationResult continued =
+                engine.generate(engine.prepare(next_turn(reply, kContinued)), request);
+            const ninfer::RuntimeStats after_continued = engine.runtime_stats();
+            const ninfer::GenerationResult sibling =
+                engine.generate(engine.prepare(next_turn(reply, kSibling)), request);
+            std::cout << "endpoint-anchor: mtp=" << mtp
+                      << " device_state_slots=" << device_state_slots
+                      << " endpoint=" << endpoint
+                      << " continued_path=" << static_cast<int>(continued.prefix_reuse_path)
+                      << " continued_reused=" << continued.reused_prompt_tokens
+                      << " captures=" << (after_continued.active_captures_completed -
+                                          before.active_captures_completed)
+                      << " sibling_path=" << static_cast<int>(sibling.prefix_reuse_path)
+                      << " sibling_reused=" << sibling.reused_prompt_tokens << '\n';
+            if (continued.prefix_reuse_path != ninfer::PrefixReusePath::PrivateEndpoint ||
+                continued.reused_prompt_tokens != endpoint ||
+                continued.generated_token_ids != control_continued) {
+                std::cerr << "the continued turn changed under an endpoint anchor\n";
+                return 1;
+            }
+            if (sibling.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+                sibling.reused_prompt_tokens != endpoint ||
+                sibling.generated_token_ids != control_sibling) {
+                std::cerr << "the sibling turn did not resume exactly from the endpoint anchor\n";
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Cancels the request once its prefill has reached `cancel_at` prompt tokens.
+class CancelAtProgressSink final : public ninfer::OutputSink {
+public:
+    explicit CancelAtProgressSink(std::uint32_t cancel_at) : cancel_at_(cancel_at) {}
+
+    void start(ninfer::GenerationStart) override {}
+
+    void progress(ninfer::PromptProgress progress) override {
+        if (progress.processed_prompt_tokens + progress.reused_prompt_tokens >= cancel_at_) {
+            reached_.store(true, std::memory_order_release);
+        }
+    }
+
+    void timing(ninfer::GenerationTimingObservation) override {}
+
+    void publish(ninfer::OutputDelta) override {}
+
+    [[nodiscard]] bool reached() const noexcept { return reached_.load(std::memory_order_acquire); }
+
+private:
+    std::uint32_t cancel_at_;
+    std::atomic<bool> reached_{false};
+};
+
+ninfer::PromptInput progress_anchor_prompt() {
+    // One long user message: no interior message boundary exists, so only the progress anchors
+    // give the prefill anywhere to keep what it computed.
+    std::string text = "Read the following log and answer the question at the end.";
+    for (int line = 0; line < 160; ++line) {
+        text += " Entry " + std::to_string(line) + ": the pump on line " +
+                std::to_string(line % 17) + " reported " + std::to_string(line * 37 % 1013) +
+                " kPa and the operator noted nothing unusual.";
+    }
+    text += " Question: which line reported the highest pressure?";
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = text, .media = {}});
+    ninfer::PromptInput prompt;
+    prompt.messages.push_back(std::move(message));
+    prompt.options.enable_thinking = false;
+    return prompt;
+}
+
+// A client that times out part way through a long prompt and retries must not start over. Under
+// MTP a prefill cut before its last chunk cannot be salvaged as an endpoint, so the cancelled
+// prefill publishes the progress anchors it captured, the identical retry restores the deepest
+// one, and greedy output matches a request that was never cancelled. With progress anchors off
+// the same cancel leaves nothing behind, which pins that the saving comes from them.
+int exercise_cancelled_prefill_progress(const char* artifact) {
+    constexpr std::uint32_t kStride = 512;
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 8;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    const auto options = [&](std::uint32_t stride) {
+        ninfer::EngineOptions engine_options =
+            automatic_anchor_engine_options(artifact, 4, 4, 0, false);
+        engine_options.max_context = 8192;
+        engine_options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+        engine_options.context_cache.progress_anchor_tokens = stride;
+        return engine_options;
+    };
+
+    ninfer::GenerationResult control;
+    {
+        ninfer::Engine engine(options(0));
+        control = engine.generate(engine.prepare(progress_anchor_prompt()), request);
+    }
+    const std::uint32_t prompt_tokens = control.prompt.prompt_tokens;
+    if (control.generated_token_ids.size() != 8 || prompt_tokens < 6U * kStride) {
+        std::cerr << "progress-anchor prompt is too short or did not generate: tokens="
+                  << prompt_tokens << '\n';
+        return 1;
+    }
+    const std::uint32_t cancel_at = prompt_tokens * 2U / 5U;
+
+    const auto cancel_then_retry = [&](std::uint32_t stride, ninfer::GenerationResult& retried,
+                                       ninfer::FinishReason& cancelled_reason,
+                                       std::uint64_t& salvaged) {
+        ninfer::Engine engine(options(stride));
+        CancelAtProgressSink sink(cancel_at);
+        ninfer::GenerationHandle handle =
+            engine.submit(engine.prepare(progress_anchor_prompt()), request,
+                          ninfer::OutputConsumerMode::Streaming,
+                          ninfer::GenerationObservationOptions{.prompt_progress = true});
+        const ninfer::GenerationResult cancelled =
+            handle.wait(&sink, ninfer::CancellationView([&sink] { return sink.reached(); }));
+        cancelled_reason = cancelled.finish_reason;
+        salvaged         = engine.runtime_stats().cancelled_prefills_salvaged;
+        retried          = engine.generate(engine.prepare(progress_anchor_prompt()), request);
+        return engine.is_available();
+    };
+
+    ninfer::GenerationResult kept;
+    ninfer::GenerationResult dropped;
+    ninfer::FinishReason kept_reason    = ninfer::FinishReason::None;
+    ninfer::FinishReason dropped_reason = ninfer::FinishReason::None;
+    std::uint64_t kept_salvaged         = 0;
+    std::uint64_t dropped_salvaged      = 0;
+    if (!cancel_then_retry(kStride, kept, kept_reason, kept_salvaged) ||
+        !cancel_then_retry(0, dropped, dropped_reason, dropped_salvaged)) {
+        std::cerr << "engine latched unavailable after a cancelled prefill\n";
+        return 1;
+    }
+    std::cout << "cancelled-prefill-progress: prompt=" << prompt_tokens
+              << " cancel_at=" << cancel_at
+              << " kept_path=" << static_cast<int>(kept.prefix_reuse_path)
+              << " kept_reused=" << kept.reused_prompt_tokens << " kept_salvaged=" << kept_salvaged
+              << " dropped_reused=" << dropped.reused_prompt_tokens
+              << " dropped_salvaged=" << dropped_salvaged << '\n';
+    if (kept_reason != ninfer::FinishReason::Cancelled ||
+        dropped_reason != ninfer::FinishReason::Cancelled) {
+        std::cerr << "prefill finished before the cancel landed; the prompt is too short for this "
+                     "GPU\n";
+        return 1;
+    }
+    if (kept_salvaged != 1 ||
+        kept.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+        kept.reused_prompt_tokens < 2U * kStride || kept.reused_prompt_tokens % kStride != 0 ||
+        kept.reused_prompt_tokens >= prompt_tokens ||
+        kept.reused_prompt_tokens > cancel_at + 2048U) {
+        std::cerr << "the retry did not resume from a progress anchor\n";
+        return 1;
+    }
+    if (dropped_salvaged != 0 || dropped.reused_prompt_tokens != 0) {
+        std::cerr << "a cancelled MTP prefill without progress anchors left reusable state\n";
+        return 1;
+    }
+    if (kept.generated_token_ids != control.generated_token_ids ||
+        dropped.generated_token_ids != control.generated_token_ids) {
+        std::cerr << "output after a cancelled prefill differs from an uncancelled request\n";
+        return 1;
+    }
+    return 0;
+}
+
+int exercise_salvage_mid_prefill(const char* artifact) {
+    ninfer::Engine engine(salvage_mid_prefill_engine_options(artifact));
+
+    const auto input = [](std::string text) {
+        ninfer::PromptInput prompt;
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        prompt.messages.push_back(std::move(user));
+        prompt.options.enable_thinking = false;
+        return prompt;
+    };
+    const auto token_count = [&](const std::string& text) {
+        return engine.count_tokens(input(text));
+    };
+
+    // Grow the prompt until prefill spans at least two full 1024-token chunks, so a cancel
+    // sampled at a chunk boundary lands mid-prefill with a committed frontier of at least
+    // kSalvageMinFrontier.
+    std::string prompt_text;
+    for (std::uint32_t index = 0; index < 800; ++index) { prompt_text += "alpha "; }
+    while (token_count(prompt_text) < 2048) { prompt_text += "beta gamma delta epsilon zeta; "; }
+
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    ninfer::PromptInput cancelled_input       = input(prompt_text);
+    cancelled_input.context_cache.session_key = "salvage-mid-prefill";
+    cancelled_input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+
+    // The engine samples the flag once per execution unit. Admission takes milliseconds, while
+    // the first 1024-token chunk takes well over 100 ms, so a deadline after 75 ms cancels the
+    // request mid-prefill rather than before admission or after the prompt is fully prefilled.
+    const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(75);
+    const ninfer::CancellationView cancellation{
+        [cancel_deadline] { return std::chrono::steady_clock::now() >= cancel_deadline; }};
+
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare(std::move(cancelled_input)), request, nullptr, cancellation);
+    const ninfer::RuntimeStats after_cancel = engine.runtime_stats();
+    if (cancelled.finish_reason != ninfer::FinishReason::Cancelled ||
+        cancelled.prompt.prompt_tokens < 2048 ||
+        after_cancel.salvaged_continuations != before.salvaged_continuations + 1) {
+        std::cerr << "mid-prefill cancel did not salvage the committed frontier: reason="
+                  << static_cast<int>(cancelled.finish_reason)
+                  << " prompt=" << cancelled.prompt.prompt_tokens
+                  << " salvaged=" << before.salvaged_continuations << '/'
+                  << after_cancel.salvaged_continuations << '\n';
+        return 1;
+    }
+
+    // The retry names the same session, so it must resume from the salvaged endpoint instead of
+    // reprefilling from Root.
+    ninfer::PromptInput retry_input       = input(prompt_text);
+    retry_input.context_cache.session_key = "salvage-mid-prefill";
+    retry_input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+    const ninfer::GenerationResult retry =
+        engine.generate(engine.prepare(std::move(retry_input)), request);
+    if (retry.generated_token_ids.size() != 1 ||
+        retry.prefix_reuse_path == ninfer::PrefixReusePath::Root ||
+        retry.reused_prompt_tokens < 1024 ||
+        retry.reused_prompt_tokens >= retry.prompt.prompt_tokens) {
+        std::cerr << "retry did not reuse the salvaged frontier: path="
+                  << static_cast<int>(retry.prefix_reuse_path)
+                  << " reused=" << retry.reused_prompt_tokens
+                  << " prompt=" << retry.prompt.prompt_tokens << '\n';
+        return 1;
     }
     return 0;
 }
@@ -1716,7 +3264,14 @@ int exercise_vision(ninfer::Engine& engine) {
     if (stopped.finish_reason != ninfer::FinishReason::StopToken ||
         stopped.generated_token_ids.empty() || stopped.speculative.rounds == 0 ||
         stopped.generated_token_ids.back() != stop_options.stop.token_ids.front()) {
-        std::cerr << "multimodal custom stop did not terminate at the selected token\n";
+        std::cerr << "multimodal custom stop did not terminate at the selected token: finish="
+                  << static_cast<int>(stopped.finish_reason)
+                  << " rounds=" << stopped.speculative.rounds
+                  << " reused=" << stopped.reused_prompt_tokens << " tokens";
+        for (const auto token : stopped.generated_token_ids) { std::cerr << ' ' << token; }
+        std::cerr << " baseline";
+        for (const auto token : mtp_baseline.generated_token_ids) { std::cerr << ' ' << token; }
+        std::cerr << '\n';
         return 1;
     }
     const ninfer::GenerationResult stopped_reuse =
@@ -1834,126 +3389,6 @@ ninfer::RequestOptions fixed_output(std::uint32_t tokens, bool reuse = true) {
     options.execution.allow_prefix_reuse      = reuse;
     options.stop.include_model_defaults       = false;
     return options;
-}
-
-// Publishing a shared stable prefix takes a checkpoint reference on the *private continuation's*
-// StateImage (program_impl.h publish_shared). release_shared_prefix_state_strict then treats
-// "I held the last checkpoint reference" as "no owner needs this StateImage" and frees the image
-// outright, even though a live continuation still designates it: a continuation endpoint holds no
-// checkpoint reference of its own, so nothing in checkpoint_references or source_pins records the
-// dependency. The next turn of that session materializes from a source with no resident replica
-// and ProgramImplCore::prepare_materialization throws, which fails every in-flight and future
-// request for the life of the process.
-//
-// The shape mirrors an Anthropic agent client: one growing tool conversation that carries several
-// ephemeral cache_control breakpoints per request, so a single turn publishes several shared
-// prefixes against the same continuation. Observed in deployment as three active shared references
-// after the very first request, with the third turn failing.
-int exercise_shared_prefix_release_keeps_private_source(const char* artifact) {
-    ninfer::Engine engine(shared_release_source_engine_options(artifact));
-
-    std::string schema;
-    for (std::uint32_t index = 0; index < 40; ++index) { schema += "stable-schema "; }
-    const auto tool_json = [&schema](std::string_view name) {
-        return std::string(R"({"type":"function","function":{"name":")") + std::string(name) +
-               R"(","description":")" + schema +
-               R"(","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}})";
-    };
-    std::string system_text;
-    for (std::uint32_t index = 0; index < 40; ++index) { system_text += "stable-system "; }
-
-    constexpr std::uint32_t kSessions = 4;
-    std::vector<std::vector<std::string>> turns(kSessions);
-    int failures = 0;
-
-    const auto build = [&](std::uint32_t session) {
-        ninfer::PromptInput input;
-        ninfer::ChatMessage sys;
-        sys.role = ninfer::ChatRole::System;
-        sys.parts.push_back(ninfer::MessagePart{
-            .kind = ninfer::MessagePartKind::Text, .text = system_text, .media = {}});
-        input.messages.push_back(std::move(sys));
-        for (const std::string& text : turns[session]) {
-            ninfer::ChatMessage user;
-            user.role = ninfer::ChatRole::User;
-            user.parts.push_back(ninfer::MessagePart{
-                .kind = ninfer::MessagePartKind::Text, .text = text, .media = {}});
-            input.messages.push_back(std::move(user));
-        }
-        input.options.enable_thinking = false;
-        input.options.tool_jsons.push_back(tool_json("alpha" + std::to_string(session)));
-        input.options.tool_jsons.push_back(tool_json("bravo" + std::to_string(session)));
-        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
-            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
-            .evidence = ninfer::SharedCandidateEvidence::ExplicitBoundary,
-            .location = ninfer::PromptCacheMarkerLocation::LeadingInstructionBoundary,
-            .leading_instruction_bytes = static_cast<std::uint32_t>(system_text.size()),
-        });
-        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
-            .kind             = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
-            .evidence         = ninfer::SharedCandidateEvidence::ExplicitBoundary,
-            .location         = ninfer::PromptCacheMarkerLocation::ToolBoundary,
-            .after_tool_count = 1,
-        });
-        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
-            .kind             = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
-            .evidence         = ninfer::SharedCandidateEvidence::ExplicitBoundary,
-            .location         = ninfer::PromptCacheMarkerLocation::ToolBoundary,
-            .after_tool_count = 2,
-        });
-        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
-            .after_message_count = static_cast<std::uint32_t>(turns[session].size()),
-            .kind                = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
-            .evidence            = ninfer::SharedCandidateEvidence::ExplicitBoundary,
-            .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
-        });
-        input.context_cache.session_key = "agent-session-" + std::to_string(session);
-        input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
-        return input;
-    };
-
-    for (std::uint32_t round = 0; round < 6; ++round) {
-        for (std::uint32_t session = 0; session < kSessions; ++session) {
-            turns[session].push_back(" Session " + std::to_string(session) + " round " +
-                                     std::to_string(round) + ", answer briefly.");
-        }
-        std::vector<ninfer::GenerationHandle> handles;
-        try {
-            for (std::uint32_t session = 0; session < kSessions; ++session) {
-                handles.push_back(engine.submit(engine.prepare(build(session)), fixed_output(2)));
-            }
-        } catch (const std::exception& error) {
-            std::cerr << "round " << round << " submit threw: " << error.what() << "\n";
-            return 1;
-        }
-        for (std::uint32_t session = 0; session < kSessions; ++session) {
-            try {
-                const ninfer::GenerationResult result = handles[session].wait();
-                if (round != 0 && result.prefix_reuse_path == ninfer::PrefixReusePath::Root) {
-                    std::cerr << "r" << round << " s" << session
-                              << " lost its source and re-prefilled from root\n";
-                    ++failures;
-                }
-            } catch (const std::exception& error) {
-                std::cerr << "r" << round << " s" << session << " threw: " << error.what() << "\n";
-                return 1;
-            }
-        }
-        const ninfer::RuntimeStats stats = engine.runtime_stats();
-        std::cerr << "round " << round << ": shared_sel=" << stats.shared_stable_prefix_selections
-                  << " sh_evict=" << stats.pressure_shared_owners_evicted
-                  << " sh_degr=" << stats.pressure_shared_owners_degraded
-                  << " pv_evict=" << stats.pressure_private_owners_evicted
-                  << " dropped=" << stats.pressure_checkpoints_dropped
-                  << " root=" << stats.root_selections
-                  << " dev_st=" << stats.device_state_occupied_slots
-                  << " host_st=" << stats.host_state_occupied_slots << "\n";
-        if (!engine.is_available()) {
-            std::cerr << "engine became unavailable after round " << round << "\n";
-            return 1;
-        }
-    }
-    return failures == 0 ? 0 : 1;
 }
 
 int exercise_pressure_partial_spill_and_resume(const char* artifact) {
@@ -2347,309 +3782,52 @@ int verify_loaded_product(const ninfer::Engine& engine) {
 
 } // namespace
 
-// End-to-end auto-save-on-eviction: a session bound to a slot file (by an explicit save) is
-// spilled back to that file when a fresh session's admission destroys it, so the file ends up
-// holding the session's latest frontier, not the explicitly saved one. A single-cell private
-// catalog leaves the evictor no vacant publication cell, which forces the eviction (a larger
-// catalog would let both sessions coexist).
-int exercise_auto_save_evicted(const char* artifact) {
-    ninfer::EngineOptions options                    = engine_options(artifact);
-    options.enable_vision                            = false;
-    options.auto_save_evicted                        = true;
-    options.context_cache.max_private_continuations  = 1;
-    ninfer::Engine engine(options);
+// A running request keeps its private checkpoints until it finishes. With fewer cached images
+// than lanes (the legacy cache past eight requests) they use only the pool beyond one image per
+// lane, so every lane runs at once: with one cached image and four lanes, a rewrite checkpoint
+// for each running request would run three of the four and leave the fourth waiting (Qwen3.8-27B
+// on an RTX 3090: 124 rows in 63 decode rounds, against 37 with the reserve).
+int exercise_lane_reserve(const char* artifact) {
+    constexpr std::uint32_t kRequests     = 4;
+    constexpr std::uint32_t kOutputTokens = 32;
+    ninfer::EngineOptions options         = concurrent_engine_options(artifact);
+    options.max_concurrency               = kRequests;
+    options.max_pending_requests          = kRequests;
+    options.kv_capacity =
+        ninfer::KvCapacityPolicy::explicit_capacity(kRequests * options.max_context);
+    options.speculative.backend                     = ninfer::SpeculativeBackend::None;
+    options.speculative.draft_tokens                = 0;
+    options.speculative.proposal_head               = ninfer::ProposalHead::Full;
+    options.context_cache.device_state_slots        = 1;
+    options.context_cache.max_private_continuations = 2 * kRequests;
+    ninfer::Engine engine(std::move(options));
 
-    const std::string slot_file =
-        (std::filesystem::temp_directory_path() / "ninfer-auto-save-test.bin").string();
-    struct FileGuard {
-        std::string path;
-        ~FileGuard() { (void)std::remove(path.c_str()); }
-    } guard{slot_file};
-
-    auto text_message = [](ninfer::ChatRole role, std::string text) {
-        ninfer::ChatMessage message;
-        message.role = role;
-        message.parts.push_back(ninfer::MessagePart{
-            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
-        return message;
-    };
-    auto chat = [&](std::vector<ninfer::ChatMessage> messages) {
-        ninfer::PromptInput input;
-        input.messages                = std::move(messages);
-        input.options.enable_thinking = false;
-        return input;
-    };
-    ninfer::RequestOptions request;
-    request.execution.requested_output_tokens = 8;
-    request.execution.sampling.temperature    = 0.0F;
-    request.execution.allow_prefix_reuse      = true;
-    request.stop.include_model_defaults       = false;
-
-    const ninfer::ChatMessage turn1 =
-        text_message(ninfer::ChatRole::User, "Name two planets. Be brief.");
-    const ninfer::GenerationResult first = engine.generate(engine.prepare(chat({turn1})), request);
-    if (first.slot < 0 || first.session_digest.empty()) {
-        std::cerr << "auto-save fixture turn 1 did not retain a catalogued session\n";
-        return 1;
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    std::vector<ninfer::GenerationHandle> handles;
+    handles.reserve(kRequests);
+    for (std::uint32_t index = 0; index < kRequests; ++index) {
+        const std::string suffix = std::to_string(index);
+        handles.push_back(engine.submit(
+            engine.prepare(session_turn("lane-reserve-" + suffix,
+                                        "Count from one to forty, one number per line, for list " +
+                                            suffix + '.')),
+            fixed_output(kOutputTokens)));
     }
-    const auto slot                    = static_cast<std::uint32_t>(first.slot);
-    const ninfer::SlotSaveResult saved = engine.save_slot(slot, slot_file, first.session_digest);
-    if (saved.tokens == 0) {
-        std::cerr << "explicit save before eviction moved no tokens\n";
-        return 1;
-    }
-
-    // Deepen the session past the explicit save, then evict it with an unrelated session.
-    const ninfer::ChatMessage assistant1 = text_message(ninfer::ChatRole::Assistant, first.content);
-    const ninfer::ChatMessage turn2 =
-        text_message(ninfer::ChatRole::User, "Now two metals. Be brief.");
-    const ninfer::GenerationResult second =
-        engine.generate(engine.prepare(chat({turn1, assistant1, turn2})), request);
-    if (second.reused_prompt_tokens == 0) {
-        std::cerr << "auto-save fixture turn 2 did not continue the resident session\n";
-        return 1;
-    }
-    const ninfer::GenerationResult evictor = engine.generate(
-        engine.prepare(
-            chat({text_message(ninfer::ChatRole::User, "Name two colors. Be brief.")})),
-        request);
-    if (evictor.reused_prompt_tokens != 0) {
-        std::cerr << "auto-save evictor unexpectedly reused the previous session\n";
-        return 1;
-    }
-
-    // The restore drains the writer queue, so it must observe the spilled (deeper) state.
-    const ninfer::SlotRestoreResult restored = engine.restore_slot(slot, slot_file);
-    if (restored.tokens <= saved.tokens || restored.session_digest != second.session_digest) {
-        std::cerr << "auto-save did not spill the evicted session: restored " << restored.tokens
-                  << " tokens (explicit save " << saved.tokens << "), digest "
-                  << restored.session_digest << " vs " << second.session_digest << '\n';
-        return 1;
-    }
-    const ninfer::ChatMessage assistant2 =
-        text_message(ninfer::ChatRole::Assistant, second.content);
-    const ninfer::ChatMessage turn3 = text_message(ninfer::ChatRole::User, "Now two birds. Be brief.");
-    const ninfer::GenerationResult resumed = engine.generate(
-        engine.prepare(chat({turn1, assistant1, turn2, assistant2, turn3})), request);
-    if (resumed.reused_prompt_tokens == 0) {
-        std::cerr << "restored auto-saved session did not reuse its prefix\n";
-        return 1;
-    }
-    return 0;
-}
-
-// Regression, D2 (2026-09-02): the spill target is a property of the SESSION, not of the
-// catalog cell. Pre-catalog code cleared the lane binding whenever the lane's session was
-// destroyed ("start the new session unbound either way so a later eviction can never write it
-// over the previous session's file"); the catalog port dropped that clear, so an unrelated
-// session that later occupied the same cell spilled over the bound session's file. In
-// production this turned a test snapshot into 3.5 GB of somebody else's conversation.
-//
-// Single-cell private catalog, so every new session evicts the previous one:
-//   A is saved to F, then evicted -> F holds A (correct spill).
-//   B never binds anything, then is evicted -> F must be untouched.
-// Under the defect B's eviction rewrites F, and the restore below comes back as B.
-int exercise_auto_save_binding_is_per_session(const char* artifact) {
-    ninfer::EngineOptions options                   = engine_options(artifact);
-    options.enable_vision                           = false;
-    options.auto_save_evicted                       = true;
-    options.context_cache.max_private_continuations = 1;
-    ninfer::Engine engine(options);
-
-    const std::string slot_file =
-        (std::filesystem::temp_directory_path() / "ninfer-auto-save-binding-test.bin").string();
-    struct FileGuard {
-        std::string path;
-        ~FileGuard() { (void)std::remove(path.c_str()); }
-    } guard{slot_file};
-
-    auto text_message = [](ninfer::ChatRole role, std::string text) {
-        ninfer::ChatMessage message;
-        message.role = role;
-        message.parts.push_back(ninfer::MessagePart{
-            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
-        return message;
-    };
-    auto chat = [&](std::vector<ninfer::ChatMessage> messages) {
-        ninfer::PromptInput input;
-        input.messages                = std::move(messages);
-        input.options.enable_thinking = false;
-        return input;
-    };
-    ninfer::RequestOptions request;
-    request.execution.requested_output_tokens = 8;
-    request.execution.sampling.temperature    = 0.0F;
-    request.execution.allow_prefix_reuse      = true;
-    request.stop.include_model_defaults       = false;
-
-    const ninfer::GenerationResult bound = engine.generate(
-        engine.prepare(chat({text_message(ninfer::ChatRole::User, "Name two planets. Be brief.")})),
-        request);
-    if (bound.slot < 0 || bound.session_digest.empty()) {
-        std::cerr << "binding fixture session A did not retain a catalogued session\n";
-        return 1;
-    }
-    const auto slot                    = static_cast<std::uint32_t>(bound.slot);
-    const ninfer::SlotSaveResult saved = engine.save_slot(slot, slot_file, bound.session_digest);
-    if (saved.tokens == 0) {
-        std::cerr << "binding fixture explicit save moved no tokens\n";
-        return 1;
-    }
-
-    // B evicts A. A is bound, so it spills back to F - the behavior the sibling exercise pins.
-    const ninfer::GenerationResult foreign = engine.generate(
-        engine.prepare(chat({text_message(ninfer::ChatRole::User, "Name two colors. Be brief.")})),
-        request);
-    if (foreign.reused_prompt_tokens != 0 || foreign.session_digest == bound.session_digest) {
-        std::cerr << "binding fixture session B did not displace session A\n";
-        return 1;
-    }
-
-    // C evicts B. B bound no file, and it must not inherit A's.
-    const ninfer::GenerationResult evictor = engine.generate(
-        engine.prepare(chat({text_message(ninfer::ChatRole::User, "Name two rivers. Be brief.")})),
-        request);
-    if (evictor.reused_prompt_tokens != 0) {
-        std::cerr << "binding fixture session C unexpectedly reused a resident session\n";
-        return 1;
-    }
-
-    // restore_slot drains the writer queue before reading, so a wrong spill is visible here.
-    const ninfer::SlotRestoreResult restored = engine.restore_slot(slot, slot_file);
-    if (restored.session_digest == foreign.session_digest) {
-        std::cerr << "an unbound session spilled over the bound session's file: " << slot_file
-                  << " came back as session B (" << restored.session_digest << ")\n";
-        return 1;
-    }
-    if (restored.session_digest != bound.session_digest) {
-        std::cerr << "bound session file no longer holds session A: restored "
-                  << restored.session_digest << " vs " << bound.session_digest << '\n';
-        return 1;
-    }
-    return 0;
-}
-
-// D3: a stale resident copy of a session must not spill over a newer save of the same file.
-// The production shape: a session's live continuation moves to another cell when a restore
-// RETAINS its source (a long-anchor restore always does), leaving the older copy retained and
-// still bound to the session's file. When that stale copy was later displaced it spilled over
-// the file, rolling a 78k session back to a two-day-old 31k. Two layers each prevent it: the
-// newest binding unbinds every other cell holding the path, and the writer refuses a spill
-// shallower than what the file already holds. This exercise fails on a binary with neither.
-//
-// The stale copy is displaced the way production displaced it - a restore into its cell,
-// which spills a bound occupant involuntarily - rather than by admission pressure, whose
-// victim choice is the planner's and not this test's to assume. Three cells keep pressure
-// out of the fixture entirely.
-int exercise_auto_save_stale_copy_does_not_clobber(const char* artifact) {
-    ninfer::EngineOptions options                           = engine_options(artifact);
-    options.enable_vision                                   = false;
-    options.auto_save_evicted                               = true;
-    options.context_cache.max_private_continuations         = 3;
-    options.context_cache.max_long_anchors_per_continuation = 2;
-    options.context_cache.device_state_slots                = 8;
-    options.context_cache.host_state_slots                  = 8;
-    ninfer::Engine engine(options);
-
-    const std::string file_a =
-        (std::filesystem::temp_directory_path() / "ninfer-stale-copy-A.bin").string();
-    const std::string file_c =
-        (std::filesystem::temp_directory_path() / "ninfer-stale-copy-C.bin").string();
-    struct FileGuard {
-        std::string a, c;
-        ~FileGuard() {
-            (void)std::remove(a.c_str());
-            (void)std::remove(c.c_str());
+    for (ninfer::GenerationHandle& handle : handles) {
+        if (handle.wait().generated_token_ids.size() != kOutputTokens) {
+            std::cerr << "lane-reserve request did not reach its output length\n";
+            return 1;
         }
-    } guard{file_a, file_c};
-
-    auto user = [](std::string text) {
-        ninfer::ChatMessage message;
-        message.role = ninfer::ChatRole::User;
-        message.parts.push_back(ninfer::MessagePart{
-            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
-        return message;
-    };
-    auto chat = [&](std::vector<ninfer::ChatMessage> messages) {
-        ninfer::PromptInput input;
-        input.messages                                = std::move(messages);
-        input.options.enable_thinking                 = false;
-        input.context_cache.automatic_private_anchors = 2; // anchors after messages 1 and 2
-        return input;
-    };
-    ninfer::RequestOptions request;
-    request.execution.requested_output_tokens = 8;
-    request.execution.sampling.temperature    = 0.0F;
-    request.execution.allow_prefix_reuse      = true;
-    request.stop.include_model_defaults       = false;
-
-    // An unrelated session C, saved to its own file: the thing we will restore OVER the stale
-    // copy later to displace it.
-    const ninfer::GenerationResult c = engine.generate(
-        engine.prepare(chat({user("Name two colors. Be brief.")})), request);
-    if (c.slot < 0 || c.session_digest.empty()) {
-        std::cerr << "stale-copy fixture: C did not retain a catalogued session\n";
+    }
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    const std::uint64_t rounds       = after.decode_rounds - before.decode_rounds;
+    const std::uint64_t rows         = after.decode_row_rounds - before.decode_row_rounds;
+    if (rounds == 0 || 2U * rows < 5U * rounds) {
+        std::cerr << "lane-reserve decode rounds carried " << rows << " rows in " << rounds
+                  << " rounds: the requests did not run together\n";
         return 1;
     }
-    (void)engine.save_slot(static_cast<std::uint32_t>(c.slot), file_c, c.session_digest);
-
-    // Session A, first state: three short messages, saved to F.
-    const ninfer::GenerationResult a1 = engine.generate(
-        engine.prepare(chat({user("Name two planets. Be brief."), user("Now two moons. Be brief."),
-                             user("Now one comet. Be brief.")})),
-        request);
-    if (a1.slot < 0 || a1.slot == c.slot || a1.session_digest.empty()) {
-        std::cerr << "stale-copy fixture: A1 did not retain a catalogued session of its own\n";
-        return 1;
-    }
-    const auto slot_a1 = static_cast<std::uint32_t>(a1.slot);
-    const ninfer::SlotSaveResult saved_a1 = engine.save_slot(slot_a1, file_a, a1.session_digest);
-
-    // Session A, newer state: rewrite the third message. The divergence sits two messages back,
-    // so the only reuse candidate is the automatic anchor after message 2, and a long-anchor
-    // restore RETAINS its source: A1 stays resident in its cell, A2 lands in the third one.
-    const ninfer::GenerationResult a2 = engine.generate(
-        engine.prepare(chat({user("Name two planets. Be brief."), user("Now two moons. Be brief."),
-                             user("Instead, list twelve rivers, twelve mountains and twelve seas, "
-                                  "one per line, and be thorough about each of them.")})),
-        request);
-    if (a2.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor || a2.slot < 0 ||
-        a2.slot == a1.slot || a2.slot == c.slot || a2.session_digest == a1.session_digest) {
-        std::cerr << "stale-copy fixture: A2 did not fork A1 through a long anchor into a third "
-                     "cell (path="
-                  << static_cast<int>(a2.prefix_reuse_path) << " slots c/a1/a2=" << c.slot << '/'
-                  << a1.slot << '/' << a2.slot << ")\n";
-        return 1;
-    }
-    // The client saves the newer state to the SAME file. This is the moment the stale copy in
-    // A1's cell must lose its binding (layer 1) and the file's mark must rise (layer 2).
-    const ninfer::SlotSaveResult saved_a2 =
-        engine.save_slot(static_cast<std::uint32_t>(a2.slot), file_a, a2.session_digest);
-    if (saved_a2.tokens <= saved_a1.tokens) {
-        std::cerr << "stale-copy fixture: A2 (" << saved_a2.tokens
-                  << " tokens) is not deeper than A1 (" << saved_a1.tokens << ")\n";
-        return 1;
-    }
-
-    // Displace the stale copy exactly as production did: restore another session into its
-    // cell. restore_retained_lane spills a bound occupant involuntarily before adopting. On a
-    // binary without the fix, A1 is still bound to F and its spill overwrites the newer save.
-    const ninfer::SlotRestoreResult displaced = engine.restore_slot(slot_a1, file_c);
-    if (displaced.session_digest != c.session_digest) {
-        std::cerr << "stale-copy fixture: restoring C over A1's cell did not yield C\n";
-        return 1;
-    }
-
-    // Read F back. restore_slot drains the writer first, so a clobber is visible here. The
-    // occupant (C, bound to its own file) spills harmlessly to file_c on the way out.
-    const ninfer::SlotRestoreResult restored = engine.restore_slot(slot_a1, file_a);
-    if (restored.session_digest != a2.session_digest || restored.tokens != saved_a2.tokens) {
-        std::cerr << "a stale copy of the session rolled its slot file back: restored "
-                  << restored.tokens << " tokens (" << restored.session_digest << "), expected "
-                  << saved_a2.tokens << " (" << a2.session_digest << "); the old state had "
-                  << saved_a1.tokens << " (" << a1.session_digest << ")\n";
-        return 1;
-    }
+    std::cout << "lane-reserve: " << rows << " rows in " << rounds << " rounds\n";
     return 0;
 }
 
@@ -2679,6 +3857,9 @@ int exercise_artifact(const char* artifact) {
         if (const int result = exercise_vision(engine); result != 0) { return result; }
     }
     if (const int result = exercise_host_restore(artifact); result != 0) { return result; }
+    if (const int result = exercise_disk_kv_shutdown_restore(artifact); result != 0) {
+        return result;
+    }
     {
         // Production C=1/H=1 topology: repeated exact use promotes the shared prefix under one
         // cache Device slot; its Fork/Restore and the later ResponseReplay must then rotate
@@ -2698,24 +3879,856 @@ int exercise_artifact(const char* artifact) {
         result != 0) {
         return result;
     }
-    if (const int result = exercise_automatic_private_anchors(artifact); result != 0) {
+    if (const int result = exercise_engine_automatic_long_anchor_capture(artifact); result != 0) {
         return result;
     }
+    if (const int result = exercise_endpoint_anchor_sibling(artifact); result != 0) {
+        return result;
+    }
+    if (const int result = exercise_salvage_mid_prefill(artifact); result != 0) { return result; }
     if (const int result = exercise_last_private_alias_eviction(artifact); result != 0) {
         return result;
     }
     if (const int result = exercise_concurrent_resource_settlement(artifact); result != 0) {
         return result;
     }
-    // Own Engine (and scope) per exercise: auto-save-on-eviction is a startup option.
-    if (const int result = exercise_auto_save_evicted(artifact); result != 0) { return result; }
-    if (const int result = exercise_auto_save_binding_is_per_session(artifact); result != 0) {
-        return result;
-    }
-    return exercise_auto_save_stale_copy_does_not_clobber(artifact);
+    if (const int result = exercise_lane_reserve(artifact); result != 0) { return result; }
+    return 0;
 }
 
-int main() {
+namespace {
+
+struct RecencyPhaseOutcome {
+    bool constructed               = false;
+    std::uint32_t main_reused_mid  = 0;
+    std::uint32_t main_reused      = 0;
+    std::uint32_t main_path        = 0;
+    std::uint64_t evicted_delta    = 0;
+    std::uint64_t degraded_delta   = 0;
+    std::uint64_t checkpoints_drop = 0;
+    std::uint32_t device_occupied  = 0;
+};
+
+// Fills the device cache with several retained private prefixes, makes the shortest one the most
+// recently hit (highest last_hit_epoch), applies further pressure, then re-sends it. The escape
+// hatch ranks private owners by recency and sacrifices the oldest first, so the most recent
+// prefix is never the eviction victim. Diagnostics go to stderr (unbuffered) so they survive
+// capture even when the assertions below fail.
+RecencyPhaseOutcome run_recency_phase(const char* artifact, const char* label) {
+    RecencyPhaseOutcome outcome;
+    ninfer::Engine engine(recency_retention_engine_options(artifact));
+
+    // Four long old conversations plus a short MAIN: their combined KV is ~2.4x the 4096 capacity,
+    // so the cache runs out of room to merely degrade and must fully evict owners through the
+    // value-based pressure path.
+    const auto old_a = exact_repeated_prompt_text(engine, 1500, "alpha");
+    const auto old_b = exact_repeated_prompt_text(engine, 1500, "bravo");
+    const auto old_c = exact_repeated_prompt_text(engine, 1500, "charlie");
+    const auto old_d = exact_repeated_prompt_text(engine, 1500, "delta");
+    const auto main  = exact_repeated_prompt_text(engine, 128, "omega");
+    if (!old_a || !old_b || !old_c || !old_d || !main) {
+        std::cerr << label << ": could not construct exact prompt geometry\n";
+        return outcome;
+    }
+    outcome.constructed = true;
+
+    const auto gen = [&](std::string text, std::string session,
+                         ninfer::CacheRetentionHint retention, std::uint32_t outputs) {
+        ninfer::RequestOptions request;
+        request.execution.requested_output_tokens = outputs;
+        request.execution.sampling.temperature    = 0.0F;
+        request.execution.allow_prefix_reuse      = true;
+        request.stop.include_model_defaults       = false;
+        return engine.generate(
+            engine.prepare(pressure_turn(std::move(text), std::move(session), retention)), request);
+    };
+    const auto query_main = [&]() -> std::pair<std::uint32_t, std::uint32_t> {
+        const auto result = gen(*main, "main", ninfer::CacheRetentionHint::LiveSession, 1);
+        return {result.reused_prompt_tokens, static_cast<std::uint32_t>(result.prefix_reuse_path)};
+    };
+
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    // Fill the cap (max_private_continuations) with two long old conversations and the short MAIN.
+    (void)gen(*old_a, "old-1", ninfer::CacheRetentionHint::LiveSession, 1);
+    (void)gen(*old_b, "old-2", ninfer::CacheRetentionHint::LiveSession, 1);
+    (void)gen(*main, "main", ninfer::CacheRetentionHint::LiveSession, 1);
+    {
+        // Re-hit MAIN so it carries the highest last_hit_epoch (the "most recent conversation");
+        // also confirm MAIN is actually retained/reusable before the pressure arrives.
+        const auto mid          = query_main();
+        outcome.main_reused_mid = mid.first;
+        outcome.main_path       = mid.second;
+    }
+    // The final two long conversations overflow the cap and force evictions for which MAIN is a
+    // candidate victim (it is the shortest prefix, hence the lowest reuse value); the recency
+    // order is what keeps it: the older conversations are sacrificed first.
+    (void)gen(*old_c, "old-3", ninfer::CacheRetentionHint::LiveSession, 1);
+    (void)gen(*old_d, "old-4", ninfer::CacheRetentionHint::LiveSession, 1);
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    outcome.evicted_delta =
+        after.pressure_private_owners_evicted - before.pressure_private_owners_evicted;
+    outcome.degraded_delta =
+        after.pressure_private_owners_degraded - before.pressure_private_owners_degraded;
+    outcome.checkpoints_drop =
+        after.pressure_checkpoints_dropped - before.pressure_checkpoints_dropped;
+    outcome.device_occupied = after.device_state_occupied_slots;
+
+    const auto final_main = query_main();
+    outcome.main_reused   = final_main.first;
+    std::cerr << label << ": mid_reused=" << outcome.main_reused_mid
+              << " final_reused=" << outcome.main_reused << " path=" << outcome.main_path
+              << " evicted_delta=" << outcome.evicted_delta
+              << " degraded_delta=" << outcome.degraded_delta
+              << " checkpoints_drop=" << outcome.checkpoints_drop
+              << " device_occupied=" << outcome.device_occupied << std::flush;
+    return outcome;
+}
+
+int exercise_recency_retention(const char* artifact) {
+    std::cout << "recency-retention: the most recent prefix survives cache pressure\n";
+    const RecencyPhaseOutcome phase = run_recency_phase(artifact, "recency");
+    if (!phase.constructed) {
+        std::cerr << "recency-retention: fixture could not be constructed\n";
+        return 1;
+    }
+
+    // The escape hatch sacrifices the oldest private owners first, so the most recent prefix is
+    // never the eviction victim while an older one can be given up; the same pressure must still
+    // evict at least one owner, or the fixture did not overflow.
+    if (phase.main_reused == 0) {
+        std::cerr << "recency-retention: the most recent prefix was NOT retained under pressure "
+                     "(main_reused="
+                  << phase.main_reused << ")\n";
+        return 1;
+    }
+    if (phase.evicted_delta < 1) {
+        std::cerr << "recency-retention: pressure evicted no prefix (fixture did not overflow; "
+                     "evicted_delta="
+                  << phase.evicted_delta << ")\n";
+        return 1;
+    }
+
+    std::cout << "recency-retention: OK -- the most recent prefix survived (reused="
+              << phase.main_reused << " of 128 tokens) while evicting " << phase.evicted_delta
+              << " older prefix(es)\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Realistic agent scenarios. Each mirrors an agent traffic shape -- a shared system + tools
+// prefix, a growing multi-turn conversation with tool calls, thinking on and preserved -- and
+// drives the caching fixes into contention: a full shared catalog, saturated private
+// continuations, KV-capacity pressure, and concurrent requests. The deterministic guarantees
+// asserted here are the observable ones: shared-prefix reuse, pressure evictions, and zero leaked
+// shared_active_references after every completed request (stats published before the caller
+// wakes).
+
+// 1. A multi-turn agent conversation reuses its shared system + tools prefix on every turn after
+//    the first. The released-lane snapshot is published before the caller wakes, so a fresh
+//    runtime_stats() read after each completed turn must show zero active references.
+//    prefix_reuse_path is the whole-prompt reuse path: for a growing conversation the shared
+//    head is replayed under the private response-replay checkpoint, so assert the observable
+//    guarantee (tokens actually reused, non-Root path) rather than a specific shared path.
+int exercise_agent_multi_turn(const char* artifact) {
+    std::cout << "agent-multi-turn: shared system+tools prefix across 4 tool-calling turns\n";
+    ninfer::Engine engine(agent_engine_options(artifact, /*shared=*/4, /*private=*/4,
+                                               /*device=*/2, /*kv=*/4096));
+    const std::string system = "You are a concise weather assistant. Always call a tool first.";
+    std::vector<std::string> tools = {
+        agent_tool_json("get_current_weather", "Get the current weather for a city."),
+        agent_tool_json("get_forecast", "Get the forecast for a city and a date."),
+    };
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    std::vector<ninfer::ChatMessage> history;
+    bool saw_shared_reuse = false;
+    for (std::uint32_t turn = 1; turn <= 4; ++turn) {
+        history.push_back(agent_text_message(
+            ninfer::ChatRole::User, "What is the weather in city " + std::to_string(turn) + "?"));
+        auto prepared     = engine.prepare(agent_prompt(system, tools, history, true));
+        const auto result = engine.generate(std::move(prepared), request);
+        if (result.generated_token_ids.size() != 1) {
+            std::cerr << "agent-multi-turn: turn " << turn
+                      << " did not produce its deterministic token\n";
+            return 1;
+        }
+        history.push_back(agent_text_message(ninfer::ChatRole::Assistant,
+                                             "Calling get_current_weather for city " +
+                                                 std::to_string(turn) + "."));
+        const auto stats = engine.runtime_stats();
+        if (turn >= 2) {
+            if (result.reused_prompt_tokens == 0 ||
+                result.prefix_reuse_path == ninfer::PrefixReusePath::Root) {
+                std::cerr << "agent-multi-turn: turn " << turn
+                          << " did not reuse the shared stable prefix: path="
+                          << static_cast<int>(result.prefix_reuse_path)
+                          << " reused=" << result.reused_prompt_tokens << '\n';
+                return 1;
+            }
+            saw_shared_reuse = true;
+        }
+        if (stats.shared_active_references != 0) {
+            std::cerr << "agent-multi-turn: turn " << turn
+                      << " leaked active references: " << stats.shared_active_references << '\n';
+            return 1;
+        }
+    }
+    if (!saw_shared_reuse) {
+        std::cerr << "agent-multi-turn: no turn reused the shared stable prefix\n";
+        return 1;
+    }
+    std::cout
+        << "agent-multi-turn: OK -- shared prefix reused on turns 2-4, no leaked references\n";
+    return 0;
+}
+
+// 2. Five long, distinct agent conversations saturate a small KV capacity (the real contention
+//    axis in the production agent is private/host continuations under KV pressure). The pressure
+//    path evicts the lowest-value prefixes; the recency-ladder escape hatch sacrifices the oldest
+//    private owners first, which keeps the most recent conversation reusable. No references leak.
+int exercise_agent_private_continuations(const char* artifact) {
+    std::cout
+        << "agent-private-continuations: saturate the private cache, preserve the most recent\n";
+    ninfer::Engine engine(agent_engine_options(artifact, /*shared=*/2, /*private=*/3,
+                                               /*device=*/2, /*kv=*/4096));
+    const std::string system = "You are a research assistant that reads files and summarizes them.";
+    const std::string read_tool    = agent_tool_json("read_file", "Read a file by path.");
+    std::vector<std::string> tools = {read_tool};
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    // Five long, distinct conversations (each a new private continuation). Their combined KV
+    // overflows the 4096 capacity, so the cache runs out of room to merely degrade and must fully
+    // evict owners through the value-based pressure path.
+    std::vector<std::string> conversations;
+    for (std::uint32_t doc = 0; doc < 5; ++doc) {
+        std::string body;
+        for (std::uint32_t line = 0; line < 160; ++line) {
+            body += "file-" + std::to_string(doc) + " line " + std::to_string(line) +
+                    " describes a deterministic datum. ";
+        }
+        conversations.push_back(std::move(body));
+    }
+    const auto stats_before = engine.runtime_stats();
+    for (std::size_t doc = 0; doc < conversations.size(); ++doc) {
+        std::vector<ninfer::ChatMessage> history = {
+            agent_text_message(ninfer::ChatRole::User,
+                               "Summarize this file:\n" + conversations[doc]),
+        };
+        const auto result =
+            engine.generate(engine.prepare(agent_prompt(system, tools, history, true)), request);
+        if (result.generated_token_ids.size() != 1) {
+            std::cerr << "agent-private-continuations: document " << doc
+                      << " did not produce its deterministic token\n";
+            return 1;
+        }
+        if (engine.runtime_stats().shared_active_references != 0) {
+            std::cerr << "agent-private-continuations: document " << doc
+                      << " leaked active references: "
+                      << engine.runtime_stats().shared_active_references << '\n';
+            return 1;
+        }
+    }
+    const auto stats_after = engine.runtime_stats();
+    const std::uint64_t evicted_delta =
+        stats_after.pressure_private_owners_evicted - stats_before.pressure_private_owners_evicted;
+    if (evicted_delta == 0) {
+        std::cerr << "agent-private-continuations: the saturated private cache evicted nothing "
+                     "(fixture did not overflow)\n";
+        return 1;
+    }
+    // The most recent conversation must still be reusable (the ladder sacrifices the older ones).
+    std::vector<ninfer::ChatMessage> recent = {
+        agent_text_message(ninfer::ChatRole::User, "Summarize this file:\n" + conversations.back()),
+    };
+    const auto recent_reuse =
+        engine.generate(engine.prepare(agent_prompt(system, tools, recent, true)), request);
+    if (recent_reuse.reused_prompt_tokens == 0) {
+        std::cerr << "agent-private-continuations: the most recent conversation was not retained "
+                     "under pressure (reused="
+                  << recent_reuse.reused_prompt_tokens << ")\n";
+        return 1;
+    }
+    if (engine.runtime_stats().shared_active_references != 0) {
+        std::cerr << "agent-private-continuations: leaked active references after the final reuse: "
+                  << engine.runtime_stats().shared_active_references << '\n';
+        return 1;
+    }
+    std::cout << "agent-private-continuations: OK -- evicted " << evicted_delta
+              << " private prefix(es), most recent still reusable, no leaked references\n";
+    return 0;
+}
+
+// 3. Two concurrent agent requests (max_concurrency = 2, the production value) with a shared
+//    system + tools prefix and distinct conversations settle at terminal boundaries. After both
+//    complete, the published stats must show no live logical membership and zero leaked references
+//    (the stats-publication fix under concurrent settlement).
+int exercise_agent_concurrent(const char* artifact) {
+    std::cout
+        << "agent-concurrent: two concurrent agent requests settle without leaked references\n";
+    ninfer::Engine engine(agent_engine_options(artifact, /*shared=*/4, /*private=*/4,
+                                               /*device=*/2, /*kv=*/4096));
+    const std::string system       = "You are a code-review assistant.";
+    std::vector<std::string> tools = {
+        agent_tool_json("read_file", "Read a file by path."),
+    };
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    // Two concurrent requests share the same system + tools prefix (the shared stable prefix) but
+    // have distinct conversations. Both are submitted before either completes.
+    std::vector<ninfer::ChatMessage> alpha = {
+        agent_text_message(ninfer::ChatRole::User, "Review this snippet:\nint a = 1;"),
+    };
+    std::vector<ninfer::ChatMessage> bravo = {
+        agent_text_message(ninfer::ChatRole::User, "Review this snippet:\nint b = 2;"),
+    };
+    auto alpha_handle =
+        engine.submit(engine.prepare(agent_prompt(system, tools, alpha, true)), request);
+    auto bravo_handle =
+        engine.submit(engine.prepare(agent_prompt(system, tools, bravo, true)), request);
+    const auto alpha_result = alpha_handle.wait();
+    const auto bravo_result = bravo_handle.wait();
+    if (alpha_result.generated_token_ids.size() != 1 ||
+        bravo_result.generated_token_ids.size() != 1) {
+        std::cerr
+            << "agent-concurrent: a concurrent request did not produce its deterministic token\n";
+        return 1;
+    }
+    const auto settled = engine.runtime_stats();
+    if (settled.running_requests != 0 || settled.prefilling_requests != 0 ||
+        settled.decode_ready_requests != 0 || settled.terminal_pending_requests != 0) {
+        std::cerr
+            << "agent-concurrent: concurrent settlement left live logical membership: running="
+            << settled.running_requests << " prefill=" << settled.prefilling_requests
+            << " decode=" << settled.decode_ready_requests
+            << " terminal=" << settled.terminal_pending_requests << '\n';
+        return 1;
+    }
+    if (settled.shared_active_references != 0) {
+        std::cerr << "agent-concurrent: concurrent settlement leaked active references: "
+                  << settled.shared_active_references << '\n';
+        return 1;
+    }
+    std::cout << "agent-concurrent: OK -- two concurrent agent requests settled cleanly\n";
+    return 0;
+}
+
+// 4. Four long, distinct agent conversations overflow a very small KV capacity, driving the
+//    pressure-eviction and salvage paths. The observable guarantee: pressure evictions occur and
+//    no references leak after the settled requests.
+int exercise_agent_kv_pressure(const char* artifact) {
+    std::cout << "agent-kv-pressure: long agent conversations overflow the KV capacity\n";
+    ninfer::Engine engine(agent_engine_options(artifact, /*shared=*/2, /*private=*/4,
+                                               /*device=*/2, /*kv=*/4096));
+    const std::string system       = "You are a log-analysis assistant.";
+    std::vector<std::string> tools = {
+        agent_tool_json("query_logs", "Query the log stream by a filter."),
+    };
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    // The engine requires kv_capacity >= max_context (4096). Four long, distinct conversations
+    // (~2000 tokens each, ~8000 total) overflow that 4096-token KV capacity; the pressure path
+    // evicts the lowest-value prefixes and salvages what it can.
+    const auto stats_before = engine.runtime_stats();
+    for (std::uint32_t doc = 0; doc < 4; ++doc) {
+        std::string body;
+        for (std::uint32_t line = 0; line < 200; ++line) {
+            body += "log-" + std::to_string(doc) + " entry " + std::to_string(line) +
+                    " records a deterministic event. ";
+        }
+        std::vector<ninfer::ChatMessage> history = {
+            agent_text_message(ninfer::ChatRole::User, "Analyze these logs:\n" + body),
+        };
+        const auto result =
+            engine.generate(engine.prepare(agent_prompt(system, tools, history, true)), request);
+        if (result.generated_token_ids.size() != 1) {
+            std::cerr << "agent-kv-pressure: document " << doc
+                      << " did not produce its deterministic token\n";
+            return 1;
+        }
+    }
+    const auto stats_after = engine.runtime_stats();
+    if (stats_after.shared_active_references != 0) {
+        std::cerr << "agent-kv-pressure: leaked active references under KV pressure: "
+                  << stats_after.shared_active_references << '\n';
+        return 1;
+    }
+    const std::uint64_t private_evicted =
+        stats_after.pressure_private_owners_evicted - stats_before.pressure_private_owners_evicted;
+    const std::uint64_t shared_evicted =
+        stats_after.pressure_shared_owners_evicted - stats_before.pressure_shared_owners_evicted;
+    if (private_evicted == 0 && shared_evicted == 0) {
+        std::cerr << "agent-kv-pressure: KV overflow evicted nothing (fixture did not overflow)\n";
+        return 1;
+    }
+    std::cout << "agent-kv-pressure: OK -- evicted private=" << private_evicted
+              << " shared=" << shared_evicted << ", no leaked references\n";
+    return 0;
+}
+
+// 5. Two agent conversations saturate the shared stable-prefix catalog (max_shared_prefixes = 1).
+//    The system + tool prefix is a marker-free (automatic) shared candidate, so the issue #251
+//    reclaim fires when the second automatic prefix must be catalogued against a full catalog:
+//    the oldest automatic entry is reclaimed to make room, and the newest is reusable.
+int exercise_agent_shared_catalog(const char* artifact) {
+    std::cout << "agent-shared-catalog: automatic agent prefixes against a 1-slot catalog\n";
+    ninfer::Engine engine(agent_engine_options(artifact, /*shared=*/1, /*private=*/2,
+                                               /*device=*/2, /*kv=*/4096));
+    const std::string system     = "You are a deterministic tool dispatcher.";
+    const std::string alpha_tool = agent_tool_json("alpha_tool", "Perform the alpha operation.");
+    const std::string bravo_tool = agent_tool_json("bravo_tool", "Perform the bravo operation.");
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 1;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    // No explicit shared-prefix marker: the system + tool prefix is an automatic shared candidate
+    // (the exact traffic the #251 reclaim serves).
+    const auto gen = [&](std::string tool, std::string question) {
+        ninfer::PromptInput input;
+        input.messages.push_back(agent_text_message(ninfer::ChatRole::System, system));
+        input.messages.push_back(agent_text_message(ninfer::ChatRole::User, std::move(question)));
+        input.options.enable_thinking   = true;
+        input.options.preserve_thinking = true;
+        input.options.tool_jsons.push_back(std::move(tool));
+        input.context_cache.session_key = "agent-session";
+        input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+        return engine.generate(engine.prepare(std::move(input)), request);
+    };
+
+    // Prefix A (alpha tool) captures and becomes the single shared catalog entry. The whole-prompt
+    // private endpoint is also resident (LiveSession + session_key), so the 4th alpha call is
+    // served via that endpoint (the System+tool head is reused, but the User tail makes the private
+    // endpoint the cheaper whole-prompt candidate) -- the whole-prompt reuse path is
+    // PrivateEndpoint, not SharedStablePrefix. Admission of the automatic System+tool prefix to the
+    // shared catalog is verified by the phase-2 reclaim below: the bravo prefix can only be
+    // catalogued by reclaiming the alpha entry (issue #251).
+    (void)gen(alpha_tool, "Dispatch the alpha operation.");
+    (void)gen(alpha_tool, "Dispatch the alpha operation.");
+    (void)gen(alpha_tool, "Dispatch the alpha operation once more.");
+    const auto alpha_reuse = gen(alpha_tool, "Dispatch the alpha operation.");
+    if (alpha_reuse.reused_prompt_tokens == 0) {
+        std::cerr << "agent-shared-catalog: first automatic agent prefix was not reused: path="
+                  << static_cast<int>(alpha_reuse.prefix_reuse_path)
+                  << " reused=" << alpha_reuse.reused_prompt_tokens << '\n';
+        return 1;
+    }
+
+    // The catalog is now full. Prefix B (bravo tool, also automatic) can only be catalogued by
+    // reclaiming A; without the reclaim B is dropped and its shared-prefix reuse freezes (#251).
+    const auto before_b = engine.runtime_stats();
+    (void)gen(bravo_tool, "Dispatch the bravo operation.");
+    (void)gen(bravo_tool, "Dispatch the bravo operation.");
+    (void)gen(bravo_tool, "Dispatch the bravo operation once more.");
+    const auto bravo_reuse = gen(bravo_tool, "Dispatch the bravo operation.");
+    const auto after_b     = engine.runtime_stats();
+    // As with the alpha phase, the 4th bravo call is served via its whole-prompt private endpoint
+    // (PrivateEndpoint), not the shared catalog. The #251 guarantee is that the bravo prefix was
+    // admitted by reclaiming the alpha entry (pressure_shared_owners_evicted delta), not that this
+    // particular request's whole-prompt path is SharedStablePrefix.
+    if (bravo_reuse.reused_prompt_tokens == 0) {
+        std::cerr << "agent-shared-catalog: second automatic agent prefix was not reused: path="
+                  << static_cast<int>(bravo_reuse.prefix_reuse_path)
+                  << " reused=" << bravo_reuse.reused_prompt_tokens
+                  << " shared_evicted=" << after_b.pressure_shared_owners_evicted << '\n';
+        return 1;
+    }
+    if (after_b.pressure_shared_owners_evicted <= before_b.pressure_shared_owners_evicted) {
+        std::cerr << "agent-shared-catalog: no shared entry was reclaimed for the second "
+                     "automatic prefix: shared_evicted="
+                  << after_b.pressure_shared_owners_evicted << '\n';
+        return 1;
+    }
+    if (after_b.shared_active_references != 0) {
+        std::cerr << "agent-shared-catalog: leaked active references: "
+                  << after_b.shared_active_references << '\n';
+        return 1;
+    }
+    std::cout << "agent-shared-catalog: OK -- second automatic agent prefix reclaimed the first\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Prefix-cache review fixes (2026-09-23). One scenario per fix, each asserting the observable
+// behaviour the fix changes. Every scenario prints its measurements on one "review-*" line so the
+// runner log records the numbers even when an assertion passes.
+
+namespace review {
+
+ninfer::RequestOptions one_token() { return fixed_output(1); }
+
+ninfer::PromptInput user_turns(std::vector<std::string> turns, std::string session = {}) {
+    ninfer::PromptInput input;
+    for (std::string& text : turns) {
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        input.messages.push_back(std::move(message));
+    }
+    input.options.enable_thinking = false;
+    if (!session.empty()) {
+        input.context_cache.session_key = std::move(session);
+        input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
+    }
+    return input;
+}
+
+std::string repeated(std::string_view word, std::uint32_t count) {
+    std::string text;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        if (index != 0) { text.push_back(' '); }
+        text.append(word);
+    }
+    return text;
+}
+
+} // namespace review
+
+// Fix 1: a conversation that has only been *published* (never hit since) is recent. Old code
+// ranked every never-hit owner at epoch 0, i.e. in catalog-slot order, so the ladder licence could
+// give up the newest conversation. MAIN is published after two long conversations and never
+// re-hit; two more long conversations then overflow the device KV (no Host tier, so pressure must
+// evict). MAIN must still be reusable, and at least one older conversation must have been evicted.
+int exercise_review_publication_recency(const char* artifact) {
+    std::cout << "review-publication-recency: a just-published conversation outranks older ones\n";
+    ninfer::Engine engine(recency_retention_engine_options(artifact));
+    const auto old_a = exact_repeated_prompt_text(engine, 1500, "alpha");
+    const auto old_b = exact_repeated_prompt_text(engine, 1500, "bravo");
+    const auto old_c = exact_repeated_prompt_text(engine, 1500, "charlie");
+    const auto old_d = exact_repeated_prompt_text(engine, 1500, "delta");
+    const auto main  = exact_repeated_prompt_text(engine, 128, "omega");
+    if (!old_a || !old_b || !old_c || !old_d || !main) {
+        std::cerr << "review-publication-recency: could not construct exact prompt geometry\n";
+        return 1;
+    }
+    const auto gen = [&](const std::string& text, const char* session) {
+        return engine.generate(
+            engine.prepare(pressure_turn(text, session, ninfer::CacheRetentionHint::LiveSession)),
+            review::one_token());
+    };
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    (void)gen(*old_a, "old-1");
+    (void)gen(*old_b, "old-2");
+    (void)gen(*main, "main"); // published, never hit again before the pressure
+    (void)gen(*old_c, "old-3");
+    (void)gen(*old_d, "old-4");
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    const std::uint64_t evicted =
+        after.pressure_private_owners_evicted - before.pressure_private_owners_evicted;
+    const auto final_main = gen(*main, "main");
+    std::cout << "review-publication-recency: main_reused=" << final_main.reused_prompt_tokens
+              << " path=" << static_cast<int>(final_main.prefix_reuse_path)
+              << " private_evicted=" << evicted << '\n';
+    if (evicted < 1) {
+        std::cerr << "review-publication-recency: pressure evicted nothing; fixture did not "
+                     "overflow\n";
+        return 1;
+    }
+    if (final_main.reused_prompt_tokens == 0) {
+        std::cerr << "review-publication-recency: the most recently published conversation was "
+                     "evicted while older ones survived\n";
+        return 1;
+    }
+    std::cout << "review-publication-recency: OK\n";
+    return 0;
+}
+
+// Fix 2: the escape-hatch ladder used to evict every shared prefix on every rung. A client-marked
+// system+tools prefix is captured, then long private conversations overflow the device KV so each
+// admission plans under pressure (with a Host tier to demote into). A new conversation with the
+// same system+tools must still reuse the shared prefix, and no shared owner may have been evicted.
+int exercise_review_shared_survives_ladder(const char* artifact) {
+    std::cout << "review-shared-survives-ladder: private pressure keeps the shared prefix\n";
+    ninfer::EngineOptions options;
+    options.artifact_path                    = artifact;
+    options.max_context                      = 4096;
+    options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    options.kv_cache                         = ninfer::KvCacheStorage::Fp8E4M3Row256;
+    options.prefill_chunk                    = 256;
+    options.speculative.backend              = ninfer::SpeculativeBackend::None;
+    options.max_concurrency                  = 1;
+    options.max_pending_requests             = 1;
+    options.context_cache.device_state_slots = 2;
+    options.context_cache.host_state_slots   = 8;
+    options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;
+    options.context_cache.max_private_continuations         = 6;
+    options.context_cache.max_shared_prefixes               = 2;
+    options.context_cache.max_long_anchors_per_continuation = 0;
+    options.context_cache.recency_eviction                  = true;
+    ninfer::Engine engine(std::move(options));
+
+    const std::string system =
+        "You are a careful operations assistant. " + review::repeated("Follow the runbook.", 40);
+    const std::vector<std::string> tools = {
+        agent_tool_json("lookup_host", "Look up a host in the inventory."),
+        agent_tool_json("restart_service", "Restart a service on a host."),
+    };
+    std::uint32_t conversation = 0;
+    const auto agent           = [&](std::string question) {
+        std::vector<ninfer::ChatMessage> history;
+        history.push_back(agent_text_message(ninfer::ChatRole::User, std::move(question)));
+        auto prompt                      = agent_prompt(system, tools, std::move(history), false);
+        prompt.context_cache.session_key = "review-agent-" + std::to_string(++conversation);
+        return engine.generate(engine.prepare(std::move(prompt)), review::one_token());
+    };
+    (void)agent("First question about host alpha.");
+    const auto warm = agent("Second question about host bravo.");
+    if (warm.reused_prompt_tokens == 0) {
+        std::cerr << "review-shared-survives-ladder: shared prefix was never captured (path="
+                  << static_cast<int>(warm.prefix_reuse_path) << ")\n";
+        return 1;
+    }
+
+    const auto long_a = exact_repeated_prompt_text(engine, 1500, "kilo");
+    const auto long_b = exact_repeated_prompt_text(engine, 1500, "lima");
+    const auto long_c = exact_repeated_prompt_text(engine, 1500, "mike");
+    if (!long_a || !long_b || !long_c) {
+        std::cerr << "review-shared-survives-ladder: could not construct exact prompt geometry\n";
+        return 1;
+    }
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    for (const auto* text : {&*long_a, &*long_b, &*long_c}) {
+        (void)engine.generate(
+            engine.prepare(pressure_turn(*text, "", ninfer::CacheRetentionHint::Default)),
+            review::one_token());
+    }
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    const auto final_result          = agent("Third question about host charlie.");
+    const std::uint64_t private_pressure =
+        (after.pressure_private_owners_evicted - before.pressure_private_owners_evicted) +
+        (after.pressure_private_owners_degraded - before.pressure_private_owners_degraded);
+    const std::uint64_t shared_evicted =
+        after.pressure_shared_owners_evicted - before.pressure_shared_owners_evicted;
+    std::cout << "review-shared-survives-ladder: warm_reused=" << warm.reused_prompt_tokens
+              << " final_reused=" << final_result.reused_prompt_tokens
+              << " final_path=" << static_cast<int>(final_result.prefix_reuse_path)
+              << " private_pressure=" << private_pressure << " shared_evicted=" << shared_evicted
+              << " shared_degraded="
+              << (after.pressure_shared_owners_degraded - before.pressure_shared_owners_degraded)
+              << '\n';
+    if (private_pressure == 0) {
+        std::cerr << "review-shared-survives-ladder: no private pressure; fixture did not "
+                     "overflow\n";
+        return 1;
+    }
+    if (shared_evicted != 0 || final_result.reused_prompt_tokens < warm.reused_prompt_tokens) {
+        std::cerr << "review-shared-survives-ladder: the shared prefix was destroyed by private "
+                     "pressure\n";
+        return 1;
+    }
+    std::cout << "review-shared-survives-ladder: OK\n";
+    return 0;
+}
+
+// Fix 3: automatic shared-prefix reclaim picks the least recently *used* entry. Two automatic
+// prefixes fill a 2-slot catalog, the first is hit again, then a third needs a slot: the second
+// (least recently used) must be reclaimed and the first must stay reusable. Old code reclaimed the
+// first-published entry.
+int exercise_review_shared_reclaim_lru(const char* artifact) {
+    std::cout << "review-shared-reclaim-lru: the least recently used automatic prefix goes\n";
+    ninfer::EngineOptions engine_options = shared_replacement_engine_options(artifact);
+    // KV room for the active lease plus the shared snapshots. With kv_capacity == max_context the
+    // Device KV lease (prompt + max(prefill_chunk, 4096) output tokens, capped at max_context)
+    // takes the whole pool and every shared capture is skipped; a second context of pages (which
+    // requires max_concurrency 2) leaves room for the catalog.
+    engine_options.max_context          = 4096;
+    engine_options.kv_capacity          = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+    engine_options.max_concurrency      = 2;
+    engine_options.max_pending_requests = 2;
+    engine_options.context_cache.max_private_continuations = 2;
+    engine_options.context_cache.max_shared_prefixes       = 2;
+    // Room for every StateImage the fixture keeps (2 per private continuation, 1 per shared
+    // prefix) so no state-slot pressure competes with the catalog-slot reclaim under test.
+    engine_options.context_cache.host_state_slots   = 16;
+    engine_options.context_cache.device_state_slots = 16;
+    ninfer::Engine engine(std::move(engine_options));
+    const auto plain = [](const std::string& text) {
+        auto input                    = review::user_turns({text});
+        input.context_cache.retention = ninfer::CacheRetentionHint::Disposable;
+        return input;
+    };
+    const auto gen = [&](const std::string& text) {
+        auto result = engine.generate(engine.prepare(plain(text)), review::one_token());
+        if (std::getenv("NINFER_REVIEW_TRACE") != nullptr) {
+            const ninfer::RuntimeStats stats = engine.runtime_stats();
+            std::cout << "  trace: '" << text.substr(0, 14)
+                      << "' path=" << static_cast<int>(result.prefix_reuse_path)
+                      << " reused=" << result.reused_prompt_tokens
+                      << " prompt=" << result.prompt.prompt_tokens
+                      << " captures=" << stats.active_captures_completed
+                      << " shared_evicted=" << stats.pressure_shared_owners_evicted
+                      << " shared_degraded=" << stats.pressure_shared_owners_degraded
+                      << " private_evicted=" << stats.pressure_private_owners_evicted
+                      << " searches=" << stats.pressure_searches
+                      << " maximal=" << stats.pressure_maximal_fallback_selections
+                      << " dev_state=" << stats.device_state_occupied_slots
+                      << " host_state=" << stats.host_state_occupied_slots
+                      << " dev_kv=" << stats.device_main_kv_occupied_pages
+                      << " lease=" << stats.device_main_kv_lease_pages << '\n';
+        }
+        return result;
+    };
+    // Two private continuation slots: two distinct fillers push a prefix's private endpoint out,
+    // so a later reuse of the prefix can only come from the shared catalog.
+    std::uint32_t filler_index = 0;
+    const auto flush_private   = [&] {
+        for (int index = 0; index < 2; ++index) {
+            (void)gen("private filler endpoint " + std::to_string(++filler_index) + ".");
+        }
+    };
+    const auto publish = [&](const std::string& prefix) {
+        (void)gen(prefix);
+        (void)gen(prefix);
+        flush_private();
+    };
+    const std::string a = review::repeated("alpha-stable", 40);
+    const std::string b = review::repeated("bravo-stable", 40);
+    const std::string c = review::repeated("charlie-stable", 40);
+    publish(a);
+    publish(b);
+    const auto a_hit = gen(a); // A becomes the most recently used shared entry
+    flush_private();
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    publish(c);
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    const auto c_reuse               = gen(c);
+    flush_private();
+    const auto a_reuse = gen(a);
+    flush_private();
+    const auto b_reuse = gen(b);
+    const auto shared  = [](const ninfer::GenerationResult& result) {
+        return result.prefix_reuse_path == ninfer::PrefixReusePath::SharedStablePrefix &&
+               result.reused_prompt_tokens != 0;
+    };
+    const ninfer::RuntimeStats final_stats = engine.runtime_stats();
+    std::cout << "review-shared-reclaim-lru: captures_completed="
+              << final_stats.active_captures_completed
+              << " captures_skipped=" << final_stats.active_captures_skipped
+              << " a_hit_path=" << static_cast<int>(a_hit.prefix_reuse_path)
+              << " a_hit=" << shared(a_hit) << " c_shared=" << shared(c_reuse)
+              << " a_shared=" << shared(a_reuse) << " b_shared=" << shared(b_reuse)
+              << " shared_evicted="
+              << (after.pressure_shared_owners_evicted - before.pressure_shared_owners_evicted)
+              << '\n';
+    if (!shared(a_hit)) {
+        std::cerr << "review-shared-reclaim-lru: prefix A never reached the shared catalog\n";
+        return 1;
+    }
+    if (!shared(c_reuse) || !shared(a_reuse) || shared(b_reuse)) {
+        std::cerr << "review-shared-reclaim-lru: reclaim did not give up the least recently used "
+                     "entry (B)\n";
+        return 1;
+    }
+    std::cout << "review-shared-reclaim-lru: OK\n";
+    return 0;
+}
+
+// Fix 5: automatic long anchors are spaced geometrically back from the prompt end. A conversation
+// of two ~1500-token messages followed by four short ones is prefilled from Root, then re-sent
+// with the second long message rewritten. With the default spacing the boundary after the first
+// long message is anchored, so the rewrite resumes from it; with spacing 0 (the old rule: last L
+// boundaries) only the short tail is anchored and the rewrite falls back further. The same
+// fixture runs on both engines and records the capture counts.
+struct AnchorArmOutcome {
+    std::uint64_t captures_first         = 0;
+    std::uint32_t rewrite_reused         = 0;
+    ninfer::PrefixReusePath rewrite_path = ninfer::PrefixReusePath::Root;
+    std::uint32_t first_long_tokens      = 0;
+    std::uint32_t prompt_tokens          = 0;
+};
+
+AnchorArmOutcome run_anchor_arm(const char* artifact, std::uint32_t spacing) {
+    ninfer::EngineOptions options;
+    options.artifact_path                    = artifact;
+    options.max_context                      = 8192;
+    options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+    options.prefill_chunk                    = 1024;
+    options.speculative.backend              = ninfer::SpeculativeBackend::None;
+    options.max_concurrency                  = 1;
+    options.max_pending_requests             = 1;
+    options.context_cache.device_state_slots = 8;
+    options.context_cache.host_state_slots   = 0;
+    options.context_cache.host_kv_capacity_bytes            = 0;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = 0;
+    options.context_cache.max_long_anchors_per_continuation = 4;
+    options.context_cache.automatic_long_anchors            = true;
+    set_anchor_spacing(options.context_cache, spacing);
+    ninfer::Engine engine(std::move(options));
+
+    const std::string first_long        = review::repeated("alpha", 1500);
+    const std::string second_long       = review::repeated("bravo", 1500);
+    const std::string rewritten         = review::repeated("zulu", 1500);
+    const std::vector<std::string> tail = {"Short note one.", "Short note two.",
+                                           "Short note three.", "Short note four."};
+    const auto conversation             = [&](const std::string& second) {
+        std::vector<std::string> turns{first_long, second};
+        turns.insert(turns.end(), tail.begin(), tail.end());
+        return review::user_turns(std::move(turns), "review-anchor");
+    };
+    AnchorArmOutcome outcome;
+    outcome.first_long_tokens         = engine.count_tokens(review::user_turns({first_long}));
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    const auto first =
+        engine.generate(engine.prepare(conversation(second_long)), review::one_token());
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    outcome.captures_first = after.active_captures_completed - before.active_captures_completed;
+    outcome.prompt_tokens  = first.prompt.prompt_tokens;
+    const auto rewrite =
+        engine.generate(engine.prepare(conversation(rewritten)), review::one_token());
+    outcome.rewrite_reused = rewrite.reused_prompt_tokens;
+    outcome.rewrite_path   = rewrite.prefix_reuse_path;
+    return outcome;
+}
+
+int exercise_review_anchor_spacing(const char* artifact) {
+    std::cout << "review-anchor-spacing: spaced anchors reach deep history\n";
+    const AnchorArmOutcome spaced   = run_anchor_arm(artifact, 1024);
+    const AnchorArmOutcome unspaced = run_anchor_arm(artifact, 0);
+    std::cout << "review-anchor-spacing: prompt=" << spaced.prompt_tokens << " first_long_tokens~"
+              << spaced.first_long_tokens << " | spaced: captures=" << spaced.captures_first
+              << " rewrite_reused=" << spaced.rewrite_reused
+              << " rewrite_path=" << static_cast<int>(spaced.rewrite_path)
+              << " | unspaced: captures=" << unspaced.captures_first
+              << " rewrite_reused=" << unspaced.rewrite_reused
+              << " rewrite_path=" << static_cast<int>(unspaced.rewrite_path) << '\n';
+    if (spaced.rewrite_path != ninfer::PrefixReusePath::PrivateLongAnchor ||
+        spaced.rewrite_reused + 64U < spaced.first_long_tokens) {
+        std::cerr << "review-anchor-spacing: the rewrite did not resume from the deep anchor\n";
+        return 1;
+    }
+    if (unspaced.rewrite_reused >= spaced.rewrite_reused) {
+        std::cerr << "review-anchor-spacing: spacing did not improve deep-rewrite reuse over the "
+                     "last-L rule (fixture does not discriminate)\n";
+        return 1;
+    }
+    if (spaced.captures_first >= unspaced.captures_first) {
+        std::cerr << "review-anchor-spacing: spacing did not reduce the captures on the first "
+                     "prefill\n";
+        return 1;
+    }
+    std::cout << "review-anchor-spacing: OK\n";
+    return 0;
+}
+
+int run() {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
@@ -2724,47 +4737,103 @@ int main() {
     const char* selected            = std::getenv("NINFER_PREFIX_REAL_SCENARIO");
     const std::string_view scenario = selected ? selected : "all";
     int result                      = 0;
-    if (scenario == "vision") {
-        ninfer::Engine engine(engine_options(artifact));
-        result = exercise_vision(engine);
-    } else if (scenario == "all") {
-        result = exercise_artifact(artifact);
-    } else if (scenario == "concurrent") {
-        result = exercise_concurrent_resource_settlement(artifact);
-    } else if (scenario == "anthropic-prefix-regression") {
-        result = exercise_anthropic_prefix_regression(artifact);
-    } else if (scenario == "shared-rewrite-materialization") {
-        result = exercise_shared_rewrite_materialization(artifact);
-    } else if (scenario == "host-restore") {
-        result = exercise_host_restore(artifact);
-    } else if (scenario == "pressure-resume") {
-        result = exercise_pressure_partial_spill_and_resume(artifact);
-    } else if (scenario == "private-checkpoint-pressure") {
-        result = exercise_private_checkpoint_pressure_retention(artifact);
-    } else if (scenario == "source-pressure-protection") {
-        result = exercise_materialization_source_pressure_protection(artifact);
-    } else if (scenario == "shared-replacement") {
-        result = exercise_shared_replacement_and_full_capacity_reuse(artifact);
-    } else if (scenario == "private-long-anchor") {
-        result = exercise_private_long_anchor_capture_and_replacement(artifact);
-    } else if (scenario == "rewrite-checkpoint-shared") {
-        ninfer::Engine engine(shared_replacement_engine_options(artifact));
-        result = exercise_rewrite_checkpoints(engine, RewriteCheckpointCacheTopology::SharedAlias);
-    } else if (scenario == "rewrite-checkpoint") {
-        auto options                              = engine_options(artifact);
-        options.context_cache.device_state_slots  = 2;
-        options.context_cache.max_shared_prefixes = 0;
-        ninfer::Engine engine(std::move(options));
-        result = exercise_rewrite_checkpoints(engine, RewriteCheckpointCacheTopology::PrivateOnly);
-    } else if (scenario == "stream-observations") {
-        auto options          = engine_options(artifact);
-        options.enable_vision = false;
-        options.context_cache = ninfer::ContextCacheOptions{.enabled = false};
-        ninfer::Engine engine(std::move(options));
-        result = exercise_stream_observations(engine);
-    } else {
-        throw std::invalid_argument("unknown prefix integration scenario");
+    try {
+        if (scenario == "vision") {
+            ninfer::Engine engine(engine_options(artifact));
+            result = exercise_vision(engine);
+        } else if (scenario == "all") {
+            result = exercise_artifact(artifact);
+        } else if (scenario == "host-restore") {
+            result = exercise_host_restore(artifact);
+        } else if (scenario == "disk-kv-shutdown") {
+            result = exercise_disk_kv_shutdown_restore(artifact);
+        } else if (scenario == "concurrent") {
+            result = exercise_concurrent_resource_settlement(artifact);
+        } else if (scenario == "lane-reserve") {
+            result = exercise_lane_reserve(artifact);
+        } else if (scenario == "anthropic-prefix-regression") {
+            result = exercise_anthropic_prefix_regression(artifact);
+        } else if (scenario == "shared-rewrite-materialization") {
+            result = exercise_shared_rewrite_materialization(artifact);
+        } else if (scenario == "pressure-resume") {
+            result = exercise_pressure_partial_spill_and_resume(artifact);
+        } else if (scenario == "private-checkpoint-pressure") {
+            result = exercise_private_checkpoint_pressure_retention(artifact);
+        } else if (scenario == "recency-retention") {
+            result = exercise_recency_retention(artifact);
+        } else if (scenario == "source-pressure-protection") {
+            result = exercise_materialization_source_pressure_protection(artifact);
+        } else if (scenario == "shared-replacement") {
+            result = exercise_shared_replacement_and_full_capacity_reuse(artifact);
+        } else if (scenario == "shared-saturation-reclaim") {
+            result = exercise_shared_saturation_reclaim(artifact);
+        } else if (scenario == "private-long-anchor") {
+            result = exercise_private_long_anchor_capture_and_replacement(artifact);
+        } else if (scenario == "engine-automatic-long-anchor") {
+            result = exercise_engine_automatic_long_anchor_capture(artifact);
+        } else if (scenario == "endpoint-anchor") {
+            result = exercise_endpoint_anchor_sibling(artifact);
+        } else if (scenario == "cancelled-prefill-progress") {
+            result = exercise_cancelled_prefill_progress(artifact);
+        } else if (scenario == "salvage-mid-prefill") {
+            result = exercise_salvage_mid_prefill(artifact);
+        } else if (scenario == "rewrite-checkpoint-shared") {
+            ninfer::Engine engine(shared_replacement_engine_options(artifact));
+            result =
+                exercise_rewrite_checkpoints(engine, RewriteCheckpointCacheTopology::SharedAlias);
+        } else if (scenario == "rewrite-checkpoint") {
+            auto options                              = engine_options(artifact);
+            options.context_cache.device_state_slots  = 2;
+            options.context_cache.max_shared_prefixes = 0;
+            ninfer::Engine engine(std::move(options));
+            result =
+                exercise_rewrite_checkpoints(engine, RewriteCheckpointCacheTopology::PrivateOnly);
+        } else if (scenario == "stream-observations") {
+            auto options          = engine_options(artifact);
+            options.enable_vision = false;
+            options.context_cache = ninfer::ContextCacheOptions{.enabled = false};
+            ninfer::Engine engine(std::move(options));
+            result = exercise_stream_observations(engine);
+        } else if (scenario == "agent-multi-turn") {
+            result = exercise_agent_multi_turn(artifact);
+        } else if (scenario == "agent-private-continuations") {
+            result = exercise_agent_private_continuations(artifact);
+        } else if (scenario == "agent-concurrent") {
+            result = exercise_agent_concurrent(artifact);
+        } else if (scenario == "agent-kv-pressure") {
+            result = exercise_agent_kv_pressure(artifact);
+        } else if (scenario == "agent-shared-catalog") {
+            result = exercise_agent_shared_catalog(artifact);
+        } else if (scenario == "review-publication-recency") {
+            result = exercise_review_publication_recency(artifact);
+        } else if (scenario == "review-shared-survives-ladder") {
+            result = exercise_review_shared_survives_ladder(artifact);
+        } else if (scenario == "review-shared-reclaim-lru") {
+            result = exercise_review_shared_reclaim_lru(artifact);
+        } else if (scenario == "review-anchor-spacing") {
+            result = exercise_review_anchor_spacing(artifact);
+        } else if (scenario == "shared-anchor-entitlement") {
+            result = exercise_shared_anchor_entitlement(artifact);
+        } else if (scenario == "automatic-private-anchors") {
+            result = exercise_automatic_private_anchors(artifact);
+        } else if (scenario == "endpoint-anchor-adoption") {
+            result = exercise_endpoint_adopts_unaliased_anchor(artifact);
+        } else if (scenario == "slot-persistence") {
+            result = exercise_slot_persistence(artifact);
+        } else if (scenario == "worker-failure-recovery") {
+            result = exercise_worker_failure_recovery(artifact);
+        } else {
+            throw std::invalid_argument("unknown prefix integration scenario");
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "uncaught exception in scenario '" << scenario << "': " << e.what() << '\n';
+        std::cerr.flush();
+        return 1;
     }
     if (result == 0) { std::cout << "ok\n"; }
     return result;
 }
+
+} // namespace
+
+NINFER_GUARDED_TEST_MAIN(run)

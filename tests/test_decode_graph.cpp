@@ -1,6 +1,7 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "cuda_availability.h"
 
 #include <cuda_runtime.h>
 
@@ -10,9 +11,7 @@
 
 namespace {
 
-bool cuda_unavailable(cudaError_t err) {
-    return err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver;
-}
+using ninfer::test::cuda_unavailable;
 
 int expect_value(void* device, std::uint32_t expected, const char* label) {
     std::uint32_t actual  = 0;
@@ -75,6 +74,19 @@ int main() {
         executable.launch(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x22222222U, "updated graph launch");
+
+        // A definition with other nodes than the executable's cannot be updated in place; the
+        // executable takes it anyway, as a fresh instantiation.
+        ninfer::DecodeGraphDefinition third;
+        third.capture(device.stream, [&] {
+            CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x44, sizeof(std::uint32_t), device.stream));
+            CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x55, 2, device.stream));
+        });
+        executable.update(third);
+        executable.upload(device.stream);
+        executable.launch(device.stream);
+        device.synchronize();
+        failures += expect_value(storage.base(), 0x44445555U, "graph of another topology");
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "decode graph test failed: " << error.what() << '\n';

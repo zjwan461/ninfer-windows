@@ -6,7 +6,9 @@
 // contiguous axis the public output-row axis. The epilogue stages BF16 pairs and emits aligned
 // output vectors, while the output policy remains replaceable by a fused semantic Op.
 
+#include "ops/common/device_limits.h"
 #include "ops/common/math.cuh"
+#include "core/pdl.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 
@@ -69,7 +71,8 @@ struct Fp8MmaSchedule {
     static_assert(kStages >= 2 && kStages <= 8);
     static_assert(kMinBlocksPerSm >= 1);
     static_assert(kWarps >= 1 && kThreads <= 1024);
-    static_assert(kSharedBytes <= 99 * 1024);
+    // A8 runs only on a card that runs the 120a code: the standard shape set.
+    static_assert(kSharedBytes <= shape_max_shared_bytes_per_block(false));
     static_assert(kRaster != Fp8MmaRaster::Grouped || kRasterGroupRows > 0);
 };
 
@@ -142,10 +145,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int row_begin          = row_tile * rows_per_block;
     const int token_begin        = token_tile * BM;
 
-    auto stage_inputs = [&](int stage, int k_tile) {
+    auto stage_activation = [&](int stage, int k_tile) {
         const int k_begin      = k_tile * BK;
         auto* activation_stage = activation_shared + stage * BM * BK;
-        auto* weight_stage     = weight_shared + stage * BN * BK;
 
 #pragma unroll 1
         for (int task = tid; task < BM * Schedule::kSegmentsPerRow; task += THREADS) {
@@ -170,6 +172,11 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                     valid ? 16 : 0);
             }
         }
+    };
+
+    auto stage_weight = [&](int stage, int k_tile) {
+        const int k_begin  = k_tile * BK;
+        auto* weight_stage = weight_shared + stage * BN * BK;
 
 #pragma unroll 1
         for (int task = tid; task < BN * Schedule::kSegmentsPerRow; task += THREADS) {
@@ -185,9 +192,19 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
     };
 
+    auto stage_inputs = [&](int stage, int k_tile) {
+        stage_activation(stage, k_tile);
+        stage_weight(stage, k_tile);
+    };
+
+    // Immutable weight stages are issued before the dependency wait; the first commit group then
+    // holds all of them with activation stage 0, and group s holds activation stage s.
+#pragma unroll
+    for (int stage = 0; stage < S; ++stage) { stage_weight(stage, stage); }
+    pdl::enter_streaming();
 #pragma unroll
     for (int stage = 0; stage < S; ++stage) {
-        stage_inputs(stage, stage);
+        stage_activation(stage, stage);
         cp_commit();
     }
 
@@ -285,6 +302,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
     }
 
+    pdl::trigger_dependents();
     const int accumulator_token = lane >> 2;
     const int accumulator_row   = 2 * (lane & 3);
     constexpr int output_stride = BN + 8;
@@ -313,19 +331,42 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 accumulators[mma_token][mma_row][2] * activation_scale1 * weight_scale.x;
             float value11 =
                 accumulators[mma_token][mma_row][3] * activation_scale1 * weight_scale.y;
+            const auto finish = [&](int row, int token, int element, float activation_scale,
+                                    float weight_scale, float value) {
+                if constexpr (requires {
+                                  epilogue.apply_scaled(row, token, value, weight_scale);
+                              }) {
+                    // Full and tail tiles must contract the same residual update. Activation
+                    // scaling stays outside that FMA, so a live-column predicate cannot decide the
+                    // MUL+ADD contraction and a column's result cannot depend on its tile.
+                    const float scaled =
+                        __fmul_rn(accumulators[mma_token][mma_row][element], activation_scale);
+                    return epilogue.apply_scaled(row, token, scaled, weight_scale);
+                } else {
+                    return epilogue.apply(row, token, value);
+                }
+            };
             if constexpr (FullTokens) {
-                value00 = epilogue.apply(parent_row0, token0, value00);
-                value01 = epilogue.apply(parent_row1, token0, value01);
-                value10 = epilogue.apply(parent_row0, token1, value10);
-                value11 = epilogue.apply(parent_row1, token1, value11);
+                value00 =
+                    finish(parent_row0, token0, 0, activation_scale0, weight_scale.x, value00);
+                value01 =
+                    finish(parent_row1, token0, 1, activation_scale0, weight_scale.y, value01);
+                value10 =
+                    finish(parent_row0, token1, 2, activation_scale1, weight_scale.x, value10);
+                value11 =
+                    finish(parent_row1, token1, 3, activation_scale1, weight_scale.y, value11);
             } else {
                 if (token0 < tokens) {
-                    value00 = epilogue.apply(parent_row0, token0, value00);
-                    value01 = epilogue.apply(parent_row1, token0, value01);
+                    value00 =
+                        finish(parent_row0, token0, 0, activation_scale0, weight_scale.x, value00);
+                    value01 =
+                        finish(parent_row1, token0, 1, activation_scale0, weight_scale.y, value01);
                 }
                 if (token1 < tokens) {
-                    value10 = epilogue.apply(parent_row0, token1, value10);
-                    value11 = epilogue.apply(parent_row1, token1, value11);
+                    value10 =
+                        finish(parent_row0, token1, 2, activation_scale1, weight_scale.x, value10);
+                    value11 =
+                        finish(parent_row1, token1, 3, activation_scale1, weight_scale.y, value11);
                 }
             }
             auto* destination0 = reinterpret_cast<__nv_bfloat162*>(

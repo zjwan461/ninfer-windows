@@ -48,6 +48,13 @@ std::string prefill_signature(const Model& model) {
             v.depth,      v.hidden_size,         v.intermediate_size,  v.num_heads,
             v.patch_size, v.temporal_patch_size, v.spatial_merge_size, v.num_position_embeddings};
     }
+    if (!model.expert_sources().layers.empty()) {
+        facts["expert_execution"] = {"native-streamed-grouped", model.options().expert_residency};
+        auto& sources = facts["streamed_expert_formats"] = Json::array();
+        for (const auto& layer : model.expert_sources().layers) {
+            sources.push_back({layer.gate_up.format, layer.down.format});
+        }
+    }
     std::vector<const BoundWeight*> weights;
     // PrefillWork prices primary Text/Vision reconstruction. The coefficients were measured
     // for that work; optional draft/proposal calls do not change the baseline's applicability.
@@ -67,15 +74,24 @@ std::string prefill_signature(const Model& model) {
                   {"uses", Json::array()}};
         for (const auto& part : weight->view.parts) {
             const auto [it, inserted] = parents.emplace(part.parent, parents.size());
-            const auto& geometry      = part.parent->geometry;
+            // A load-time transcode is a storage trade, not a different measured representation:
+            // describe the parent as the artifact stores it.
+            const auto& geometry =
+                part.parent->stored_format && *part.parent->stored_format != part.parent->geometry.format
+                    ? weight_geometry(*part.parent->stored_format, part.parent->geometry.layout,
+                                      part.parent->geometry.shape)
+                    : part.parent->geometry;
             item["parts"].push_back({it->second, part.begin, part.end, geometry.format,
                                      geometry.layout, geometry.shape, geometry.padded_columns,
                                      geometry.group_size});
         }
         for (const auto& use : weight->uses) {
             if (!use.input.starts_with("text/") && !use.input.starts_with("vision/")) { continue; }
-            item["uses"].push_back(
-                {use.input, use.policy, use.activation_input_divisor.has_value()});
+            Json fact = {use.input, use.policy, use.activation_input_divisor.has_value()};
+            // Only a rotated Use adds a fact, so every unrotated signature stays what it was.
+            if (use.hadamard_signs) { fact.push_back("hadamard_1024"); }
+            if (use.input_columns) { fact.push_back("input_columns"); }
+            item["uses"].push_back(std::move(fact));
         }
         inventory.push_back(std::move(item));
     }

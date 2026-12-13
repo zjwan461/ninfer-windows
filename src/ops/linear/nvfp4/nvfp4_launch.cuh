@@ -1,5 +1,5 @@
 #pragma once
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/linear/nvfp4/nvfp4_launch.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
 #include "ops/linear/nvfp4/nvfp4_simt.cuh"
@@ -81,51 +81,57 @@ void launch_nvfp4_a16_chunks(const Tensor& x, const Weight& weight, Tensor& out,
 template <class Geometry, class Schedule>
 void launch_nvfp4_a4_mma(const Weight& weight, Tensor& out, Nvfp4W4a4Workspace workspace,
                          std::int32_t tokens, cudaStream_t stream) {
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_NVFP4)
+    // The W4A4 MMA emits mma.sync...kind::mxf4nvf4.block_scale, a Blackwell-only qualifier, so
+    // sm_8x must not instantiate it. Shapes still name their SM120 routes; A4 is never admitted
+    // there (prepare.cpp maps every stored policy to A16Only) and this turns a mis-selection into
+    // a precise error.
+    (void)weight;
+    (void)out;
+    (void)workspace;
+    (void)tokens;
+    (void)stream;
+    throw std::runtime_error("NVFP4 A4 execution requires an sm_120a GPU");
+#else
     const dim3 grid(Geometry::kOutputRows / Schedule::kBlockN,
                     (tokens + Schedule::kBlockM - 1) / Schedule::kBlockM);
     const Nvfp4W4a4MaterializedActivation activation{workspace.codes, workspace.scales};
     const Nvfp4ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data),
                                        Geometry::kOutputRows};
     const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
-    nvfp4_w4a4_mma_kernel<Geometry, Schedule><<<grid, Schedule::kThreads, 0, stream>>>(
+    constexpr auto kernel =
+        nvfp4_w4a4_mma_kernel<Geometry, Schedule, Nvfp4IdentityEpilogue, Nvfp4ContiguousOutput>;
+    const std::size_t shared_bytes = nvfp4_w4a4_shared_bytes<Schedule, kernel>();
+    kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
         activation, static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), tokens, alpha, Nvfp4IdentityEpilogue{},
-        output);
+        output, Nvfp4W4a4IdentityRows{}, Nvfp4W4a4IdentityTokens{}, Nvfp4W4a4MmaRasterRowFast{});
     CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 template <Nvfp4GeometryId Geometry>
 void launch_nvfp4_a4_tma(const Weight& weight, Tensor& out, Nvfp4W4a4Workspace scratch,
                          std::int32_t tokens, cudaStream_t stream) {
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_NVFP4)
+    // The TMA kernels live in the SM120-only non-RDC archive, which sm_8x does not build.
+    (void)weight;
+    (void)out;
+    (void)scratch;
+    (void)tokens;
+    (void)stream;
+    throw std::runtime_error("NVFP4 A4 execution requires an sm_120a GPU");
+#else
     const float alpha = 1.0f / (weight.input_scale_divisor * weight.weight_scale_divisor);
     launch_nvfp4_w4a4_tma_linear(Geometry, scratch.codes, scratch.scales,
                                  static_cast<const std::uint8_t*>(weight.qdata),
                                  static_cast<const std::uint8_t*>(weight.scales),
                                  static_cast<__nv_bfloat16*>(out.data), tokens, alpha, stream);
+#endif
 }
 
 // The TMA GEMM reads the tiled plane; every MMA GEMM reads the row-major one. Stating that here,
 // once per kind, is what keeps a shape from pairing them the other way round.
-#if defined(NINFER_SM86)
-// The W4A4 routes need block-scaled mma (.kind::mxf4nvf4, sm_100+) and TMA; on sm_86/sm_89 the
-// shape files still select them by token count, so hand back a launch that refuses instead of
-// instantiating kernels ptxas cannot assemble for this target. Startup already rejects NVFP4
-// artifacts on these parts, so this is unreachable in practice.
-inline void launch_nvfp4_a4_unsupported(const Weight&, Tensor&, Nvfp4W4a4Workspace, std::int32_t,
-                                        cudaStream_t) {
-    throw std::logic_error("nvfp4 W4A4 routes require sm_100 or newer");
-}
-
-template <Nvfp4GeometryId>
-constexpr Nvfp4A4Route nvfp4_a4_tma_route() {
-    return {launch_nvfp4_a4_unsupported, Nvfp4ScaleLayout::Tiled};
-}
-
-template <class, class>
-constexpr Nvfp4A4Route nvfp4_a4_mma_route() {
-    return {launch_nvfp4_a4_unsupported, Nvfp4ScaleLayout::RowMajor};
-}
-#else
 template <Nvfp4GeometryId Geometry>
 constexpr Nvfp4A4Route nvfp4_a4_tma_route() {
     return {launch_nvfp4_a4_tma<Geometry>, Nvfp4ScaleLayout::Tiled};
@@ -135,7 +141,6 @@ template <class Geometry, class Schedule>
 constexpr Nvfp4A4Route nvfp4_a4_mma_route() {
     return {launch_nvfp4_a4_mma<Geometry, Schedule>, Nvfp4ScaleLayout::RowMajor};
 }
-#endif
 
 template <Nvfp4A4Route (*Select)(std::int32_t)>
 void launch_nvfp4_a4(const Tensor& x, const Weight& weight, Tensor& out, Nvfp4W4a4Workspace scratch,

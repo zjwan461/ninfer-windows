@@ -1,10 +1,28 @@
+#include "core/qtype.h"
 #include "models/qwen3_5/load/bindings.h"
 
 namespace ninfer::models::qwen3_5::loading {
 
-VisionWeights bind_vision(Bindings& b, const VisionConfig& config, const TextConfig& target) {
+VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config,
+                          std::uint64_t output_hidden, artifact::Residency residency) {
     const auto h            = config.hidden_size;
     const auto intermediate = config.intermediate_size;
+    // Every Vision parameter shares one residency; binding order defines the pinned groups.
+    struct {
+        Bindings& bindings;
+        artifact::Residency residency;
+        QType direct_format;
+
+        WeightId parameter(std::string name, artifact::Shape shape,
+                           std::vector<std::string> inputs) const {
+            return bindings.parameter(std::move(name), std::move(shape), std::move(inputs), {},
+                                      residency);
+        }
+
+        WeightId direct(std::string name, artifact::Shape shape) const {
+            return bindings.direct(std::move(name), std::move(shape), direct_format, residency);
+        }
+    } const b{bindings, residency, config.direct_format};
     VisionWeights out;
     out.patch_embedding =
         b.parameter("vision/patch_embedding", {h, config.patch_width()}, {"vision/patch_input"});
@@ -36,9 +54,9 @@ VisionWeights bind_vision(Bindings& b, const VisionConfig& config, const TextCon
                          b.direct("vision/merger/norm_bias", {h})};
     out.merger_fc1    = b.parameter("vision/merger/fc1", {merger, merger}, {"vision/merger/input"});
     out.merger_fc1_bias = b.direct("vision/merger/fc1_bias", {merger});
-    out.merger_fc2      = b.parameter("vision/merger/fc2", {target.hidden_size, merger},
+    out.merger_fc2      = b.parameter("vision/merger/fc2", {output_hidden, merger},
                                       {"vision/merger/activation"});
-    out.merger_fc2_bias = b.direct("vision/merger/fc2_bias", {target.hidden_size});
+    out.merger_fc2_bias = b.direct("vision/merger/fc2_bias", {output_hidden});
     return out;
 }
 

@@ -3,31 +3,64 @@
 #include "core/layout.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/mtp_pack.h"
 
 #include <algorithm>
-#include <stdexcept>
-#include <variant>
 
 namespace ninfer::models::qwen3_5::execution {
+
 namespace {
+
+// A bank whose parts share no contiguous parent -- GGUF parts of different block types, or mixed
+// formats such as Q8 K/V beside BF16 Q/gate -- has no packed form; each row projects on its own.
+bool unpacked(const MtpProjectionParameters& parameters) {
+    return parameters.rows && parameters.packed.weight.qdata == nullptr;
+}
 
 std::size_t linear_bytes(const LinearParameters& p, std::int32_t first, std::int32_t last) {
     const auto& w = p.weight;
     return ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first, last);
 }
 
+std::size_t row_bytes(const MtpProjectionParameters& parameters, std::size_t index,
+                      std::int32_t first, std::int32_t last) {
+    return linear_bytes((*parameters.rows)[index], first, last);
+}
+
 } // namespace
+
+std::size_t mtp_kv_rows_workspace_bytes(const LinearParameters& key, const LinearParameters& value,
+                                        std::int32_t first, std::int32_t last) {
+    if (!ops::linear_pair_admits(key.weight, value.weight)) {
+        return std::max(linear_bytes(key, first, last), linear_bytes(value, first, last));
+    }
+    return ops::linear_pair_workspace_capacity_bytes(key.weight, value.weight, first, last);
+}
+
+void mtp_kv_rows_projection(const Tensor& hidden, const LinearParameters& key,
+                            const LinearParameters& value, Tensor& key_out, Tensor& value_out,
+                            WorkspaceArena& workspace, cudaStream_t stream) {
+    // The pair Op takes one fixed K/V geometry (27B's 1024 rows); other widths, such as
+    // 35B-A3B's 512, and other formats project row by row.
+    if (!ops::linear_pair_admits(key.weight, value.weight)) {
+        {
+            auto scope = workspace.scope();
+            ops::linear(hidden, key.weight, key_out, key.policy, workspace, stream);
+        }
+        ops::linear(hidden, value.weight, value_out, value.policy, workspace, stream);
+        return;
+    }
+    ops::linear_pair(hidden, key.weight, value.weight, key_out, value_out, stream);
+}
 
 std::size_t mtp_projection_workspace_bytes(const MtpProjectionParameters& parameters,
                                            std::int32_t first, std::int32_t last) {
-    if (std::holds_alternative<ops::PairedProjectionWeights>(parameters.complete)) {
-        if (first <= 0 || last < first) {
-            throw std::invalid_argument("MTP projection: invalid column interval");
-        }
-        return 0; // the paired attention-input routes use no transient storage
+    if (unpacked(parameters)) {
+        return std::max({row_bytes(parameters, 0, first, last), row_bytes(parameters, 1, first, last),
+                         row_bytes(parameters, 2, first, last), row_bytes(parameters, 3, first, last)});
     }
-    const auto& p = std::get<LinearParameters>(parameters.complete);
+    const auto& p = parameters.packed;
     const auto& w = p.weight;
     if (!parameters.rows) {
         return ops::attn_input_proj_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first,
@@ -35,7 +68,8 @@ std::size_t mtp_projection_workspace_bytes(const MtpProjectionParameters& parame
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {w.n, last});
-    (void)layout.alloc_bytes(linear_bytes(p, first, last));
+    (void)layout.alloc_bytes(
+        ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first, last));
     return layout.peak_bytes(1);
 }
 
@@ -43,8 +77,8 @@ std::size_t mtp_kv_workspace_bytes(const MtpProjectionParameters& parameters,
                                    const AttentionConfig& config, std::int32_t first,
                                    std::int32_t last) {
     if (parameters.rows) {
-        return std::max(linear_bytes((*parameters.rows)[1], first, last),
-                        linear_bytes((*parameters.rows)[3], first, last));
+        return mtp_kv_rows_workspace_bytes((*parameters.rows)[1], (*parameters.rows)[3], first,
+                                           last);
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {dimension(config.query_width()), last});
@@ -57,8 +91,12 @@ std::size_t mtp_query_gate_workspace_bytes(const MtpProjectionParameters& parame
                                            const AttentionConfig& config, std::int32_t first,
                                            std::int32_t last) {
     if (parameters.rows) {
-        return std::max(linear_bytes((*parameters.rows)[0], first, last),
-                        linear_bytes((*parameters.rows)[2], first, last));
+        const auto bytes = [&](std::size_t index) {
+            const auto& p = (*parameters.rows)[index];
+            const auto& w = p.weight;
+            return ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first, last);
+        };
+        return std::max(bytes(0), bytes(2));
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {dimension(config.key_width()), last});
@@ -70,14 +108,19 @@ std::size_t mtp_query_gate_workspace_bytes(const MtpProjectionParameters& parame
 void mtp_projection(const Tensor& hidden, const MtpProjectionParameters& parameters,
                     const AttentionConfig& config, Tensor& query, Tensor& gate, Tensor& key,
                     Tensor& value, WorkspaceArena& workspace, cudaStream_t stream) {
-    if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.complete)) {
-        ops::attn_input_proj(hidden, pair->first, pair->second, query, gate, key, value, stream);
-        return;
-    }
-    const auto& p = std::get<LinearParameters>(parameters.complete);
+    const auto& p = parameters.packed;
     if (!parameters.rows) {
         ops::attn_input_proj(hidden, p.weight, query, gate, key, value, p.policy, workspace,
                              stream);
+        return;
+    }
+    if (unpacked(parameters)) {
+        Tensor* outputs[] = {&query, &key, &gate, &value};
+        for (std::size_t i = 0; i < 4; ++i) {
+            auto scope    = workspace.scope();
+            const auto& r = (*parameters.rows)[i];
+            ops::linear(hidden, r.weight, *outputs[i], r.policy, workspace, stream);
+        }
         return;
     }
     auto scope         = workspace.scope();
@@ -99,15 +142,8 @@ void mtp_kv_projection(const Tensor& hidden, const MtpProjectionParameters& para
                        const AttentionConfig& config, Tensor& key, Tensor& value,
                        WorkspaceArena& workspace, cudaStream_t stream) {
     if (parameters.rows) {
-        // Row views of whichever parent holds K and V: one Linear each, in every stored format.
-        const auto& k = (*parameters.rows)[1];
-        const auto& v = (*parameters.rows)[3];
-        {
-            auto scope = workspace.scope();
-            ops::linear(hidden, k.weight, key, k.policy, workspace, stream);
-        }
-        auto scope = workspace.scope();
-        ops::linear(hidden, v.weight, value, v.policy, workspace, stream);
+        mtp_kv_rows_projection(hidden, (*parameters.rows)[1], (*parameters.rows)[3], key, value,
+                               workspace, stream);
         return;
     }
     auto scope   = workspace.scope();
@@ -126,7 +162,6 @@ void mtp_query_gate_projection(const Tensor& hidden, const MtpProjectionParamete
             auto scope = workspace.scope();
             ops::linear(hidden, q.weight, query, q.policy, workspace, stream);
         }
-        auto scope = workspace.scope();
         ops::linear(hidden, g.weight, gate, g.policy, workspace, stream);
         return;
     }

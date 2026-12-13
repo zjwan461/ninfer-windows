@@ -79,10 +79,11 @@ Speculative backends 在一个 Engine 内互斥，因此当前最多有两个 gr
 | MTP | MTP persistent K/V 与其 code/scale planes | MTP KV frontier |
 | Draft Full | selected draft 的 full-context K/V | draft context frontier |
 
-Main Text 与 MTP 使用 Engine 选择的 BF16、INT8-G64、FP8-E4M3FN-row256、NVFP4-G16 或 K8V4
-KV profile；Draft Full 使用自己的 BF16 profile。`BFloat16` 名称下的物理 layout 为 BF16 K、FP16 V，
-写入端将 BF16 V 一次转换为 FP16。K8V4 是封闭的非对称 profile，不是运行时 bit-width 组合：K 固定为
-FP8-E4M3FN-row256，V 固定为 NVFP4-G16。
+Main Text 与 MTP 使用 Engine 选择的 BF16、INT8-G64、FP8-E4M3FN-row256、NVFP4-G16、K8V4 或 BF16P
+KV profile；Draft Full 使用自己的 BF16 profile。`BFloat16` 名称下的物理 layout 为 BF16 K、BF16 V（对称），
+写入端不做 FP16 转换。K8V4 是封闭的非对称 profile，不是运行时 bit-width 组合：K 固定为
+FP8-E4M3FN-row256，V 固定为 NVFP4-G16。BF16P 无损打包 BF16：每个 D256 行的 code plane 为 U8
+\(X=384\)，side plane 为 U8 \(X=8\)（`ops/kv_cache/bf16p_codec.cuh`）。
 
 `PagedKVStorageLayout` 将选定的 closed profile 解析为 K/V data/scale plane schema；target planner 按
 layer 展开该 schema 并确定 plane ordinal。Common pool implementation 仍只接收已展开的
@@ -186,6 +187,24 @@ Main 与 selected backend 的 Host replicas共用一个 startup-fixed pinned `Ho
 携带自己的 typed page layout。Host capacity 按实际 packed bytes 和 allocator extent geometry计费；
 它不扩大 Device active entitlement 或单 sequence context ceiling。
 
+### 3.6 Host tier（`--kv-host-mib`）
+
+Host tier 扩大 Main 与 MTP pool 的 Device capacity 本身，与 3.5 的 Host replicas 无关。启用时，
+`EvictableKVPool` 把每个 page-major plane 的末尾 `kv_host_pages` 个 page 所在的整 granule 用
+`cuMemCreate(CU_MEM_LOCATION_TYPE_HOST)` 的 pinned host memory 映射在同一 VA 上（`vmm::create_host`）；
+plane 的地址、block table 与 CUDA Graph 不变，kernel 经 PCIe 原地读写这些 page，因此输出与全部在
+Device 时逐位相同。跨越 device/host 边界的 granule 留在 Device，容量计算为此预留每个 plane 最多
+两个 granule（`2·granularity·planes`）。
+
+- `DeviceKVPagePool::set_host_tier(first_host_page)` 记录边界；`materialize` 优先放在
+  `device_page_limit()` 以下，Device page 用尽时才取 host page。
+- 借出（Vision window、expert cache 的 KV loan）只取 Device page：`device_free_runs` 截到边界，
+  `collect_loan_granules` 跳过 host granule，`EvictableKVPool::lease` 与 `release_granules` 拒绝它们。
+- 只支持一个 device、Device experts、无 DFlash full-attention pool（其 head-major plane 没有连续的
+  page 尾部），且仅 native Linux driver（Windows 与 WSL2 的 WDDM 把 pinned memory 计入 GPU 共享段）。
+- 一个 request 在 host page 上的 position 每个 decode step 都跨总线读一次，prompt chunk 的
+  attention 读得更多；实测代价见 [CLI](../cli.md#context-and-memory)。
+
 ---
 
 ## 4. Page group 与物理 layout
@@ -279,6 +298,7 @@ D256 Main/MTP profile 的单 token/head 物理 payload 为：
 | FP8-E4M3FN-row256 | 256 B + 2 B | 256 B + 2 B | 516 B |
 | NVFP4-G16 | 128 B + 16 B | 128 B + 16 B | 288 B |
 | K8V4 | 256 B + 2 B | 128 B + 16 B | 402 B |
+| BF16P | 384 B + 8 B | 384 B + 8 B | 784 B |
 
 K/V 的 code 和 scale planes 具有各自的 dtype、leading extent 和 group size；它们仍共享 page-group
 identity、frontier 和 lifetime。Capacity curve、Device/Host replica、continuation transfer 和 memory
@@ -422,12 +442,21 @@ Address space 拥有 logical order；block table只是 active Device mapping 的
 
 | Extent | 含义 |
 |---|---|
-| entitlement | active request 被保证可取得的最大 Device page count |
+| entitlement | active request 被保证可取得的 Device page count；启用 `kv_lease_growth` 时是已取得、可在 decode-round 边界继续扩充的有界 window |
 | membership | 已经属于该 address space 的 logical pages |
 | committed frontier | consumer 可以读取的 canonical token prefix |
 
 Membership 可以大于 committed frontier，例如预先 materialize 一个 prefill chunk 或 speculative window。
 这些 bytes 只有在 target commit frontier 后才成为 canonical state。
+
+默认 entitlement 预留 prompt 加整个 effective output 预算。启用 `ContextCacheOptions::kv_lease_growth`
+（`ninfer-serve --kv-lease-growth`）时，entitlement 不预留 active request 的全部剩余 output 预算。Generation 只租用「当前 frontier 加一个 bounded
+window（约 4096 tokens）加一个 per-lane cushion」的 page count，并在每个 decode-round 边界按需扩充该 window；
+window 之外、尚未取得的 output budget 不计入 active entitlement，因此可以留给 retained prefix。cushion 是
+reservation 中 cache 不得占用的一段，它保证「即将 launch 的那一步」以及一次 forced control span 已被覆盖。
+Entitlement 保证的是当前已取得的容量：每个 launch 在 round boundary 上要求 entitlement 覆盖该步所需 pages；
+池已无法再扩充该 window 时，request 在 window 覆盖的 frontier 上以 length 结束（bounded completion），
+而不是让某一步的 materialization 越过 entitlement。
 
 不同 pools 的 membership 和 frontier 可以不同；Program model schedule 定义它们之间的语义关系，
 KV Store 不自行推导。
@@ -739,13 +768,18 @@ consumer，且 replay in-flight期间不得改写同一 row。
 7. Published checkpoint所需coverage不可被writer覆盖；任一logical page至多一个writer。
 8. Shared full pages immutable；non-aligned writable tail先建立private COW page。
 9. Host/Device replacement在copy与epoch/coverage验证完成后才发布。
-10. Active entitlement在terminal release前不进入global available capacity。
+10. Active entitlement在terminal release前不进入global available capacity；启用`kv_lease_growth`时它只在
+    decode-round边界按需增大，并由该request的bounded completion归还。
 11. 一个GPU execution unit内membership、block tables、replicas与read frontier稳定。
 12. Inactive address space不占execution row；execution row不拥有logical pages。
 13. Main与backend pools分别reserve、materialize、commit和truncate。
 14. Growing-cache consumer只通过paged view和block table访问KV，不取得allocator或ownership authority。
 15. Kernel correctness不依赖physical page ID连续性，也不通过gather建立request-contiguous KV。
 16. Checkpoint可复用性由完整target continuation证明，KV page存在本身不构成hit。
+17. 每个decode或forced launch所需的覆盖在round boundary上已被entitlement满足；shortfall不通过异常离开该步。
+18. Block table publication的H2D在stream执行到它时才读取该execution row的pinned shadow。同一row的后续
+    publication（包括release后下一个owner的publication）改写与仍在队列中的copy重叠的shadow entries之前，
+    先等待该copy完成；不重叠的entries不等待。每个rank副本各有一个fence，event属于该副本所在device。
 
 ---
 

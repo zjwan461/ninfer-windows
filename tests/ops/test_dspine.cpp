@@ -1,21 +1,16 @@
-// DSpine bridge and refinement-chain oracles.
-//
-// The bridge contract quantizes at eight named points (BF16 storage of xnorm, codes, packed,
-// message, out and next) and leaves accumulation order private. The oracle below evaluates the
-// same formula naively in double, applies exactly those BF16 roundings, and compares the stored
-// BF16 output against it. The chain oracle walks an independently computed greedy/sampled table.
-
+// The DSpine code-bridge Ops against naive FP64 oracles (ninfer/ops/dspine.h).
 #include "ninfer/ops/dspine.h"
 
-#include "core/device.h"
+#include "core/arena.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
-#include <exception>
 #include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -24,450 +19,468 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHidden     = ops::kDSpineHidden;
-constexpr std::int32_t kCode       = ops::kDSpineCode;
-constexpr std::int32_t kRank       = ops::kDSpineRank;
-constexpr std::int32_t kCandidates = ops::kDSpineCandidates;
-constexpr std::int32_t kCodebookRows = 248320;
-constexpr std::int32_t kBlockWidth  = 8;
-constexpr std::int32_t kBatch       = 2;
+// One BF16 rounding of an FP32 evaluation: half a unit in the last place, plus FP32 slack.
+constexpr PointwiseCriterion kOneRounding{.absolute = 1e-30, .relative = 1.0 / 256.0};
+// Two roundings in a chain (the norm's y, then its product with the weight).
+constexpr PointwiseCriterion kTwoRoundings{.absolute = 1e-30, .relative = 2.0 / 256.0};
+constexpr PointwiseCriterion kFp32{.absolute = 1e-6, .relative = 2e-5};
+// Probabilities from FP32 edges, exponentials and sums.
+constexpr PointwiseCriterion kProbability{.absolute = 1e-5, .relative = 1e-4};
 
-// BF16 storage is the contract; accumulation order and the pre-rounding FP32 values are private.
-constexpr double kStorageAbsolute = 2.0e-6;
-constexpr double kStorageRelative = 2.0e-2; // about 2.5 BF16 ULP
-
-std::uint32_t mix32(std::uint32_t value) {
-    value ^= value >> 16;
-    value *= 0x7feb352dU;
-    value ^= value >> 15;
-    value *= 0x846ca68bU;
-    return value ^ (value >> 16);
+std::vector<float> uniform(std::size_t n, std::uint32_t seed, float lo, float hi) {
+    std::vector<float> v(n);
+    fill_uniform(v, seed, lo, hi);
+    round_to_bf16(v);
+    return v;
 }
 
-float pattern(std::uint32_t a, std::uint32_t b, std::uint32_t salt, float scale) {
-    const std::uint32_t mixed = mix32(a * 0x9e3779b9U ^ b * 0x85ebca6bU ^ salt);
-    const int centered        = static_cast<int>((mixed >> 8) & 0xffU) - 128;
-    return bf16_to_f32(f32_to_bf16(static_cast<float>(centered) * scale));
+std::vector<std::uint16_t> bits(const std::vector<float>& values) {
+    std::vector<std::uint16_t> out(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) out[i] = f32_to_bf16(values[i]);
+    return out;
 }
 
-// Host BF16 rounding of a double, matching the device's round-to-nearest-even conversion.
-double round_bf16(double value) {
-    return static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(value))));
-}
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
-// Logical [rows, columns] buffer with `columns` contiguous, as the operations index it.
-std::size_t wide_index(std::int32_t row, std::int32_t column, std::int32_t columns) {
-    return static_cast<std::size_t>(row) * columns + column;
-}
-
-std::size_t hidden_index(std::int32_t element, std::int32_t column) {
-    return static_cast<std::size_t>(column) * kHidden + element;
-}
-
-double bf16_at(const std::vector<std::uint16_t>& bits, std::size_t index) {
-    return static_cast<double>(bf16_to_f32(bits[index]));
-}
-
-int bridge_conformance() {
-    const std::int32_t columns = kBlockWidth * kBatch;
-    const std::int32_t rows    = (kBlockWidth - 1) * kBatch;
-    const double sqrt_code     = std::sqrt(static_cast<double>(kCode));
-    const double eps           = 1e-6;
-
-    std::vector<std::uint16_t> codebook(static_cast<std::size_t>(kCodebookRows) * kCode, 0);
-    std::vector<std::uint16_t> read(static_cast<std::size_t>(kCode) * kHidden);
-    std::vector<std::uint16_t> gate(static_cast<std::size_t>(kRank) * kCode);
-    std::vector<std::uint16_t> predecessor(gate.size());
-    std::vector<std::uint16_t> value(gate.size());
-    std::vector<std::uint16_t> gate_bias(kRank);
-    std::vector<std::uint16_t> write(static_cast<std::size_t>(kHidden) * kRank);
-    std::vector<std::uint16_t> next_norm(kHidden);
-    std::vector<std::uint16_t> raw(static_cast<std::size_t>(kHidden) * columns);
-    std::vector<std::uint16_t> codes(static_cast<std::size_t>(kCode) * columns, 0);
-    std::vector<std::uint16_t> packed(static_cast<std::size_t>(3 * kRank) * columns, 0);
-    std::vector<float> rms(columns, 0.0F);
-    std::vector<std::uint16_t> normalized(static_cast<std::size_t>(kHidden) * columns, 0);
-    std::vector<std::uint16_t> layer_input(static_cast<std::size_t>(kHidden) * columns, 0);
-    std::vector<std::uint16_t> projected(static_cast<std::size_t>(kCode) * columns, 0);
-    std::vector<std::uint16_t> message(static_cast<std::size_t>(kRank) * columns, 0);
-    std::vector<std::uint16_t> out(static_cast<std::size_t>(kHidden) * columns, 0);
-    std::vector<std::uint16_t> packed_tail(static_cast<std::size_t>(kHidden) * rows, 0);
-    std::int32_t anchors[kBatch] = {11, 7301};
-
-    for (std::int32_t c = 0; c < kCode; ++c) {
-        for (std::int32_t d = 0; d < kHidden; ++d) {
-            read[wide_index(c, d, kHidden)] = f32_to_bf16(pattern(c, d, 17U, 1.0F / 512.0F));
-        }
-        for (std::int32_t r = 0; r < kRank; ++r) {
-            gate[wide_index(r, c, kCode)]        = f32_to_bf16(pattern(r, c, 31U, 1.0F / 256.0F));
-            predecessor[wide_index(r, c, kCode)] = f32_to_bf16(pattern(r, c, 47U, 1.0F / 256.0F));
-            value[wide_index(r, c, kCode)]       = f32_to_bf16(pattern(r, c, 59U, 1.0F / 256.0F));
-        }
+int test_bridge_read(int h, int n) {
+    auto raw = uniform(std::size_t(h) * n, 11U + h, -3.0F, 3.0F);
+    std::fill(raw.begin(), raw.begin() + h, 0.0F); // a zero column: rms is sqrt(FLT_MIN)
+    const double eps = 1e-6;
+    std::vector<double> normalized(raw.size()), rms(n);
+    for (int c = 0; c < n; ++c) {
+        double squares = 0;
+        for (int i = 0; i < h; ++i) squares += double(raw[std::size_t(c) * h + i]) * raw[std::size_t(c) * h + i];
+        rms[c] = std::sqrt(std::max(squares / h, double(std::numeric_limits<float>::min())));
+        for (int i = 0; i < h; ++i)
+            normalized[std::size_t(c) * h + i] = raw[std::size_t(c) * h + i] / (rms[c] + eps);
     }
-    for (std::int32_t r = 0; r < kRank; ++r) {
-        gate_bias[r] = f32_to_bf16(pattern(r, 3U, 71U, 1.0F / 128.0F));
-    }
-    for (std::int32_t d = 0; d < kHidden; ++d) {
-        next_norm[d] = f32_to_bf16(pattern(d, 5U, 83U, 1.0F / 64.0F) + 1.0F);
-        for (std::int32_t r = 0; r < kRank; ++r) {
-            write[wide_index(d, r, kRank)] = f32_to_bf16(pattern(d, r, 97U, 1.0F / 1024.0F));
-        }
-    }
-    for (std::int32_t b = 0; b < kBatch; ++b) {
-        for (std::int32_t t = 0; t < kBlockWidth; ++t) {
-            const std::int32_t column = t + kBlockWidth * b;
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                // The later rows grow, so rms spans a realistic range.
-                const float scale = 1.0F + static_cast<float>(t);
-                raw[hidden_index(d, column)] =
-                    f32_to_bf16(pattern(static_cast<std::uint32_t>(d),
-                                        static_cast<std::uint32_t>(column), 109U, 0.25F) *
-                                scale);
-            }
-        }
-        // Only the rows the block can name need codebook content.
-        for (std::int32_t c = 0; c < kCode; ++c) {
-            codebook[wide_index(anchors[b], c, kCode)] =
-                f32_to_bf16(pattern(static_cast<std::uint32_t>(anchors[b]),
-                                    static_cast<std::uint32_t>(c), 113U, 1.0F / 128.0F));
-        }
-    }
-
-    GuardedDeviceBuffer d_codebook(codebook.size() * 2), d_read(read.size() * 2),
-        d_gate(gate.size() * 2), d_predecessor(predecessor.size() * 2),
-        d_value(value.size() * 2), d_gate_bias(gate_bias.size() * 2), d_write(write.size() * 2),
-        d_next_norm(next_norm.size() * 2), d_raw(raw.size() * 2), d_codes(codes.size() * 2),
-        d_packed(packed.size() * 2), d_rms(rms.size() * 4), d_normalized(normalized.size() * 2),
-        d_layer_input(layer_input.size() * 2),
-        d_projected(projected.size() * 4), d_message(message.size() * 2), d_out(out.size() * 2),
-        d_tail(packed_tail.size() * 2), d_anchors(sizeof(anchors));
-    d_codebook.copy_from_host(codebook.data(), d_codebook.bytes());
-    d_read.copy_from_host(read.data(), d_read.bytes());
-    d_gate.copy_from_host(gate.data(), d_gate.bytes());
-    d_predecessor.copy_from_host(predecessor.data(), d_predecessor.bytes());
-    d_value.copy_from_host(value.data(), d_value.bytes());
-    d_gate_bias.copy_from_host(gate_bias.data(), d_gate_bias.bytes());
-    d_write.copy_from_host(write.data(), d_write.bytes());
-    d_next_norm.copy_from_host(next_norm.data(), d_next_norm.bytes());
-    d_raw.copy_from_host(raw.data(), d_raw.bytes());
-    d_anchors.copy_from_host(anchors, d_anchors.bytes());
-
-    Tensor residual(d_raw.data(), DType::BF16, {kHidden, kBlockWidth, kBatch});
-    Tensor read_weight(d_read.data(), DType::BF16, {kHidden, kCode});
-    Tensor codebook_tensor(d_codebook.data(), DType::BF16, {kCode, kCodebookRows});
-    Tensor gate_tensor(d_gate.data(), DType::BF16, {kCode, kRank});
-    Tensor predecessor_tensor(d_predecessor.data(), DType::BF16, {kCode, kRank});
-    Tensor value_tensor(d_value.data(), DType::BF16, {kCode, kRank});
-    Tensor bias_tensor(d_gate_bias.data(), DType::BF16, {kRank});
-    Tensor write_tensor(d_write.data(), DType::BF16, {kRank, kHidden});
-    Tensor next_norm_tensor(d_next_norm.data(), DType::BF16, {kHidden});
-    Tensor anchors_tensor(d_anchors.data(), DType::I32, {kBatch});
-    Tensor normalized_tensor(d_normalized.data(), DType::BF16, {kHidden, columns});
-    Tensor layer_input_tensor(d_layer_input.data(), DType::BF16, {kHidden, kBlockWidth, kBatch});
-    Tensor projected_tensor(d_projected.data(), DType::FP32, {columns, kCode});
-    Tensor codes_tensor(d_codes.data(), DType::BF16, {columns, kCode});
-    Tensor rms_tensor(d_rms.data(), DType::FP32, {columns});
-    Tensor packed_tensor(d_packed.data(), DType::BF16, {columns, 3 * kRank});
-    Tensor message_tensor(d_message.data(), DType::BF16, {columns, kRank});
-    Tensor out_tensor(d_out.data(), DType::BF16, {kHidden, kBlockWidth, kBatch});
-    Tensor tail_tensor(d_tail.data(), DType::BF16, {kHidden, rows});
-
-    ops::dspine_bridge_read(residual, read_weight, codebook_tensor, gate_tensor,
-                            predecessor_tensor, value_tensor, anchors_tensor, kBlockWidth,
-                            static_cast<float>(sqrt_code), static_cast<float>(eps),
-                            normalized_tensor, projected_tensor, codes_tensor, rms_tensor,
-                            packed_tensor, nullptr);
-    ops::dspine_bridge_write(residual, rms_tensor, packed_tensor, bias_tensor, write_tensor,
-                             next_norm_tensor, kBlockWidth, static_cast<float>(eps),
-                             message_tensor, out_tensor, layer_input_tensor, tail_tensor, nullptr);
+    DeviceBuffer d_raw = to_device(bits(raw));
+    DeviceBuffer d_normalized(raw.size() * 2), d_rms(std::size_t(n) * 4);
+    Tensor raw_t(d_raw.p, DType::BF16, {h, n}), normalized_t(d_normalized.p, DType::BF16, {h, n}),
+        rms_t(d_rms.p, DType::FP32, {n});
+    ops::dspine_bridge_read(raw_t, float(eps), normalized_t, rms_t, nullptr);
     cuda_synchronize();
+    const std::string label = "dspine_bridge_read H=" + std::to_string(h);
+    return verify_pointwise(label + " normalized", from_device_bf16(d_normalized, raw.size()),
+                            normalized, kOneRounding) +
+           verify_pointwise(label + " rms", from_device_f32(d_rms, std::size_t(n)), rms, kFp32);
+}
 
-    const auto device_codes  = from_device<std::uint16_t>(d_codes.data(), codes.size());
-    const auto device_rms    = from_device<float>(d_rms.data(), rms.size());
-    const auto device_packed = from_device<std::uint16_t>(d_packed.data(), packed.size());
-    const auto device_out    = from_device<std::uint16_t>(d_out.data(), out.size());
-    const auto device_tail   = from_device<std::uint16_t>(d_tail.data(), packed_tail.size());
+int test_bridge_codes(int c, int n, bool in_place) {
+    const auto projected = uniform(std::size_t(c) * n, 23U + c, -0.7F, 0.7F);
+    const double eps = 1e-6;
+    std::vector<double> codes(projected.size());
+    for (int col = 0; col < n; ++col) {
+        double squares = 0;
+        for (int i = 0; i < c; ++i)
+            squares += double(projected[std::size_t(col) * c + i]) * projected[std::size_t(col) * c + i];
+        const double norm = std::sqrt(squares);
+        for (int i = 0; i < c; ++i)
+            codes[std::size_t(col) * c + i] =
+                std::sqrt(double(c)) * projected[std::size_t(col) * c + i] / (norm + eps);
+    }
+    DeviceBuffer d_projected = to_device(bits(projected));
+    DeviceBuffer d_codes(projected.size() * 2);
+    Tensor projected_t(d_projected.p, DType::BF16, {c, n});
+    Tensor codes_t(in_place ? d_projected.p : d_codes.p, DType::BF16, {c, n});
+    ops::dspine_bridge_codes(projected_t, float(eps), codes_t, nullptr);
+    cuda_synchronize();
+    return verify_pointwise("dspine_bridge_codes C=" + std::to_string(c) +
+                                (in_place ? " in place" : ""),
+                            from_device_bf16(codes_t.data, projected.size()), codes, kOneRounding);
+}
 
-    // Oracle: the documented formula, evaluated in double with the eight BF16 roundings.
-    int failures = 0;
-    for (std::int32_t b = 0; b < kBatch; ++b) {
-        for (std::int32_t t = 0; t < kBlockWidth; ++t) {
-            const std::int32_t column = t + kBlockWidth * b;
-            double squares            = 0.0;
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                const double f = bf16_at(raw, hidden_index(d, column));
-                squares += f * f;
-            }
-            const double rms_value =
-                std::sqrt(std::max(squares / kHidden, 1.1754943508222875e-38));
-            const double rms_error = std::abs(rms_value - static_cast<double>(device_rms[column]));
-            if (rms_error > 1.0e-5 * std::max(1.0, rms_value)) {
-                std::cerr << "dspine bridge: rms[" << column << "] error " << rms_error << '\n';
-                ++failures;
-            }
-            std::vector<double> xnorm(kHidden);
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                const double f = bf16_at(raw, hidden_index(d, column));
-                xnorm[d]       = round_bf16(f / (rms_value + eps));
-            }
-            // codes
-            std::vector<double> projected(kCode, 0.0);
-            double norm_squared = 0.0;
-            for (std::int32_t c = 0; c < kCode; ++c) {
-                double sum = 0.0;
-                for (std::int32_t d = 0; d < kHidden; ++d) {
-                    sum += xnorm[d] * bf16_at(read, wide_index(c, d, kHidden));
+int test_bridge_message(int rank, int w, int b, int vocab) {
+    const auto packed = uniform(std::size_t(3) * rank * w * b, 31U, -2.0F, 2.0F);
+    const auto table  = uniform(std::size_t(2) * rank * vocab, 37U, -2.0F, 2.0F);
+    const auto bias   = uniform(std::size_t(rank), 41U, -0.5F, 0.5F);
+    std::vector<std::int32_t> anchors(b);
+    for (int i = 0; i < b; ++i) anchors[i] = (i * 7919 + 13) % vocab;
+    std::vector<double> expected(std::size_t(rank) * w * b, 0.0);
+    for (int batch = 0; batch < b; ++batch) {
+        for (int col = 1; col < w; ++col) {
+            const std::size_t receiver = (std::size_t(batch) * w + col) * 3 * rank;
+            for (int r = 0; r < rank; ++r) {
+                double s = 0, v = 0;
+                if (col == 1) {
+                    s = table[std::size_t(anchors[batch]) * 2 * rank + r];
+                    v = table[std::size_t(anchors[batch]) * 2 * rank + rank + r];
+                } else {
+                    const std::size_t sender = (std::size_t(batch) * w + col - 1) * 3 * rank;
+                    s = packed[sender + rank + r];
+                    v = packed[sender + 2 * rank + r];
                 }
-                projected[c] = sum;
-                norm_squared += sum * sum;
+                expected[(std::size_t(batch) * w + col) * rank + r] =
+                    sigmoid(double(packed[receiver + r]) + s + bias[r]) * v;
             }
-            const double norm = std::sqrt(norm_squared);
-            for (std::int32_t c = 0; c < kCode; ++c) {
-                const double expected =
-                    t == 0 ? round_bf16(sqrt_code *
-                                        bf16_at(codebook, wide_index(anchors[b], c, kCode)))
-                           : round_bf16(sqrt_code * projected[c] / (norm + eps));
-                const double got = bf16_at(device_codes, wide_index(c, column, columns));
-                if (!(std::abs(got - expected) <=
-                      kStorageAbsolute + kStorageRelative * std::abs(expected))) {
-                    std::cerr << "dspine bridge: codes[" << column << "][" << c << "] " << got
-                              << " vs " << expected << '\n';
-                    ++failures;
-                    break;
-                }
+        }
+    }
+    DeviceBuffer d_packed = to_device(bits(packed)), d_table = to_device(bits(table)),
+                 d_bias = to_device(bits(bias)), d_anchors = to_device(anchors);
+    DeviceBuffer d_message(expected.size() * 2);
+    Tensor packed_t(d_packed.p, DType::BF16, {3 * rank, w, b}),
+        anchors_t(d_anchors.p, DType::I32, {b}), table_t(d_table.p, DType::BF16, {2 * rank, vocab}),
+        bias_t(d_bias.p, DType::BF16, {rank}), message_t(d_message.p, DType::BF16, {rank, w, b});
+    ops::dspine_bridge_message(packed_t, anchors_t, table_t, bias_t, message_t, nullptr);
+    cuda_synchronize();
+    return verify_pointwise("dspine_bridge_message R=" + std::to_string(rank) +
+                                " W=" + std::to_string(w) + " B=" + std::to_string(b),
+                            from_device_bf16(d_message, expected.size()), expected, kOneRounding);
+}
+
+int test_bridge_finish(int h, int w, int b, bool in_place) {
+    const std::size_t count = std::size_t(h) * w * b;
+    const auto raw    = uniform(count, 43U, -4.0F, 4.0F);
+    const auto delta  = uniform(count, 47U, -0.5F, 0.5F);
+    const auto weight = uniform(std::size_t(h), 53U, 0.2F, 1.8F);
+    std::vector<float> rms(std::size_t(w) * b);
+    fill_uniform(rms, 59U, 0.3F, 2.5F);
+    const double eps = 1e-6;
+    std::vector<double> out(count), normed(count), denominator(rms.size());
+    for (std::size_t col = 0; col < rms.size(); ++col) {
+        double squares = 0;
+        for (int i = 0; i < h; ++i) {
+            const std::size_t at = col * h + i;
+            // The stored out is a BF16 rounding of an FP32 sum; the norm reads the stored value.
+            const float stored =
+                col % w == 0 ? raw[at] : bf16_to_f32(f32_to_bf16(raw[at] + rms[col] * delta[at]));
+            out[at] = col % w == 0 ? raw[at] : double(raw[at]) + double(rms[col]) * delta[at];
+            squares += double(stored) * stored;
+        }
+        denominator[col] = std::sqrt(squares / h + eps);
+        for (int i = 0; i < h; ++i) {
+            const std::size_t at = col * h + i;
+            const float stored =
+                col % w == 0 ? raw[at] : bf16_to_f32(f32_to_bf16(raw[at] + rms[col] * delta[at]));
+            normed[at] = double(stored) / denominator[col] * weight[i];
+        }
+    }
+    DeviceBuffer d_raw = to_device(bits(raw)), d_delta = to_device(bits(delta)),
+                 d_weight = to_device(bits(weight)), d_rms = to_device(rms);
+    DeviceBuffer d_out(count * 2), d_normed(count * 2), d_denominator(rms.size() * 4);
+    Tensor raw_t(d_raw.p, DType::BF16, {h, w, b}), rms_t(d_rms.p, DType::FP32, {w, b}),
+        delta_t(d_delta.p, DType::BF16, {h, w, b}), weight_t(d_weight.p, DType::BF16, {h}),
+        out_t(in_place ? d_raw.p : d_out.p, DType::BF16, {h, w, b}),
+        normed_t(d_normed.p, DType::BF16, {h, w, b}),
+        denominator_t(d_denominator.p, DType::FP32, {w, b});
+    ops::dspine_bridge_finish(raw_t, rms_t, delta_t, weight_t, float(eps), out_t, normed_t,
+                              &denominator_t, nullptr);
+    cuda_synchronize();
+    const std::string label = "dspine_bridge_finish H=" + std::to_string(h) +
+                              (in_place ? " in place" : "");
+    return verify_pointwise(label + " out", from_device_bf16(out_t.data, count), out, kOneRounding) +
+           verify_pointwise(label + " normed", from_device_bf16(d_normed, count), normed,
+                            kTwoRoundings) +
+           verify_pointwise(label + " denominator", from_device_f32(d_denominator, rms.size()),
+                            denominator, kFp32);
+}
+
+int test_scale_rows(int h, int n) {
+    const auto rows   = uniform(std::size_t(h) * n, 61U, -0.2F, 0.2F);
+    const auto weight = uniform(std::size_t(h), 67U, 0.1F, 2.0F);
+    std::vector<double> expected(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) expected[i] = double(rows[i]) * weight[i % h];
+    DeviceBuffer d_rows = to_device(bits(rows)), d_weight = to_device(bits(weight)),
+                 d_out(rows.size() * 2);
+    Tensor rows_t(d_rows.p, DType::BF16, {h, n}), weight_t(d_weight.p, DType::BF16, {h}),
+        out_t(d_out.p, DType::BF16, {h, n});
+    ops::dspine_scale_rows(rows_t, weight_t, out_t, nullptr);
+    cuda_synchronize();
+    return verify_pointwise("dspine_scale_rows", from_device_bf16(d_out, rows.size()), expected,
+                            kOneRounding);
+}
+
+int test_store_head_write(DType dtype, int vocab, int rank, int first, int n) {
+    std::vector<float> logits(std::size_t(vocab) * n);
+    fill_uniform(logits, 71U + n, -30.0F, 30.0F);
+    if (dtype == DType::BF16) round_to_bf16(logits);
+    const auto before = bits(uniform(std::size_t(rank) * vocab, 73U, -1.0F, 1.0F));
+    // Round-to-nearest-even of each FP32 value; a BF16 value is its own rounding. The other
+    // entries keep their bits.
+    std::vector<std::uint16_t> expected = before;
+    for (int v = 0; v < vocab; ++v) {
+        for (int j = 0; j < n; ++j) {
+            expected[std::size_t(v) * rank + first + j] =
+                f32_to_bf16(logits[std::size_t(j) * vocab + v]);
+        }
+    }
+    DeviceBuffer d_logits = dtype == DType::BF16 ? to_device(bits(logits)) : to_device(logits);
+    DeviceBuffer d_table  = to_device(before);
+    Tensor logits_t(d_logits.p, dtype, {vocab, n}), table_t(d_table.p, DType::BF16, {rank, vocab});
+    ops::dspine_store_head_write(logits_t, first, table_t, nullptr);
+    cuda_synchronize();
+    return verify_exact("dspine_store_head_write",
+                        from_device<std::uint16_t>(d_table, before.size()), expected);
+}
+
+// --- dspine_path -------------------------------------------------------------------------------
+
+std::uint64_t splitmix64(std::uint64_t value) {
+    value += 0x9E3779B97F4A7C15ULL;
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
+    return value ^ (value >> 31);
+}
+
+double oracle_uniform(std::uint64_t seed, std::int32_t position) {
+    std::uint64_t key = seed;
+    key = splitmix64(key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(position)) *
+                            0xD1B54A32D192ED03ULL));
+    key = splitmix64(key ^ (static_cast<std::uint64_t>(ops::kSamplePurposeDSpineProposal) << 21));
+    const auto top = static_cast<std::uint32_t>(key >> 40);
+    return static_cast<float>(top) * (1.0F / 16777216.0F);
+}
+
+struct PathCase {
+    int rank = 512, vocab = 2048, steps = 15, width = 16, batch = 3;
+    std::uint32_t seed = 1;
+};
+
+struct PathData {
+    std::vector<std::int32_t> ids, anchors, positions;
+    std::vector<float> scores, rms, packed, message, denominator, head_write, sender, bias;
+    std::vector<ops::SamplingConfig> configs;
+};
+
+PathData make_path(const PathCase& p) {
+    PathData d;
+    std::mt19937 random(p.seed);
+    d.ids.resize(std::size_t(16) * p.steps * p.batch);
+    for (std::size_t row = 0; row < d.ids.size() / 16; ++row) {
+        std::vector<std::int32_t> all(p.vocab);
+        std::iota(all.begin(), all.end(), 0);
+        std::shuffle(all.begin(), all.end(), random);
+        std::copy(all.begin(), all.begin() + 16, d.ids.begin() + row * 16);
+    }
+    for (int b = 0; b < p.batch; ++b) {
+        d.anchors.push_back(int(random() % p.vocab));
+        d.positions.push_back(int(random() % 100000));
+    }
+    d.scores.resize(std::size_t(16) * p.steps * p.batch);
+    fill_uniform(d.scores, p.seed + 1, -4.0F, 4.0F);
+    // A slot candidate_topk could not fill: id 0 at -inf takes no part.
+    d.ids[16 * (d.ids.size() / 16 - 1) + 15]    = 0;
+    d.scores[16 * (d.ids.size() / 16 - 1) + 15] = -std::numeric_limits<float>::infinity();
+    d.message    = uniform(std::size_t(p.rank) * p.width * p.batch, p.seed + 2, -1.0F, 1.0F);
+    d.packed     = uniform(std::size_t(3) * p.rank * p.width * p.batch, p.seed + 4, -1.5F, 1.5F);
+    d.head_write = uniform(std::size_t(p.rank) * p.vocab, p.seed + 5, -0.06F, 0.06F);
+    d.sender     = uniform(std::size_t(2) * p.rank * p.vocab, p.seed + 6, -2.0F, 2.0F);
+    d.bias       = uniform(std::size_t(p.rank), p.seed + 7, -0.5F, 0.5F);
+    d.rms.resize(std::size_t(p.width) * p.batch);
+    d.denominator.resize(d.rms.size());
+    fill_uniform(d.rms, p.seed + 8, 0.5F, 2.0F);
+    fill_uniform(d.denominator, p.seed + 9, 0.5F, 2.0F);
+    const float temperatures[3] = {0.0F, 0.8F, 1.3F};
+    for (int b = 0; b < p.batch; ++b) {
+        ops::SamplingConfig config;
+        config.temperature = temperatures[b % 3];
+        config.seed        = 1000003ULL * (b + 1) + p.seed;
+        if (b % 3 == 2) {
+            config.top_k = 6;
+            config.top_p = 0.8F;
+            config.min_p = 0.02F;
+        }
+        d.configs.push_back(config);
+    }
+    return d;
+}
+
+struct PathOracle {
+    std::vector<std::int32_t> drafts;
+    std::vector<double> q, confidence;
+    double margin = std::numeric_limits<double>::infinity(); // the closest decision
+};
+
+PathOracle path_oracle(const PathCase& p, const PathData& d) {
+    PathOracle o;
+    o.drafts.resize(std::size_t(p.steps) * p.batch);
+    o.q.assign(std::size_t(16) * p.steps * p.batch, 0.0);
+    o.confidence.resize(o.drafts.size());
+    for (int b = 0; b < p.batch; ++b) {
+        const auto& config = d.configs[b];
+        std::int64_t sender = d.anchors[b];
+        for (int i = 0; i < p.steps; ++i) {
+            const std::size_t row = std::size_t(b) * p.steps + i;
+            const int column      = i + 1;
+            const std::size_t at  = std::size_t(b) * p.width + column;
+            std::vector<double> message(p.rank);
+            for (int r = 0; r < p.rank; ++r) {
+                const double q = d.packed[at * 3 * p.rank + r];
+                message[r] = sigmoid(q + d.sender[std::size_t(sender) * 2 * p.rank + r] + d.bias[r]) *
+                             d.sender[std::size_t(sender) * 2 * p.rank + p.rank + r];
             }
-            // packed
-            for (std::int32_t r = 0; r < 3 * kRank; ++r) {
-                double sum = 0.0;
-                for (std::int32_t c = 0; c < kCode; ++c) {
-                    const double code =
-                        t == 0 ? round_bf16(sqrt_code *
-                                            bf16_at(codebook, wide_index(anchors[b], c, kCode)))
-                               : round_bf16(sqrt_code * projected[c] / (norm + eps));
-                    const std::vector<std::uint16_t>& source =
-                        r < kRank ? gate : (r < 2 * kRank ? predecessor : value);
-                    const std::int32_t source_row =
-                        r < kRank ? r : (r < 2 * kRank ? r - kRank : r - 2 * kRank);
-                    sum += code * bf16_at(source, wide_index(source_row, c, kCode));
+            double edge[16];
+            for (int c = 0; c < 16; ++c) {
+                const std::int64_t id = d.ids[row * 16 + c];
+                if (d.scores[row * 16 + c] == -std::numeric_limits<float>::infinity()) {
+                    edge[c] = -std::numeric_limits<double>::infinity();
+                    continue;
                 }
-                const double expected = round_bf16(sum);
-                const double got      = bf16_at(device_packed, wide_index(r, column, columns));
-                if (!(std::abs(got - expected) <=
-                      kStorageAbsolute + kStorageRelative * std::abs(expected))) {
-                    std::cerr << "dspine bridge: packed[" << column << "][" << r << "] " << got
-                              << " vs " << expected << '\n';
-                    ++failures;
-                    break;
-                }
+                double dot = 0;
+                for (int r = 0; r < p.rank; ++r)
+                    dot += (message[r] - double(d.message[at * p.rank + r])) *
+                           d.head_write[std::size_t(id) * p.rank + r];
+                edge[c] = double(d.denominator[at]) * d.scores[row * 16 + c] +
+                          double(d.rms[at]) * dot;
             }
-            // write
-            std::vector<double> message(kRank, 0.0);
-            if (t > 0) {
-                const std::int32_t previous = column - 1;
-                for (std::int32_t r = 0; r < kRank; ++r) {
-                    const double query = bf16_at(device_packed, wide_index(r, column, columns));
-                    const double shift =
-                        bf16_at(device_packed, wide_index(kRank + r, previous, columns));
-                    const double value_element =
-                        bf16_at(device_packed, wide_index(2 * kRank + r, previous, columns));
-                    const double gate_value =
-                        1.0 / (1.0 + std::exp(-(query + shift +
-                                               bf16_at(gate_bias, static_cast<std::size_t>(r)))));
-                    message[r] = round_bf16(gate_value * value_element);
+            const double scale = d.denominator[at];
+            int selected        = 0;
+            const double maximum = *std::max_element(edge, edge + 16);
+            if (config.temperature <= 0.0F) {
+                for (int c = 0; c < 16; ++c)
+                    if (edge[c] == maximum && (d.ids[row * 16 + c] < d.ids[row * 16 + selected] ||
+                                               edge[selected] != maximum))
+                        selected = c;
+                double second = -std::numeric_limits<double>::infinity();
+                for (int c = 0; c < 16; ++c)
+                    if (c != selected) second = std::max(second, edge[c]);
+                if (second > -std::numeric_limits<double>::infinity())
+                    o.margin = std::min(o.margin, (maximum - second) / scale);
+                o.q[row * 16 + selected] = 1.0;
+            } else {
+                double weight[16], total = 0;
+                for (int c = 0; c < 16; ++c) {
+                    weight[c] = std::exp((edge[c] - maximum) / scale / config.temperature);
+                    total += weight[c];
                 }
-            }
-            std::vector<double> delta(kHidden, 0.0);
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                double sum = 0.0;
-                for (std::int32_t r = 0; r < kRank; ++r) {
-                    sum += message[r] * bf16_at(write, wide_index(d, r, kRank));
-                }
-                delta[d] = sum;
-            }
-            std::vector<double> out_value(kHidden, 0.0);
-            int column_failures = 0;
-            for (std::int32_t d = 0; d < kHidden; ++d) {
-                const double f = bf16_at(raw, hidden_index(d, column));
-                const double expected =
-                    round_bf16(t == 0 ? f : f + rms_value * delta[d]);
-                const double got = bf16_at(device_out, hidden_index(d, column));
-                // `out` is a sum whose terms cancel, so the stored value cannot be more accurate
-                // than one BF16 ULP of the residual stream scale.
-                const double limit = kStorageAbsolute + kStorageRelative * std::abs(expected) +
-                                     2.0e-3 * rms_value;
-                if (std::abs(got - expected) > limit && column_failures == 0) {
-                    std::cerr << "dspine bridge: out[" << column << "][" << d << "] " << got
-                              << " vs " << expected << '\n';
-                    ++column_failures;
-                }
-                out_value[d] = got;
-            }
-            failures += column_failures;
-            if (t > 0) {
-                double squares_out = 0.0;
-                for (std::int32_t d = 0; d < kHidden; ++d) {
-                    squares_out += out_value[d] * out_value[d];
-                }
-                const double inverse = 1.0 / std::sqrt(squares_out / kHidden + eps);
-                const std::int32_t tail_column = (kBlockWidth - 1) * b + t - 1;
-                for (std::int32_t d = 0; d < kHidden; ++d) {
-                    const double y      = round_bf16(out_value[d] * inverse);
-                    const double expect =
-                        round_bf16(y * bf16_at(next_norm, static_cast<std::size_t>(d)));
-                    const double got = bf16_at(device_tail, hidden_index(d, tail_column));
-                    if (!(std::abs(got - expect) <=
-                          kStorageAbsolute + kStorageRelative * std::abs(expect))) {
-                        std::cerr << "dspine bridge: next[" << column << "][" << d << "] " << got
-                                  << " vs " << expect << '\n';
-                        ++failures;
-                        break;
+                double prob[16], p_max = 0;
+                for (int c = 0; c < 16; ++c) p_max = std::max(p_max, prob[c] = weight[c] / total);
+                const int top_k = config.top_k > 0 && config.top_k < 16 ? config.top_k : 16;
+                bool keep[16];
+                double kept_total = 0;
+                for (int c = 0; c < 16; ++c) {
+                    int rank      = 0;
+                    double before = 0;
+                    for (int e = 0; e < 16; ++e) {
+                        if (prob[e] > prob[c] || (prob[e] == prob[c] && e < c)) {
+                            ++rank;
+                            before += prob[e];
+                        }
                     }
+                    bool k = rank < top_k && (config.top_p >= 1.0F || before <= config.top_p);
+                    if (config.min_p > 0.0F) k = k && prob[c] >= config.min_p * p_max;
+                    keep[c] = prob[c] > 0 && (k || rank == 0);
+                    if (keep[c]) kept_total += prob[c];
+                    // A kept decision within reach of rounding would make the test ambiguous.
+                    if (config.top_p < 1.0F) o.margin = std::min(o.margin, std::abs(before - config.top_p));
+                    if (config.min_p > 0.0F)
+                        o.margin = std::min(o.margin, std::abs(prob[c] - config.min_p * p_max));
                 }
+                double cumulative = 0, threshold = 0;
+                const double u = oracle_uniform(config.seed, d.positions[b] + i);
+                threshold      = u * 1.0;
+                int last       = 0;
+                selected       = -1;
+                for (int c = 0; c < 16; ++c) {
+                    const double qc = keep[c] ? prob[c] / kept_total : 0.0;
+                    o.q[row * 16 + c] = qc;
+                    if (keep[c]) last = c;
+                    cumulative += qc;
+                    if (keep[c]) o.margin = std::min(o.margin, std::abs(cumulative - threshold));
+                    if (selected < 0 && cumulative > threshold) selected = c;
+                }
+                if (selected < 0 || selected > last) selected = last;
             }
+            double total = 0;
+            for (int c = 0; c < 16; ++c) total += std::exp((edge[c] - maximum) / scale);
+            o.confidence[row]   = std::exp((edge[selected] - maximum) / scale) / total;
+            o.drafts[row]       = d.ids[row * 16 + selected];
+            sender              = d.ids[row * 16 + selected];
         }
     }
-    failures += d_codes.verify_guards("dspine bridge codes");
-    failures += d_out.verify_guards("dspine bridge out");
-    return failures;
+    return o;
 }
 
-int chain_conformance() {
-    const std::int32_t width  = 5;
-    const std::int32_t per_row = width - 1;
-    const std::int32_t batch   = 2;
-    const std::int32_t rows    = per_row * batch;
-    std::vector<std::int32_t> candidates(static_cast<std::size_t>(rows) * kCandidates);
-    std::vector<float> table(static_cast<std::size_t>(rows) * kCandidates * kCandidates);
-    for (std::int32_t row = 0; row < rows; ++row) {
-        for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-            candidates[wide_index(row, candidate, kCandidates)] =
-                100 + row * 37 + candidate * 11;
+int test_path(PathCase p) {
+    // Choose inputs whose every decision is far from a tie at FP32 precision.
+    PathData d;
+    PathOracle o;
+    for (int attempt = 0;; ++attempt) {
+        d = make_path(p);
+        o = path_oracle(p, d);
+        if (o.margin > 1e-4) break;
+        if (attempt == 20) {
+            std::cerr << "dspine_path: no unambiguous input in 20 attempts\n";
+            return 1;
         }
-        for (std::int32_t sender = 0; sender < kCandidates; ++sender) {
-            for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                const std::int32_t slot = sender * kCandidates + candidate;
-                table[wide_index(row, slot, kCandidates * kCandidates)] =
-                    pattern(static_cast<std::uint32_t>(row * 97 + sender),
-                            static_cast<std::uint32_t>(candidate), 127U, 4.0F);
-            }
-        }
+        ++p.seed;
     }
-    GuardedDeviceBuffer d_table(table.size() * 4), d_candidates(candidates.size() * 4),
-        d_positions(batch * 4), d_drafts(rows * 4),
-        d_q(static_cast<std::size_t>(rows) * kCandidates * 4);
-    d_table.copy_from_host(table.data(), d_table.bytes());
-    d_candidates.copy_from_host(candidates.data(), d_candidates.bytes());
-    const std::int32_t positions[batch] = {64, 512};
-    d_positions.copy_from_host(positions, d_positions.bytes());
-
-    Tensor table_tensor(d_table.data(), DType::FP32, {kCandidates * kCandidates, rows});
-    Tensor candidate_tensor(d_candidates.data(), DType::I32, {kCandidates, rows});
-    Tensor position_tensor(d_positions.data(), DType::I32, {batch});
-    Tensor draft_tensor(d_drafts.data(), DType::I32, {per_row, batch});
-    Tensor q_tensor(d_q.data(), DType::FP32, {kCandidates, per_row, batch});
-    std::array<ops::SamplingConfig, batch> configs{};
-    configs[0].temperature = 0.0F;
-    configs[1].temperature = 0.8F;
-    configs[1].top_k       = 8;
-    configs[1].top_p       = 0.9F;
-    configs[1].min_p       = 0.05F;
-    configs[1].seed        = 12345;
-    GuardedDeviceBuffer d_configs(sizeof(configs));
-    d_configs.copy_from_host(configs.data(), d_configs.bytes());
-
-    ops::dspine_refine_chain(table_tensor, candidate_tensor,
-                             static_cast<const ops::SamplingConfig*>(d_configs.data()),
-                             position_tensor, width, draft_tensor, q_tensor, nullptr);
+    DeviceBuffer d_ids = to_device(d.ids), d_scores = to_device(d.scores),
+                 d_message = to_device(bits(d.message)),
+                 d_rms = to_device(d.rms), d_packed = to_device(bits(d.packed)),
+                 d_denominator = to_device(d.denominator), d_head = to_device(bits(d.head_write)),
+                 d_sender = to_device(bits(d.sender)), d_bias = to_device(bits(d.bias)),
+                 d_anchors = to_device(d.anchors), d_positions = to_device(d.positions),
+                 d_configs = to_device(d.configs);
+    const std::size_t rows = std::size_t(p.steps) * p.batch;
+    DeviceBuffer d_drafts(rows * 4), d_q(rows * 16 * 4), d_confidence(rows * 4);
+    Tensor ids_t(d_ids.p, DType::I32, {16, p.steps, p.batch}),
+        scores_t(d_scores.p, DType::FP32, {16, p.steps, p.batch}),
+        message_t(d_message.p, DType::BF16, {p.rank, p.width, p.batch}),
+        rms_t(d_rms.p, DType::FP32, {p.width, p.batch}),
+        packed_t(d_packed.p, DType::BF16, {3 * p.rank, p.width, p.batch}),
+        denominator_t(d_denominator.p, DType::FP32, {p.width, p.batch}),
+        head_t(d_head.p, DType::BF16, {p.rank, p.vocab}),
+        sender_t(d_sender.p, DType::BF16, {2 * p.rank, p.vocab}),
+        bias_t(d_bias.p, DType::BF16, {p.rank}), anchors_t(d_anchors.p, DType::I32, {p.batch}),
+        positions_t(d_positions.p, DType::I32, {p.batch}),
+        drafts_t(d_drafts.p, DType::I32, {p.steps, p.batch}),
+        q_t(d_q.p, DType::FP32, {16, p.steps, p.batch}),
+        confidence_t(d_confidence.p, DType::FP32, {p.steps, p.batch});
+    DeviceArena workspace(ops::dspine_path_workspace_capacity_bytes(p.steps, p.batch));
+    ops::dspine_path(ids_t, scores_t, denominator_t, rms_t, packed_t, message_t, head_t,
+                     sender_t, bias_t, anchors_t, positions_t,
+                     static_cast<const ops::SamplingConfig*>(d_configs.p), drafts_t, q_t,
+                     &confidence_t, workspace, nullptr);
     cuda_synchronize();
-    const auto device_drafts =
-        from_device<std::int32_t>(d_drafts.data(), static_cast<std::size_t>(rows));
-    const auto device_q =
-        from_device<float>(d_q.data(), static_cast<std::size_t>(rows) * kCandidates);
-
-    int failures = 0;
-    // Greedy lane: host chain walk with the documented tie-break.
-    std::int32_t sender = 0;
-    for (std::int32_t row = 0; row < per_row; ++row) {
-        const std::int32_t token_row = row; // lane 0 -> index = row + per_row * 0
-        const float* scores = table.data() + wide_index(token_row, sender * kCandidates,
-                                                        kCandidates * kCandidates);
-        std::int32_t best = 0;
-        for (std::int32_t candidate = 1; candidate < kCandidates; ++candidate) {
-            const std::int32_t best_token =
-                candidates[wide_index(token_row, best, kCandidates)];
-            const std::int32_t token = candidates[wide_index(token_row, candidate, kCandidates)];
-            if (scores[candidate] > scores[best] ||
-                (scores[candidate] == scores[best] && token < best_token)) {
-                best = candidate;
-            }
-        }
-        const std::int32_t expected = candidates[wide_index(token_row, best, kCandidates)];
-        const std::int32_t got      = device_drafts[token_row];
-        if (expected != got) {
-            std::cerr << "dspine chain: greedy draft row " << row << ' ' << got << " vs "
-                      << expected << '\n';
-            ++failures;
-        }
-        for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-            const double q = device_q[wide_index(token_row, candidate, kCandidates)];
-            const double expected_q = candidate == best ? 1.0 : 0.0;
-            if (std::abs(q - expected_q) > 1e-6) {
-                std::cerr << "dspine chain: greedy q mismatch\n";
-                ++failures;
-                break;
-            }
-        }
-        sender = best;
+    const std::string label = "dspine_path K=" + std::to_string(p.steps) +
+                              " W=" + std::to_string(p.width) + " B=" + std::to_string(p.batch);
+    int failures =
+        verify_exact((label + " drafts").c_str(), from_device<std::int32_t>(d_drafts, rows), o.drafts);
+    failures +=
+        verify_pointwise(label + " proposal_q", from_device_f32(d_q, rows * 16), o.q, kProbability);
+    failures += verify_pointwise(label + " confidence", from_device_f32(d_confidence, rows),
+                                 o.confidence, kProbability);
+    if (workspace.peak_used() > ops::dspine_path_workspace_capacity_bytes(p.steps, p.batch)) {
+        std::cerr << label << ": workspace beyond its capacity\n";
+        ++failures;
     }
-    // Sampled lane: the distribution is a normalized filtered softmax and the token is in support.
-    sender = 0;
-    for (std::int32_t row = 0; row < per_row; ++row) {
-        const std::int32_t token_row = per_row + row;
-        const float* scores = table.data() + wide_index(token_row, sender * kCandidates,
-                                                        kCandidates * kCandidates);
-        double total = 0.0;
-        std::int32_t best = 0;
-        for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-            total += device_q[wide_index(token_row, candidate, kCandidates)];
-            if (scores[candidate] > scores[best]) { best = candidate; }
-        }
-        if (std::abs(total - 1.0) > 1e-5) {
-            std::cerr << "dspine chain: sampled q is not normalized (" << total << ")\n";
-            ++failures;
-        }
-        const std::int32_t got = device_drafts[token_row];
-        bool in_support        = false;
-        for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-            if (device_q[wide_index(token_row, candidate, kCandidates)] > 0.0 &&
-                candidates[wide_index(token_row, candidate, kCandidates)] == got) {
-                in_support = true;
-                sender     = candidate;
-            }
-        }
-        if (!in_support) {
-            std::cerr << "dspine chain: sampled draft is outside the sampled support\n";
-            ++failures;
-        }
-    }
-    failures += d_drafts.verify_guards("dspine chain drafts");
-    failures += d_q.verify_guards("dspine chain q");
     return failures;
 }
 
 } // namespace
 
 int main() {
-    int device_count = 0;
-    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
-        std::cout << "SKIP: no usable CUDA device\n";
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: CUDA device unavailable\n";
         return 77;
     }
+    int failures = 0;
     try {
-        const int failures = bridge_conformance() + chain_conformance();
-        std::cout << (failures == 0 ? "OK" : "FAIL") << " DSpine bridge and chain\n";
-        return failures == 0 ? 0 : 1;
+        failures += test_bridge_read(5120, 32);
+        failures += test_bridge_read(2816, 3);
+        failures += test_bridge_codes(1024, 32, false);
+        failures += test_bridge_codes(1024, 7, true);
+        failures += test_bridge_message(512, 16, 3, 1000);
+        failures += test_bridge_message(64, 5, 8, 300);
+        failures += test_bridge_finish(5120, 16, 2, false);
+        failures += test_bridge_finish(2048, 9, 3, true);
+        failures += test_scale_rows(5120, 33);
+        failures += test_store_head_write(DType::BF16, 1000, 512, 7, 64);
+        failures += test_store_head_write(DType::FP32, 248320, 512, 0, 32);
+        failures += test_path({});
+        failures += test_path({.rank = 256, .vocab = 4096, .steps = 1, .width = 2, .batch = 1,
+                               .seed = 7});
+        failures += test_path({.rank = 512, .vocab = 3000, .steps = 7, .width = 16, .batch = 8,
+                               .seed = 19});
     } catch (const std::exception& error) {
-        std::cerr << "DSpine bridge and chain: " << error.what() << '\n';
+        std::cerr << "dspine threw: " << error.what() << '\n';
         return 1;
     }
+    if (failures != 0) {
+        std::cerr << "dspine failures=" << failures << '\n';
+        return 1;
+    }
+    std::cout << "dspine: PASS\n";
+    return 0;
 }

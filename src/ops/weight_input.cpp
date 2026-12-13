@@ -1,6 +1,5 @@
-#include "ninfer/ops/weight_input.h"
-
 #include "core/qtype.h"
+#include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
 #include <array>
@@ -79,6 +78,17 @@ LinearPolicy common_policy(std::span<const WeightInput> inputs) {
     return result;
 }
 
+// Rows fused into one native operand read one activation, so they must agree on its rotation.
+Tensor common_signs(std::span<const WeightInput> inputs) {
+    const Tensor signs = inputs.front().hadamard_signs;
+    for (const auto& input : inputs) {
+        require(input.hadamard_signs.data == signs.data &&
+                    input.hadamard_signs.ne[0] == signs.ne[0],
+                "fused projection rows must share one Hadamard rotation");
+    }
+    return signs;
+}
+
 SingleProjectionWeight single(std::span<const WeightInput> inputs) {
     auto view         = concatenate_rows(inputs);
     const auto region = contiguous_weight_region(view);
@@ -111,7 +121,21 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
         // Keep that ABI detail out of the artifact's optional Use auxiliaries.
         if (divisor == 0) { divisor = 1.0F; }
     }
-    return {native_weight(view, divisor), policy};
+    SingleProjectionWeight result{native_weight(view, divisor), policy, common_signs(inputs)};
+    const Tensor& columns = inputs.front().input_columns;
+    for (const auto& input : inputs) {
+        require(input.input_columns.data == columns.data,
+                "fused projection rows must share one input gather");
+    }
+    if (columns.data != nullptr) {
+        // Only the GGUF linears read one; any other route would multiply the stored columns as
+        // if they were in the input's order.
+        require(is_gguf(result.weight.qtype), "an input gather requires a GGUF matrix");
+        require(columns.dtype == DType::I32 && columns.numel() == result.weight.k,
+                "an input gather must be INT32 [K]");
+        result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
+    }
+    return result;
 }
 
 bool gguf_parent(const WeightInput& input) {
@@ -119,20 +143,33 @@ bool gguf_parent(const WeightInput& input) {
            is_gguf(input.weight.parts.front().parent->geometry.format);
 }
 
-// One part per input, multiplied on its own: GGUF block formats give every tensor its own type, so
-// a fused parent's rows cannot share one stored format.
+// The parts of an input projection, one per logical input: GGUF parts, merged where consecutive
+// logical inputs continue one parent's rows into one output's rows, or a tensor-parallel rank's
+// pieces of another format, each its own device object.
 PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
                                       std::span<const std::int32_t> outputs,
                                       std::span<const std::int32_t> rows) {
-    require(inputs.size() == outputs.size() && inputs.size() == rows.size(),
-            "part projection needs one output and row per input");
     PartProjectionWeights result;
-    result.policy = common_policy(inputs);
-    result.parts.reserve(inputs.size());
+    const bool gguf = gguf_parent(inputs.front());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        auto one = single({&inputs[i], 1});
-        result.parts.push_back(ProjectionPart{one.weight, outputs[i], rows[i]});
+        require(gguf_parent(inputs[i]) == gguf, "input projection: parts cannot mix formats");
+        auto part = single(inputs.subspan(i, 1));
+        if (!gguf) { result.policy = part.policy; }
+        if (gguf && !result.parts.empty()) {
+            auto& last = result.parts.back();
+            const auto block = gguf_block_shape(last.weight.qtype);
+            const std::int64_t row_bytes = std::int64_t(last.weight.k / block.elements) * block.bytes;
+            const auto* end = static_cast<const std::byte*>(last.weight.qdata) + last.weight.n * row_bytes;
+            if (part.weight.qtype == last.weight.qtype && part.weight.qdata == end &&
+                outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
+                last.weight.n += part.weight.n;
+                last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
+                continue;
+            }
+        }
+        result.parts.push_back({part.weight, outputs[i], rows[i]});
     }
+    result.hadamard_signs = common_signs(inputs);
     return result;
 }
 
@@ -151,20 +188,33 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                         k == std::vector<std::uint64_t>{512, 2048} && third == q && fourth == k
                   : q == std::vector<std::uint64_t>{2048, 2048} && k == q &&
                         third == std::vector<std::uint64_t>{4096, 2048} && fourth == third;
-    require(dense || moe, "input projection: unsupported logical projection geometry");
-    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent)) {
-        // GGUF block parts: each tensor carries its own ggml type, so the four parts are multiplied
-        // one by one into the outputs the fused op would have written.
-        require(dense, "input projection: GGUF parts need the dense geometry");
+    // A tensor-parallel rank's share of a GDN projection: whole key heads of 128 rows and the
+    // value heads that read them, a whole multiple of the key rows. A whole MoE layer keeps its
+    // fused route.
+    const bool dense_share = !attention && !dense && !moe && q.size() == 2 && k == q &&
+                             fourth == third &&
+                             third.size() == 2 && third[1] == q[1] && q[0] > 0 &&
+                             q[0] % 128 == 0 && third[0] % q[0] == 0;
+    // A rank's share of an attention projection: whole KV heads of 256 rows and their query heads,
+    // a whole multiple of the KV rows.
+    const bool attention_share = attention && !dense && !moe && q.size() == 2 && k.size() == 2 &&
+                                 third == q && fourth == k && k[1] == q[1] && k[0] > 0 &&
+                                 k[0] % 256 == 0 && q[0] % k[0] == 0;
+    // A position-split rank's pieces of every head: four device objects, of which neither pair
+    // joins as a stored attention projection's parents do.
+    const bool whole_pieces = attention && (dense || moe) && !joins(inputs.first<2>()) &&
+                              !joins(inputs.last<2>());
+    const bool share = dense_share || attention_share || whole_pieces;
+    require(dense || moe || share, "input projection: unsupported logical projection geometry");
+    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) || share) {
+        require(dense || share, "input projection: GGUF parts need the dense geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
         if (attention) {
-            // inputs are (query, key, gate, value); outputs are (q, gate, k, v)
             const std::array<std::int32_t, 4> outputs{0, 2, 1, 3};
             const std::array<std::int32_t, 4> rows{0, 0, 0, 0};
             return part_projection(inputs, outputs, rows);
         }
-        // inputs are (query, key, value, z); outputs are (qkv, z)
         const std::array<std::int32_t, 4> outputs{0, 0, 0, 1};
         const std::array<std::int32_t, 4> rows{0, q, q + k, 0};
         return part_projection(inputs, outputs, rows);
@@ -176,19 +226,25 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
         const bool supported =
             (moe && format == QType::Q8_G32_FP16) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
-                       format == QType::T5_G128_FP16 || (attention && format == QType::BF16)));
+                       (attention && format == QType::BF16)));
         require(supported, "input projection: unsupported single-parent format");
         return result;
     }
     require(dense, "input projection: unsupported multi-parent geometry");
     const auto first  = single(inputs.first<2>());
     const auto second = single(inputs.last<2>());
-    require(first.weight.qtype == QType::Q4_G64_FP16 && second.weight.qtype == QType::Q5_G64_FP16,
-            "input projection: paired native form requires Q4 and Q5");
-    return PairedProjectionWeights{first.weight, second.weight, common_policy(inputs)};
+    const bool q4_q5 =
+        first.weight.qtype == QType::Q4_G64_FP16 && second.weight.qtype == QType::Q5_G64_FP16;
+    const bool t2 =
+        first.weight.qtype == QType::T2_G128_FP16 && second.weight.qtype == QType::T2_G128_FP16;
+    require(q4_q5 || t2, "input projection: paired native form requires Q4 and Q5, or two T2");
+    return PairedProjectionWeights{first.weight, second.weight, LinearPolicy::A16Only,
+                                   common_signs(inputs)};
 }
 
 } // namespace
+
+bool joins(std::span<const WeightInput> inputs) { return contiguous(concatenate_rows(inputs)); }
 
 SingleProjectionWeight prepare_linear_weight(const WeightInput& input) {
     return single({&input, 1});
@@ -243,63 +299,119 @@ ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const We
     const auto second = prepare_linear_weight(b);
     require(first.weight.qtype == QType::BF16 && second.weight.qtype == QType::BF16,
             "GDN control requires BF16 weights");
-    return PairedProjectionWeights{first.weight, second.weight, common_policy(inputs)};
+    return PairedProjectionWeights{first.weight, second.weight};
 }
 
-ProjectionWeights prepare_linear_swiglu_weight(const WeightInput& gate,
-                                               const WeightInput& up) {
+SingleProjectionWeight prepare_linear_swiglu_weight(const WeightInput& gate,
+                                                    const WeightInput& up) {
     require(matrix(gate) == matrix(up), "SwiGLU gate and up geometry differs");
     const std::array inputs{gate, up};
-    const auto joined = concatenate_rows(inputs);
-    if (!contiguous(joined) || gguf_parent(gate) || gguf_parent(up)) {
-        // Gate and up have no fused GGUF product: each is multiplied by its own Linear (mixed types,
-        // or a native tensor the GGUF path requantized) and combined by silu_mul.
-        const std::array<std::int32_t, 2> outputs{0, 1};
-        const std::array<std::int32_t, 2> rows{0, 0};
-        return part_projection(inputs, outputs, rows);
-    }
     return single(inputs);
 }
+
+namespace {
+
+// `experts` of the 256 in each bank; the shared expert's inputs, or none for a share without it.
+SparseMoeWeights prepare_sparse_moe_banks(const WeightInput& router,
+                                          const WeightInput& shared_score,
+                                          std::span<const WeightInput> expert_gate_up,
+                                          std::span<const WeightInput> expert_down,
+                                          std::size_t experts, std::uint64_t width,
+                                          const WeightInput* shared_gate,
+                                          const WeightInput* shared_up,
+                                          const WeightInput* shared_down) {
+    require(experts > 0 && expert_gate_up.size() == 2 * experts && expert_down.size() == experts,
+            experts == 256 && width == 512 ? "SparseMoe native input requires 256 experts"
+                                           : "SparseMoe share inputs differ from its experts");
+    require(matrix(router) == std::vector<std::uint64_t>{256, 2048} &&
+                matrix(shared_score) == std::vector<std::uint64_t>{1, 2048},
+            "SparseMoe router geometry differs");
+    for (const auto& input : expert_gate_up) {
+        require(matrix(input) == std::vector<std::uint64_t>{width, 2048},
+                "SparseMoe gate/up geometry differs");
+    }
+    for (const auto& input : expert_down) {
+        require(matrix(input) == std::vector<std::uint64_t>{2048, width},
+                "SparseMoe down geometry differs");
+    }
+    const bool holds_shared = shared_gate != nullptr;
+    require(holds_shared == (shared_up != nullptr) && holds_shared == (shared_down != nullptr) &&
+                (holds_shared || experts < 256 || width < 512),
+            "SparseMoe shared expert inputs are incomplete");
+    if (holds_shared) {
+        require(matrix(*shared_gate) == std::vector<std::uint64_t>{width, 2048} &&
+                    matrix(*shared_up) == matrix(*shared_gate) &&
+                    matrix(*shared_down) == std::vector<std::uint64_t>{2048, width},
+                "SparseMoe shared expert geometry differs");
+    }
+    const std::array router_inputs{router, shared_score};
+    const auto router_bank  = single(router_inputs);
+    const auto gate_up_bank = single(expert_gate_up);
+    const auto down_bank    = single(expert_down);
+    const auto shared       = holds_shared ? prepare_linear_swiglu_weight(*shared_gate, *shared_up)
+                                           : SingleProjectionWeight{};
+    const auto down = holds_shared ? prepare_linear_weight(*shared_down) : SingleProjectionWeight{};
+    const auto gate_format = gate_up_bank.weight.qtype;
+    const auto down_format = down_bank.weight.qtype;
+    // A share without the shared expert takes the profile's Q8 for it.
+    const auto shared_format      = holds_shared ? shared.weight.qtype : QType::Q8_G32_FP16;
+    const auto shared_down_format = holds_shared ? down.weight.qtype : QType::Q8_G32_FP16;
+    const bool groupwise =
+        shared_format == QType::Q8_G32_FP16 && shared_down_format == QType::Q8_G32_FP16 &&
+        ((gate_format == QType::Q4_G64_FP16 &&
+          (down_format == QType::Q5_G64_FP16 || down_format == QType::Q6_G64_FP16)) ||
+         (gate_format == QType::Q8_G32_FP16 && down_format == QType::Q8_G32_FP16));
+    // The four expert matrices are one profile rather than two independent choices: the prefill
+    // route quantises the activation as well as the weight and its gate/up epilogue emits the
+    // encoded intermediate `down` consumes, so a mixture with a groupwise codec has no route
+    // behind it at any token count.
+    const bool nvfp4 = gate_format == QType::NVFP4 && down_format == QType::NVFP4 &&
+                       shared_format == QType::NVFP4 && shared_down_format == QType::NVFP4;
+    require(router_bank.weight.qtype == QType::BF16 && (groupwise || nvfp4),
+            "SparseMoe native bank formats are unsupported");
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_NVFP4)
+    // A model prefills, and this profile prefills only through W4A4 on Blackwell tensor cores.
+    require(!nvfp4, "SparseMoe NVFP4 expert banks need an sm_120a build");
+#endif
+    if (nvfp4) {
+        // The prefill route of this profile quantises the hidden state to four bits, which is what
+        // AllowA4 grants. The groupwise profiles consume it represented and need no permission.
+        const auto permits = [](const WeightInput& input) { return allows_a4(input.policy); };
+        require(std::all_of(expert_gate_up.begin(), expert_gate_up.end(), permits) &&
+                    std::all_of(expert_down.begin(), expert_down.end(), permits) &&
+                    permits(*shared_gate) && permits(*shared_up) && permits(*shared_down),
+                "SparseMoe NVFP4 requires AllowA4 on every expert input");
+    }
+    return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight, down.weight};
+}
+
+} // namespace
 
 SparseMoeWeights
 prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_score,
                            std::span<const WeightInput> expert_gate_up,
                            std::span<const WeightInput> expert_down, const WeightInput& shared_gate,
                            const WeightInput& shared_up, const WeightInput& shared_down) {
-    require(expert_gate_up.size() == 512 && expert_down.size() == 256,
-            "SparseMoe native input requires 256 experts");
-    require(matrix(router) == std::vector<std::uint64_t>{256, 2048} &&
-                matrix(shared_score) == std::vector<std::uint64_t>{1, 2048},
-            "SparseMoe router geometry differs");
-    for (const auto& input : expert_gate_up) {
-        require(matrix(input) == std::vector<std::uint64_t>{512, 2048},
-                "SparseMoe gate/up geometry differs");
-    }
-    for (const auto& input : expert_down) {
-        require(matrix(input) == std::vector<std::uint64_t>{2048, 512},
-                "SparseMoe down geometry differs");
-    }
-    require(matrix(shared_gate) == std::vector<std::uint64_t>{512, 2048} &&
-                matrix(shared_up) == matrix(shared_gate) &&
-                matrix(shared_down) == std::vector<std::uint64_t>{2048, 512},
-            "SparseMoe shared expert geometry differs");
-    const std::array router_inputs{router, shared_score};
-    const auto router_bank  = single(router_inputs);
-    const auto gate_up_bank = single(expert_gate_up);
-    const auto down_bank    = single(expert_down);
-    // A SparseMoe bank is native formats only: gate and up share one parent, as they always do here.
-    const auto& shared = std::get<SingleProjectionWeight>(
-        prepare_linear_swiglu_weight(shared_gate, shared_up));
-    const auto down         = prepare_linear_weight(shared_down);
-    const auto gate_format  = gate_up_bank.weight.qtype;
-    const auto down_format  = down_bank.weight.qtype;
-    require(router_bank.weight.qtype == QType::BF16 && shared.weight.qtype == QType::Q8_G32_FP16 &&
-                down.weight.qtype == QType::Q8_G32_FP16 &&
-                ((gate_format == QType::Q4_G64_FP16 &&
-                  (down_format == QType::Q5_G64_FP16 || down_format == QType::Q6_G64_FP16)) ||
-                 (gate_format == QType::Q8_G32_FP16 && down_format == QType::Q8_G32_FP16)),
-            "SparseMoe native bank formats are unsupported");
-    return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight, down.weight};
+    return prepare_sparse_moe_banks(router, shared_score, expert_gate_up, expert_down, 256, 512,
+                                    &shared_gate, &shared_up, &shared_down);
+}
+
+SparseMoeWeights prepare_sparse_moe_share_weights(
+    const WeightInput& router, const WeightInput& shared_score,
+    std::span<const WeightInput> expert_gate_up, std::span<const WeightInput> expert_down,
+    const WeightInput* shared_gate, const WeightInput* shared_up, const WeightInput* shared_down) {
+    // A share holds some of the experts whole, or every expert's half of its intermediate
+    // columns.
+    const std::uint64_t width = expert_down.empty() ? 0 : matrix(expert_down.front()).back();
+    require(!expert_down.empty() && expert_down.size() <= 256 &&
+                (width == 256 || (width == 512 && expert_down.size() < 256)),
+            "SparseMoe share holds some of the 256 experts, or half of each one's columns");
+    const auto out =
+        prepare_sparse_moe_banks(router, shared_score, expert_gate_up, expert_down,
+                                 expert_down.size(), width, shared_gate, shared_up, shared_down);
+    require(out.routed_gate_up.qtype != QType::NVFP4,
+            "SparseMoe NVFP4 expert banks have no expert-parallel share");
+    return out;
 }
 
 } // namespace ninfer::ops

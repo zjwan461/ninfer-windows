@@ -4,14 +4,15 @@
 
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "ops/direct_bf16_weight.h"
-#include "ops/a8_g64_reference.h"
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/sm70/sm70_project.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <iostream>
@@ -28,7 +29,7 @@ using namespace ninfer::test::input_projection;
 namespace {
 
 // This criterion belongs to the complete A16 attention-input-projection Op.
-constexpr ReductionCriterion kAttnInputProjA16Tolerance{2.9e-3, 4.0e-3, 4.5e-3};
+constexpr ReductionCriterion kAttnInputProjA16Tolerance{2.9e-3, 4.0e-3, kBf16GrossRelativeFloor};
 // FP8 A16 reuses the qualified Linear decode arithmetic profile rather than the other A16
 // attention-input implementations' reduction profile.
 constexpr ReductionCriterion kFp8AttnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
@@ -37,10 +38,9 @@ constexpr ReductionCriterion kAttnInputProjA4Tolerance{0.16, 1.0 / 256.0, 0.16};
 // Retain the original seven grid points while stabilizing the distribution-level A4 criterion.
 constexpr std::int32_t kA4SampleRows = 31;
 
-template <class Value>
 int verify_output(std::string_view label, const GuardedBf16Tensor& output,
                   const quantized_weight::PackedWeight& weight, std::int32_t weight_row_offset,
-                  std::int32_t output_rows, const std::vector<Value>& activation,
+                  std::int32_t output_rows, const std::vector<float>& activation,
                   std::int32_t hidden, std::int32_t tokens,
                   const ReductionCriterion& criterion = kAttnInputProjA16Tolerance,
                   std::int32_t sample_count           = 7) {
@@ -67,7 +67,8 @@ WeightView rows(const WeightParent& parent, std::uint64_t begin, std::uint64_t c
 }
 
 int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* gate_value,
-                               int tokens, ops::LinearPolicy policy, bool replay = false) {
+                               int tokens, ops::LinearPolicy policy, bool replay = false,
+                               bool full_reference = false) {
     constexpr int hidden = 5120, qrows = 6144, kvrows = 1024;
     const bool dual      = gate_value != nullptr;
     auto activation      = make_bf16_activation(hidden, tokens, 101U + tokens);
@@ -78,8 +79,7 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
     Tensor x(input.p, DType::BF16, {hidden, tokens}), q = query.tensor(), g = gate.tensor(),
                                                       k = key.tensor(), v = value.tensor();
     const auto capacity =
-        dual ? ops::attn_input_proj_workspace_capacity_bytes(
-                   QType::Q4_G64_FP16, QType::Q5_G64_FP16, hidden, policy, tokens, tokens)
+        dual ? 0
              : ops::attn_input_proj_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16, 14336,
                                                              hidden, policy, tokens, tokens);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
@@ -94,8 +94,7 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
         {q_weight, policy}, {k_weight, policy}, {g_weight, policy}, {v_weight, policy});
     const auto launch = [&] {
         if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&prepared)) {
-            ops::attn_input_proj(x, pair->first, pair->second, q, g, k, v, pair->policy,
-                                 workspace, device.stream);
+            ops::attn_input_proj(x, pair->first, pair->second, q, g, k, v, device.stream);
         } else {
             const auto& single = std::get<ops::SingleProjectionWeight>(prepared);
             ops::attn_input_proj(x, single.weight, q, g, k, v, single.policy, workspace,
@@ -128,29 +127,26 @@ int run_target_projection_case(DevicePackedWeight& parent, DevicePackedWeight* g
         cuda_synchronize(device.stream);
         const bool a8 =
             policy == ops::LinearPolicy::AllowA8 || policy == ops::LinearPolicy::AllowA4;
-        // The paired Q4/Q5 form quantizes its activation as documented from kA8G64MinTokens on;
-        // the oracle applies that quantization, so the A16 criterion still holds.
-        std::vector<double> oracle_input(activation.begin(), activation.end());
-        if (dual && a8 && tokens >= kA8G64MinTokens) {
-            oracle_input = a8_g64_dequantized(activation_bits, hidden, tokens);
-        }
-        const auto criterion     = dual ? kAttnInputProjA16Tolerance
-                                   : a8 ? kAttnInputProjA8Tolerance
-                                        : kFp8AttnInputProjA16Tolerance;
-        const int sample_count   = (a8 || replay) ? 31 : 7;
-        const std::string suffix = std::string(dual ? " Q4/Q5" : " FP8") +
-                                   (a8 ? " allow-a8" : " a16") + " T=" + std::to_string(tokens) +
-                                   " phase=" + std::to_string(phase);
-        failures += verify_output("attn q" + suffix, query, parent.host, 0, qrows, oracle_input,
-                                  hidden, tokens, criterion, sample_count);
-        failures += verify_output("attn k" + suffix, key, parent.host, qrows, kvrows, oracle_input,
-                                  hidden, tokens, criterion, sample_count);
+        const auto criterion         = dual ? kAttnInputProjA16Tolerance
+                                       : a8 ? kAttnInputProjA8Tolerance
+                                            : kFp8AttnInputProjA16Tolerance;
+        const int sample_count       = (a8 || replay) ? 31 : 7;
+        const int query_sample_count = full_reference ? qrows : sample_count;
+        const int kv_sample_count    = full_reference ? kvrows : sample_count;
+        const std::string suffix =
+            std::string(dual ? " Q4/Q5" : " FP8") + (a8 ? " allow-a8" : " a16") +
+            (full_reference ? " complete-output-reference" : "") + " T=" + std::to_string(tokens) +
+            " phase=" + std::to_string(phase);
+        failures += verify_output("attn q" + suffix, query, parent.host, 0, qrows, activation,
+                                  hidden, tokens, criterion, query_sample_count);
+        failures += verify_output("attn k" + suffix, key, parent.host, qrows, kvrows, activation,
+                                  hidden, tokens, criterion, kv_sample_count);
         failures += verify_output("attn gate" + suffix, gate, dual ? gate_value->host : parent.host,
-                                  dual ? 0 : 7168, qrows, oracle_input, hidden, tokens, criterion,
-                                  sample_count);
+                                  dual ? 0 : 7168, qrows, activation, hidden, tokens, criterion,
+                                  query_sample_count);
         failures += verify_output("attn value" + suffix, value,
                                   dual ? gate_value->host : parent.host, dual ? 6144 : 13312,
-                                  kvrows, oracle_input, hidden, tokens, criterion, sample_count);
+                                  kvrows, activation, hidden, tokens, criterion, kv_sample_count);
         failures += verify_preserved("attn input" + suffix, input, activation_bits);
         failures += scratch.verify_guards(suffix);
         if (workspace.used() != 0 || workspace.peak_used() > capacity) {
@@ -172,23 +168,85 @@ int run_q4_q5() {
         quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, kParent, kHidden, 107U));
 
     int failures = 0;
+    // Upstream's exhaustive sweep replaces this fork's curated tile points: the helpers those
+    // points used (run_q4_q5_case) no longer exist after the merge, and 1..128 is a superset of
+    // the parent-split / 32-wide / 64-wide boundaries they were chosen to cover.
     for (int t = 1; t <= 128; ++t)
         failures +=
             run_target_projection_case(query_key, &gate_value, t, ops::LinearPolicy::A16Only);
-    for (int t : {129, 144, 145, 160, 161, 192, 193, 256, 257, 1024})
+    for (int t : {129, 191, 192, 193, 256, 257, 287, 288, 289, 383, 384, 385, 512, 513, 1024, 1025})
         failures +=
             run_target_projection_case(query_key, &gate_value, t, ops::LinearPolicy::A16Only);
-    for (int t : {1, 8, 12, 13, 16, 17, 32, 63, 64, 65, 96, 104, 105, 127, 128, 129, 192, 193})
+    // The replayed set covers the Q5 split4 band's new counts (7 and 9) next to the ones already
+    // there, so the instances this change re-routes are replayed with a re-poisoned output and a
+    // changed activation at the captured address.
+    for (int t : {1, 7, 8, 9, 12, 13, 16, 32, 63, 64, 65, 96, 104, 105, 127, 128, 129, 192, 193})
         failures +=
             run_target_projection_case(query_key, &gate_value, t, ops::LinearPolicy::A16Only, true);
-    // AllowA8 on all four inputs: A16 below kA8G64MinTokens, the documented A8 quantization from
-    // it on (one and several 128-token tiles, a partial last tile), eager and captured.
-    for (int t : {1, 16, 128, 129, 130, 256, 300})
-        failures +=
-            run_target_projection_case(query_key, &gate_value, t, ops::LinearPolicy::AllowA8);
-    for (int t : {128, 129, 300})
-        failures +=
-            run_target_projection_case(query_key, &gate_value, t, ops::LinearPolicy::AllowA8, true);
+    // Compare every output row for both graph replays on the new T=32 grouped mechanism.
+    failures += run_target_projection_case(query_key, &gate_value, 32, ops::LinearPolicy::A16Only,
+                                           true, true);
+    constexpr std::int32_t kFullT32ReferenceValues = 2 * 32 * (2 * 6144 + 2 * 1024);
+    std::cout << "Attention Q4/Q5 A16 T=32 graph complete FP64 reference: "
+              << kFullT32ReferenceValues << " output values across two replay phases\n";
+    return failures;
+}
+
+// The ternary pair through the policy form: the integer routes (one quantisation, each parent split
+// into its two destinations), the small-T kernel up to 192 tokens and the padded GEMM above it.
+int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& gate_value, int tokens) {
+    constexpr int hidden = 5120, qrows = 6144, kvrows = 1024;
+    constexpr ops::LinearPolicy policy = ops::LinearPolicy::AllowA8Int;
+    const auto activation              = make_bf16_activation(hidden, tokens, 131U + tokens);
+    const auto activation_bits         = bf16_bits(activation);
+    DeviceBuffer input                 = to_device(activation_bits);
+    GuardedBf16Tensor query(qrows, tokens), gate(qrows, tokens), key(kvrows, tokens),
+        value(kvrows, tokens);
+    Tensor x(input.p, DType::BF16, {hidden, tokens}), q = query.tensor(), g = gate.tensor(),
+                                                      k = key.tensor(), v = value.tensor();
+    const auto capacity = ops::attn_input_proj_split_workspace_capacity_bytes(
+        QType::T2_G128_FP16, 7168, QType::T2_G128_FP16, 7168, hidden, policy, tokens, tokens);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+    DeviceContext device;
+    scratch.fill(0x5a);
+    for (Tensor* out : {&q, &g, &k, &v})
+        CUDA_CHECK(
+            cudaMemsetAsync(out->data, 0xff, std::size_t(out->ne[0]) * tokens * 2, device.stream));
+    ops::attn_input_proj(x, query_key.view(), gate_value.view(), q, g, k, v, policy, workspace,
+                         device.stream);
+    cuda_synchronize(device.stream);
+    const std::string suffix = " T2 allow-a8-int T=" + std::to_string(tokens);
+    int failures = verify_output("attn q" + suffix, query, query_key.host, 0, qrows, activation,
+                                 hidden, tokens, kAttnInputProjA8Tolerance, 31);
+    failures += verify_output("attn k" + suffix, key, query_key.host, qrows, kvrows, activation,
+                              hidden, tokens, kAttnInputProjA8Tolerance, 31);
+    failures += verify_output("attn gate" + suffix, gate, gate_value.host, 0, qrows, activation,
+                              hidden, tokens, kAttnInputProjA8Tolerance, 31);
+    failures += verify_output("attn value" + suffix, value, gate_value.host, qrows, kvrows,
+                              activation, hidden, tokens, kAttnInputProjA8Tolerance, 31);
+    failures += verify_preserved("attn input" + suffix, input, activation_bits);
+    failures += scratch.verify_guards(suffix);
+    if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+        std::cerr << "T2 attention projection workspace exceeds query or leaks a scope\n";
+        ++failures;
+    }
+    failures += query_key.verify_preserved("attn T2 query/key" + suffix);
+    failures += gate_value.verify_preserved("attn T2 gate/value" + suffix);
+    return failures;
+}
+
+int run_t2() {
+    constexpr std::int32_t kHidden = 5120;
+    constexpr std::int32_t kParent = 7168;
+    DevicePackedWeight query_key(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, kParent, kHidden, 151U));
+    DevicePackedWeight gate_value(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, kParent, kHidden, 157U));
+    int failures = 0;
+    for (int t : {1, 2, 4, 8, 9, 16, 17, 33, 65, 128, 129, 192, 193, 300, 600, 1007, 1024}) {
+        failures += run_t2_case(query_key, gate_value, t);
+    }
     return failures;
 }
 
@@ -264,14 +322,14 @@ int verify_direct_output_sampled(std::string_view label, const GuardedBf16Tensor
     return failures;
 }
 
-int run_bf16_target_case(DeviceWeight& parent, std::int32_t tokens) {
-    constexpr std::int32_t kHidden      = 5120;
-    constexpr std::int32_t kQRows       = 6144;
-    constexpr std::int32_t kKvRows      = 1024;
-    constexpr std::int32_t kParentRows  = 14336;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 317U + tokens);
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    DeviceBuffer device_activation                   = to_device(activation_bits);
+int run_bf16_target_case(DeviceWeight& parent, std::int32_t tokens, bool replay = false) {
+    constexpr std::int32_t kHidden     = 5120;
+    constexpr std::int32_t kQRows      = 6144;
+    constexpr std::int32_t kKvRows     = 1024;
+    constexpr std::int32_t kParentRows = 14336;
+    std::vector<float> activation      = make_bf16_activation(kHidden, tokens, 317U + tokens);
+    std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation             = to_device(activation_bits);
 
     GuardedBf16Tensor query(kQRows, tokens);
     GuardedBf16Tensor gate(kQRows, tokens);
@@ -282,14 +340,36 @@ int run_bf16_target_case(DeviceWeight& parent, std::int32_t tokens) {
     Tensor g = gate.tensor();
     Tensor k = key.tensor();
     Tensor v = value.tensor();
-    ops::attn_input_proj(x, parent.view(), q, g, k, v, nullptr);
+    DeviceContext context;
+    // The fixture poisons outputs on the default stream; order it before the nonblocking stream.
     cuda_synchronize();
+    const auto launch = [&] { ops::attn_input_proj(x, parent.view(), q, g, k, v, context.stream); };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    if (replay) {
+        definition.capture(context.stream, launch);
+        graph.instantiate(definition);
+        graph.launch(context.stream);
+        cuda_synchronize(context.stream);
+        for (auto& value : activation) value = -value;
+        activation_bits = bf16_bits(activation);
+        device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
+        query.repaint(context.stream);
+        gate.repaint(context.stream);
+        key.repaint(context.stream);
+        value.repaint(context.stream);
+        graph.launch(context.stream);
+    } else {
+        launch();
+    }
+    cuda_synchronize(context.stream);
 
     constexpr std::int32_t kKeyBegin   = kQRows;
     constexpr std::int32_t kGateBegin  = kKeyBegin + kKvRows;
     constexpr std::int32_t kValueBegin = kGateBegin + kQRows;
-    const std::string suffix           = " BF16 A16 T=" + std::to_string(tokens);
-    int failures                       = 0;
+    const std::string suffix =
+        " BF16 A16 T=" + std::to_string(tokens) + (replay ? " graph" : " eager");
+    int failures = 0;
     if (tokens == 1) {
         const std::vector<double> expected = bf16_attention_oracle(parent.host, activation);
         failures += verify_direct_output(
@@ -326,20 +406,30 @@ int run_bf16_target() {
     constexpr std::int32_t kParentRows = 14336;
     DeviceWeight parent(make_patterned(kParentRows, kHidden, 313U));
     int failures = 0;
+    // sm_70's wide route is the one BF16 route that holds workspace (ops/linear/sm70).
+    const std::size_t expected_bf16 =
+        ops::detail::sm70::takes(1024)
+            ? ops::detail::sm70::workspace_bytes(kParentRows, kHidden, 1024)
+            : 0;
     if (ops::attn_input_proj_workspace_capacity_bytes(QType::BF16, kParentRows, kHidden,
-                                                      ops::LinearPolicy::A16Only, 1, 1024) != 0) {
+                                                      ops::LinearPolicy::A16Only, 1,
+                                                      1024) != expected_bf16) {
         std::cerr << "BF16 attention input workspace interval is not zero-capacity\n";
         ++failures;
     }
-    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 32, 33, 128, 129, 1024}) {
+    for (const std::int32_t tokens :
+         {1,  2,  3,  4,  5,  6,  7,  8,  9,  10,  11,  12,  13,  15,  16,  17,  31,  32,  33,
+          34, 63, 64, 65, 66, 95, 96, 97, 98, 127, 128, 129, 130, 191, 192, 193, 194, 1024}) {
         failures += run_bf16_target_case(parent, tokens);
     }
+    for (const std::int32_t tokens : {4, 5, 16, 17, 32, 33, 64, 65, 96, 97, 128, 129, 192, 193})
+        failures += run_bf16_target_case(parent, tokens, true);
     return failures;
 }
 
 int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
                           ops::LinearPolicy policy = ops::LinearPolicy::A16Only,
-                          bool omit_divisors       = false) {
+                          bool omit_divisors = false, const char* fixture = "") {
     constexpr std::int32_t kHidden = 5120;
     constexpr std::int32_t kQRows  = 6144;
     constexpr std::int32_t kKvRows = 1024;
@@ -394,7 +484,7 @@ int run_nvfp4_target_case(DevicePackedWeight& parent, std::int32_t tokens,
         a4 ? kAttnInputProjA4Tolerance : kAttnInputProjA16Tolerance;
     const std::int32_t sample_count = a4 ? kA4SampleRows : 7;
     const std::string suffix =
-        std::string(" NVFP4 ") + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
+        std::string(" NVFP4 ") + fixture + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
     failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, kHidden,
                               tokens, criterion, sample_count);
     failures += verify_output("attn k" + suffix, key, parent.host, kKeyBegin, kKvRows, activation,
@@ -421,18 +511,29 @@ int run_nvfp4_target() {
     for (const std::int32_t tokens : {1, 2, 4, 8, 16, 20, 32, 33}) {
         failures += run_nvfp4_target_case(parent, tokens, ops::LinearPolicy::A16Only, tokens == 1);
     }
-#ifndef NINFER_SM86
     failures += run_nvfp4_target_case(parent, 4, ops::LinearPolicy::AllowA8);
     failures += run_nvfp4_target_case(parent, 4, ops::LinearPolicy::AllowA8, true);
-    failures += run_nvfp4_target_case(parent, 4, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_target_case(parent, 17, ops::LinearPolicy::AllowA4);
     // 1023, 1024 and 1025 straddle this route's floor. 1024 was the narrowest width it
     // took before; 1025 is the first ragged one it takes now, and its last M tile holds a
     // single real token, which is the emptiest grid this route ever runs.
-    failures += run_nvfp4_target_case(parent, 1023, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_target_case(parent, 1024, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_target_case(parent, 1025, ops::LinearPolicy::AllowA4);
-#endif
+    for (const std::int32_t tokens : {4, 17, 1023, 1024, 1025}) {
+        failures += run_case_allowing_arch_skip(
+            "attn_input_proj NVFP4 A4 T=" + std::to_string(tokens),
+            [&] { return run_nvfp4_target_case(parent, tokens, ops::LinearPolicy::AllowA4); });
+    }
+
+    // Every valid scale word, 0x00 through 0x7E, under a divisor that is not a power of two: the
+    // route tables' A16 kernels differ in their K splits, and each table answers to the oracle on
+    // the scales a production artifact uses.
+    options.weight_scale_divisor = 0.1F;
+    options.wide_scale_range     = true;
+    DevicePackedWeight valid_scale_words(
+        quantized_weight::make_patterned_weight(QType::NVFP4, kParentRows, kHidden, 333U, options));
+    for (const std::int32_t tokens :
+         {1, 2, 3, 4, 7, 8, 16, 17, 32, 33, 64, 65, 128, 129, 512, 1024}) {
+        failures += run_nvfp4_target_case(valid_scale_words, tokens, ops::LinearPolicy::A16Only,
+                                          false, "valid scale words ");
+    }
     return failures;
 }
 
@@ -444,23 +545,37 @@ int run_fp8_target() {
 
     int failures = 0;
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+        const std::string tag =
+            policy == ops::LinearPolicy::A16Only ? "attn_input_proj FP8 A16" : "attn_input_proj FP8 A8";
         std::size_t peak = 0;
         for (int t = 1; t <= 128; ++t) {
             peak = std::max(peak, ops::attn_input_proj_workspace_capacity_bytes(
                                       QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, policy, t, t));
-            failures += run_target_projection_case(parent, nullptr, t, policy);
+            failures += run_case_allowing_arch_skip(tag + " T=" + std::to_string(t), [&] {
+                return run_target_projection_case(parent, nullptr, t, policy);
+            });
         }
         const auto interval = ops::attn_input_proj_workspace_capacity_bytes(
             QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, policy, 1, 128);
-        if (interval != peak || (policy == ops::LinearPolicy::A16Only && interval != 0)) {
+        const std::size_t a16_interval =
+            ops::detail::sm70::takes(128) ? ops::detail::sm70::workspace_bytes(kRows, kHidden, 128)
+                                          : 0;
+        if (interval != peak ||
+            (policy == ops::LinearPolicy::A16Only && interval != a16_interval)) {
             std::cerr << "FP8 attention projection workspace interval mismatch\n";
             ++failures;
         }
-        for (int t : {129, 144, 145, 160, 161, 192, 193, 256, 257, 1024})
-            failures += run_target_projection_case(parent, nullptr, t, policy);
-        for (int t : {1,  4,  5,  6,  8,  9,  16,  24,  25,  32,  33,  34,
-                      64, 65, 80, 81, 96, 97, 128, 129, 144, 145, 160, 161})
-            failures += run_target_projection_case(parent, nullptr, t, policy, true);
+        for (int t : {129, 144, 145, 160, 161, 191, 192, 193, 256, 257, 287, 288, 289, 383, 384,
+                      385, 512, 513, 1024, 1025})
+            failures += run_case_allowing_arch_skip(tag + " T=" + std::to_string(t), [&] {
+                return run_target_projection_case(parent, nullptr, t, policy);
+            });
+        for (int t : {1,   4,   5,   6,   8,   9,   16,  17,  24,  25,  32,  33,  34,  64,
+                      65,  80,  81,  96,  97,  128, 129, 144, 145, 160, 161, 192, 193, 288,
+                      289, 385, 512, 513, 1025})
+            failures += run_case_allowing_arch_skip(tag + " split T=" + std::to_string(t), [&] {
+                return run_target_projection_case(parent, nullptr, t, policy, true);
+            });
     }
     return failures;
 }
@@ -641,6 +756,7 @@ int main(int argc, char** argv) {
     if (inputs_only) { return run_weight_inputs() == 0 ? 0 : 1; }
     if (!dflash2_only) {
         failures += run_q4_q5();
+        failures += run_t2();
         failures += run_bf16_target();
         failures += run_nvfp4_target();
         failures += run_fp8_target();

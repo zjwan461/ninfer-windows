@@ -39,9 +39,14 @@ namespace ninfer::ops {
  * q/k are consumed as supplied. The oracle evaluates the complete recurrence and `ideal` naively
  * in FP64 from the represented inputs and FP32 initial state. The BF16 out is promoted and
  * compared directly with that result; output storage rounding belongs to the Op's numerical
- * criterion, not the oracle. Recurrent implementations may apply the normalization directly;
- * chunked implementations may use private normalized staging. The corresponding private storage
- * is included by gated_delta_net_workspace_capacity_bytes when `normalize_qk` is true.
+ * criterion, not the oracle. Recurrent implementations apply the normalization directly; the
+ * chunked implementation keeps q/k as raw BF16 operands and applies private FP32 normalization
+ * factors, whose storage gated_delta_net_workspace_capacity_bytes includes when `normalize_qk` is
+ * true. The chunked (WY) prefill evaluates a call's leading floor(T/64)*64 tokens in chunks and
+ * the remainder with the recurrent route, and a recurrent token's arithmetic never depends on
+ * whether chunked tokens precede it in the same call. When every call takes that prefill,
+ * splitting a sequence into calls whose lengths are multiples of 64 (followed by any final call)
+ * therefore reproduces the single call bit-exactly.
  * Inputs and out do not overlap state or one another. `ws` supplies transient storage reported by
  * gated_delta_net_workspace_capacity_bytes; scratch is scoped to the call. T may be any positive
  * value.
@@ -54,8 +59,8 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
 
 /**
  * Distinct-state form of the same recurrence. `ssm_state_out` receives the final state;
- * `ssm_state_in` and `ssm_state_out` may be disjoint or exactly the same storage. No other
- * arguments may overlap either state.
+ * `ssm_state_in` and `ssm_state_out` may be disjoint or exactly the same storage and must share
+ * one dtype. No other arguments may overlap either state.
  */
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
@@ -65,7 +70,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
 /**
  * One-token update for B independent state-pool slots. q/k are contiguous BF16 [128,Hqk,1,B],
  * v/out are BF16 [128,Hv,1,B], g/beta are FP32 [Hv,1,B], `ssm_states` is contiguous FP32
- * [128,128,Hv,Slots], and both selector tensors are contiguous device I32 [B]. B is in [1,8].
+ * [128,128,Hv,Slots], and both selector tensors are contiguous device I32 [B]. B is in [1,64].
  * Row b reads source_state_slots[b] and publishes the transition to
  * destination_state_slots[b]; selectors may be equal for an in-place row. Destination slots are
  * distinct across active rows. This form uses no arena allocation.
@@ -83,7 +88,9 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
  * Evaluates B independent normalized Gated DeltaNet recurrences from absolute state-pool slots
  * without modifying any state. q/k are BF16 [128,Hq,T,B], v/out are BF16 [128,Hv,T,B], g/beta
  * are FP32 [Hv,T,B], and ssm_states is FP32 [128,128,Hv,S]. The ReplaySSM execution domain is
- * B=1..8 and T=2..16, with Hq=16 and Hv in {32,48}. scale is 1/sqrt(128).
+ * B=1..8 and T=1..16, plus B=1 and T=17..64, with Hq=16 and Hv in {32,48}. T=1 records a row
+ * verified at its anchor alone.
+ * scale is 1/sqrt(128).
  *
  * valid_columns is empty for dense rows or device I32 [B], with every caller-supplied extent in
  * [1,T]. initial_state_slots is device I32 [B] containing absolute slots in [0,S). For each valid

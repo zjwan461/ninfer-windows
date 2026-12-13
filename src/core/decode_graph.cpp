@@ -1,6 +1,8 @@
 #include "core/decode_graph.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/graph_branch.h"
+#include "core/device_wait.h"
 #include "core/nvtx.h"
 
 #include <cstdio>
@@ -80,6 +82,38 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     graph_ = graph;
 }
 
+void DecodeGraphDefinition::append_if(
+    cudaStream_t stream,
+    const std::function<void(cudaGraphConditionalHandle)>& set_condition) const {
+    cudaStreamCaptureStatus status;
+    cudaGraph_t parent = nullptr;
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent));
+    if (status != cudaStreamCaptureStatusActive || !ready()) {
+        throw std::logic_error("conditional CUDA graph requires a body and an active capture");
+    }
+    cudaGraphConditionalHandle handle;
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, parent));
+    set_condition(handle);
+    const auto dependencies = capture_dependencies(stream);
+    cudaGraphNodeParams params{};
+    params.type               = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type   = cudaGraphCondTypeIf;
+    params.conditional.size   = 1;
+    cudaGraphNode_t node, child;
+#if CUDART_VERSION >= 13000
+    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(),
+                                dependencies.edges.empty() ? nullptr : dependencies.edges.data(),
+                                dependencies.nodes.size(), &params));
+#else
+    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(), dependencies.nodes.size(),
+                                &params));
+#endif
+    CUDA_CHECK(
+        cudaGraphAddChildGraphNode(&child, params.conditional.phGraph_out[0], nullptr, 0, graph_));
+    set_capture_dependencies(stream, {{node}, {}});
+}
+
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
 
 void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
@@ -124,11 +158,20 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
 
     cudaGraphExecUpdateResultInfo result{};
     const cudaError_t err = cudaGraphExecUpdate(exec_, definition.graph_, &result);
-    if (err != cudaSuccess || result.result != cudaGraphExecUpdateSuccess) {
-        throw std::runtime_error(
-            "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
-            " (update result " + std::to_string(static_cast<int>(result.result)) + ")");
+    if (err == cudaSuccess && result.result == cudaGraphExecUpdateSuccess) { return; }
+    // A definition whose nodes differ from the executable's cannot be installed in place. Profiles
+    // share an executable when their planned launches match, but a library call can still capture
+    // other kernels than the planner foresaw (cuBLAS chooses its kernels per call, which sm_70's wide
+    // projections use), so the executable is instantiated from the definition instead. The failed
+    // update leaves the executable as it was and its error is not sticky.
+    if (err == cudaErrorGraphExecUpdateFailure) {
+        (void)cudaGetLastError();
+        instantiate(definition);
+        return;
     }
+    throw std::runtime_error("CUDA Graph executable update failed: " +
+                             std::string(cudaGetErrorName(err)) + " (update result " +
+                             std::to_string(static_cast<int>(result.result)) + ")");
 }
 
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
@@ -141,7 +184,7 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     // This range executes for every replay; ranges in the captured body execute only at capture.
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
-    CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+    CUDA_CHECK(ninfer::launch_graph(exec_, stream));
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }

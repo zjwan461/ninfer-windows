@@ -279,6 +279,16 @@ Shared prefix 是不可变的复用来源，可以被多个 private branches For
 checkpoints 可以引用相同 address space 的不同 prefix，但每个 checkpoint 都有自己的完整 StateImage
 identity。
 
+Session persistence（`ninfer-serve --slot-save-path`）是唯一一条不经 materialization 或 capture
+transaction 就发布 catalog owner 的路径。它只在没有打开的 context transaction、目标 cell 没有 active
+edge 时于 execution mutex 下运行：`Program::save_continuation` 只读地把 catalogued continuation 的
+ledger、exact identity、shortlist digests、checkpoint 目录、去重后的 StateImage 和 committed frontier
+以内的 KV pages 复制到 host bytes；`Program::restore_continuation` 在空闲 lane 的 execution row 上临时
+激活新的 address space 上传 pages，StateImage 优先落 Device slot、否则落 HostOnly replica，endpoint
+必需、放不下的可选 checkpoint 被丢弃，然后以 `Catalogued` 角色发布并推进 resource revision；
+`ResourceManager::adopt_restored` 把它作为匿名 `RecentPrivate` owner 放入空 cell，之后只按 prefix
+匹配复用。格式与字段见 `src/models/qwen3_5/program/storage/session_snapshot.cpp`。
+
 ### 4.3 Checkpoint 种类
 
 | Kind | 语义 |
@@ -365,6 +375,9 @@ Capacity_{DeviceState}=C+H
 \]
 
 前 \(C\) 份容量形成 active guarantee，全部 slots 仍由同一个 Program pool 管理，不与 lane 固定配对。
+running request 持有的 private checkpoint（rewrite checkpoint、long anchors）直到请求结束都不受 pressure
+回收；新增这样一份 Device image 的 capture 必须为每个空闲 lane 留出一份 image（\(held+1+free\_lanes\le C+H\)），
+否则改为 Host snapshot，没有 Host State 时跳过。\(H<C\) 时（catalog 默认超过 8 个请求）每个 lane 仍能被 admit。
 Host State 以完整 image 和独立 slot 容量计费。
 
 State transition 的语义只有：
@@ -444,10 +457,11 @@ Active truncate 或 speculative rollback 可以解除 mappings，但对应容量
 只有 terminal release 或明确缩减 active entitlement 的资源 transition 才能把容量归还全局。
 
 Active entitlement 只包含 active owner 的 destination、私有增长 reservation 和已归属于该 lineage 的
-exclusive optional resources。Fork 期间借用的 immutable StateImage/KV source 不能通过 primary binding
-再次计费：它若由其他 surviving owner 保留则只存在于全局 physical occupancy，若由 active lineage 的
-optional checkpoint 独占则只通过该 checkpoint 计一次。否则同一 allocation 会被重复收费，并把合法的
-Fork 错判为超出 active guarantee。
+exclusive optional resources。启用 `kv_lease_growth` 时，私有增长 reservation 是按需扩充的有界 Device page
+window，而不是 request 尚未取得的整个 output budget（见 [Paged KV cache](paged-kv-cache.md) §6.2）。Fork 期间借用的 immutable
+StateImage/KV source 不能通过 primary binding 再次计费：它若由其他 surviving owner 保留则只存在于全局
+physical occupancy，若由 active lineage 的 optional checkpoint 独占则只通过该 checkpoint 计一次。否则同一
+allocation 会被重复收费，并把合法的 Fork 错判为超出 active guarantee。
 
 ### 6.2 Terminal 与 capture
 
@@ -459,6 +473,18 @@ TerminalPending request 继续持有 `SequenceHandle` 和完整 reservation，�
 若 Finish 无法形成合法保留终态，必须采用 Discard。Optional capture 可以通过同一 pressure graph 改变
 inactive owners，但只有严格优于 private-only baseline 的完整终态才会提交；否则跳过 shared publication，
 不阻塞 active request，也不改变同一 frontier 原本可执行的 private capture。
+
+**Stop string 截断的 turn。** Stop string 的匹配若开始于较早的 round、在之后的 round 才结束 turn，
+live state 已经读入被截掉的 token，任何后续 prompt 都无法延续它。Program 因此在 terminal commit 把
+sequence 退回到匹配开始处：每个 lane 在 catalog 之外另有一个 Device StateImage
+（`models::stop_hold_slots`，不计入 `PhysicalCapacity`，也不参与 pressure），匹配开始的 round 把当时的
+state 写入其中（无 draft 的 round 复制 lane 的 image；MTP、DFlash 和 DFlash2 round 以该列数多做一次
+replay fold，DFlash/DFlash2 还复制 lane 的 draft context 并把匹配之前 token 的 feature 追加进去）。
+Terminal commit 把它复制回 active image，并把 ledger、prefix identity 和 KV extent 截到该 frontier，
+随后 Finish 按普通 endpoint 发布。Sequence 在该 frontier 之后还有 checkpoint、或 image 被共享时保持
+原样。显式 KV 容量放不下时，启动会放弃这些 image 并给出诊断
+（`ContextCacheOptions::stop_hold_images`）。匹配在同一 round 内开始并结束的 turn 不需要 image：
+Engine 只提交匹配之前的 token。
 
 ### 6.3 Persistent backfill proof
 
@@ -509,9 +535,60 @@ Shared prefix 的三个状态不能混为一谈：
 candidates：全部 tools 之后、连续 leading System/Developer 之后，以及 full prompt。相同 frontier 合并，
 因此每个请求最多七个 prepared candidates。这个固定上限不是启动配置。
 
+这三个 Engine candidates 由 `ContextCacheHints::allow_engine_automatic_shared_prefixes` 控制，默认开启。
+自带写入策略的协议（例如显式请求了 Anthropic 顶层 `cache_control` 的请求）可以关闭它们，但只应在该协议
+确实会把 marker 放在别的请求也能匹配的位置时关闭：协议的 automatic marker 通常落在自己 prompt 的末尾，
+任何内容不同的请求都无法匹配，因此关掉结构性 candidates 会让共享前缀永远不被发布。
+
+`ContextCacheHints::allow_engine_prefix_grid`（`ninfer-serve --auto-prefix-grid`，默认关闭）额外在与内容
+无关的 token 栅格上提供 candidates：步长从 256 tokens 起按 2 倍增长，直到栅格点不超过八个，frontier 取
+步长的绝对倍数而不是从 prompt 末尾倒推，因此长度不同的两个 prompt 在仍然一致的位置上会给出同一个
+frontier。栅格 candidate 只带 `EngineObserved`，既不是 declared 也不是 surplus，所以永远不会被投机性地
+占用空闲 shared slot；只有当两个独立 reuse domain 都提出同一个 key 时才会发布。开启后单请求最多十五个
+prepared candidates。
+
+`ContextCacheHints::automatic_private_anchors`（`ninfer-serve --auto-long-anchors N`，默认等于
+`max_long_anchors_per_continuation`）让 Frontend 在最后 `N` 个位于 prompt 内部的 message boundary 上各提出一个
+`PrivateLongAnchor` candidate：跳过第一条 message 之前的空 boundary，也跳过最后一条 message 之后的 boundary
+（endpoint 与 rewrite checkpoint 已覆盖尾部）。Chat Completions 与 Anthropic 请求无法表达显式的
+`PrivateLongAnchor` marker，没有它们时，改写 rewrite checkpoint 以下历史的请求没有 reuse candidate，只能从
+token 0 重新 prefill。它们是 candidates 而非 markers：不计入显式 marker 上限，与同一 frontier 上的显式 anchor
+合并，并使单请求 prepared candidates 上限增加 `N`；保留数量仍受 `max_long_anchors_per_continuation` 限制，满额时替换最浅的
+anchor。
+
+原始 token prompt（`Engine::prepare_tokens`，serving 的 `/completion` 与 `/v1/completions`）没有 message
+结构，因此没有 rewrite checkpoint，也没有 message boundary 可供锚定；它的 endpoint 仍让续写该 prompt 及其输出的请求
+复用。`prepare_tokens(..., anchor_prompt_end = true)` 在 `prompt - 1` 处提出一个 `PrivateLongAnchor` candidate
+（`EngineStructural`）和一个 `GenerationOpener` tap hint，使同一 prompt 再次到来（重新生成）时从该处恢复，只重算最后一个
+token。它不进入 prompt identity，所以不妨碍 endpoint 复用；代价是一次额外的 prefill pass 与一个 StateImage。
+`ninfer-serve` 只对至少 512 token 的 raw prompt 打开它（RTX 3090、27B：额外 pass 约 20 ms，重复的 1,602-token prompt
+TTFT 从 615 ms 降到 26 ms）；benchmark 与测试的 `prepare_tokens` 默认不打开，执行分解保持不变。
+
+Endpoint anchor（`ContextCacheOptions::endpoint_anchors`，默认开启，`ninfer-serve --no-endpoint-anchors`
+关闭）由 Engine 而不是 Frontend 提出：base plan 之前，ResourceManager 找出 prompt 逐 token 且 identity 一致地
+匹配到其 endpoint 的最深 catalogued private continuation；该 endpoint 若比此 owner 的 long anchors 至少高
+`kEndpointAnchorMinimumGainTokens`（1024），base plan 就在这个 frontier 加入一个 `PrivateLongAnchor` capture
+（与 branch anchor 同一条 engine-anchor 通道，获得 identity 并按 client marker 定价）。请求以 in-place Move
+恢复该 endpoint（`PrivateEndpoint`、`ConsumeToActive`、无 state fork）时，这个 capture 正好落在 reuse base：
+它在 suffix prefill 之前从 endpoint 自己的 StateImage 取得（有空闲 Device slot 时 Device Fork，否则 Host
+snapshot），不增加 prefill split。恢复会让 endpoint 随对话推进，新的 endpoint 与 TurnClosure 都位于新 turn
+之后；没有这个 anchor，在旧 endpoint 处分叉的请求（对同一回答的另一条回复、编辑最后一条 message）找不到
+root 与新 turn 之间的任何 checkpoint。其他 reuse 路径下，这个 capture 位于 reuse base 之上时照常在 prefill
+中执行，在 reuse base 及以下时丢弃。它占用 `max_long_anchors_per_continuation`，满额时由
+`select_long_anchor_replacement` 按覆盖损失选出被替换的 anchor。
+
+从 private long anchor 恢复（`PrivateLongAnchor`）与 rewrite restore 使用同一条 source 规则。必须保留 source
+的请求（不发布 continuation、在该 frontier 声明显式 boundary、属于另一 session）Retain：Fork anchor，对话
+保持不变。其余请求先检查 cache 现状下能否把分支放在对话旁边：anchor 的 Retain candidate 在 identity 上物理
+可行，且 private catalog 有空位可发布分支时，同样 Retain；否则 ConsumeToActive，对话从 anchor 处改写：
+endpoint、rewrite checkpoint 与 reuse base 之上的 anchors 被释放，被选中的 anchor 本身仍是新 lineage 的
+checkpoint，所以 state 走 Fork 而不是 Move。默认 C=1、H=1 时，续写一轮之后两个 Device slot 由对话 endpoint
+与 endpoint anchor 占满，兄弟分支于是改写对话并从 anchor 恢复，而不是从 root 重新 prefill；代价是旧分支的
+endpoint，之后回到旧分支的请求同样从 anchor 恢复。
+
 Shared catalog 是 Engine-wide 公共容量，不是每条 lineage 的配额。启用 context cache 时，默认 logical
-capacity 同时覆盖 active concurrency 下限和单请求最多四个显式 markers，即
-`max(max_concurrency, kMaximumExplicitPromptCacheMarkers)`；显式配置仍完整覆盖默认值。这个下限允许较早的
+capacity 同时覆盖 active concurrency 下限和单请求最多七个 prepared candidates，即
+`max(max_concurrency, kMaximumPreparedPromptCacheCandidatesPerRequest)`；显式配置仍完整覆盖默认值。这个下限允许较早的
 稳定层与较晚的滚动 marker 同时成为 owner，但是否 capture、保留或替换仍只由通用 portfolio/pressure
 planning 决定，不提供 Claude、compact 或 token-position 特例。
 
@@ -521,9 +598,28 @@ Candidate 保存 evidence flags。策略含义为：
 |---|---|
 | `ExplicitBoundary` | 可以参与 pressure，但仍须有严格正净收益 |
 | `RequestedAutomatic` | 可以参与 pressure，但仍须有严格正净收益 |
-| `DefaultAutomatic` | 只能使用不降低现有 owner 的空余终态 |
+| `DefaultAutomatic` | 至少两个独立 reuse domains 观测到相同 key 后才可创建 |
 | `EngineStructural` | 只能使用不降低现有 owner 的空余终态 |
 | `EngineObserved` | 至少两个独立 reuse domains 观测到相同 key 后才可创建 |
+
+`EngineStructural` 标记的是 prompt 自身结构暴露的 frontier（leading instructions 之后、tools 之后），
+内容不同的请求也可能落在同一位置，因此用空余 slot 做投机是合理的。`DefaultAutomatic` 不是：协议按自己的
+策略放置它，而 OpenAI 与 Anthropic 都放在该请求 prompt 的末尾，每个请求的副本都位于任何内容不同的请求都
+无法匹配的 frontier 上。让它占用空余 slot 会把 shared catalog 填满一次性 checkpoint，并饿死结构性
+candidate——后者只能等到 catalog 没有空位、pressure 生效后才能被提升。实测（八个不同前缀轮询）：十六个
+slot 的 catalog 到第四轮才完全命中（整体 32.8%），反而不如八个 slot；同一请求流在抑制该 automatic marker
+后两种容量都在第二轮完全命中（98.3%）。该 marker 真正被共享时仍会通过 `repeated` 获得 slot。
+
+Shared catalog 没有空位时，不带 declared credit（`ExplicitBoundary`、`RequestedAutomatic`）的 candidate
+可以回收最近最少使用的 automatic entry：该 entry 没有 explicit credit、没有 transaction pin、没有 active
+reuse edge，按最近一次命中或发布的 retention epoch 排序，相同时取更早发布者。回收只作为一个把该 slot
+视为空位的 capture scenario 参与规划；只有该 scenario 被选中后才通过 Program 释放 entry，然后针对空出的
+slot 重新规划 capture，因此无法完成的 capture 不会白白丢掉 entry。materialization 选择时可回收 slot 与空位
+一起计入 surplus 容量。没有这条路径时，catalog 一旦被 automatic entries 填满，之后的普通请求在 Engine
+重启前都拿不到 shared-prefix reuse（Neroued/ninfer issue #251）。
+请求自身延伸的 entry（其 materialization 在该 entry 的 frontier 上精确匹配过的 resident key）不会为该请求
+的 capture 回收：凡是能用这个更长 prefix 的请求也都匹配那个更短的 entry，回收只会让 slot 缩窄到一个会话；
+materialization 计算可回收 slot 时同样排除这些 entry。
 
 Marker、evidence 和 shortlist key 都不证明命中；Program 对 read、dedup 和 publication 重新验证完整
 identity。候选创建 source 的顺序为：exact shared owner 直接 dedup；selected exact private reuse base 在
@@ -744,7 +840,24 @@ lane 或 open transaction 阻塞，结果为 temporarily blocked。
 ### 8.7 有界 heuristic search
 
 Materialization 与 shared capture 使用两个 typed entrypoint。Materialization 的 incumbent 是已验证
-identity 或 root maximal；shared capture 的 incumbent 是 Skip，只有 exact `NetGain>0` 才替换。
+identity 或 root maximal；启用 `ContextCacheOptions::recency_eviction`（`ninfer-serve
+--recency-eviction`，默认关闭）时，root maximal 之前先取 escape-hatch recency ladder 中「sacrifice 最少且
+可 adoption」的一级 rung，root maximal（clear-all）只作为 liveness backstop。shared capture 的 incumbent
+是 Skip，只有 exact `NetGain>0` 才替换。
+
+ResourceManager 只在该开关打开时把 recency 排名交给 planning session；没有排名时 session 不生成
+demote-to-host 的 preserve outcome，完全 evict 对每个 owner 都可达，与原有经济搜索一致。
+
+Escape-hatch rung 把 private owner 与 shared owner 放进同一个 recency 排名（最近一次命中或发布优先——
+刚发布、尚未被命中的 continuation 或 shared prefix 也算最近使用；tie 保持输入顺序）：rung k 完全 evict
+最旧的 k 个 owner，其余 owner 保持不变——其中仍可由 Host 承载的 owner（private 或 shared）通过
+demote-to-host 释放 device 资源并保留 host copy。Shared prefix 不再被每一级 rung 无条件销毁：一个仍被
+新会话频繁命中的 shared prefix 会比闲置的会话活得更久。Rung 只有在 *physical 可行且 logical adoption
+成功* 时才算数，因此 publication-only 这类物理上放得下、但需要一个 released owner 的 admission 也能找到
+最小 sacrifice；没有 host tier 的池同样能表达「evict 最旧的 k 个、其余保留」。该最小 sacrifice 同时 licence
+增量搜索：incremental enumeration 只能完全 evict 这条 LRU tail，tail 之外的 owner 只能被 demote/degrade/
+保留，所以计划不会用一个更近 prefix 的内容换取更旧 prefix 的 device KV。identity 可行时 licence 为空，即
+不需要 eviction。
 
 一次 planning problem 中：
 
@@ -911,6 +1024,20 @@ Abort 保证：
 
 若 Program 已无法形成可解释的稳定状态，则进入 Engine-wide failure。
 
+取消一个仍在 prefill 的 active 请求时，`ProgramImpl::abort` 先尝试 salvage：把 active state 作为
+endpoint 发布在 prefill cursor（需要至少 1024 tokens；MTP 还需要 tail hidden state，即只有最后一个
+chunk 之后才行；DFlash 的 draft context 需要追上）。salvage 不成立时，`retain_prefill_progress` 发布
+该 lane 已经 capture 的 checkpoint（long anchor 或 rewrite checkpoint）：前提是没有未应答的 capture
+offer、没有未 settle 的 state fork、没有 live endpoint，且 active image 是独占 writer。ledger、prefix
+identity、digests 与 rebuild work 截断到最深 checkpoint 的 frontier，KV 截断到其 required frontier，
+active StateImage 释放，continuation 没有 endpoint，以 Disposable retention 进入 catalog。任何条件不满足
+时它在第一次 mutation 前返回，lane 走原来的 strict clear。若该 cell 绑定了 slot file（原地复用已保存的
+session），Engine 解除绑定，因为没有 endpoint 的 continuation 不能保存为 session。
+`ContextCacheOptions::progress_anchor_tokens`（`ninfer-serve --progress-anchor-tokens N`，默认 16384）让
+Frontend 在 prompt 内部按绝对 token 栅格提出 `PrivateLongAnchor` opportunities，使没有 message boundary
+的超长单条 prompt 被取消时也有 checkpoint 可保留；它们与其他 long anchor 共用
+`max_long_anchors_per_continuation`。Hybrid 模式不使用它，ladder snapshot 覆盖同一情形。
+
 ---
 
 ## 10. Retention、session 与 publication
@@ -1030,6 +1157,6 @@ Context cache disabled 时采用 root-only 语义：不读取或发布 inactive 
 | State stores | `src/models/qwen3_5/program/storage/state_store.h` |
 | logical KV/address spaces | `src/models/qwen3_5/program/storage/kv_store.h` |
 | Host KV extents | `src/models/qwen3_5/program/storage/host_kv_store.h` |
-| public capacity options | `include/ninfer/types.h` |
+| public capacity options | `include/ninfer/engine_options.h` |
 
 路径用于定位当前实现，不改变本文定义的所有权边界。

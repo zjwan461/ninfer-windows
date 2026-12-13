@@ -4,7 +4,9 @@
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/residual_add.h"
 
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 #include "ops/linear_add/q8/q8_linear_add_kernels.h"
@@ -157,8 +159,8 @@ int main(int argc, char** argv) {
         ninfer::DeviceBuffer input =
             bench::make_bf16(static_cast<std::size_t>(options.hidden) * max_t);
         ninfer::DeviceBuffer residual = bench::make_bf16(static_cast<std::size_t>(kRows) * max_t);
-        bench::PackedQuantizedWeight packed = bench::make_row_split_weight(
-            QType::Q8_G32_FP16, kRows, options.hidden, options.hidden, {0x31, 0x00, 0x3c00});
+        bench::PackedQuantizedWeight packed =
+            bench::make_row_split_weight(QType::Q8_G32_FP16, kRows, options.hidden, options.hidden);
         const std::size_t workspace_capacity = ops::linear_add_workspace_capacity_bytes(
             QType::Q8_G32_FP16, kRows, options.hidden, min_t, max_t);
         WorkspaceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
@@ -190,7 +192,7 @@ int main(int argc, char** argv) {
                 });
             if (options.production_only) { continue; }
 
-            if (t == 1 && options.hidden == 6144) {
+            if (t == 1) {
                 run("decode_r4", [&](cudaStream_t candidate_stream) {
                     ops::detail::q8_linear_add_decode_r4_launch(x, packed.weight, out,
                                                                 candidate_stream);
@@ -204,14 +206,6 @@ int main(int argc, char** argv) {
                                                                  candidate_stream);
                 });
             }
-            run("simt_r8_c4", [&](cudaStream_t candidate_stream) {
-                ops::detail::q8_linear_add_simt_r8_c4_launch(full_for(t, 4), x, packed.weight, out,
-                                                             candidate_stream);
-            });
-            run("simt_r8_c8", [&](cudaStream_t candidate_stream) {
-                ops::detail::q8_linear_add_simt_r8_c8_launch(full_for(t, 8), x, packed.weight, out,
-                                                             candidate_stream);
-            });
             if (t >= 2 && t <= 48) {
                 run("splitk_mma_exact_t", [&](cudaStream_t candidate_stream) {
                     ops::detail::q8_linear_add_splitk_mma_launch(x, packed.weight, out,

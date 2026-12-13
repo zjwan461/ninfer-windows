@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -116,16 +117,15 @@ ProgramImpl::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle
         if (!sequence.kv) { throw std::logic_error("capture source has no KV bundle"); }
         text_snapshot_shape =
             text_kv_addresses->active_snapshot_shape(sequence.kv->text, sequence.text_kv_valid);
-        active_removed.device.main_kv_pages = text_snapshot_shape->unique_full_pages;
-        added.device.main_kv_pages          = text_snapshot_shape->copied_pages();
+        added.device.main_kv_pages = text_snapshot_shape->copied_pages();
 
         if (sequence.kv->backend) {
             const std::uint32_t backend_frontier = backend_kv_valid(sequence);
             backend_snapshot_shape               = backend_kv_addresses->active_snapshot_shape(
                 *sequence.kv->backend, backend_frontier);
-            active_removed.device.backend_kv_pages = backend_snapshot_shape->unique_full_pages;
-            added.device.backend_kv_pages          = backend_snapshot_shape->copied_pages();
+            added.device.backend_kv_pages = backend_snapshot_shape->copied_pages();
         }
+        active_removed = active_snapshot_shared_resources(sequence);
     }
 
     detail::PhysicalResources replaced_private;
@@ -177,9 +177,34 @@ ProgramImpl::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle
     }
     const std::uint32_t device_state_after_preparation =
         state_store->device_occupied() - replaced_shared.device.state_slots;
+    // A running request keeps its private captures (its rewrite checkpoint, its long anchors) until
+    // it finishes, out of the reach of pressure. A capture that adds such a Device image leaves one
+    // image for every free request lane: with fewer cached images than lanes (the legacy cache past
+    // eight requests) running requests holding two images each would keep the other lanes empty.
+    // Past that reserve the checkpoint goes to the Host, or the capture is skipped.
+    const bool holds_device_image = publish_private && !publish_shared &&
+                                    !assessment.recycles_private_state &&
+                                    replaced_private.device.state_slots == 0;
+    bool lane_reserve_kept = true;
+    if (holds_device_image) {
+        std::uint64_t held_images = 1;
+        std::uint64_t busy_lanes  = 0;
+        for (const RequestControl& request : requests) {
+            held_images += request.active_resources.device.state_slots;
+            busy_lanes += request.active_resources.device.active_lanes;
+        }
+        const std::uint64_t free_lanes =
+            max_concurrency > busy_lanes ? max_concurrency - busy_lanes : 0U;
+        lane_reserve_kept = held_images + free_lanes <= state_store->device_capacity();
+    }
+    if (!lane_reserve_kept && host_state_images == nullptr) {
+        assessment.publishes_private = false;
+        return assessment;
+    }
     const bool device_destination_available =
-        assessment.recycles_private_state ||
-        device_state_after_preparation < state_store->device_capacity();
+        lane_reserve_kept &&
+        (assessment.recycles_private_state ||
+         device_state_after_preparation < state_store->device_capacity());
     if (device_destination_available || host_state_images == nullptr) {
         assessment.state_placement = qwen3_5::CaptureStatePlacement::DeviceFork;
         added.device.state_slots   = 1;
@@ -281,7 +306,8 @@ ProgramImpl::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle
 
 std::unique_ptr<CapturePressureCandidateImpl>
 ProgramImpl::make_capture_physical_candidate(const CaptureAssessment& assessment) const {
-    if (assessment.implementation == nullptr || !assessment.publishes_shared ||
+    if (assessment.implementation == nullptr ||
+        (!assessment.publishes_shared && !assessment.publishes_private) ||
         assessment.frontier == 0) {
         throw std::invalid_argument("capture pressure candidate is incomplete");
     }
@@ -354,8 +380,18 @@ runtime::ContextTransactionReserveStatus ProgramImpl::reserve_active_capture_imp
     const SharedPrefixHandle* replacement,
     std::optional<runtime::CheckpointRef> private_replacement, bool permit_shared_publication,
     std::optional<CapturePressureCandidate> pressure, runtime::CancellationFlagView cancellation) {
-    if (has_context_transaction() || has_unsettled_state_fork() || !valid_capture_offer(offer)) {
-        throw std::logic_error("capture transaction is not reservable");
+    if (!valid_capture_offer(offer)) {
+        // A stale offer is an internal-consistency failure, not contention: keep it loud and
+        // distinct from the contention skip below.
+        throw std::logic_error("capture offer is stale for this program state");
+    }
+    // Contention is not corruption. Another context transaction, or an unsettled state fork left
+    // by a shared-prefix reuse, owns the program; a capture is optional retention, so it degrades
+    // to a skip and the lane still reaches a finite terminal state instead of failing the whole
+    // batch through a worker recovery.
+    if (has_context_transaction() || has_unsettled_state_fork()) {
+        skip_capture(std::move(offer));
+        return runtime::ContextTransactionReserveStatus::Aborted;
     }
     if (cancellation.requested()) {
         skip_capture(std::move(offer));
@@ -595,7 +631,24 @@ ProgramImpl::install_private_capture(SequenceState& sequence, const CaptureGroup
     return removed;
 }
 
-void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) {
+namespace {
+
+void report_capture_release_drift(const detail::PhysicalResources& planned,
+                                  const detail::PhysicalResources& released) noexcept {
+    std::fprintf(stderr,
+                 "shared capture replacement release drifted: planned device state %u main %u "
+                 "backend %u host state %u kv %zu, released device state %u main %u backend %u "
+                 "host state %u kv %zu\n",
+                 planned.device.state_slots, planned.device.main_kv_pages,
+                 planned.device.backend_kv_pages, planned.host.state_slots, planned.host.kv_bytes,
+                 released.device.state_slots, released.device.main_kv_pages,
+                 released.device.backend_kv_pages, released.host.state_slots,
+                 released.host.kv_bytes);
+}
+
+} // namespace
+
+bool ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) {
     if (transaction.prepared || transaction.lane >= max_concurrency ||
         transaction.lane_epoch != lane_epochs[transaction.lane]) {
         throw std::logic_error("active capture capacity preparation is stale");
@@ -618,12 +671,27 @@ void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) 
             }
             const detail::PhysicalResources removed = release_shared_prefix_state_strict(
                 *transaction.shared_index, SharedPrefixSlotRole::ReservedReplacement);
-            if (removed != transaction.capacity_preparation_removed) {
-                throw std::logic_error("shared capture preparation release changed");
-            }
             transaction.replacement_removed    = true;
             transaction.replacement_generation = slot.generation;
             slot.role                          = SharedPrefixSlotRole::ReservedCapture;
+            if (removed != transaction.capacity_preparation_removed) {
+                // Pressure committed after reservation may release another owner that shared KV
+                // pages or a checkpoint reference with the replacement, so its exclusive share at
+                // release differs from the assessment. Occupancy is measured physically; only the
+                // transaction ledger has to follow. A larger release keeps every planned
+                // destination available. A smaller one does not, and the capture is abandoned
+                // rather than failing the engine: the replacement is already gone either way.
+                report_capture_release_drift(transaction.capacity_preparation_removed, removed);
+                if (positive_resource_difference(transaction.capacity_preparation_removed,
+                                                 removed) != detail::PhysicalResources{}) {
+                    return false;
+                }
+                const detail::PhysicalResources surplus = checked_resource_difference(
+                    removed, transaction.capacity_preparation_removed, "capture release surplus");
+                transaction.capacity_preparation_removed = removed;
+                transaction.resource_delta.removed =
+                    checked_resource_sum(transaction.resource_delta.removed, surplus);
+            }
         } else if (slot.role != SharedPrefixSlotRole::ReservedCapture ||
                    transaction.capacity_preparation_removed != detail::PhysicalResources{}) {
             throw std::logic_error("shared capture vacant descriptor changed before preparation");
@@ -664,6 +732,15 @@ void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) 
             throw std::logic_error("active capture source is not an in-place writer");
         }
         trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+        // Owners released since the assessment (pressure victims, the replaced shared prefix)
+        // can have left more of these pages referenced by this sequence alone; that release
+        // already moved them into the active entitlement. The snapshot shares exactly the pages
+        // that are exclusive now, so the entitlement it removes is measured here.
+        const detail::PhysicalResources shared    = active_snapshot_shared_resources(sequence);
+        detail::PhysicalResources& active_removed = transaction.active_entitlement_delta.removed;
+        active_removed.device.main_kv_pages       = shared.device.main_kv_pages;
+        active_removed.device.backend_kv_pages    = shared.device.backend_kv_pages;
+        active_removed.host.kv_bytes              = shared.host.kv_bytes;
         transaction.active_text_destination = text_kv_addresses->create_inactive();
         if (!transaction.active_text_destination) {
             throw std::logic_error("selected capture has no Text KV address descriptor");
@@ -690,6 +767,7 @@ void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) 
         refresh_state_views(sequence);
     }
     transaction.prepared = true;
+    return true;
 }
 
 void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& transaction) {
@@ -697,12 +775,12 @@ void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& tra
         transaction.transfer_submitted) {
         throw std::logic_error("active capture transfer batch is not enqueueable");
     }
-    context_source_ready_.record(device.stream);
-    context_source_ready_.wait(device.transfer_stream);
+    context_source_ready_.record(compute_streams);
+    context_source_ready_.wait(transfer_streams);
     if (transaction.state_placement == qwen3_5::CaptureStatePlacement::HostSnapshot) {
         start_context_transfer_timer(runtime::ContextResourceClass::State);
         std::optional<StateImageTransfer> snapshot =
-            state_store->begin_device_to_host(transaction.source_state, device.transfer_stream);
+            state_store->begin_device_to_host(transaction.source_state, transfer_streams);
         if (!snapshot) {
             throw std::logic_error("selected Host capture has no prepared State target");
         }
@@ -715,7 +793,7 @@ void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& tra
             state_store->selectors(transaction.source_state, transaction.destination_state);
         start_context_transfer_timer(runtime::ContextResourceClass::State);
         state_images->copy_dflash_local(state_fork.source, state_fork.destination,
-                                        device.transfer_stream);
+                                        transfer_streams);
         stop_context_transfer_timer(runtime::ContextResourceClass::State);
         transaction.transfer_timer_mask |=
             1U << context_resource_index(runtime::ContextResourceClass::State);
@@ -725,7 +803,7 @@ void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& tra
         decoder->text_kv.page_pool().copy_page(
             text_kv_addresses->active_snapshot_tail_source(*transaction.text_snapshot),
             text_kv_addresses->active_snapshot_tail_destination(*transaction.text_snapshot),
-            device.transfer_stream);
+            transfer_streams);
         stop_context_transfer_timer(runtime::ContextResourceClass::MainKV);
         transaction.transfer_timer_mask |=
             1U << context_resource_index(runtime::ContextResourceClass::MainKV);
@@ -736,13 +814,13 @@ void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& tra
         backend_kv_cache()->page_pool().copy_page(
             backend_kv_addresses->active_snapshot_tail_source(*transaction.backend_snapshot),
             backend_kv_addresses->active_snapshot_tail_destination(*transaction.backend_snapshot),
-            device.transfer_stream);
+            transfer_streams);
         stop_context_transfer_timer(runtime::ContextResourceClass::BackendKV);
         transaction.transfer_timer_mask |=
             1U << context_resource_index(runtime::ContextResourceClass::BackendKV);
         ++transaction.operations.partial_tail_cow_pages;
     }
-    context_completion_.record(device.transfer_stream);
+    context_completion_.record(transfer_streams);
     transaction.transfer_enqueue_pending = false;
     transaction.transfer_submitted       = true;
 }
@@ -799,17 +877,19 @@ void ProgramImpl::abort_active_capture(ActiveCaptureTransaction& transaction) no
     }
     if (transaction.shared_index && *transaction.shared_index < shared_prefix_capacity) {
         SharedPrefixSlot& slot = shared_prefix_slots[*transaction.shared_index];
-        if (transaction.replaces_shared && transaction.replacement_removed &&
-            slot.role == SharedPrefixSlotRole::ReservedCapture &&
-            slot.generation == transaction.replacement_generation) {
-            slot.role = SharedPrefixSlotRole::Free;
-        } else if (transaction.replaces_shared && !transaction.replacement_removed &&
-                   slot.role == SharedPrefixSlotRole::ReservedReplacement &&
-                   slot.generation == transaction.replacement_generation) {
-            slot.role = SharedPrefixSlotRole::Catalogued;
-        } else if (!transaction.replaces_shared &&
-                   slot.role == SharedPrefixSlotRole::ReservedCapture) {
-            slot.role = SharedPrefixSlotRole::Free;
+        // A reserved role of a transaction that goes away is never left reserved
+        // (shared_slot_release.h). A replacement flow keeps its generation guard: a slot that no
+        // longer carries the generation this transaction recorded is not its to dispose of.
+        const bool owned = !transaction.replaces_shared ||
+                           slot.generation == transaction.replacement_generation;
+        if (owned) {
+            switch (resolve_shared_slot_release(transaction.replacement_removed, slot.role)) {
+            case SharedSlotReleaseAction::Free: slot.role = SharedPrefixSlotRole::Free; break;
+            case SharedSlotReleaseAction::Catalogue:
+                slot.role = SharedPrefixSlotRole::Catalogued;
+                break;
+            case SharedSlotReleaseAction::Leave: break;
+            }
         }
     }
     transaction.prepared = false;
@@ -847,13 +927,13 @@ ActiveCaptureResult ProgramImpl::publish_active_capture(ActiveCaptureTransaction
     if (transaction.publish_shared) {
         shared_bundle = *sequence.kv;
         text_kv_addresses->commit_active_snapshot(std::move(*transaction.text_snapshot),
-                                                  device.stream);
+                                                  compute_streams);
         transaction.text_snapshot.reset();
         SequenceKVBundle active_bundle{.text = *transaction.active_text_destination};
         transaction.active_text_destination.reset();
         if (transaction.backend_snapshot) {
             backend_kv_addresses->commit_active_snapshot(std::move(*transaction.backend_snapshot),
-                                                         device.stream);
+                                                         compute_streams);
             transaction.backend_snapshot.reset();
             active_bundle.backend = *transaction.active_backend_destination;
             transaction.active_backend_destination.reset();
@@ -885,7 +965,12 @@ ActiveCaptureResult ProgramImpl::publish_active_capture(ActiveCaptureTransaction
             sequence.rewrite_state.reset();
             sequence.rewrite_checkpoint        = {};
             sequence.rewrite_checkpoint_hidden = {};
-            removed.device.state_slots         = 1;
+            // Accumulate: `removed` already holds the shared replacement released at preparation.
+            // Assigning 1 dropped its StateImage and failed the effect check below whenever a
+            // recycled rewrite capture also replaced a shared prefix.
+            detail::PhysicalResources recycled;
+            recycled.device.state_slots = 1;
+            removed                     = checked_resource_sum(removed, recycled);
         }
         removed = checked_resource_sum(
             removed, install_private_capture(sequence, transaction.group, transaction.source_state,
@@ -906,17 +991,18 @@ ActiveCaptureResult ProgramImpl::publish_active_capture(ActiveCaptureTransaction
         throw std::logic_error("active capture replacement effect changed after reservation");
     }
 
-    const detail::PhysicalResources private_replacement_removed =
-        checked_resource_difference(removed, transaction.capacity_preparation_removed);
-    request.optional_resources =
-        checked_resource_difference(request.optional_resources, private_replacement_removed);
+    const detail::PhysicalResources private_replacement_removed = checked_resource_difference(
+        removed, transaction.capacity_preparation_removed, "capture replacement removed");
+    request.optional_resources = checked_resource_difference(
+        request.optional_resources, private_replacement_removed, "capture optional resources");
     if (transaction.publish_private && !transaction.publish_shared) {
         request.optional_resources =
             checked_resource_sum(request.optional_resources, transaction.resource_delta.added);
     }
     request.active_resources = checked_resource_sum(
         checked_resource_difference(request.active_resources,
-                                    transaction.active_entitlement_delta.removed),
+                                    transaction.active_entitlement_delta.removed,
+                                    "capture active entitlement"),
         transaction.active_entitlement_delta.added);
 
     if (transaction.state_placement == qwen3_5::CaptureStatePlacement::DeviceFork) {
@@ -1119,8 +1205,8 @@ ProgramImpl::progress_active_capture_transaction(runtime::CancellationFlagView c
             runtime::ContextResourceClass::MainKV,
             runtime::ContextResourceClass::BackendKV,
         };
-        context_source_ready_.record(device.stream);
-        context_source_ready_.wait(device.transfer_stream);
+        context_source_ready_.record(compute_streams);
+        context_source_ready_.wait(transfer_streams);
         try {
             for (const runtime::ContextResourceClass resource : resources) {
                 bool has_copy = false;
@@ -1181,7 +1267,7 @@ ProgramImpl::progress_active_capture_transaction(runtime::CancellationFlagView c
                 });
             }
         } catch (...) {
-            (void)cudaStreamSynchronize(device.transfer_stream);
+            synchronize_transfer_streams();
             for_each_pending_pressure([&](auto& work) { abort_pressure_work(work); });
             throw;
         }
@@ -1191,7 +1277,7 @@ ProgramImpl::progress_active_capture_transaction(runtime::CancellationFlagView c
         pressure_transition.phase = copies_submitted ? PressureTransitionPhase::CopiesInFlight
                                                      : PressureTransitionPhase::CopyPublication;
         if (copies_submitted) {
-            context_completion_.record(device.transfer_stream);
+            context_completion_.record(transfer_streams);
             return ActiveCaptureResult{.status = runtime::ContextTransactionStatus::InProgress};
         }
     }
@@ -1253,22 +1339,22 @@ ProgramImpl::progress_active_capture_transaction(runtime::CancellationFlagView c
     if (cancellation.requested()) { return abort(); }
     if (!transaction.prepared) {
         if (cancellation.requested()) { return abort(); }
+        bool prepared = false;
         try {
-            prepare_active_capture(transaction);
+            prepared = prepare_active_capture(transaction);
         } catch (...) {
             abort_active_capture(transaction);
             transaction.published = true;
             throw;
         }
+        if (!prepared) { return abort(); }
     }
     if (transaction.transfer_enqueue_pending) {
         if (cancellation.requested()) { return abort(); }
         try {
             enqueue_active_capture_transfers(transaction);
         } catch (...) {
-            if (device.transfer_stream != nullptr) {
-                (void)cudaStreamSynchronize(device.transfer_stream);
-            }
+            synchronize_transfer_streams();
             abort_active_capture(transaction);
             transaction.published = true;
             throw;

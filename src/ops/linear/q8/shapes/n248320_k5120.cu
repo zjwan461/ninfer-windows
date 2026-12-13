@@ -18,12 +18,32 @@ Q8Launch select_q8_n248320_k5120(std::int32_t tokens) {
     if (tokens <= 8) return launch_q8_ksplit<Geometry, 8, C8>;
     if (tokens <= 16) return launch_q8_ksplit<Geometry, 16, C16>;
     if (tokens <= 24) return launch_q8_ksplit<Geometry, 24, C24>;
+#if defined(NINFER_SM8X_COMPAT)
+    // The K-split kernel's cost grows with T while the 48-wide MMA tile is flat across the extents
+    // it covers, so the vocabulary crossover sits at 26 on sm_86, not at the top of the K-split
+    // family.
+    if (tokens <= 26) return launch_q8_ksplit<Geometry, 32, C32>;
+#else
     if (tokens <= 32) return launch_q8_ksplit<Geometry, 32, C32>;
     if (tokens <= 33) return launch_q8_ksplit<Geometry, 40, C40>;
+#endif
     if (tokens <= 48) return launch_q8_mma_r64x16_c48_k128_a1;
     if (tokens <= 64) return launch_q8_mma_r64x32_c64_k128_a1;
     if (tokens <= 96) return launch_q8_mma_r64_c96;
     return launch_q8_mma_r64_c128;
+}
+
+Q8Launch select_q8_n248320_k5120_fp32(std::int32_t tokens) {
+    if (tokens <= 8) return launch_q8_ksplit_fp32<Geometry, 8, C8>;
+    if (tokens <= 16) return launch_q8_ksplit_fp32<Geometry, 16, C16>;
+    if (tokens <= 24) return launch_q8_ksplit_fp32<Geometry, 24, C24>;
+#if defined(NINFER_SM8X_COMPAT)
+    if (tokens <= 26) return launch_q8_ksplit_fp32<Geometry, 32, C32>;
+#else
+    if (tokens <= 32) return launch_q8_ksplit_fp32<Geometry, 32, C32>;
+    if (tokens <= 33) return launch_q8_ksplit_fp32<Geometry, 40, C40>;
+#endif
+    return nullptr;
 }
 
 } // namespace ninfer::ops::detail

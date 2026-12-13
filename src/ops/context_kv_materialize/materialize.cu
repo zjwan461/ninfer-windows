@@ -1,10 +1,15 @@
 #include "ops/context_kv_materialize/launch.h"
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/pdl.cuh"
+#include "ops/common/device_limits.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/linear/common/route_table.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
+#include "ops/linear/q8/q8_sliced_k_launch.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/common/dflash_rope.cuh"
+#include "ops/kv_cache/plane_types.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -25,7 +30,14 @@ struct DeviceLayerView {
     const std::uint8_t* value_scales;
     const __nv_bfloat16* key_norm;
     __nv_bfloat16* cache_k;
-    __half* cache_v;
+    // BF16, symmetric with cache_k. Upstream stores this plane as FP16; this fork does not,
+    // and the two are byte-compatible, so the wrong type here would silently mis-decode.
+    __nv_bfloat16* cache_v;
+
+    static_assert(std::is_same_v<decltype(cache_k), KvKeyCodeT<KvCacheStorage::BFloat16>*>,
+                  "context KV cache K plane must match the declared BF16 cache storage");
+    static_assert(std::is_same_v<decltype(cache_v), KvValueCodeT<KvCacheStorage::BFloat16>*>,
+                  "context KV cache V plane must match the BF16 storage: V is symmetric with K here");
     std::int32_t padded_capacity;
 };
 
@@ -291,17 +303,18 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
                                                       (long long)layer.padded_capacity *
                                                           (row / 128 + 8 * slots[request]));
-                layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
+                layer.cache_v[dst] = __float2bfloat16_rn(result);
             }
         }
     }
 }
 
-template <int Rows, int Columns, int BlockK, int ColumnWarps>
+template <bool TuringShapes, int Rows, int Columns, int BlockK, int ColumnWarps>
 void launch_mma(const Tensor& x, const Tensor& positions, const Tensor& counts, const Tensor& slots,
                 DeviceLayers layers, ContextKVMaterializeExecutionEnvelope envelope,
                 const Tensor& scratch, cudaStream_t stream) {
     constexpr int bytes = sizeof(MaterializeStorage<Rows, Columns, BlockK>);
+    static_assert(bytes <= shape_max_shared_bytes_per_block(TuringShapes));
     if constexpr (bytes > 48 * 1024)
         CUDA_CHECK(cudaFuncSetAttribute(context_kv_mma_kernel<Rows, Columns, BlockK, ColumnWarps>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
@@ -335,7 +348,7 @@ struct MaterializeProjectionEpilogue {
             const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
                                                   (long long)layer.padded_capacity *
                                                       (row / 128 + 8 * slots[request]));
-            layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
+            layer.cache_v[dst] = __float2bfloat16_rn(result);
         }
     }
 
@@ -348,6 +361,12 @@ struct MaterializeProjectionEpilogue {
             store(row, col + 1, sum.y);
             store(row + 8, col + 1, sum.w);
         }
+    }
+
+    template <class Output>
+    __device__ void store_fragment(const Output&, int row, int col, float4 sum, int,
+                                   int columns) const {
+        store_pair(row, col, sum, columns);
     }
 };
 
@@ -379,17 +398,58 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
                         ContextPrefixColumns{width, max_count});
 }
 
+// Upstream's move of the grouped projection onto the unified sliced-K MMA, taken where
+// fused_route_table "unified/context_kv_materialize" says so. That contraction has no programmatic
+// dependency protocol of its own, so the kernel waits for its producer before it starts.
+template <int Columns, int KWarps = 8>
+using GroupedUnifiedSchedule =
+    Q8A16SlicedKMmaSchedule<Columns, KWarps, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                            Q8ActivationStage::ActiveOnly, 5120>;
+
+template <int Columns, int KWarps = 8>
+__global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_unified_kernel(
+    const __nv_bfloat16* x, const int* positions, const int* counts, const int* slots,
+    DeviceLayers layers, float* scratch, int width, int batch, int min_count, int max_count) {
+    pdl::enter_streaming();
+    const int l        = blockIdx.z >> 1;
+    const bool value   = (blockIdx.z & 1) != 0;
+    const auto layer   = layers.layer[l];
+    const auto* codes  = value ? layer.value_codes : layer.key_codes;
+    const auto* scales = value ? layer.value_scales : layer.key_scales;
+    const MaterializeProjectionEpilogue epilogue{layer, positions, counts,    slots,     scratch, l,
+                                                 width, batch,     min_count, max_count, value};
+    q8_a16_sliced_k_mma<GroupedUnifiedSchedule<Columns, KWarps>, true>(
+        Q8LinearOperands{x, codes, scales, 1024, 5120, max_count * batch, 5120},
+        LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
+        ContextPrefixColumns{width, max_count});
+}
+
 template <int Columns, int KWarps = 8>
 void launch_grouped(const Tensor& x, const Tensor& positions, const Tensor& counts,
                     const Tensor& slots, DeviceLayers layers,
                     ContextKVMaterializeExecutionEnvelope envelope, const Tensor& scratch,
                     cudaStream_t stream) {
-    context_kv_grouped_kernel<Columns, KWarps>
-        <<<dim3(64, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10), KWarps * 32, 0,
-           stream>>>(static_cast<const __nv_bfloat16*>(x.data),
-                     static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
-                     static_cast<const int*>(slots.data), layers, static_cast<float*>(scratch.data),
-                     x.ne[1], x.ne[2], envelope.min_count, envelope.max_count);
+    if (fused_route_table("unified/context_kv_materialize", envelope.max_count * x.ne[2]) ==
+        LinearRouteTable::Unified) {
+        constexpr auto kernel = context_kv_grouped_unified_kernel<Columns, KWarps>;
+        const int shared =
+            q8_prepare_shared<GroupedUnifiedSchedule<Columns, KWarps>::kSharedBytes, kernel>();
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(64, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10),
+             dim3(KWarps * 32), static_cast<unsigned>(shared), stream},
+            kernel, static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
+            static_cast<const int*>(slots.data), layers, static_cast<float*>(scratch.data), x.ne[1],
+            x.ne[2], envelope.min_count, envelope.max_count));
+        return;
+    }
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(64, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10), dim3(KWarps * 32), 0,
+         stream},
+        context_kv_grouped_kernel<Columns, KWarps>, static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
+        static_cast<const int*>(slots.data), layers, static_cast<float*>(scratch.data), x.ne[1],
+        x.ne[2], envelope.min_count, envelope.max_count));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -398,6 +458,7 @@ __global__ __launch_bounds__(256) void context_kv_key_post_kernel(
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ state_slots,
     DeviceLayers layers, std::int32_t batch_size, std::int32_t width, std::int32_t min_count,
     std::int32_t max_count) {
+    pdl::enter();
     const int packed_column   = static_cast<int>(blockIdx.x);
     const int physical_column = context_column(packed_column, width, max_count);
     const int layer_index     = static_cast<int>(blockIdx.y);
@@ -425,7 +486,7 @@ DeviceLayers make_device_layers(
             static_cast<const std::uint8_t*>(source.value_weight.scales),
             static_cast<const __nv_bfloat16*>(source.key_norm_weight.data),
             static_cast<__nv_bfloat16*>(source.cache.k.data),
-            static_cast<__half*>(source.cache.v.data),
+            static_cast<__nv_bfloat16*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
         };
     }
@@ -441,41 +502,68 @@ void context_kv_materialize_launch(
     const Tensor& key_scratch, cudaStream_t stream) {
     const DeviceLayers device_layers = make_device_layers(layers);
     using Route                      = ContextKVMaterializeRoute;
-    switch (route) {
-    case Route::KSplit16:
-        launch_grouped<16>(context, positions, counts, state_slots, device_layers, envelope,
-                           key_scratch, stream);
-        break;
-    case Route::KSplit24:
-        launch_grouped<24>(context, positions, counts, state_slots, device_layers, envelope,
-                           key_scratch, stream);
-        break;
-    case Route::Mma32:
-        launch_mma<64, 32, 128, 2>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Mma80:
-        launch_mma<64, 80, 128, 5>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Mma96:
-        launch_mma<64, 96, 128, 6>(context, positions, counts, state_slots, device_layers, envelope,
-                                   key_scratch, stream);
-        break;
-    case Route::Fused64:
-        launch_mma<128, 64, 128, 2>(context, positions, counts, state_slots, device_layers,
-                                    envelope, key_scratch, stream);
-        return;
-    case Route::Mma64:
-        launch_mma<64, 64, 64, 2>(context, positions, counts, state_slots, device_layers, envelope,
-                                  key_scratch, stream);
-        break;
-    }
-    context_kv_key_post_kernel<<<dim3(envelope.max_count * context.ne[2], kLayers), 256, 0,
-                                 stream>>>(
-        static_cast<const float*>(key_scratch.data), static_cast<const int*>(positions.data),
-        static_cast<const int*>(counts.data), static_cast<const int*>(state_slots.data),
-        device_layers, context.ne[2], context.ne[1], envelope.min_count, envelope.max_count);
+    const bool post                  = with_shape_set([&]<bool TuringShapes>() {
+        switch (route) {
+        case Route::KSplit16:
+            launch_grouped<16>(context, positions, counts, state_slots, device_layers, envelope,
+                               key_scratch, stream);
+            break;
+        case Route::KSplit24:
+            launch_grouped<24>(context, positions, counts, state_slots, device_layers, envelope,
+                               key_scratch, stream);
+            break;
+        case Route::Mma32:
+            launch_mma<TuringShapes, 64, 32, 128, 2>(context, positions, counts, state_slots,
+                                                     device_layers, envelope, key_scratch, stream);
+            break;
+        case Route::Mma80:
+            launch_mma<TuringShapes, 64, 80, 128, 5>(context, positions, counts, state_slots,
+                                                     device_layers, envelope, key_scratch, stream);
+            break;
+        case Route::Mma96:
+            if (current_device_pascal()) {
+                launch_mma<TuringShapes, 64, 96, 64, 6>(context, positions, counts, state_slots,
+                                                        device_layers, envelope, key_scratch,
+                                                        stream);
+            } else {
+                launch_mma<TuringShapes, 64, 96, 128, 6>(context, positions, counts, state_slots,
+                                                         device_layers, envelope, key_scratch,
+                                                         stream);
+            }
+            break;
+        case Route::Fused64: {
+            // The 128-row tile stages 65 KiB with a 128-deep K block, past Turing's 64 KiB and
+            // Pascal's 48 KiB per block; a 64-deep block (32.5 KiB) keeps the tile, its
+            // quantization groups and fused epilogue.
+            if (current_device_pascal()) {
+                launch_mma<TuringShapes, 128, 64, 64, 2>(context, positions, counts, state_slots,
+                                                         device_layers, envelope, key_scratch,
+                                                         stream);
+            } else {
+                constexpr int kBlockK = sizeof(MaterializeStorage<128, 64, 128>) <=
+                                                shape_max_shared_bytes_per_block(TuringShapes)
+                                            ? 128
+                                            : 64;
+                launch_mma<TuringShapes, 128, 64, kBlockK, 2>(context, positions, counts,
+                                                              state_slots, device_layers, envelope,
+                                                              key_scratch, stream);
+            }
+            return false;
+        }
+        case Route::Mma64:
+            launch_mma<TuringShapes, 64, 64, 64, 2>(context, positions, counts, state_slots,
+                                                    device_layers, envelope, key_scratch, stream);
+            break;
+        }
+        return true;
+    });
+    if (!post) { return; }
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(envelope.max_count * context.ne[2], kLayers), dim3(256), 0, stream},
+        context_kv_key_post_kernel, static_cast<const float*>(key_scratch.data),
+        static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
+        static_cast<const int*>(state_slots.data), device_layers, context.ne[2], context.ne[1],
+        envelope.min_count, envelope.max_count));
     CUDA_CHECK(cudaGetLastError());
 }
 

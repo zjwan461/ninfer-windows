@@ -137,9 +137,11 @@ explicit_pressure_target(const qwen3_5::detail::PressureDecision& complete) {
     explicit_target.main_kv_changes    = complete.main_kv_changes;
     explicit_target.backend_kv_changes = complete.backend_kv_changes;
     explicit_target.effect.removed     = checked_resource_difference(
-        complete.effect.removed, complete.checkpoint_drop_effect.removed);
+        complete.effect.removed, complete.checkpoint_drop_effect.removed,
+        "explicit pressure target removed");
     explicit_target.effect.added =
-        checked_resource_difference(complete.effect.added, complete.checkpoint_drop_effect.added);
+        checked_resource_difference(complete.effect.added, complete.checkpoint_drop_effect.added,
+                                    "explicit pressure target added");
     explicit_target.transfer_requirements = complete.transfer_requirements;
     explicit_target.shared_owner          = complete.shared_owner;
     explicit_target.id                    = explicit_pressure_identity(explicit_target);
@@ -323,6 +325,43 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
         active_continuations[lane] < continuation_capacity) {
         throw std::logic_error("admission destination is active");
     }
+
+    // Graft bypass: when no external source is provided but the prompt names a graft, resolve the
+    // graft's pinned shared prefix internally. This avoids threading graft handles through the
+    // resource manager's catalog/prefix-index system which requires token-based identity matching.
+    bool is_graft = false;
+    std::optional<std::uint32_t> graft_shared_slot;
+    std::optional<SharedPrefixHandle> graft_handle_storage;
+    if (source == nullptr && shared_source == nullptr && !prompt.graft_name.empty()) {
+        auto it = graft_prefix_slots.find(prompt.graft_name);
+        if (it != graft_prefix_slots.end()) {
+            const auto& entry = it->second;
+            if (entry.slot_index < shared_prefix_capacity &&
+                is_live_shared_prefix_role(shared_prefix_slots[entry.slot_index].role) &&
+                shared_prefix_slots[entry.slot_index].generation == entry.generation) {
+                graft_handle_storage.emplace(
+                    ContractAccess::make_shared_prefix(this, entry.slot_index, entry.generation));
+                shared_source = &*graft_handle_storage;
+                checkpoint    = runtime::CheckpointRef{
+                       .kind     = runtime::CheckpointKind::SharedStablePrefix,
+                       .frontier = shared_prefix_states[entry.slot_index].frontier,
+                       .ordinal  = 0,
+                };
+                is_graft = true;
+                auto rm_it = graft_rm_catalog_slots.find(prompt.graft_name);
+                if (rm_it != graft_rm_catalog_slots.end()) {
+                    graft_shared_slot = rm_it->second;
+                }
+            }
+        }
+        // The prompt's leading positions are placeholders for the graft. Without its pinned slot
+        // a Root plan would prefill them as ordinary tokens, and the request would decode against
+        // (and publish) a context that is not the graft's.
+        if (!is_graft) {
+            throw std::logic_error("graft '" + prompt.graft_name + "' is not resident");
+        }
+    }
+
     if ((source != nullptr && shared_source != nullptr) ||
         ((source == nullptr && shared_source == nullptr) != !checkpoint.has_value())) {
         throw std::invalid_argument("admission source and checkpoint must be specified together");
@@ -343,8 +382,12 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     }
 
     std::optional<AdmissionCandidate> plan = inspect_lane(
-        lane, prompt, base, source_state, shared_state, checkpoint, must_retain_private_source);
+        lane, prompt, base, source_state, shared_state, checkpoint, must_retain_private_source,
+        is_graft);
     if (!plan) { return std::nullopt; }
+    if (graft_shared_slot) {
+        plan->impl_->graft_shared_slot_index = graft_shared_slot;
+    }
     plan->impl_->destination       = destination;
     plan->impl_->destination_epoch = lane_epochs[lane];
     plan->impl_->has_source        = source != nullptr;
@@ -432,7 +475,15 @@ ProgramImpl::materialization_source_protection(const ResourceCandidateState& adm
                 state_store->checkpoint_references(*protection.state) !=
                 protection.consumed_state_references;
 
-            if (is_rewrite_checkpoint_restore(admission.reuse)) {
+            // The sparse anchors and the retained rewrite checkpoint travel with a consumed
+            // endpoint (see the optional-state accounting in `inspect_lane`). One that another
+            // owner also references is not exclusive yet; if the pressure target evicts that
+            // owner it becomes part of the active lineage, so it must be projected as an
+            // ownership transfer exactly like the rewrite-restore case.
+            const bool endpoint_keeps_optional_states =
+                admission.reuse == ReusePath::PrivateEndpoint;
+            if (endpoint_keeps_optional_states || is_rewrite_checkpoint_restore(admission.reuse) ||
+                admission.reuse == ReusePath::PrivateLongAnchor) {
                 const auto append_optional_state = [&](StateImageHandle state) {
                     if (!state_store->valid(state) || state_exclusive_to_sequence(source, state) ||
                         std::any_of(
@@ -451,7 +502,7 @@ ProgramImpl::materialization_source_protection(const ResourceCandidateState& adm
                     append_optional_state(*source.rewrite_state);
                 }
                 for (const LongAnchorCheckpoint& anchor : source.long_anchors) {
-                    if (anchor.frontier <= admission.reuse_base) {
+                    if (endpoint_keeps_optional_states || anchor.frontier <= admission.reuse_base) {
                         append_optional_state(anchor.state);
                     }
                 }
@@ -459,8 +510,8 @@ ProgramImpl::materialization_source_protection(const ResourceCandidateState& adm
         }
     } else if (admission.has_shared_source) {
         if (admission.shared_source_index >= shared_prefix_capacity ||
-            shared_prefix_slots[admission.shared_source_index].role !=
-                SharedPrefixSlotRole::Catalogued ||
+            !is_live_shared_prefix_role(
+                shared_prefix_slots[admission.shared_source_index].role) ||
             shared_prefix_slots[admission.shared_source_index].generation !=
                 admission.shared_source_generation) {
             return std::nullopt;
@@ -719,10 +770,11 @@ ProgramImpl::inspect_pressure_option(const SequenceState& sequence,
         option.state_changes      = current->state_changes;
         option.main_kv_changes    = current->main_kv_changes;
         option.backend_kv_changes = current->backend_kv_changes;
-        option.effect.removed     = checked_resource_difference(
-            current->effect.removed, current->checkpoint_drop_effect.removed);
-        option.effect.added          = checked_resource_difference(current->effect.added,
-                                                                   current->checkpoint_drop_effect.added);
+        option.effect.removed = checked_resource_difference(current->effect.removed,
+                                                            current->checkpoint_drop_effect.removed,
+                                                            "pressure option removed");
+        option.effect.added   = checked_resource_difference(
+            current->effect.added, current->checkpoint_drop_effect.added, "pressure option added");
         option.transfer_requirements = current->transfer_requirements;
     }
     const std::size_t initial_actions = option.state_changes.size() +
@@ -773,8 +825,10 @@ ProgramImpl::inspect_pressure_option(const SequenceState& sequence,
             std::find(option.state_changes.begin(), option.state_changes.end(),
                       endpoint_host_drop) != option.state_changes.end();
         const detail::PhysicalDelta extension_effect{
-            .removed = checked_resource_difference(option.effect.removed, initial_effect.removed),
-            .added   = checked_resource_difference(option.effect.added, initial_effect.added),
+            .removed = checked_resource_difference(option.effect.removed, initial_effect.removed,
+                                                   "pressure extension removed"),
+            .added   = checked_resource_difference(option.effect.added, initial_effect.added,
+                                                   "pressure extension added"),
         };
         const detail::PhysicalResources residual = pressure_residual(deficit, extension_effect);
         if ((residual.device.state_slots == 0 && residual.host.state_slots == 0) ||
@@ -1454,7 +1508,8 @@ std::optional<detail::PressureTargetProjection> ProgramImpl::evaluate_pressure_t
             projection.unique_object_delta.removed = checked_resource_sum(
                 projection.unique_object_delta.removed,
                 checked_resource_difference(option.effect.removed,
-                                            option.checkpoint_drop_effect.removed));
+                                            option.checkpoint_drop_effect.removed,
+                                            "pressure projection unique objects"));
             projection.unique_object_delta.added =
                 checked_resource_sum(projection.unique_object_delta.added, option.effect.added);
         }
@@ -2322,12 +2377,22 @@ bool ProgramImpl::compose_pressure_candidate(
                              projection->ownership_transfer_delta.added);
     details.demand.active_entitlement = checked_resource_sum(
         checked_resource_difference(details.demand.active_entitlement,
-                                    projection->active_entitlement_delta.removed),
+                                    projection->active_entitlement_delta.removed,
+                                    "pressure plan active entitlement"),
         projection->active_entitlement_delta.added);
     details.active_optional_resources = checked_resource_sum(
         details.active_optional_resources, projection->source_optional_resources_added);
     details.needs_transfer = pressure_needs_transfer || !details.transfer_requirements.empty();
     return true;
+}
+
+bool ProgramImpl::try_claim_seal_window() noexcept {
+    bool expected = false;
+    return seal_window_claimed_.compare_exchange_strong(expected, true, std::memory_order_acquire);
+}
+
+void ProgramImpl::release_seal_window() noexcept {
+    seal_window_claimed_.store(false, std::memory_order_release);
 }
 
 runtime::PreflightStatus
@@ -2381,8 +2446,8 @@ ProgramImpl::revalidate_materialization(const AdmissionCandidate& plan,
     const SharedPrefixState* shared_state = nullptr;
     if (details.has_shared_source) {
         if (details.shared_source_index >= shared_prefix_capacity ||
-            shared_prefix_slots[details.shared_source_index].role !=
-                SharedPrefixSlotRole::Catalogued ||
+            !is_live_shared_prefix_role(
+                shared_prefix_slots[details.shared_source_index].role) ||
             shared_prefix_slots[details.shared_source_index].generation !=
                 details.shared_source_generation) {
             return runtime::PreflightStatus::StalePolicyState;
@@ -2503,7 +2568,7 @@ ProgramImpl::revalidate_materialization(const AdmissionCandidate& plan,
                                          source_state->prefix_identity, details.reuse_base)) {
         return runtime::PreflightStatus::StalePolicyState;
     }
-    if (shared_state != nullptr &&
+    if (shared_state != nullptr && !is_pinned_graft(*shared_state) &&
         (!shared_state->identity || shared_state->identity->prefix_identity() == nullptr ||
          !qwen3_5::detail::prefix_matches(prompt, shared_state->identity->ledger(),
                                           *shared_state->identity->prefix_identity(),
@@ -2565,9 +2630,10 @@ detail::PhysicalResources ProgramImpl::admission_capacity() const noexcept {
         .device =
             {
                 .active_lanes     = max_concurrency,
-                .state_slots      = static_cast<std::uint32_t>(state_images->slot_count()),
-                .main_kv_pages    = decoder->text_kv.page_pool().capacity_pages(),
-                .backend_kv_pages = backend != nullptr ? backend->page_pool().capacity_pages() : 0U,
+                .state_slots      = state_store->device_capacity(),
+                // Pages lent to an overlay Vision window leave admission capacity until returned.
+                .main_kv_pages    = decoder->text_kv.page_pool().usable_pages(),
+                .backend_kv_pages = backend != nullptr ? backend->page_pool().usable_pages() : 0U,
             },
         .host =
             {
@@ -2602,13 +2668,14 @@ bool ProgramImpl::persistent_backfill_safe(
     }
 
     detail::PhysicalResources borrowers;
-    std::uint32_t observed_lanes = 0;
+    std::uint64_t observed_lanes = 0;
+    static_assert(kMaximumConcurrency <= 64, "the backfill proof keeps one bit per lane");
     for (const SequenceHandle sequence : persistent_borrowers) {
         if (!valid_sequence(sequence)) {
             throw std::logic_error("persistent backfill proof contains a stale sequence");
         }
         const std::uint32_t lane = ContractAccess::lane(sequence).value;
-        const std::uint32_t bit  = 1U << lane;
+        const std::uint64_t bit  = 1ULL << lane;
         if ((observed_lanes & bit) != 0) {
             throw std::logic_error("persistent backfill proof contains a duplicate sequence");
         }
@@ -2634,13 +2701,20 @@ bool ProgramImpl::persistent_backfill_safe(
 
 qwen3_5::PhysicalUsageSnapshot ProgramImpl::physical_usage() const noexcept {
     const detail::PhysicalResources usage = physical_occupancy();
+    // `physical_occupancy` reports the sum it needs for feasibility.  The growth reservation is
+    // broken out separately here so diagnostics can attribute Device KV held against the cache.
+    const auto lease = [](const std::unique_ptr<LogicalKVPageStore>& store) noexcept {
+        return store == nullptr ? 0U : store->physical_pool().reserved_pages();
+    };
     return qwen3_5::PhysicalUsageSnapshot{
-        .resource_revision       = resource_revision_,
-        .device_state_slots      = usage.device.state_slots,
-        .host_state_slots        = usage.host.state_slots,
-        .device_main_kv_pages    = usage.device.main_kv_pages,
-        .device_backend_kv_pages = usage.device.backend_kv_pages,
-        .host_kv_bytes           = usage.host.kv_bytes,
+        .resource_revision             = resource_revision_,
+        .device_state_slots            = usage.device.state_slots,
+        .host_state_slots              = usage.host.state_slots,
+        .device_main_kv_pages          = usage.device.main_kv_pages,
+        .device_backend_kv_pages       = usage.device.backend_kv_pages,
+        .device_main_kv_lease_pages    = lease(text_kv_pages),
+        .device_backend_kv_lease_pages = lease(backend_kv_pages),
+        .host_kv_bytes                 = usage.host.kv_bytes,
     };
 }
 

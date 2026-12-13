@@ -1,7 +1,11 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
-#include "models/qwen3_5/execution/parameters.h"
+#include "models/load_options.h"
+#include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
@@ -35,120 +39,154 @@ std::vector<GraphExecutionProfile> dflash_base_profiles(std::uint32_t capacity,
     for (const std::uint32_t visible_end : {128U, 512U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
         add_target_boundary(visible_end);
     }
-    if (draft_window >= 6 && draft_window <= 15) {
-        add_target_boundary(draft_window <= 11 ? 512U : 1024U);
-    }
+    if (draft_window >= 6) { add_target_boundary(draft_window <= 11 ? 512U : 1024U); }
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
     return graph_profiles_through(max_frontier, ends);
 }
 
-bool dflash_target_uses_chunked_small_t(std::uint32_t draft_window, std::uint32_t batch_size,
-                                        std::uint32_t max_visible_keys) {
+bool verify_uses_chunked_small_t(std::uint32_t draft_window, std::uint32_t batch_size,
+                                 std::uint32_t max_visible_keys) {
     const std::uint32_t tokens = draft_window + 1;
     if (tokens <= 6) { return false; }
     if (batch_size > 1) { return true; }
+    // At batch one the route only depends on the target while the width is inside the verify
+    // domain, which a copy round's wide flag extends from 16 to 64 columns; past it
+    // causal_attention_resolve_route returns Prompt for every envelope. Without this line the
+    // mirror claims a target dependence the route does not have, which costs a second topology
+    // class at widths no verify path can request.
+    if (tokens > 64) { return false; }
     const std::uint32_t prompt_visible_limit = tokens <= 12 ? 512U : 1024U;
     return max_visible_keys > prompt_visible_limit;
 }
 
-} // namespace
-
-std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity) {
-    // E+1 is the one-token visible window. Early ranges limit empty producer CTAs; later ranges
-    // follow measured split-policy transitions until the producer grid reaches its fixed cap.
-    return graph_profiles_through(capacity - 1, {127, 511, 2047, 4095, 8197, 16389, 32767});
+// The attention route family of a call of `columns` query columns whose visible keys end at
+// `target`, as the op resolves it. Only a copy round runs past 16 columns, and it asks for the
+// wide verify route.
+int route_family(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
+                 std::uint32_t columns, std::uint32_t target) {
+    return ops::causal_softmax_attention_route_family(
+        attention, storage, {1U, std::max(target, 1U), false, columns > 16U}, 1,
+        static_cast<std::int32_t>(columns));
 }
 
-namespace {
+int verify_route_family(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
+                        std::uint32_t verify_window, std::uint32_t target) {
+    return route_family(attention, storage, verify_window + 1U, target);
+}
 
-// Profile ends for rounds verifying `verify_drafts` drafts with MTP depth K.
-std::vector<std::uint32_t> mtp_profile_ends(std::uint32_t draft_window,
-                                            std::uint32_t verify_drafts) {
+// The node sequence of a call: its route family and how many small-T launches it makes. Past
+// eight columns the chunked route's chunk width depends on the envelope (INT8 at 9 or 10 columns
+// over more than 4096 keys), so the family alone does not fix the nodes.
+int launch_shape(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
+                 std::uint32_t columns, std::uint32_t target) {
+    const ops::CausalAttentionExecutionEnvelope envelope{1U, std::max(target, 1U), false,
+                                                         columns > 16U};
+    const int launches = ops::causal_softmax_attention_small_t_launches(
+        attention, storage, envelope, 1, static_cast<std::int32_t>(columns));
+    return route_family(attention, storage, columns, target) * 256 + launches;
+}
+
+// Largest target that still takes the route of the smallest one, or zero when the route does
+// not change up to `capacity`. The route flips at most once as the target grows (prompt below a
+// storage's cutoff, small-T or chunked small-T above), so bisection finds the flip.
+std::uint32_t verify_route_flip_target(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
+                                       std::uint32_t verify_window, std::uint32_t capacity) {
+    const int first = verify_route_family(attention, storage, verify_window, 1U);
+    if (verify_route_family(attention, storage, verify_window, capacity) == first) { return 0U; }
+    std::uint32_t same_side  = 1U;
+    std::uint32_t other_side = capacity;
+    while (other_side - same_side > 1U) {
+        const std::uint32_t mid = same_side + (other_side - same_side) / 2U;
+        if (verify_route_family(attention, storage, verify_window, mid) == first) {
+            same_side = mid;
+        } else {
+            other_side = mid;
+        }
+    }
+    return same_side;
+}
+
+} // namespace
+
+std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity,
+                                                           ops::AttentionHeadGeometry attention,
+                                                           KvCacheStorage storage) {
+    // E+1 is the one-token visible window. Early ranges limit empty producer CTAs; later ranges
+    // follow measured split-policy transitions until the producer grid reaches its fixed cap.
+    std::vector<GraphExecutionProfile> profiles =
+        graph_profiles_through(capacity - 1, {127, 511, 2047, 4095, 8197, 16389, 32767});
+    // A BF16 cache takes the prompt kernel up to 128 visible keys (the first range) and small-T
+    // past it, so the class is the route: an executable cannot be updated across the change.
+    for (GraphExecutionProfile& profile : profiles) {
+        profile.topology_class =
+            static_cast<std::uint32_t>(route_family(attention, storage, 1U, profile.max + 1U));
+    }
+    return profiles;
+}
+
+std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
+                                                      std::uint32_t verify_window,
+                                                      std::uint32_t draft_window,
+                                                      ops::AttentionHeadGeometry attention,
+                                                      KvCacheStorage storage) {
+    // An adaptive round verifies fewer drafts than it proposes, and an ngram copy round more.
+    if (verify_window == 0 || draft_window == 0 || capacity == 0) { return {}; }
     // Bound the final AR window E+V+K at split-policy transitions until the grid reaches its cap.
     std::vector<std::uint32_t> ends;
     const auto add_shifted = [&](std::uint32_t visible_end, std::uint32_t offset) {
         if (visible_end >= offset) { ends.push_back(visible_end - offset); }
     };
     for (const std::uint32_t visible_end : {128U, 512U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
-        add_shifted(visible_end, verify_drafts + draft_window);
+        add_shifted(visible_end, verify_window + draft_window);
     }
-    if (verify_drafts != draft_window) { return ends; }
-    // Target verify and MTP batch both have T=K+1 and W=E+K+1. Preserve one concrete INT8
+    // Target verify and MTP batch both have T=V+1 and W=E+V+1. Preserve one concrete INT8
     // implementation per range at the T=4/5/6 launch boundaries.
-    if (draft_window == 3) {
-        add_shifted(1029, draft_window + 1);
-    } else if (draft_window == 4) {
+    if (verify_window == 3) {
+        add_shifted(1029, verify_window + 1);
+    } else if (verify_window == 4) {
         for (const std::uint32_t visible_end : {128U, 512U, 1029U}) {
-            add_shifted(visible_end, draft_window + 1);
+            add_shifted(visible_end, verify_window + 1);
         }
-    } else if (draft_window == 5) {
+    } else if (verify_window == 5) {
         for (const std::uint32_t visible_end : {128U, 160U, 2054U, 8198U}) {
-            add_shifted(visible_end, draft_window + 1);
+            add_shifted(visible_end, verify_window + 1);
         }
     }
-    return ends;
-}
-
-} // namespace
-
-std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
-                                                      std::uint32_t draft_window) {
-    if (draft_window == 0 || capacity == 0) { return {}; }
-    std::vector<std::uint32_t> ends = mtp_profile_ends(draft_window, draft_window);
+    // instantiate_graph_family builds one executable per topology class and installs the other
+    // profiles of that class through an in-place update, which cannot cross a change of node
+    // count. The attention route turns on the visible-key count where the storage sets a prompt
+    // cutoff (BF16 below 128 keys at four columns, the INT8 family below 256 past eight columns),
+    // so the frontier breaks where the route flips and the class is the profile's route.
+    const std::uint32_t flip_target =
+        verify_route_flip_target(attention, storage, verify_window, capacity);
+    if (flip_target != 0U) { add_shifted(flip_target, verify_window + 1); }
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
-    return graph_profiles_through(capacity - 1, ends);
-}
 
-ops::AttentionHeadGeometry text_attention_geometry(const execution::Parameters& parameters) {
-    const auto& attention = parameters.model.config().text.attention;
-    if (!attention) { throw std::logic_error("Qwen3.5 text model has no attention geometry"); }
-    return {static_cast<std::int32_t>(attention->head_dim),
-            static_cast<std::int32_t>(attention->num_attention_heads),
-            static_cast<std::int32_t>(attention->num_key_value_heads)};
-}
-
-std::vector<GraphExecutionProfile> mtp_wide_graph_profiles(std::uint32_t capacity,
-                                                           std::uint32_t draft_window,
-                                                           std::uint32_t verify_window,
-                                                           std::uint32_t batch_size,
-                                                           ops::AttentionHeadGeometry attention,
-                                                           KvCacheStorage kv_storage) {
-    if (capacity == 0 || draft_window == 0 || verify_window <= draft_window ||
-        verify_window > 15 || batch_size == 0) {
-        throw std::invalid_argument("invalid MTP wide graph dimensions");
-    }
-    const std::uint32_t block = verify_window + 1;
-    const auto topology = [&](std::uint32_t frontier) {
-        // Target verify and MTP alignment both see E+V+1 keys at width V+1.
-        const auto visible = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(frontier) + block));
-        return ops::causal_softmax_attention_topology_class(
-            attention, kv_storage, {1, visible}, static_cast<std::int32_t>(block),
-            static_cast<std::int32_t>(batch_size));
+    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, ends);
+    // Profiles share an executable when every attention call they capture launches the same node
+    // sequence: the target verify and the MTP batch (verify_window + 1 columns up to
+    // max + V + 1) and each autoregressive draft step (one column up to max + V + 2 + step), the
+    // envelopes mtp_causal_attention_envelopes gives them. Past eight verify columns the small-T
+    // attention runs in chunks whose count can change with the window, which the launch shape
+    // carries; an in-place update across a changed count fails at startup.
+    const auto visible = [capacity](std::uint64_t value) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity, value));
     };
-    std::vector<std::uint32_t> ends = mtp_profile_ends(draft_window, verify_window);
-    std::sort(ends.begin(), ends.end());
-    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
-    // Split a range where the attention class changes (it changes once, at a visible-key limit),
-    // so short contexts keep their cheaper route instead of the class at the range's maximum.
-    std::vector<std::uint32_t> split_ends;
-    for (const GraphExecutionProfile range : graph_profiles_through(capacity - 1, ends)) {
-        if (topology(range.min) != topology(range.max)) {
-            std::uint32_t low = range.min;
-            std::uint32_t high = range.max;
-            while (low + 1 < high) {
-                const std::uint32_t middle = low + (high - low) / 2;
-                (topology(middle) == topology(range.min) ? low : high) = middle;
-            }
-            split_ends.push_back(low);
-        }
-        split_ends.push_back(range.max);
-    }
-    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, split_ends);
+    std::vector<std::vector<int>> signatures;
     for (GraphExecutionProfile& profile : profiles) {
-        profile.topology_class = topology(profile.max);
+        std::vector<int> signature{launch_shape(
+            attention, storage, verify_window + 1U,
+            visible(static_cast<std::uint64_t>(profile.max) + verify_window + 1ULL))};
+        for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
+            signature.push_back(launch_shape(
+                attention, storage, 1U,
+                visible(static_cast<std::uint64_t>(profile.max) + verify_window + step + 2ULL)));
+        }
+        const auto found = std::find(signatures.begin(), signatures.end(), signature);
+        profile.topology_class = static_cast<std::uint32_t>(found - signatures.begin());
+        if (found == signatures.end()) { signatures.push_back(std::move(signature)); }
     }
     return profiles;
 }
@@ -157,14 +195,11 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
                                                          std::uint32_t capacity,
                                                          std::uint32_t draft_window,
                                                          std::uint32_t batch_size) {
-    if (capacity == 0 || draft_window == 0 || draft_window > 15) {
+    if (capacity == 0 || draft_window == 0 || draft_window > 63 ||
+        (draft_window > 15 && batch_size != 1)) {
         throw std::invalid_argument("invalid masked draft graph dimensions");
     }
     if (is_sparse_draft_backend(backend)) {
-        // DFlash2 and DSpine add their own proposal nodes to the round (the candidate selector, or
-        // the code bridge, the refinement GEMMs and the chain walk). One executable per width range
-        // is what keeps every captured definition self-consistent, because the draft's own routes
-        // change with the visible context inside a range.
         auto profiles = graph_profiles_through(capacity - 1, {96, 511, 2047, 8191, 32767});
         for (std::size_t i = 0; i < profiles.size(); ++i) {
             profiles[i].topology_class = static_cast<std::uint32_t>(i);
@@ -177,7 +212,7 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
             capacity, static_cast<std::uint64_t>(profile.max) + draft_window + 1ULL));
         const bool split_swa           = profile.max > 96U;
         const bool chunked_target =
-            dflash_target_uses_chunked_small_t(draft_window, batch_size, target_max);
+            verify_uses_chunked_small_t(draft_window, batch_size, target_max);
         profile.topology_class = (chunked_target ? 2U : 0U) | (split_swa ? 1U : 0U);
     }
     return profiles;

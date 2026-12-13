@@ -4,23 +4,18 @@
 #include "artifact/schema.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
-
-#include <string>
-#include <system_error>
 #else
-#include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,30 +26,62 @@ namespace {
 
 #ifdef _WIN32
 
-// Same exception type as the POSIX branch so callers see one error contract on every platform.
-[[noreturn]] void fail(const std::filesystem::path& path, const char* operation,
-                       DWORD error = ::GetLastError()) {
-    throw ArtifactError(path.string() + ": " + operation + ": " +
-                        std::system_category().message(static_cast<int>(error)) + " (" +
-                        std::to_string(error) + ")");
+[[noreturn]] void fail(const std::filesystem::path& path, const char* operation, DWORD error) {
+    throw ArtifactError(path.string() + ": " + operation + ": Win32 error " +
+                        std::to_string(static_cast<unsigned long>(error)));
 }
 
-// A per-request event keeps GetOverlappedResult from waiting on the shared file handle, which
-// is signalled by any completion on that handle and is therefore unreliable under concurrency.
-class OverlappedEvent {
-public:
-    OverlappedEvent() : event_(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-    ~OverlappedEvent() {
-        if (event_ != nullptr) { ::CloseHandle(event_); }
+HANDLE handle(void* value) noexcept { return static_cast<HANDLE>(value); }
+
+// POSIX open() does not stop another process or handle from replacing, renaming or deleting the
+// file; share every access so a Reader behaves the same way on Windows.
+constexpr DWORD kShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+struct EventHandle {
+    HANDLE value = nullptr;
+    ~EventHandle() {
+        if (value != nullptr) { ::CloseHandle(value); }
     }
-    OverlappedEvent(const OverlappedEvent&)            = delete;
-    OverlappedEvent& operator=(const OverlappedEvent&) = delete;
-
-    [[nodiscard]] HANDLE get() const noexcept { return event_; }
-
-private:
-    HANDLE event_;
 };
+
+// One manual-reset event per calling thread so overlapped reads never pay CreateEventW/CloseHandle
+// per call while still isolating each thread's in-flight request from every other thread's.
+HANDLE thread_read_event(const std::filesystem::path& path) {
+    thread_local EventHandle event;
+    if (event.value == nullptr) {
+        event.value = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (event.value == nullptr) { fail(path, "CreateEventW", ::GetLastError()); }
+    } else if (!::ResetEvent(event.value)) {
+        fail(path, "ResetEvent", ::GetLastError());
+    }
+    return event.value;
+}
+
+// One positional overlapped read. Overlapped I/O carries the offset and does not take the kernel
+// file-object lock, so concurrent reads on the same handle run in parallel like POSIX pread().
+// Each call waits on its calling thread's own event: without one GetOverlappedResult waits on the
+// file handle, which any completed request on it signals, so a thread whose read was still in
+// flight while another thread's finished would take 0 bytes and leave the read writing into a dead
+// OVERLAPPED.
+DWORD positional_read(HANDLE file, std::uint64_t offset, std::byte* destination, DWORD count,
+                      const std::filesystem::path& path, const char* operation) {
+    OVERLAPPED request{};
+    request.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
+    request.OffsetHigh = static_cast<DWORD>(offset >> 32U);
+    request.hEvent     = thread_read_event(path);
+    DWORD read         = 0;
+    if (!::ReadFile(file, destination, count, &read, &request)) {
+        const DWORD error = ::GetLastError();
+        if (error == ERROR_HANDLE_EOF) { return 0; }
+        if (error != ERROR_IO_PENDING) { fail(path, operation, error); }
+        if (!::GetOverlappedResult(file, &request, &read, TRUE)) {
+            const DWORD final_error = ::GetLastError();
+            if (final_error == ERROR_HANDLE_EOF) { return 0; }
+            fail(path, operation, final_error);
+        }
+    }
+    return read;
+}
 
 #else
 
@@ -76,57 +103,44 @@ off_t file_offset(std::uint64_t offset) {
 #ifdef _WIN32
 
 InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
-    HANDLE opened = ::CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (opened == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW"); }
-    handle_ = opened;
-
-    // Mirrors the S_ISREG check of the POSIX branch: reject pipes, character devices and the like.
-    if (::GetFileType(opened) != FILE_TYPE_DISK) {
-        ::CloseHandle(opened);
-        handle_ = nullptr;
+    const HANDLE file = ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                                      nullptr);
+    if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW", ::GetLastError()); }
+    file_ = file;
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (!::GetFileInformationByHandle(file, &information)) {
+        const DWORD error = ::GetLastError();
+        ::CloseHandle(file);
+        file_ = nullptr;
+        fail(path_, "GetFileInformationByHandle", error);
+    }
+    if ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        ::CloseHandle(file);
+        file_ = nullptr;
         throw ArtifactError(path_.string() + ": expected a regular file");
     }
-
-    LARGE_INTEGER size{};
-    if (!::GetFileSizeEx(opened, &size)) {
-        const DWORD error = ::GetLastError();
-        ::CloseHandle(opened);
-        handle_ = nullptr;
-        fail(path_, "GetFileSizeEx", error);
-    }
-    bytes_ = static_cast<std::uint64_t>(size.QuadPart);
+    bytes_ = (static_cast<std::uint64_t>(information.nFileSizeHigh) << 32U) |
+             information.nFileSizeLow;
 }
 
 InputFile::~InputFile() {
-    if (direct_handle_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(direct_handle_)); }
-    if (handle_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(handle_)); }
+    if (direct_file_ != nullptr) { ::CloseHandle(handle(direct_file_)); }
+    if (file_ != nullptr) { ::CloseHandle(handle(file_)); }
 }
 
 void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destination) const {
     if (offset > bytes_ || destination.size() > bytes_ - offset) {
         throw ArtifactError(path_.string() + ": read exceeds file length");
     }
-    const HANDLE handle = static_cast<HANDLE>(handle_);
     while (!destination.empty()) {
         const auto count =
             static_cast<DWORD>(std::min<std::size_t>(destination.size(), 64ULL * 1024 * 1024));
-        // handle_ was opened without FILE_FLAG_OVERLAPPED, so this ReadFile blocks until the
-        // read completes; the OVERLAPPED offset still selects the start position (a pread
-        // equivalent), so concurrent callers do not disturb each other through the file pointer.
-        OVERLAPPED overlapped{};
-        overlapped.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-        overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-
-        DWORD read = 0;
-        if (!::ReadFile(handle, destination.data(), count, &read, &overlapped)) {
-            const DWORD error = ::GetLastError();
-            if (error != ERROR_HANDLE_EOF) { fail(path_, "ReadFile", error); }
-            read = 0;
-        }
-        if (!read) { throw ArtifactError(path_.string() + ": unexpected EOF"); }
+        const DWORD read =
+            positional_read(handle(file_), offset, destination.data(), count, path_, "ReadFile");
+        if (read == 0) { throw ArtifactError(path_.string() + ": unexpected EOF"); }
         offset += read;
-        destination = destination.subspan(static_cast<std::size_t>(read));
+        destination = destination.subspan(read);
     }
 }
 
@@ -136,47 +150,30 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
         throw ArtifactError(path_.string() + ": unaligned direct read");
     }
     if (destination.empty()) { return 0; }
-    if (direct_handle_ == nullptr) {
-        // FILE_FLAG_NO_BUFFERING is the O_DIRECT equivalent: offsets, lengths and buffer
-        // addresses must be sector aligned, which kPayloadAlignment (4096) guarantees.
-        HANDLE opened = ::CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                      OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING |
-                                          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
-                                      nullptr);
-        if (opened == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW direct"); }
-        direct_handle_ = opened;
+    std::unique_lock lock(direct_open_);
+    if (direct_file_ == nullptr) {
+        // FILE_FLAG_NO_BUFFERING is the Windows O_DIRECT: sector-aligned offsets, sizes and
+        // buffers, which the checks above already guarantee for the 4096-byte payload alignment.
+        const HANDLE file = ::CreateFileW(
+            path_.c_str(), GENERIC_READ, kShareMode, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED |
+                FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW direct", ::GetLastError()); }
+        direct_file_ = file;
     }
-    const HANDLE handle = static_cast<HANDLE>(direct_handle_);
-
-    // The direct handle is overlapped, so each ReadFile either completes immediately or must be
-    // waited on through GetOverlappedResult. Requests are chunked at 1 GiB so every byte count
-    // fits the DWORD nNumberOfBytesToRead parameter. A short final block (or EOF) ends the loop.
-    std::size_t total = 0;
+    lock.unlock();
+    // ReadFile takes a DWORD count; stay a whole number of aligned blocks below 4 GiB.
+    constexpr std::size_t kMaximumRequest = 1ULL << 30U;
+    std::size_t total                     = 0;
     while (total < destination.size()) {
-        constexpr std::size_t max_read = std::size_t{1} << 30;
-        const auto amount = static_cast<DWORD>(std::min(max_read, destination.size() - total));
-        const std::uint64_t block_offset = offset + total;
-
-        OverlappedEvent event;
-        if (event.get() == nullptr) { fail(path_, "CreateEventW"); }
-        OVERLAPPED overlapped{};
-        overlapped.Offset     = static_cast<DWORD>(block_offset & 0xffffffffULL);
-        overlapped.OffsetHigh = static_cast<DWORD>(block_offset >> 32U);
-        overlapped.hEvent     = event.get();
-
-        DWORD bytes = 0;
-        if (!::ReadFile(handle, destination.data() + total, amount, &bytes, &overlapped)) {
-            DWORD error = ::GetLastError();
-            if (error == ERROR_IO_PENDING) {
-                error = ::GetOverlappedResult(handle, &overlapped, &bytes, TRUE) ? ERROR_SUCCESS
-                                                                                 : ::GetLastError();
-            }
-            if (error == ERROR_HANDLE_EOF) { break; }
-            if (error != ERROR_SUCCESS) { fail(path_, "direct ReadFile", error); }
-        }
-        total += bytes;
-        if (bytes != amount) { break; }
+        const auto count =
+            static_cast<DWORD>(std::min<std::size_t>(destination.size() - total, kMaximumRequest));
+        const DWORD read = positional_read(handle(direct_file_), offset + total,
+                                           destination.data() + total, count, path_,
+                                           "direct ReadFile");
+        total += read;
+        if (read != count) { break; }
     }
     return total;
 }
@@ -233,9 +230,16 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
         throw ArtifactError(path_.string() + ": unaligned or oversized direct read");
     }
     if (destination.empty()) { return 0; }
-    if (direct_fd_ < 0) {
-        direct_fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-        if (direct_fd_ < 0) { fail(path_, "open direct"); }
+    {
+        const std::lock_guard lock(direct_open_);
+        if (direct_fd_ < 0) {
+            int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            // A filesystem without O_DIRECT (tmpfs, a RAM disk) reads the same bytes through the
+            // page cache.
+            if (fd < 0 && errno == EINVAL) { fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC); }
+            if (fd < 0) { fail(path_, "open direct"); }
+            direct_fd_ = fd;
+        }
     }
     ssize_t read;
     do {

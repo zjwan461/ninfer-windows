@@ -1,7 +1,10 @@
+#include "ops/linear/common/route_table.h"
+#include "ops/gdn_input_proj/fp8/fp8_gdn_conv_plan_unified.h"
 #include "core/weight.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_conv_plan.h"
 
 #include "core/layout.h"
+#include "ninfer/ops/batch_rows.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_input_plan.h"
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ops/linear/fp8/fp8_a8_plan.h"
@@ -82,14 +85,14 @@ void launch_projection(const Tensor& x, const Weight& weight, Tensor& projected,
 Fp8GdnConvPlan fp8_gdn_snapshot_resolve_plan(LinearPolicy policy, std::int32_t width,
                                              std::int32_t batch_size) {
     require_policy(policy, "fp8 GDN snapshot");
-    if (width <= 0 || batch_size <= 0 || batch_size > 8 || (batch_size > 1 && width > 16)) {
+    if (!batch_rows_admitted(width, batch_size) || (batch_size > 1 && width > 16)) {
         throw std::invalid_argument("fp8 GDN snapshot: invalid B/W domain");
     }
     if (batch_size == 1) {
-        if (allows_a8(policy) && width >= 10) { return {Fp8GdnConvScheduleId::MaterializedA8}; }
+        if (allows_a8(policy) && width >= 17) { return {Fp8GdnConvScheduleId::MaterializedA8}; }
         return b1_a16_plan(width);
     }
-    if (allows_a8(policy) && width * batch_size >= 9) {
+    if (allows_a8(policy) && width * batch_size >= 17) {
         return {Fp8GdnConvScheduleId::MaterializedA8};
     }
     return {Fp8GdnConvScheduleId::MaterializedA16};
@@ -98,18 +101,30 @@ Fp8GdnConvPlan fp8_gdn_snapshot_resolve_plan(LinearPolicy policy, std::int32_t w
 Fp8GdnConvPlan fp8_gdn_record_resolve_plan(LinearPolicy policy, std::int32_t width,
                                            std::int32_t batch_size) {
     require_policy(policy, "fp8 GDN record");
-    if (width < 2 || width > 16 || batch_size <= 0 || batch_size > 8) {
+    if (width < 2 || width > 64 || batch_size <= 0 || batch_size > 8 ||
+        (batch_size > 1 && width > 16)) {
         throw std::invalid_argument("fp8 GDN record: invalid B/W domain");
     }
     // Record and snapshot must choose the same arithmetic for the same physical block.
     return fp8_gdn_snapshot_resolve_plan(policy, width, batch_size);
 }
 
+// Upstream registers the record route only through W=16, where this line's reaches W=64 for one
+// sequence. Wider blocks stay on this line's routes for the snapshot too, so that record and
+// snapshot keep one arithmetic for the same block.
+constexpr std::int32_t kUnifiedMaxWidth = 16;
+
+bool unified_route(std::int32_t width) {
+    return width <= kUnifiedMaxWidth &&
+           fused_route_table("unified/fp8_gdn_input", width) == LinearRouteTable::Unified;
+}
+
 } // namespace
 
-std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy, std::int32_t batch_size,
-                                                      std::int32_t min_width,
-                                                      std::int32_t max_width) {
+static std::size_t fp8_gdn_snapshot_workspace_capacity_bytes_own(LinearPolicy policy,
+                                                                 std::int32_t batch_size,
+                                                                 std::int32_t min_width,
+                                                                 std::int32_t max_width) {
     if (min_width <= 0 || max_width < min_width) {
         throw std::invalid_argument("fp8 GDN snapshot workspace: invalid width interval");
     }
@@ -129,15 +144,50 @@ std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy, std::
                              batch_size * max_width);
 }
 
-std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy, std::int32_t batch_size,
-                                                    std::int32_t min_width,
-                                                    std::int32_t max_width) {
+std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy, std::int32_t batch_size,
+                                                      std::int32_t min_width,
+                                                      std::int32_t max_width) {
+    return capacity_by_table(
+        min_width, max_width,
+        [](std::int32_t width) {
+            return unified_route(width) ? LinearRouteTable::Unified : LinearRouteTable::Legacy;
+        },
+        [&](LinearRouteTable table, std::int32_t first, std::int32_t last) {
+            return table == LinearRouteTable::Unified
+                       ? unified::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size,
+                                                                            first, last)
+                       : fp8_gdn_snapshot_workspace_capacity_bytes_own(policy, batch_size, first,
+                                                                       last);
+        });
+}
+
+static std::size_t fp8_gdn_record_workspace_capacity_bytes_own(LinearPolicy policy,
+                                                               std::int32_t batch_size,
+                                                               std::int32_t min_width,
+                                                               std::int32_t max_width) {
     if (min_width < 2 || max_width < min_width) {
         throw std::invalid_argument("fp8 GDN record workspace: invalid width interval");
     }
     (void)fp8_gdn_record_resolve_plan(policy, min_width, batch_size);
     const Fp8GdnConvPlan maximum = fp8_gdn_record_resolve_plan(policy, max_width, batch_size);
     return record_capacity(maximum, batch_size * max_width);
+}
+
+std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy, std::int32_t batch_size,
+                                                    std::int32_t min_width,
+                                                    std::int32_t max_width) {
+    return capacity_by_table(
+        min_width, max_width,
+        [](std::int32_t width) {
+            return unified_route(width) ? LinearRouteTable::Unified : LinearRouteTable::Legacy;
+        },
+        [&](LinearRouteTable table, std::int32_t first, std::int32_t last) {
+            return table == LinearRouteTable::Unified
+                       ? unified::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, first,
+                                                                          last)
+                       : fp8_gdn_record_workspace_capacity_bytes_own(policy, batch_size, first,
+                                                                     last);
+        });
 }
 
 namespace {
@@ -199,6 +249,12 @@ void fp8_gdn_snapshot_dispatch(const Tensor& x, const Weight& weight, const Tens
                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                LinearPolicy policy, WorkspaceArena& workspace,
                                cudaStream_t stream) {
+    if (unified_route(x.ne[1])) {
+        unified::fp8_gdn_snapshot_dispatch(x, weight, conv_weight, conv_states, valid_columns,
+                                           initial_slot, snapshot_base_slot, query, key, value, z,
+                                           policy, workspace, stream);
+        return;
+    }
     launch_snapshot_plan(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, snapshot_base_slot, query,
         key, value, z, fp8_gdn_snapshot_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream);
@@ -209,6 +265,12 @@ void fp8_gdn_record_dispatch(const Tensor& x, const Weight& weight, const Tensor
                              const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
                              Tensor& key, Tensor& value, Tensor& z, LinearPolicy policy,
                              WorkspaceArena& workspace, cudaStream_t stream) {
+    if (unified_route(x.ne[1])) {
+        unified::fp8_gdn_record_dispatch(x, weight, conv_weight, conv_states, valid_columns,
+                                         initial_slot, conv_record, query, key, value, z, policy,
+                                         workspace, stream);
+        return;
+    }
     launch_record_plan(x, weight, conv_weight, conv_states, valid_columns, initial_slot,
                        conv_record, query, key, value, z,
                        fp8_gdn_record_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream);

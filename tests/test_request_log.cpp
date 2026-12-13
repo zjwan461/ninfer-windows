@@ -43,6 +43,7 @@ int main() {
                       "request log accepted the model artifact as its output path");
 
     ServeOptions options;
+    options.build_version                  = "0.12.0-test+v0.12.0-test-3-gabc1234";
     options.artifact_path                  = "/models/qwen3_6_27b.ninfer";
     options.host                           = "127.0.0.1";
     options.port                           = 8123;
@@ -57,14 +58,14 @@ int main() {
     options.speculative.backend            = ninfer::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens       = 3;
     options.speculative.proposal_head      = ninfer::ProposalHead::Optimized;
-    options.speculative.ngram.mode         = ninfer::NgramDraftMode::Chain;
-    options.speculative.ngram.max_drafts   = 12;
     options.enable_vision                  = false;
     options.allow_prefix_reuse             = true;
     options.preserve_thinking              = true;
     options.default_thinking_budget        = 512;
+    options.reasoning_loop                 = ninfer::ReasoningLoopAction::Conclude;
     options.sampling_overrides.temperature = 0.6F;
     options.startup_argv = {"ninfer-serve", options.artifact_path, "--api-key", "<redacted>"};
+    options.effective_arguments = {"--api-key", "<redacted>", "--max-context", "8192"};
 
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path                                   = options.artifact_path;
@@ -77,13 +78,14 @@ int main() {
     engine_options.kv_cache                                        = options.kv_cache;
     engine_options.speculative                                     = options.speculative;
     engine_options.enable_vision                                   = options.enable_vision;
-    engine_options.use_cuda_graph                                  = options.use_cuda_graph;
+    engine_options.cuda_graph_mode                                 = options.cuda_graph_mode;
     engine_options.context_cache.device_state_slots                = 2;
     engine_options.context_cache.host_state_slots                  = 3;
     engine_options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;
     engine_options.context_cache.max_private_continuations         = 4;
     engine_options.context_cache.max_shared_prefixes               = 2;
     engine_options.context_cache.max_long_anchors_per_continuation = 2;
+    engine_options.context_cache.max_cache_markers_per_request     = 4;
 
     const ninfer::ModelSamplingDefaults sampling_defaults{
         .thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
@@ -101,6 +103,7 @@ int main() {
     load.peak_staging_bytes   = 128;
     load.device_object_count  = 42;
     load.host_object_count    = 6;
+    load.rope.native_context  = 262144;
     load.context_cost         = {
                 .transfer_source   = ninfer::ContextCostPresetSource::External,
                 .prefill_source    = ninfer::ContextCostPresetSource::CompiledDefault,
@@ -136,10 +139,14 @@ int main() {
     memory.available_after_startup_bytes     = 180;
     memory.planned_slack_bytes               = 100;
     memory.cuda_graph_allowance_bytes        = 600;
+    memory.cuda_graph_measured_bytes         = 450;
     memory.kv_payload_bytes                  = 400;
     memory.host_state_capacity_slots         = 3;
     memory.host_state_occupied_slots         = 1;
-    memory.host_kv_capacity_bytes            = 64ULL << 20;
+    memory.host_state_image_bytes            = 195897344;
+    memory.host_kv_page_group_bytes          = 4194304;
+    memory.host_cache_budget_bytes           = 24ULL << 20;
+    memory.host_kv_capacity_bytes            = 12ULL << 20;
     memory.host_kv_occupied_bytes            = 8ULL << 20;
 
     ServerLogEnvironment environment;
@@ -161,6 +168,8 @@ int main() {
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
     failures += check(server.at("event") == "server_start", "server event mismatch");
+    failures += check(server.at("version") == "0.12.0-test+v0.12.0-test-3-gabc1234",
+                      "server_start must record the build version");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
     failures += check(server.at("artifact").at("architecture") == "Qwen3_5ForCausalLM",
@@ -179,8 +188,12 @@ int main() {
         check(server.at("engine").at("log_stats_interval_ms") == 2500, "stats interval missing");
     failures += check(server.at("server").at("request_log_jsonl") == "requests.jsonl",
                       "request log path missing");
+    failures += check(server.at("server").at("structured_output_instruction") == true,
+                      "structured-output instruction setting missing");
     failures += check(server.at("server").at("default_thinking_budget") == 512,
                       "server thinking budget missing");
+    failures += check(server.at("server").at("reasoning_loop") == "conclude",
+                      "server reasoning-loop guard missing");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
     options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
     engine_options.kv_cache = options.kv_cache;
@@ -203,12 +216,6 @@ int main() {
                       "speculative backend missing");
     failures +=
         check(server.at("engine").at("proposal_head") == "optimized", "proposal head missing");
-    failures += check(server.at("engine").at("ngram").at("mode") == "chain" &&
-                          server.at("engine").at("ngram").at("max_drafts") == 12 &&
-                          server.at("engine").at("ngram").at("match_tokens") == 8 &&
-                          server.at("engine").at("ngram").at("min_drafts") == 1 &&
-                          server.at("engine").at("ngram").at("pool_bytes") == 16ULL << 20U,
-                      "n-gram options missing");
     failures += check(
         server.at("engine").at("context_cost").at("transfer_source") == "external" &&
             server.at("engine").at("context_cost").at("prefill_source") == "compiled-default" &&
@@ -223,7 +230,9 @@ int main() {
             server.at("engine").at("context_cache").at("host_state_slots") == 3 &&
             server.at("engine").at("context_cache").at("host_kv_capacity_bytes") == (64ULL << 20) &&
             server.at("engine").at("context_cache").at("max_private_continuations") == 4 &&
-            server.at("engine").at("context_cache").at("max_shared_prefixes") == 2,
+            server.at("engine").at("context_cache").at("max_shared_prefixes") == 2 &&
+            server.at("engine").at("context_cache").at("mode") == "legacy" &&
+            server.at("engine").at("context_cache").at("hybrid").is_null(),
         "resolved context-cache configuration missing");
     failures += check(server.at("server").at("default_preserve_thinking") == true,
                       "server preserve-thinking default missing");
@@ -244,6 +253,39 @@ int main() {
                   server.at("memory").at("vision_workspace").at("handoff_capacity_bytes") == 200 &&
                   server.at("memory").at("vision_workspace").at("handoff_peak_bytes") == 150,
               "Vision workspace layout missing");
+    failures += check(server.at("memory").at("cuda_graph_measured_bytes") == 450,
+                      "server_start memory does not report the measured CUDA Graph bytes");
+    ninfer::MemorySummary saturated = memory;
+    saturated.cuda_graph_measured_bytes.reset();
+    const Json saturated_server = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias", load,
+        saturated, environment, std::uint64_t{123456}));
+    failures += check(saturated_server.at("memory").at("cuda_graph_measured_bytes").is_null(),
+                      "CUDA Graph bytes measured with no free memory left are not reported null");
+    failures += check(server.at("engine").at("rope") ==
+                          Json{{"type", "none"}, {"factor", 1.0}, {"native_context", 262144}},
+                      "server_start does not report the unscaled rotation");
+    ninfer::LoadSummary yarn_load = load;
+    yarn_load.rope = ninfer::RopeScalingSummary{.type           = ninfer::RopeScalingType::Yarn,
+                                                .factor         = 2.25F,
+                                                .native_context = 262144};
+    const Json yarn_server = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias",
+        yarn_load, memory, environment, std::uint64_t{123456}));
+    failures += check(yarn_server.at("engine").at("rope") ==
+                          Json{{"type", "yarn"}, {"factor", 2.25}, {"native_context", 262144}},
+                      "server_start does not report the resolved YaRN rotation");
+    ninfer::LoadSummary interpolated_load = load;
+    interpolated_load.rope =
+        ninfer::RopeScalingSummary{.type           = ninfer::RopeScalingType::Interpolation,
+                                   .factor         = 8.0F,
+                                   .native_context = 131072};
+    const Json interpolated_server = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias",
+        interpolated_load, memory, environment, std::uint64_t{123456}));
+    failures += check(interpolated_server.at("engine").at("rope") ==
+                          Json{{"type", "interpolation"}, {"factor", 8.0}, {"native_context", 131072}},
+                      "server_start does not report the resolved position interpolation");
     failures += check(server.at("memory").at("cuda_graph_allowance_bytes") == 600,
                       "CUDA Graph allowance missing");
     failures += check(server.at("memory").at("runtime_reservation_bytes") == 1600 &&
@@ -254,24 +296,37 @@ int main() {
                       "adaptive KV memory ledger missing");
     failures += check(server.at("memory").at("host_state_capacity_slots") == 3 &&
                           server.at("memory").at("host_state_occupied_slots") == 1 &&
-                          server.at("memory").at("host_kv_capacity_bytes") == (64ULL << 20) &&
+                          server.at("memory").at("host_state_image_bytes") == 195897344 &&
+                          server.at("memory").at("host_kv_page_group_bytes") == 4194304 &&
+                          server.at("memory").at("host_cache_budget_bytes") == (24ULL << 20) &&
+                          server.at("memory").at("host_kv_capacity_bytes") == (12ULL << 20) &&
                           server.at("memory").at("host_kv_occupied_bytes") == (8ULL << 20),
                       "Host context-cache memory ledger missing");
     failures += check(server.dump().find("must-not-appear") == std::string::npos,
                       "server JSON leaked the API key");
     failures += check(server.at("argv").at(3) == "<redacted>",
                       "server argv did not retain the redaction marker");
+    failures += check(server.at("arguments").size() == 4 &&
+                          server.at("arguments").at(3) == "8192",
+                      "server_start did not record the merged arguments");
 
     GenerationRequest request;
-    request.max_tokens = 4096;
+    // A derived budget: the parse-time context bound is replaced by what was actually submitted.
+    request.max_tokens           = 65536;
+    request.derive_output_budget = true;
+    request.bad_words            = {"<message", "<daily_persona"};
     request.messages.resize(2);
     request.messages.front().content.push_back(ContentPart{.kind = ContentKind::Image});
 
     PreparedRequest prepared;
+    prepared.requested_output_tokens                   = 4096;
     prepared.enable_thinking                           = true;
     prepared.thinking_budget                           = 256;
+    prepared.effective_thinking_budget                 = 256;
     prepared.reasoning_effort                          = ninfer::ReasoningEffort::XHigh;
+    prepared.requested_reasoning_effort                = RequestedReasoningEffort::XHigh;
     prepared.preserve_thinking                         = true;
+    prepared.requested_preserve_thinking               = true;
     prepared.sampling.temperature                      = 0.6F;
     prepared.sampling.top_p                            = 0.95F;
     prepared.sampling.top_k                            = 20;
@@ -317,11 +372,38 @@ int main() {
                       "request output budget missing");
     failures += check(started.at("request").at("enable_thinking") == true,
                       "resolved thinking mode missing");
+    failures += check(started.at("request").at("bad_word_count") == 2,
+                      "the request's banned-word count is missing");
     failures += check(started.at("request").at("thinking_budget") == 256,
                       "resolved thinking budget missing");
+    failures += check(started.at("request").at("effective_thinking_budget") == 256,
+                      "resolved effective thinking budget missing");
     failures += check(started.at("request").at("requested_reasoning_effort") == "xhigh" &&
                           !started.at("request").contains("resolved_reasoning_effort"),
                       "requested and resolved reasoning effort are not distinguished");
+
+    // A request that stated neither effort nor preserve_thinking but got the server
+    // --reasoning-effort/--preserve-thinking defaults applied still resolves
+    // prepared.reasoning_effort/preserve_thinking (the template and Responses state need concrete
+    // values to run with), so the start record must read the separate requested_* fields, or a
+    // server policy gets logged as if the client had asked for it.
+    PreparedRequest server_defaulted;
+    server_defaulted.requested_output_tokens = prepared.requested_output_tokens;
+    server_defaulted.enable_thinking         = prepared.enable_thinking;
+    server_defaulted.thinking_budget         = prepared.thinking_budget;
+    server_defaulted.effective_thinking_budget = prepared.effective_thinking_budget;
+    server_defaulted.reasoning_effort        = prepared.reasoning_effort;
+    server_defaulted.preserve_thinking       = prepared.preserve_thinking;
+    // requested_reasoning_effort and requested_preserve_thinking stay unset: the resolved values
+    // above came from the server default, not a client choice.
+    const RequestLogContext defaulted_context =
+        make_request_log_context(9, "openai_chat_completions", request, metadata, server_defaulted);
+    const Json defaulted_started =
+        Json::parse(format_request_start_json("serve-test", 2000, defaulted_context));
+    failures += check(defaulted_started.at("request").at("requested_reasoning_effort").is_null(),
+                      "a server-defaulted reasoning effort was logged as client-requested");
+    failures += check(defaulted_started.at("request").at("preserve_thinking").is_null(),
+                      "a server-defaulted preserve_thinking was logged as client-requested");
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,
                       "resolved preserve-thinking metadata missing");
@@ -409,10 +491,17 @@ int main() {
     outcome.metrics.speculative_accepted_tokens       = 720;
     outcome.metrics.speculative_fallback_steps        = 2;
     outcome.metrics.speculative_accepted_per_position = {290, 240, 190};
-    outcome.metrics.speculative_verify_window         = 15;
-    outcome.metrics.speculative_wide_rounds           = 40;
-    outcome.metrics.speculative_ngram_draft_tokens    = 210;
-    outcome.metrics.speculative_ngram_accepted_tokens = 95;
+    outcome.metrics.ngram_archive_rounds              = 7;
+    outcome.metrics.ngram_archive_drafted_tokens      = 441;
+    outcome.metrics.ngram_archive_accepted_tokens     = 400;
+    outcome.metrics.ngram_archive                     = {.enabled       = true,
+                                                         .bound         = true,
+                                                         .published     = true,
+                                                         .generation    = 3,
+                                                         .sources       = 12,
+                                                         .session_bytes = 1024,
+                                                         .total_bytes   = 4096,
+                                                         .sampling_seed = 0};
     outcome.metrics.materialization                   = {
                           .predicted_now_ns           = 200000,
                           .predicted_future_loss_ns   = 50000,
@@ -433,8 +522,10 @@ int main() {
                           .search_renewals            = 1,
                           .search_discovery_used      = true,
                           .search_overshoot_ns        = 0,
+                          .best_reuse_prompt_tokens   = 4096,
     };
-    outcome.thinking = ninfer::ThinkingBudgetStats{.configured_budget     = 256,
+    outcome.thinking = ninfer::ThinkingBudgetStats{.requested_budget      = 256,
+                                                   .effective_budget      = 256,
                                                    .model_thinking_tokens = 256,
                                                    .injected_tokens       = 19,
                                                    .applied               = true};
@@ -444,7 +535,8 @@ int main() {
                           done.at("materialization").at("first_improvement_ns") == 2000 &&
                           done.at("materialization").at("search_granted_ns") == 8000 &&
                           done.at("materialization").at("search_renewals") == 1 &&
-                          done.at("materialization").at("search_discovery_used") == true,
+                          done.at("materialization").at("search_discovery_used") == true &&
+                          done.at("materialization").at("best_reuse_prompt_tokens") == 4096,
                       "materialization search quality or cumulative budget diagnostics missing");
     failures +=
         check(done.at("result").at("finish_reason") == "output_limit", "finish reason missing");
@@ -454,10 +546,61 @@ int main() {
     failures += check(done.at("result").at("prefix_reuse_path") == "private_turn_closure",
                       "prefix reuse path missing");
     failures += check(done.at("result").at("thinking_budget") == 256 &&
+                          done.at("result").at("effective_thinking_budget") == 256 &&
                           done.at("result").at("model_thinking_tokens") == 256 &&
                           done.at("result").at("thinking_control_tokens") == 19 &&
                           done.at("result").at("thinking_control_applied") == true,
                       "thinking-control result accounting missing");
+    failures += check(done.at("result").at("bad_words_rewinds") == 0 &&
+                          done.at("result").at("bad_words_dropped_tokens") == 0 &&
+                          done.at("result").at("bad_words_rewind_seconds") == 0.0 &&
+                          render_request_done(context, outcome).message.find("bad_words") ==
+                              std::string::npos,
+                      "a request without rewinds reported banned-word rewinds");
+    {
+        auto rewound      = outcome;
+        rewound.bad_words = ninfer::BadWordsStats{
+            .rewinds = 3, .dropped_tokens = 7, .rewind_seconds = 0.0425};
+        const Json rewound_done =
+            Json::parse(format_request_done_json("serve-test", 3001, context, rewound));
+        failures += check(rewound_done.at("result").at("bad_words_rewinds") == 3 &&
+                              rewound_done.at("result").at("bad_words_dropped_tokens") == 7 &&
+                              rewound_done.at("result").at("bad_words_rewind_seconds") == 0.0425,
+                          "done JSON log did not record the banned-word rewinds");
+        failures += check(render_request_done(context, rewound)
+                                  .message.find("| bad_words 3 rewinds, 7 dropped, 42.5 ms") !=
+                              std::string::npos,
+                          "operational done log did not show the banned-word rewinds");
+    }
+    failures += check(done.at("result").at("reasoning_loop_detected") == false &&
+                          done.at("result").at("reasoning_loop_thinking_tokens") == 0 &&
+                          render_request_done(context, outcome).message.find("reasoning loop") ==
+                              std::string::npos,
+                      "an unfired reasoning-loop guard was reported");
+    {
+        // No budget: the guard concluded after 2,048 thinking tokens at 40 % coverage.
+        auto looped     = outcome;
+        looped.thinking = ninfer::ThinkingBudgetStats{.model_thinking_tokens = 2048,
+                                                      .injected_tokens       = 19,
+                                                      .applied               = true,
+                                                      .loop_detected         = true,
+                                                      .loop_thinking_tokens  = 2048,
+                                                      .loop_coverage         = 0.4F};
+        const Json looped_done =
+            Json::parse(format_request_done_json("serve-test", 3001, context, looped));
+        failures += check(
+            looped_done.at("result").at("thinking_budget").is_null() &&
+                looped_done.at("result").at("model_thinking_tokens") == 2048 &&
+                looped_done.at("result").at("reasoning_loop_detected") == true &&
+                looped_done.at("result").at("reasoning_loop_thinking_tokens") == 2048 &&
+                std::abs(looped_done.at("result").at("reasoning_loop_coverage").get<double>() -
+                         0.4) < 1.0e-6,
+            "done JSON log did not record the reasoning-loop firing");
+        failures += check(render_request_done(context, looped)
+                                  .message.find("reasoning loop after 2,048 thinking tokens (40% "
+                                                "repeated), concluded") != std::string::npos,
+                          "operational done log did not show the reasoning-loop firing");
+    }
     failures +=
         check(done.at("result").at("tool_call_parse").at("marker_seen") == false &&
                   done.at("result").at("tool_call_parse").at("structured_call_count") == 0 &&
@@ -478,6 +621,12 @@ int main() {
         check(done.at("timings_seconds").at("ttft").get<double>() == outcome.metrics.ttft_seconds,
               "TTFT missing or lost precision");
     failures += check(done.at("speculative").at("backend") == "mtp", "speculative backend missing");
+    failures += check(done.at("speculative").at("ngram_archive_accepted_tokens") == 400 &&
+                          done.at("speculative").at("ngram_archive").at("generation") == 3 &&
+                          done.at("speculative").at("ngram_archive").at("bound") == true &&
+                          done.at("speculative").at("ngram_archive").at("sampling_seed") == 0 &&
+                          done.at("speculative").at("ngram_archive").at("session_bytes") == 1024,
+                      "archive provenance or memory metrics missing");
     failures +=
         check(done.at("speculative").at("draft_window") == 3, "speculative draft window missing");
     failures += check(done.at("speculative").at("fallback_steps") == 2,
@@ -485,11 +634,6 @@ int main() {
     failures +=
         check(done.at("speculative").at("accepted_per_position") == Json::array({290, 240, 190}),
               "speculative position counts missing");
-    failures += check(done.at("speculative").at("verify_window") == 15 &&
-                          done.at("speculative").at("wide_rounds") == 40 &&
-                          done.at("speculative").at("ngram_drafted_tokens") == 210 &&
-                          done.at("speculative").at("ngram_accepted_tokens") == 95,
-                      "n-gram draft counters missing");
     failures += check(done.at("materialization").at("predicted_total_ns") == 250000 &&
                           done.at("materialization").at("targets_evaluated") == 7 &&
                           done.at("materialization").at("stop_reason") == "queue_exhausted" &&
@@ -509,8 +653,8 @@ int main() {
         pretty_done.message ==
             "req#7 done | openai-chat | output limit | prompt 401 | output 1,024 | cache 101 "
             "(25.2%, response replay) | TTFT 358 ms | total 5.7s | prefill 1.28k tok/s | "
-            "decode 191.4 tok/s | mtp accepted 720/900 (80.0%) | ngram accepted 95/210, wide 40 "
-            "| thinking 256/256, control 19",
+            "decode 191.4 tok/s | mtp accepted 720/900 (80.0%) | archive bound 400/441 accepted, "
+            "gen 3, 12 sources | thinking 256/256, control 19",
         "pretty request-done record mismatch");
 
     GenerationOutcome normalized_tool_outcome = outcome;
@@ -560,6 +704,24 @@ int main() {
             fallback_warning->message == "req#7 tool markup returned as text | duplicate parameter",
         "tool-call text fallback warning is absent or exposes raw content");
 
+    GenerationOutcome stranded_outcome = outcome;
+    stranded_outcome.tool_call_parse   = {
+        .marker_seen              = true,
+        .structured_call_count    = 2,
+        .recovered_from_reasoning = true,
+    };
+    const Json stranded_done =
+        Json::parse(format_request_done_json("serve-test", 3004, context, stranded_outcome));
+    const std::optional<OperationalRecord> stranded_note =
+        render_tool_call_fallback(context, stranded_outcome);
+    failures += check(
+        stranded_done.at("result").at("tool_call_parse").at("recovered_from_reasoning") == true &&
+            fallback_done.at("result").at("tool_call_parse").at("recovered_from_reasoning") ==
+                false &&
+            stranded_note && stranded_note->severity == OperationalSeverity::Info &&
+            stranded_note->message == "req#7 tool calls recovered from unclosed thinking | calls=2",
+        "calls recovered from unclosed thinking are missing from the logs");
+
     const Json error =
         Json::parse(format_request_error_json("serve-test", 4000, context, "generation failed"));
     failures += check(error.at("event") == "request_error", "request error event mismatch");
@@ -573,6 +735,13 @@ int main() {
         check(internal_failure.severity == OperationalSeverity::Error &&
                   internal_failure.message.find("sentinel-internal-detail") == std::string::npos,
               "operational internal failure severity or data policy mismatch");
+    const OperationalRecord internal_failure_tagged = render_request_failure(
+        context,
+        make_internal_request_failure(RequestFailurePhase::Http, "sentinel-internal-detail"));
+    failures += check(
+        internal_failure_tagged.message.find("internal error http") != std::string::npos &&
+            internal_failure_tagged.message.find("sentinel-internal-detail") == std::string::npos,
+        "internal failure should render a phase-derived error code without the raw machine message");
     const OperationalRecord disconnected = render_request_failure(
         context, make_client_disconnected_failure(RequestFailurePhase::Transport));
     failures += check(disconnected.severity == OperationalSeverity::Info &&
@@ -588,6 +757,7 @@ int main() {
     throughput.decode_row_rounds                        = 18;
     throughput.previous.root_selections                 = 2;
     throughput.previous.state_h2d_bytes                 = 100;
+    throughput.previous.engine_recoveries               = 1;
     throughput.current.running_requests                 = 2;
     throughput.current.prefilling_requests              = 1;
     throughput.current.decode_ready_requests            = 1;
@@ -601,11 +771,21 @@ int main() {
     throughput.current.state_h2d_seconds                = 0.25;
     throughput.current.device_state_occupied_slots      = 3;
     throughput.current.host_state_occupied_slots        = 1;
+    throughput.current.device_main_kv_occupied_pages    = 9;
+    throughput.current.device_main_kv_lease_pages       = 4;
+    throughput.current.device_backend_kv_occupied_pages = 5;
+    throughput.current.device_backend_kv_lease_pages    = 2;
+    throughput.current.device_kv_occupied_tokens        = 30452;
+    throughput.current.active_captures_skipped          = 1;
     throughput.current.last_selected_frontier_tokens    = 64;
     throughput.current.pressure_spill_pages             = 4;
     throughput.current.pressure_private_owners_degraded = 1;
+    throughput.current.pressure_private_owners_demoted  = 1;
     throughput.current.pressure_checkpoints_dropped     = 1;
     throughput.current.pressure_searches                = 1;
+    throughput.previous.salvaged_continuations          = 1;
+    throughput.current.salvaged_continuations           = 3;
+    throughput.current.engine_recoveries                = 3;
     throughput.current.host_work                        = {
                                .engine_boundary_ns            = 1000000,
                                .program_submit_ns             = 2000000,
@@ -663,6 +843,10 @@ int main() {
                           throughput_json.at("scheduler").at("capture_pending") == 1 &&
                           throughput_json.at("scheduler").at("terminal_pending") == 1,
                       "context scheduler gauges missing");
+    failures += check(throughput_json.at("engine_recoveries") == 2 &&
+                          !throughput_json.at("context_cache").contains("engine_recoveries"),
+                      "engine_recoveries must be a top-level interval delta, not nested under "
+                      "context_cache");
     failures += check(
         std::abs(throughput_json.at("host_work").at("elapsed_seconds").at("total").get<double>() -
                  0.015) < 1.0e-15 &&
@@ -700,8 +884,29 @@ int main() {
             throughput_json.at("context_cache").at("occupancy").at("device_state_slots") == 3 &&
             throughput_json.at("context_cache").at("pressure").at("spill_pages") == 4 &&
             throughput_json.at("context_cache").at("pressure").at("private_owners_degraded") == 1 &&
+            throughput_json.at("context_cache").at("pressure").at("private_owners_demoted") == 1 &&
+            throughput_json.at("context_cache").at("salvage").at("published") == 2 &&
             !throughput_json.at("context_cache").contains("last_materialization"),
         "context-cache throughput statistics missing or not interval-scoped");
+
+    // An active request holding 9 Main page-groups of which 4 are still unmaterialized leaves the
+    // context cache only 5. Occupancy alone cannot show that, so the growth lease must be a
+    // separate published quantity.
+    failures += check(
+        throughput_json.at("context_cache").at("occupancy").at("device_main_kv_pages") == 9 &&
+            throughput_json.at("context_cache").at("occupancy").at("device_main_kv_lease_pages") ==
+                4 &&
+            throughput_json.at("context_cache").at("occupancy").at("device_backend_kv_pages") ==
+                5 &&
+            throughput_json.at("context_cache")
+                    .at("occupancy")
+                    .at("device_backend_kv_lease_pages") == 2,
+        "Device KV growth lease is not reported separately from occupied pages");
+    failures += check(
+        throughput_json.at("context_cache").at("occupancy").at("device_kv_tokens") == 30452,
+        "the device KV tokens of an Engine without KV pages must be published");
+    failures += check(throughput_json.at("context_cache").at("captures").at("skipped") == 1,
+                      "feasibility-skipped captures must be counted and published");
 
     const std::filesystem::path log_path =
         std::filesystem::temp_directory_path() /
@@ -744,6 +949,118 @@ int main() {
     }
     input.close();
     std::filesystem::remove(log_path);
+
+    // Size-based rotation: every record crosses a one-byte limit, so each write rotates. The
+    // newest rotated copy is <path>.1, only `keep` copies survive, and a fresh file starts with the
+    // server_start record.
+    const std::string rotated_path = log_path.string() + ".rotating";
+    const auto remove_rotated      = [&] {
+        for (const char* suffix : {"", ".1", ".2", ".3"}) {
+            std::filesystem::remove(rotated_path + suffix);
+        }
+    };
+    const auto lines_of = [](const std::string& path) {
+        std::vector<Json> records;
+        std::ifstream file(path);
+        for (std::string line; std::getline(file, line);) {
+            if (!line.empty()) { records.push_back(Json::parse(line)); }
+        }
+        return records;
+    };
+    remove_rotated();
+    {
+        JsonlRequestLog writer(rotated_path, {}, {}, 1, 2);
+        writer.write_server_start(options, engine_options, sampling_defaults, "deployment-alias",
+                                  load, memory);
+        writer.write_request_start(context);
+        writer.write_request_error(context, "generation failed");
+    }
+    const std::vector<Json> active = lines_of(rotated_path);
+    const std::vector<Json> first  = lines_of(rotated_path + ".1");
+    const std::vector<Json> second = lines_of(rotated_path + ".2");
+    failures += check(!std::filesystem::exists(rotated_path + ".3") && active.size() == 1 &&
+                          active[0].at("event") == "server_start" && first.size() == 2 &&
+                          first[0].at("event") == "server_start" &&
+                          first[1].at("event") == "request_error" && second.size() == 2 &&
+                          second[1].at("event") == "request_start",
+                      "request log rotation did not keep the newest copies with server_start");
+    remove_rotated();
+    // Requested and effective thinking budgets in the request and operational logs. The values come
+    // from the engine (see test_effective_thinking_budget); here only the rendering is checked.
+    {
+        GenerationRequest request;
+        request.max_tokens = 520;
+        request.messages.resize(1);
+        const RequestLogMetadata metadata{
+            .model                  = "qwen3.6-27b",
+            .stream                 = false,
+            .output_tokens_explicit = true,
+        };
+
+        // Lowered at the boundary: both budgets are shown, in every log.
+        PreparedRequest lowered;
+        lowered.requested_output_tokens   = 520;
+        lowered.enable_thinking           = true;
+        lowered.thinking_budget           = 512;
+        lowered.effective_thinking_budget = 494;
+        const RequestLogContext lowered_ctx =
+            make_request_log_context(11, "openai_chat_completions", request, metadata, lowered);
+        failures += check(render_request_start(lowered_ctx).message.find(
+                              "budget 512 (effective 494)") != std::string::npos,
+                          "operational start log did not show requested and effective budgets");
+        const Json lowered_start =
+            Json::parse(format_request_start_json("serve-test", 2101, lowered_ctx));
+        failures += check(lowered_start.at("request").at("thinking_budget") == 512 &&
+                              lowered_start.at("request").at("effective_thinking_budget") == 494,
+                          "start JSON log did not report requested and effective budgets");
+
+        GenerationOutcome lowered_outcome;
+        lowered_outcome.prompt_tokens     = 100;
+        lowered_outcome.completion_tokens = 520;
+        lowered_outcome.finish_reason     = ninfer::FinishReason::OutputLimit;
+        lowered_outcome.thinking          = ninfer::ThinkingBudgetStats{
+                     .requested_budget      = 512,
+                     .effective_budget      = 494,
+                     .model_thinking_tokens = 494,
+                     .injected_tokens       = 27,
+                     .applied               = true,
+        };
+        failures += check(render_request_done(lowered_ctx, lowered_outcome)
+                                  .message.find("thinking 494/494 (requested 512), control 27") !=
+                              std::string::npos,
+                          "operational done log did not show requested and effective budgets");
+        const Json lowered_done = Json::parse(
+            format_request_done_json("serve-test", 3101, lowered_ctx, lowered_outcome));
+        failures += check(lowered_done.at("result").at("thinking_budget") == 512 &&
+                              lowered_done.at("result").at("effective_thinking_budget") == 494,
+                          "done JSON log did not report requested and effective budgets");
+
+        // Early close unavailable: the cap is not enforced, so no effective budget is reported.
+        PreparedRequest unbounded;
+        unbounded.requested_output_tokens = 20;
+        unbounded.enable_thinking         = true;
+        unbounded.thinking_budget         = 10;
+        const RequestLogContext unbounded_ctx =
+            make_request_log_context(12, "openai_chat_completions", request, metadata, unbounded);
+        GenerationOutcome unbounded_outcome;
+        unbounded_outcome.finish_reason = ninfer::FinishReason::OutputLimit;
+        unbounded_outcome.thinking      = ninfer::ThinkingBudgetStats{
+                 .requested_budget      = 10,
+                 .model_thinking_tokens = 20,
+        };
+        const std::string unbounded_done =
+            render_request_done(unbounded_ctx, unbounded_outcome).message;
+        failures += check(unbounded_done.find("thinking 20/10") != std::string::npos &&
+                              unbounded_done.find("effective") == std::string::npos,
+                          "operational done log showed an effective budget for an unenforced cap");
+        const Json unbounded_done_json = Json::parse(
+            format_request_done_json("serve-test", 3102, unbounded_ctx, unbounded_outcome));
+        failures += check(
+            unbounded_done_json.at("result").at("thinking_budget") == 10 &&
+                unbounded_done_json.at("result").at("effective_thinking_budget").is_null(),
+            "done JSON log invented an effective budget for an unenforced cap");
+    }
+
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

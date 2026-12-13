@@ -1,11 +1,12 @@
 #include "product/logging/startup_log.h"
 
+#include "ninfer/observability/snapshot.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 
 #include <spdlog/logger.h>
 
-#ifdef _WIN32
+#if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
 #else
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -73,6 +75,10 @@ PhasePresentation phase_presentation(StartupPhase phase) noexcept {
         return {"pinning host KV", "host KV pinned", PhaseVisibility::Info, true, false};
     case StartupPhase::CudaGraphPrepare:
         return {"preparing CUDA graphs", "CUDA graphs ready", PhaseVisibility::Info, false, false};
+    case StartupPhase::PrefixCacheLoad:
+        // "read", not "loaded": a file damaged part way through still completes the phase, and
+        // the engine-ready summary reports whether the tier was restored.
+        return {"loading prefix cache", "prefix cache read", PhaseVisibility::Info, true, true};
     case StartupPhase::EngineFinalize:
         return {"finalizing engine", "engine finalized", PhaseVisibility::Debug, false, false};
     }
@@ -81,19 +87,18 @@ PhasePresentation phase_presentation(StartupPhase phase) noexcept {
 }
 
 std::size_t terminal_columns() noexcept {
-#ifdef _WIN32
-    HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO info{};
-    if (handle != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(handle, &info)) {
-        const int cols = info.srWindow.Right - info.srWindow.Left + 1;
-        if (cols > 0) { return static_cast<std::size_t>(cols); }
+#if defined(_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_ERROR_HANDLE), &info) != 0) {
+        const std::size_t columns =
+            static_cast<std::size_t>(info.srWindow.Right - info.srWindow.Left + 1);
+        if (columns != 0) { return columns; }
     }
-    return 120;
 #else
     winsize size{};
     if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col != 0) { return size.ws_col; }
-    return 120;
 #endif
+    return 120;
 }
 
 std::string progress_bar(double ratio, std::size_t width) {
@@ -272,6 +277,7 @@ struct StartupLogRenderer::Impl {
             progress->clear();
             if (failure_logged) { return; }
             failure_logged = true;
+            failed_phase   = event.phase;
             logger->error("startup failed | {} | {}", presentation.active,
                           format_pretty_duration(static_cast<double>(event.elapsed_ns) * 1.0e-9));
             return;
@@ -283,6 +289,7 @@ struct StartupLogRenderer::Impl {
     std::array<PhaseProgress, kStartupPhaseCount> phases;
     std::uint64_t engine_elapsed_ns = 0;
     bool failure_logged             = false;
+    std::optional<StartupPhase> failed_phase;
 };
 
 StartupLogRenderer::StartupLogRenderer(LoggingRuntime& logging)
@@ -296,25 +303,66 @@ StartupObserver StartupLogRenderer::observer() {
         .callback = [state](const StartupEvent& event) { state->render(event); }};
 }
 
+void StartupLogRenderer::report_error(std::string_view error, std::string_view options) {
+    impl_->progress->clear();
+    impl_->logger->error("{}", format_pretty_text(error));
+    const std::optional<StartupPhase> phase = impl_->failed_phase;
+    if (phase &&
+        (*phase == StartupPhase::ProgramInitialize || *phase == StartupPhase::CudaGraphPrepare) &&
+        error.find("out of memory") != std::string_view::npos) {
+        impl_->logger->error("the requests' state, KV and workspace do not fit the device beside "
+                             "the weights: lower {}",
+                             options);
+    }
+}
+
 void StartupLogRenderer::engine_ready(const LoadSummary& load) {
     impl_->progress->clear();
     const double total_seconds = impl_->engine_elapsed_ns != 0
                                      ? static_cast<double>(impl_->engine_elapsed_ns) * 1.0e-9
                                      : load.load_seconds;
-    impl_->logger->info("engine ready | {} | total {} | weights {}",
+    impl_->logger->info("engine ready | {} | total {} | weights {} | CUDA sync {} | driver {}",
                         format_pretty_text(load.model_name), format_pretty_duration(total_seconds),
-                        format_pretty_bytes(load.host_to_device_bytes));
+                        format_pretty_bytes(load.host_to_device_bytes), load.cuda_sync_mode,
+                        load.driver_model);
     impl_->logger->debug(
-        "load detail | architecture {} | artifact read {} | H2D {} | staging peak {} | device "
-        "objects {} | host objects {}",
+        "load detail | architecture {} | artifact read {} | H2D {} | pinned host {} | staging "
+        "peak {} | device objects {} | host objects {}",
         format_pretty_text(load.architecture), format_pretty_bytes(load.artifact_bytes_read),
         format_pretty_bytes(load.host_to_device_bytes),
+        format_pretty_bytes(load.pinned_weight_bytes),
         format_pretty_bytes(load.peak_staging_bytes), format_pretty_count(load.device_object_count),
         format_pretty_count(load.host_object_count));
     impl_->logger->debug("context cost | transfer {} | prefill {} | signature {}",
                          context_cost_preset_source_name(load.context_cost.transfer_source),
                          context_cost_preset_source_name(load.context_cost.prefill_source),
                          load.prefill_signature);
+    const LoadSummary::PrefixCacheRestore& cache = load.prefix_cache;
+    if (cache.restored && cache.required_host_bytes > cache.host_bytes && cache.snapshots == 0) {
+        // Nothing resumes without a snapshot, and a restore keeps only the blocks its snapshots
+        // resume through: say so, since the save at shutdown then replaces the whole file.
+        impl_->logger->warn(
+            "prefix cache not restored | none of the file's {} snapshots fits: it needs {} of Host "
+            "tier and --host-cache-mib gives {} | the save at shutdown replaces the file",
+            format_pretty_count(cache.saved_snapshots),
+            format_pretty_bytes(cache.required_host_bytes), format_pretty_bytes(cache.host_bytes));
+    } else if (cache.restored && cache.required_host_bytes > cache.host_bytes) {
+        impl_->logger->warn(
+            "prefix cache partly restored | {} of {} snapshots | {} of {} blocks | {} | {} | the "
+            "file needs {} of Host tier; --host-cache-mib gives {}, so the most valuable "
+            "snapshots were kept",
+            format_pretty_count(cache.snapshots), format_pretty_count(cache.saved_snapshots),
+            format_pretty_count(cache.blocks), format_pretty_count(cache.saved_blocks),
+            format_pretty_bytes(cache.bytes), format_pretty_duration(cache.seconds),
+            format_pretty_bytes(cache.required_host_bytes), format_pretty_bytes(cache.host_bytes));
+    } else if (cache.restored) {
+        impl_->logger->info("prefix cache restored | {} blocks | {} snapshots | {} | {}",
+                            format_pretty_count(cache.blocks), format_pretty_count(cache.snapshots),
+                            format_pretty_bytes(cache.bytes),
+                            format_pretty_duration(cache.seconds));
+    } else if (load.prefix_cache.attempted) {
+        impl_->logger->info("prefix cache not restored | {}", load.prefix_cache.message);
+    }
 }
 
 } // namespace ninfer::product

@@ -1,3 +1,4 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear_pair/q8/q8_pair_plan.h"
 
@@ -22,26 +23,58 @@ struct Q8PairRouteSpec {
     Q8PairScheduleId schedule;
 };
 
+// Measured on sm_86 by bench/ops/q8_pair_schedule_bench.cu, cold, median of 21-31.
+//
+// The catch-up merge had to rewrite this table rather than keep it: the fork's old middle route
+// used TwoSimtR8C8, which upstream deleted along with DualMmaR32C80/C96/C112. The replacement was
+// tuned on sm_120 and put both boundaries far out of place here -- SIMT owned everything to 85
+// columns while losing 41% at that width, and the c128 tile did not start until 961 while being
+// 35% faster from 464 on.
+//
+//   T           64      80      85     464     480     512     576     640
+//   simt     218.1   265.2   291.8       -       -       -       -       -
+//   c64      159.7   169.0   171.0   414.7   437.2   403.5   409.6   426.0
+//   c128     173.1   179.2   181.2   268.3   270.3   260.1   269.3   276.5
+//
+// SIMT is sawtoothed below the boundary because tiled_use_full() takes the full-tile variant only
+// when cols % 4 == 0, so unaligned widths take the slower path: at 31 reps it wins at 40, 44 and
+// 48 and loses by ~1% at 45 and 46. 48 is the last width where the aligned case is ahead, and the
+// unaligned cost of putting the boundary there is inside the run-to-run spread.
+//
+// c64 steps from 239.6us at 448 to 414.7 at 464 and never recovers, which is what fixes the upper
+// boundary at 448. There is a shallow band around 944..960 where c64 comes back by ~4%; it is not
+// routed, because at 31 reps it is barely outside the noise and a route that exists only for a
+// 16-column window is a liability at the next merge. Every prefill width proper is a multiple of
+// 128 (--prefill-chunk requires it) and c128 wins at all of them from 512 up.
 constexpr std::array<Q8PairRouteSpec, 3> kK5120Routes{{
-    {1, 85, Q8PairScheduleId::TwoSimtR8C4},
-    {86, 960, Q8PairScheduleId::DualMmaR32C64},
-    {961, kAnyCols, Q8PairScheduleId::DualMmaR32C128},
+    {1, 48, Q8PairScheduleId::TwoSimtR8C4},
+    {49, 448, Q8PairScheduleId::DualMmaR32C64},
+    {449, kAnyCols, Q8PairScheduleId::DualMmaR32C128},
 }};
 
-constexpr std::array<Q8PairRouteSpec, 37> kK2048Routes{{
+constexpr std::array<Q8PairRouteSpec, 29> kK2048Routes{{
     {1, 1, Q8PairScheduleId::DualDecodeR4},
     {2, 32, Q8PairScheduleId::DualSplitKMmaExactT},
     {33, 48, Q8PairScheduleId::DualSplitKMediumC48},
     {49, 64, Q8PairScheduleId::DualSplitKMediumC64},
-    {65, 80, Q8PairScheduleId::DualSplitKMediumC80},
-    {81, 88, Q8PairScheduleId::DualSplitKMediumC88},
-    {89, 96, Q8PairScheduleId::DualSplitKMediumC96},
-    {97, 104, Q8PairScheduleId::DualSplitKMediumC104},
-    {105, 112, Q8PairScheduleId::DualSplitKMediumC112},
-    {113, 128, Q8PairScheduleId::DualSplitKMediumC128},
-    {129, 160, Q8PairScheduleId::DualSplitKMediumC160},
-    {161, 192, Q8PairScheduleId::DualSplitKMediumC192},
-    {193, 384, Q8PairScheduleId::ConcatMmaR32C64},
+    // Upstream splits 65..192 across eight DualSplitKMedium routes (C80, C88, C96, C104, C112,
+    // C128, C160, C192). On sm_86 those eight are the *same kernel*: under NINFER_SM8X_COMPAT
+    // q8_pair_splitk_medium_launch discards its schedule argument and loops
+    // q8_pair_splitk_exact_t over <=32-column chunks, so the medium family cannot tile wider than
+    // 32 here and its cost grows linearly with T while the concat kernels do not.
+    //
+    // Measured on this card (cold, median of 9, us), routed cost against ConcatMmaR32C64:
+    //
+    //     T      64     80     96    112    128    160    192
+    //     medium 36.9   44.0   47.1   58.4   61.4   75.8   91.1
+    //     concat 38.9   39.9   39.9   41.0   37.9   45.1   43.0
+    //     gain      -   9.3%  15.2%  29.8%  38.3%  40.5%  52.8%
+    //
+    // The crossover is sharp and sits at 65: medium still wins at 64 (36.9 vs 38.9) and loses from
+    // 66 on. ConcatMmaR32C64 already owned {193,384} and is within a step of the best schedule at
+    // every width in between, so the eight routes and the one below collapse into a single band
+    // rather than being retuned individually.
+    {65, 384, Q8PairScheduleId::ConcatMmaR32C64},
     {385, 480, Q8PairScheduleId::ConcatMmaR32C96},
     {481, 640, Q8PairScheduleId::ConcatMmaR32C128},
     {641, 641, Q8PairScheduleId::ExactConcatMmaR32C128},
@@ -518,19 +551,27 @@ void q8_pair_execute_plan(Q8PairPlan plan, const Tensor& x, const Weight& first_
     if (resolved.schedule != plan.schedule) {
         throw std::invalid_argument("q8 pair: plan does not match the exact problem");
     }
+    q8_pair_execute_schedule(plan.schedule, x, first_weight, second_weight, first_out, second_out,
+                             stream);
+}
+
+void q8_pair_execute_schedule(Q8PairScheduleId schedule, const Tensor& x,
+                              const Weight& first_weight, const Weight& second_weight,
+                              Tensor& first_out, Tensor& second_out, cudaStream_t stream) {
+    const Q8PairProblem problem = q8_pair_problem(x, first_weight, first_out);
 
     require_pair_weights(first_weight, second_weight, x.ne[0]);
     if (problem.k == 2048) { require_dflash_row_views(first_weight, second_weight); }
     require_pair_operands(x, first_weight, second_weight, first_out, second_out,
-                          uses_mma(plan.schedule));
+                          uses_mma(schedule));
 
-    if (is_exact_tail_schedule(plan.schedule)) {
-        launch_exact_tail(plan.schedule, problem, x, first_weight, second_weight, first_out,
-                          second_out, stream);
+    if (is_exact_tail_schedule(schedule)) {
+        launch_exact_tail(schedule, problem, x, first_weight, second_weight, first_out, second_out,
+                          stream);
         return;
     }
 
-    switch (plan.schedule) {
+    switch (schedule) {
     case Q8PairScheduleId::DualDecodeR4:
         q8_pair_decode_r4_launch(x, first_weight, second_weight, first_out, second_out, stream);
         return;
@@ -556,12 +597,12 @@ void q8_pair_execute_plan(Q8PairPlan plan, const Tensor& x, const Weight& first_
     case Q8PairScheduleId::DualSplitKMediumC192:
     case Q8PairScheduleId::DualSplitKMediumC224:
     case Q8PairScheduleId::DualSplitKMediumC256:
-        q8_pair_splitk_medium_launch(plan.schedule, x, first_weight, second_weight, first_out,
+        q8_pair_splitk_medium_launch(schedule, x, first_weight, second_weight, first_out,
                                      second_out, stream);
         return;
     default:
-        launch_tiled(plan.schedule, tiled_use_full(plan.schedule, problem), x, first_weight,
-                     second_weight, first_out, second_out, stream);
+        launch_tiled(schedule, tiled_use_full(schedule, problem), x, first_weight, second_weight,
+                     first_out, second_out, stream);
         return;
     }
 }

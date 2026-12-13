@@ -3,6 +3,8 @@
 
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "ops/quantized_weight.h"
 
 #include <algorithm>
@@ -36,13 +38,13 @@ constexpr double kTheta           = 1.0e7;
 constexpr ReductionCriterion kKeyCriterion{
     3.0e-3,
     1.0e-2,
-    6.0e-3,
+    kBf16GrossRelativeFloor,
 };
 
 constexpr ReductionCriterion kValueCriterion{
     2.9e-3,
     4.0e-3,
-    3.8e-3,
+    kBf16GrossRelativeFloor,
 };
 
 std::size_t cache_elements() {
@@ -139,7 +141,8 @@ struct Fixture {
                 CyclicKVCacheLayerView{
                     .k               = Tensor(target.cache_k.data(), DType::BF16,
                                               {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
-                    .v               = Tensor(target.cache_v.data(), DType::FP16,
+                    // BF16, symmetric with K: this fork does not store the V plane as FP16.
+                    .v               = Tensor(target.cache_v.data(), DType::BF16,
                                               {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
                     .capacity        = kCapacity,
                     .padded_capacity = kPaddedCapacity,
@@ -292,9 +295,9 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
                 const int dim           = row - head * kHeadDim;
                 const float represented = represented_projection(source.value_host, row, input);
                 const std::uint16_t expected_bits =
-                    quantized_weight::detail::f32_to_f16(represented);
-                value_expected.push_back(quantized_weight::detail::f16_to_f32(expected_bits));
-                value_got.push_back(quantized_weight::detail::f16_to_f32(
+                    f32_to_bf16(represented);
+                value_expected.push_back(bf16_to_f32(expected_bits));
+                value_got.push_back(bf16_to_f32(
                     cache_v_bits[cache_index(lane, head, slot, dim)]));
             }
         }

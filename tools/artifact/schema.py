@@ -66,6 +66,9 @@ class TensorSpec:
     shape: tuple[int, ...]
     format: str
     layout: str
+    # Source matrices stacked into this parent, each with its own NVFP4 divisor. One means the
+    # parent has a single divisor, which is every parent that is not such a stack.
+    divisors: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +86,16 @@ class TensorObject:
     layout: str
     offset: int
     bytes: int
+    divisors: int = 1
     kind: ClassVar[str] = "tensor"
 
     def to_json(self) -> dict:
-        return {**asdict(self), "shape": list(self.shape), "kind": self.kind}
+        out = {**asdict(self), "shape": list(self.shape), "kind": self.kind}
+        # The common parent has one divisor; saying so on every one of a hundred thousand
+        # objects would be a megabyte of directory that means nothing.
+        if self.divisors == 1:
+            del out["divisors"]
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +155,7 @@ def validate_encoding(obj: ArtifactObject) -> None:
             )
         return
     try:
-        size = encoded_size(obj.layout, obj.format, obj.shape)
+        size = encoded_size(obj.layout, obj.format, obj.shape, obj.divisors)
         alignment = get_layout(obj.layout).alignment
     except (TypeError, ValueError) as error:
         raise ArtifactError(f"{obj.id}: {error}") from error
@@ -171,10 +180,12 @@ def plan_objects(specs: Sequence[ObjectSpec]) -> tuple[ArtifactObject, ...]:
             dims = shape(spec.shape, name)
             try:
                 start = align_up(offset, get_layout(spec.layout).alignment)
-                size = encoded_size(spec.layout, spec.format, dims)
+                size = encoded_size(spec.layout, spec.format, dims, spec.divisors)
             except (TypeError, ValueError) as error:
                 raise ArtifactError(f"{name}: {error}") from error
-            obj = TensorObject(name, dims, spec.format, spec.layout, start, size)
+            obj = TensorObject(
+                name, dims, spec.format, spec.layout, start, size, spec.divisors
+            )
         elif isinstance(spec, ResourceSpec):
             obj = ResourceObject(name, spec.encoding, offset, spec.bytes)
         else:
@@ -196,7 +207,7 @@ def _parse_object(value: object) -> ArtifactObject:
     common = {"id", "kind", "offset", "bytes"}
     kind = value.get("kind")
     if kind == "tensor":
-        members(value, common | {"shape", "format", "layout"}, set(), "tensor")
+        members(value, common | {"shape", "format", "layout"}, {"divisors"}, "tensor")
     elif kind == "resource":
         members(value, common | {"encoding"}, set(), "resource")
     else:
@@ -214,6 +225,7 @@ def _parse_object(value: object) -> ArtifactObject:
         identifier(value["layout"], name),
         offset,
         size,
+        integer(value.get("divisors", 1), f"{name} divisors", positive=True),
     )
 
 
@@ -293,6 +305,14 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         "directory",
     )
     files = _files(root["files"], entry_name)
+    # A component overlay (a loop adapter's) is one file whose components target components of
+    # the base artifact the engine attaches it to, and replace that artifact's of the same names.
+    raw_metadata = root.get("metadata", {})
+    overlay = raw_metadata.get("overlay", False) if isinstance(raw_metadata, dict) else False
+    if type(overlay) is not bool:
+        raise ArtifactError("metadata.overlay must be a boolean")
+    if overlay and len(files) != 1:
+        raise ArtifactError("a component overlay is one file")
     raw_objects = root["objects"]
     if not isinstance(raw_objects, list) or not raw_objects:
         raise ArtifactError("objects must be a nonempty array")
@@ -311,8 +331,8 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         index[obj.id] = obj
 
     components = root["components"]
-    if not isinstance(components, dict) or "text" not in components:
-        raise ArtifactError("components must contain text")
+    if not isinstance(components, dict) or not components:
+        raise ArtifactError("components must be a nonempty object")
     for name, component in components.items():
         identifier(name, "component id")
         members(component, {"config"}, {"target", "resources", "proposal"}, name)
@@ -320,8 +340,12 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
             raise ArtifactError(f"{name}: config must be an object")
         if "target" in component:
             target = identifier(component["target"], f"{name} target")
-            if target not in components:
+            if not overlay and target not in components:
                 raise ArtifactError(f"{name}: missing target {target!r}")
+            if overlay and target in components:
+                raise ArtifactError(f"{name}: an overlay component targets a base component")
+        elif overlay:
+            raise ArtifactError(f"{name}: an overlay component needs a target")
         resources = component.get("resources", {})
         if not isinstance(resources, dict):
             raise ArtifactError(f"{name}: resources must be an object")
@@ -347,8 +371,13 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
     bindings = root["bindings"]
     if not isinstance(bindings, dict):
         raise ArtifactError("bindings must be an object")
+    def outside(parameter: str) -> bool:
+        return overlay and not any(parameter.startswith(c + "/") for c in components)
+
     for name, binding in bindings.items():
         identifier(name, "parameter")
+        if outside(name):
+            raise ArtifactError(f"{name}: lies outside the overlay's components")
         binding_parts(binding, index, name)
     uses = root["uses"]
     if not isinstance(uses, list):

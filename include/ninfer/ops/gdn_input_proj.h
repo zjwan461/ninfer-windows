@@ -4,8 +4,9 @@
 
 #include "core/weight.h"
 #include "core/arena.h"
+#include "core/graph_branch.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <cuda_runtime.h>
@@ -44,18 +45,22 @@ namespace ninfer::ops {
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                     Tensor& qkv, Tensor& z, cudaStream_t stream);
 
-// The paired Q4/Q5 form under the pair's common activation permission. With AllowA8, widths of
-// at least 129 columns quantize x per token and 64-column group to int8 (see
-// docs/maintainer/op-development.md, section 6.4) and take their
-// scratch from `workspace`; narrower widths are the A16 form.
+/**
+ * Policy-bearing split form. AllowA8Int admits the integer-activation route for the registered
+ * Q4 [4096,5120] plus Q5 [12288,5120] pair at full prefill tiles (T a positive multiple of 128) and
+ * for the T2 pair of the same shapes at 1..192 tokens (the small-T kernel) and above (padded
+ * inside); every other width, shape or policy takes the A16 schedules. The transient storage is
+ * sized by gdn_input_proj_split_workspace_capacity_bytes().
+ */
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                     Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                     cudaStream_t stream);
 
 [[nodiscard]] std::size_t
-gdn_input_proj_workspace_capacity_bytes(QType qk_qtype, QType value_z_qtype,
-                                        std::int32_t input_rows, LinearPolicy policy,
-                                        std::int32_t min_tokens, std::int32_t max_tokens);
+gdn_input_proj_split_workspace_capacity_bytes(QType qk_qtype, std::int32_t qk_rows,
+                                              QType value_z_qtype, std::int32_t value_z_rows,
+                                              std::int32_t input_rows, LinearPolicy policy,
+                                              std::int32_t min_tokens, std::int32_t max_tokens);
 
 /**
  * Single-parent GDN projection. Registered parent forms are:
@@ -96,19 +101,38 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
 /**
  * Returns the transient capacity required by the registered two-parent Q4/Q5 or single-parent Q8
  * snapshot profile. `batch_size` is exact and the query covers every W in the inclusive width
- * interval. B=1 preserves the format-specific fused/composed resolver. B=2..8 uses aggregate
- * projection plus one BF16 [C,B*W] projected plane. The query throws for an unregistered row
- * profile or unsupported B/W domain.
+ * interval. B=1 preserves the format-specific fused/composed resolver. B=2..8 at W=1..16 and
+ * B=9..64 at W=1 use aggregate projection plus one BF16 [C,B*W] projected plane. The query throws
+ * for an unregistered row profile or unsupported B/W domain.
  */
 [[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     std::int32_t query_rows, std::int32_t key_rows, std::int32_t value_rows,
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width);
 
 /**
+ * Two-parent snapshot capacity keyed by the parents' formats. The Q4/Q5 pair answers as the
+ * row-count query above; a T2 pair (ternary checkpoints, both parents T2_G128_FP16) projects every
+ * part through the T2 linear routes, so it adds its private projection planes to the materialized
+ * convolution path at every batch size.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
+    QType qk_qtype, QType value_z_qtype, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+/**
+ * Policy-bearing two-parent snapshot capacity: a T2 pair adds the integer-activation planes its
+ * projections take under AllowA8Int; the Q4/Q5 pair answers as the query above.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
+    QType qk_qtype, QType value_z_qtype, LinearPolicy policy, std::int32_t batch_size,
+    std::int32_t min_width, std::int32_t max_width);
+
+/**
  * Returns the transient capacity for a registered [16384,5120] NVFP4 or row-scaled FP8 snapshot
  * profile. `batch_size` is exact and the query covers every W in the inclusive width interval.
- * B=1 preserves the format-specific fused/materialized resolver; B=2..8 covers its aggregate
- * projection mechanism plus any projected BF16 plane selected by the complete-Op plan.
+ * B=1 preserves the format-specific fused/materialized resolver; B=2..8 at W=1..16 and B=9..64 at
+ * W=1 cover its aggregate projection mechanism plus any projected BF16 plane selected by the
+ * complete-Op plan.
  */
 [[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, LinearPolicy policy,
@@ -128,8 +152,8 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
  *   The 27B registered form has x [5120,W,B], Q4 q/k weight [4096,5120], one Q5 value/z parent
  *   [12288,5120], conv_weight [10240,4], conv_states [10240,3,Slots], query/key [2048,W,B],
  *   value/z [6144,W,B], and I32 selectors [B]. B=1 accepts every positive W; B=2..8 accepts
- *   W=1..16. `valid_columns` is empty for a dense invocation or I32 [B] for a mixed-width batch.
- *   A mixed-width invocation has B>=1 and every valid extent lies in [1,W].
+ *   W=1..16; B=9..64 accepts W=1. `valid_columns` is empty for a dense invocation or I32 [B] for a
+ *   mixed-width batch. A mixed-width invocation has B>=1 and every valid extent lies in [1,W].
  *
  * Numeric:
  *   The oracle exact-decodes packed weights and evaluates projection, convolution, SiLU, z, and
@@ -157,16 +181,27 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   cudaStream_t stream);
 
 /**
+ * Policy-bearing two-parent snapshot. The policy reaches a T2 pair's projections, which take the
+ * integer-activation routes under AllowA8Int (see the split gdn_input_proj); the Q4/Q5 pair runs as
+ * the form above. Size the workspace with the policy-bearing capacity query.
+ */
+void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
+                                  const Weight& value_z_weight, const Tensor& conv_weight,
+                                  Tensor& conv_states, const Tensor& valid_columns,
+                                  const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
+                                  cudaStream_t stream);
+
+/**
  * Single-parent form of gdn_input_proj_conv_snapshot. Registered parents are Q8_G32_FP16 RowSplit
  * [12288,2048], NVFP4 BlockScaleK16M128x4 [16384,5120], and FP8_E4M3FN_ROW_BF16 RowScale
  * [16384,5120], all in q/k/value/z row order. All policies permit Q8 A16. NVFP4 uses A16
  * under A16Only/AllowA8; AllowA4 may use A4. FP8 may use A8 under AllowA8/AllowA4. B=1 accepts
- * every positive W for FP8; the batched domain is B=2..8 and W=1..16. For FP8 B=1, A16 is fused at
- * W=1..3 and W=7..10 and materialized otherwise; AllowA8 uses the same winners through W=9 and A8
- * from W=10. Batched AllowA8 uses A8 when B*W>=9. Tensor operands, the complete FP8 parent, and
- * live workspace must be mutually non-overlapping, except that the read-only initial_state_slots
- * and snapshot_base_slots selectors may alias each other; same-row state-slot overlap remains
- * governed by the snapshot state contract.
+ * every positive W for FP8; the batched domain is B=2..8 at W=1..16 and B=9..64 at W=1. Tensor
+ * operands, the complete FP8 parent, and live workspace must be mutually non-overlapping, except
+ * that the read-only initial_state_slots and snapshot_base_slots selectors may alias each other;
+ * same-row state-slot overlap remains governed by the snapshot state contract.
  */
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,
                                   const Tensor& conv_weight, Tensor& conv_states,
@@ -177,7 +212,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
 
 /**
  * Applies the A16-only single-parent form. FP8 accepts every positive W for dense B=1; the batched
- * domain is B=2..8 and W=1..16.
+ * domain is B=2..8 at W=1..16 and B=9..64 at W=1.
  */
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,
                                   const Tensor& conv_weight, Tensor& conv_states,
@@ -187,54 +222,29 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   cudaStream_t stream);
 
 /**
- * Part form of gdn_input_proj_conv_snapshot for a projection whose tensors do not share one stored
- * format (GGUF block matrices). Every part is multiplied on its own, exactly as
- * project_parts() does for the unfused projection, writing rows [row, row + n) of its named output:
- * output 0 is the packed projection plane [C,W*B] holding q rows first, output 1 is z.
- *
- * The packed plane is the same private staging tensor the paired and single-parent forms use at
- * B>=2, so the convolution, SiLU, channel split, and snapshot publication are the registered
- * gdn_projected_conv_snapshot schedule; only the projection differs. Every sequence still selects
- * its own state history and destination, so a padded row cannot influence another row.
- */
-[[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-    const PartProjectionWeights& weights, std::int32_t query_rows, std::int32_t key_rows,
-    std::int32_t value_rows, std::int32_t batch_size, std::int32_t min_width,
-    std::int32_t max_width);
-
-void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
-                                  const Tensor& conv_weight, Tensor& conv_states,
-                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
-                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
-                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream);
-
-/**
- * Part form of gdn_input_proj_conv_record. The projection is materialized once for the whole batch
- * into the caller-owned conv_record plane [C,W*B] and then consumed by the registered
- * gdn_projected_conv_record schedule, so a replay-record round needs no fused parent weight.
- * ReplaySSM keeps the projected columns for every sequence, which is what a mixed-format artifact
- * cannot express through a single stored parent.
- */
-[[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
-    const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
-    std::int32_t max_width);
-
-void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& weights,
-                                const Tensor& conv_weight, const Tensor& conv_states,
-                                const Tensor& valid_columns, const Tensor& initial_state_slots,
-                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& ws, cudaStream_t stream);
-
-/**
  * Returns the transient capacity for the registered Q4/Q5 or Q8 record-producing profile.
  * `batch_size` is exact, and the inclusive T interval must lie within ReplaySSM's B=1..8,
- * T=2..16 execution domain. These profiles require no transient storage because materialized
- * projection writes directly to caller-owned conv_record.
+ * T=2..16 execution domain, extended to T=64 at B=1. These profiles require no transient storage
+ * because materialized projection writes directly to caller-owned conv_record.
  */
 [[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     std::int32_t query_rows, std::int32_t key_rows, std::int32_t value_rows,
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width);
+
+/**
+ * Two-parent record capacity keyed by the parents' formats: zero for the Q4/Q5 pair, the private
+ * projection planes of every recorded column for a T2 pair.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(
+    QType qk_qtype, QType value_z_qtype, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+/**
+ * Policy-bearing two-parent record capacity, as the snapshot query of the same form.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(
+    QType qk_qtype, QType value_z_qtype, LinearPolicy policy, std::int32_t batch_size,
+    std::int32_t min_width, std::int32_t max_width);
 
 /**
  * Returns the transient capacity for a registered [16384,5120] NVFP4 or row-scaled FP8
@@ -254,7 +264,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
  * newest history column to conv_record [C,T,B]. Query, key,
  * and value are zero in each row's invalid tail; z is projected for every physical column.
  *
- * The execution domain is B=1..8 and T=2..16. valid_columns is empty for dense input or device
+ * The execution domain is B=1..8 and T=2..16, plus B=1 and T=17..64.
+ * valid_columns is empty for dense input or device
  * I32 [B], with each caller-supplied extent in [1,T]. conv_states is a read-only BF16 [C,3,S]
  * state-pool view, and initial_state_slots contains absolute slots in [0,S). Source state is not
  * modified. Only the valid prefix of conv_record is semantically defined. Outputs and valid
@@ -271,6 +282,18 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                 WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Policy-bearing two-parent record, as the snapshot of the same form: records stay bit-identical
+ * to a snapshot run under the same policy.
+ */
+void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
+                                const Weight& value_z_weight, const Tensor& conv_weight,
+                                const Tensor& conv_states, const Tensor& valid_columns,
+                                const Tensor& initial_state_slots, Tensor& conv_record,
+                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                LinearPolicy policy, WorkspaceArena& workspace,
+                                cudaStream_t stream);
 
 /**
  * Single-parent record-producing form. Registered parents are Q8_G32_FP16 [12288,2048], NVFP4
@@ -292,5 +315,75 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                 Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Part forms. The q/k/value rows and the z rows are parts (see PartProjectionWeights): GGUF parts,
+ * each block type its own, project through the GGUF linear routes, which quantize the activation to
+ * q8_1 as llama.cpp does; BF16 and row-split Q4/Q5/Q6/Q8 parts each through Linear. The products are
+ * BF16, and the snapshot and record forms run the materialized convolution over the projected
+ * q/k/value plane at every batch size, as the one-parent forms' prefill does.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
+
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for every part (gdn_norm_gating_proj writes it): GGUF parts that read it take it instead
+// of quantizing x. `z_branch`, when given, is where the z rows' GGUF vector products that read
+// `vector_input` run on a capturing stream (a GraphBranch forked from the projection's start, after
+// the q/k/value products, so the convolution does not wait for them); the caller joins it before
+// it reads z and keeps `vector_input` unchanged until then.
+void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
+                    WorkspaceArena& workspace, cudaStream_t stream,
+                    const void* vector_input = nullptr, GraphBranch* z_branch = nullptr);
+
+[[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+// `vector_input`, as for gdn_input_proj: x's q8_1 vector activation over its batch * width
+// columns in order, which the GGUF parts that read it take instead of quantizing x; `z_branch` as
+// for gdn_input_proj.
+void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
+                                  const Tensor& conv_weight, Tensor& conv_states,
+                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream, const void* vector_input = nullptr,
+                                  GraphBranch* z_branch = nullptr);
+
+[[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
+    const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+// `vector_input` and `z_branch` as for gdn_input_proj_conv_snapshot.
+void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& weights,
+                                const Tensor& conv_weight, const Tensor& conv_states,
+                                const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                const void* vector_input = nullptr,
+                                GraphBranch* z_branch = nullptr);
+
+/**
+ * Projected forms: the convolution, SiLU and q/k/value split of the snapshot and record forms over
+ * a q/k/value plane the caller projected, BF16 [C,W,B] with C = query + key + value rows (whole
+ * layer or a tensor-parallel share) -- a projection the caller adjusted, such as a loop adapter's
+ * low-rank update of it. `projected` is the snapshot form's input; the record form reads
+ * `conv_record`, the history columns it then holds, and does not modify it. The oracle and every
+ * state, selector, valid-column and output contract are those of the part forms' convolution:
+ * ideal[c,t] = SiLU(sum_j weight[c,j] u[c,t-3+j]) over the row's initial window and the plane,
+ * stored once as BF16, exact zeros in invalid tails, published windows exact BF16 copies. Domain:
+ * the snapshot form's B/W rows (ops::batch_rows_admitted); the record form's B=1..8, W=2..16 and
+ * B=1, W=17..64. Inputs, outputs and state must not overlap. No workspace.
+ */
+void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_weight,
+                                 Tensor& conv_states, const Tensor& valid_columns,
+                                 const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                 Tensor& value, cudaStream_t stream);
+void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_weight,
+                               const Tensor& conv_states, const Tensor& valid_columns,
+                               const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                               Tensor& value, cudaStream_t stream);
 
 } // namespace ninfer::ops

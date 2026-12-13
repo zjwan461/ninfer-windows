@@ -1,6 +1,7 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -88,12 +89,29 @@ int verify_preserved(const GuardedDeviceBuffer& device, std::span<const std::uin
     return 1;
 }
 
-int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
-    [[maybe_unused]] const std::int32_t first_a4 = k == 6144 ? 7 : 8;
+// With valid_scale_words the scale plane walks every valid word, 0x00 through 0x7E, under a divisor
+// that is not a power of two, and only the A16 widths run: the route tables' A16 kernels differ in
+// their K splits, and each table answers to the oracle on the scales a production artifact uses.
+int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed, bool valid_scale_words = false) {
+    const std::int32_t first_a4 = k == 6144 ? 7 : 8;
     const std::array invocations{
         Invocation{1, ops::LinearPolicy::A16Only},
         Invocation{4, ops::LinearPolicy::A16Only},
-#ifndef NINFER_SM86
+        Invocation{5, ops::LinearPolicy::A16Only},
+        Invocation{8, ops::LinearPolicy::A16Only},
+        Invocation{16, ops::LinearPolicy::A16Only},
+        Invocation{17, ops::LinearPolicy::A16Only},
+        Invocation{24, ops::LinearPolicy::A16Only},
+        Invocation{25, ops::LinearPolicy::A16Only},
+        Invocation{32, ops::LinearPolicy::A16Only},
+        Invocation{33, ops::LinearPolicy::A16Only},
+        Invocation{48, ops::LinearPolicy::A16Only},
+        Invocation{49, ops::LinearPolicy::A16Only},
+        Invocation{64, ops::LinearPolicy::A16Only},
+        Invocation{65, ops::LinearPolicy::A16Only},
+        Invocation{128, ops::LinearPolicy::A16Only},
+        Invocation{129, ops::LinearPolicy::A16Only},
+        Invocation{1024, ops::LinearPolicy::A16Only},
         Invocation{first_a4, ops::LinearPolicy::AllowA4},
         Invocation{17, ops::LinearPolicy::AllowA4},
         Invocation{8, ops::LinearPolicy::AllowA4},
@@ -109,7 +127,6 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         Invocation{1023, ops::LinearPolicy::AllowA4},
         Invocation{1024, ops::LinearPolicy::AllowA4},
         Invocation{1025, ops::LinearPolicy::AllowA4},
-#endif
     };
     // The invocation list is what drives the host buffers, so take the bound from it rather than
     // from a literal that silently caps it.
@@ -119,8 +136,9 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
             [](const Invocation& a, const Invocation& b) { return a.tokens < b.tokens; })
             ->tokens;
     quantized_weight::PatternedWeightOptions options;
-    options.weight_scale_divisor = 0.125F;
+    options.weight_scale_divisor = valid_scale_words ? 0.1F : 0.125F;
     options.input_scale_divisor  = 3.5F;
+    options.wide_scale_range     = valid_scale_words;
     quantized_weight::PackedWeight host_weight =
         quantized_weight::make_patterned_weight(QType::NVFP4, n, k, seed, options);
     const std::vector<std::int32_t> rows = sampled_indices(n);
@@ -137,6 +155,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
 
     int failures = 0;
     for (const Invocation invocation : invocations) {
+        if (valid_scale_words && invocation.policy != ops::LinearPolicy::A16Only) { continue; }
         const std::size_t output_words = static_cast<std::size_t>(n) * invocation.tokens;
         GuardedDeviceBuffer output(output_words * sizeof(std::uint16_t));
         output.copy_from_host(initial_residual.data(), output.bytes());
@@ -145,8 +164,15 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         const std::size_t capacity = ops::linear_add_workspace_capacity_bytes(
             QType::NVFP4, n, k, invocation.policy, invocation.tokens, invocation.tokens);
         WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
-        ops::linear_add(x, weight, residual, invocation.policy, workspace, nullptr);
-        cuda_check(cudaDeviceSynchronize(), "synchronize NVFP4 linear_add");
+        try {
+            ops::linear_add(x, weight, residual, invocation.policy, workspace, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "synchronize NVFP4 linear_add");
+        } catch (const std::exception& error) {
+            if (!unsupported_arch_refusal(error)) { throw; }
+            std::cout << "SKIP NVFP4 linear_add T=" << invocation.tokens << ": "
+                      << error.what() << "\n";
+            continue;
+        }
 
         if (invocation.tokens == 128) {
             cudaStream_t stream;
@@ -171,6 +197,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         const bool a4           = invocation.policy == ops::LinearPolicy::AllowA4;
         const std::string label = "NVFP4 linear_add [" + std::to_string(n) + "," +
                                   std::to_string(k) + "] " + (a4 ? "A4" : "A16") +
+                                  (valid_scale_words ? " valid scale words" : "") +
                                   " T=" + std::to_string(invocation.tokens);
         if (workspace.peak_used() != capacity) {
             std::cerr << label << ": workspace query/execution high-water mismatch\n";
@@ -216,6 +243,96 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     return failures;
 }
 
+// A residual that nearly cancels the product exposes how scale and add are rounded. The A4
+// kernels scale under a live-column predicate, so a compiler-chosen MUL+ADD contraction made a
+// column's result depend on how many tokens shared its tile. Every A4 width must give the same
+// column, bit for bit.
+int check_residual_cancellation(std::int32_t k) {
+    constexpr std::int32_t n = 5120, max_tokens = 1025;
+    quantized_weight::PatternedWeightOptions options;
+    options.weight_scale_divisor = 0.13F;
+    options.input_scale_divisor  = 1.0F;
+    auto packed = quantized_weight::make_patterned_weight(QType::NVFP4, n, k, 823U, options);
+    // A single nonzero product per row is exactly representable before global scaling, so every
+    // A4 kernel reduces it to the same accumulator whatever its K order.
+    std::fill_n(packed.payload.begin(), static_cast<std::size_t>(n) * k / 2, 0);
+    std::fill_n(packed.payload.begin() + static_cast<std::ptrdiff_t>(packed.scale_plane_offset),
+                packed.scale_plane_bytes, 0);
+    for (std::int32_t row = 0; row < n; ++row) {
+        packed.payload[static_cast<std::size_t>(row) * k / 2] = 0x07; // E2M1: 6
+        const std::size_t scale = packed.scale_plane_offset +
+                                  static_cast<std::size_t>(row / 128) * (k / 64) * 512U +
+                                  static_cast<std::size_t>(row % 32) * 16U +
+                                  static_cast<std::size_t>((row % 128) / 32) * 4U;
+        packed.payload[scale]   = 0x0d; // E4M3: 13/512
+    }
+    const double ideal       = 6.0 * quantized_weight::logical_weight_fp64(packed, 0, 0);
+    const auto residual_bits = f32_to_bf16(-static_cast<float>(ideal));
+    std::vector<std::uint16_t> input(static_cast<std::size_t>(k) * max_tokens, 0);
+    for (std::int32_t token = 0; token < max_tokens; ++token) {
+        input[static_cast<std::size_t>(token) * k] = f32_to_bf16(6.0F);
+    }
+    // Odd rows are not cancelled, so the relative-L2 criterion has a nonzero reference norm while
+    // the cancelled rows probe small absolute errors.
+    std::vector<std::uint16_t> initial(static_cast<std::size_t>(n) * max_tokens);
+    for (std::size_t i = 0; i < initial.size(); ++i) { initial[i] = i % 2 ? 0 : residual_bits; }
+    std::vector<double> oracle(n);
+    for (std::int32_t row = 0; row < n; ++row) {
+        oracle[row] = ideal + static_cast<double>(bf16_to_f32(initial[row]));
+    }
+    GuardedDeviceBuffer device_weight(packed.payload.size());
+    device_weight.copy_from_host(packed.payload.data(), packed.payload.size());
+    const Weight weight = packed.device_weight(device_weight.data());
+    GuardedDeviceBuffer device_input(input.size() * sizeof(std::uint16_t));
+    device_input.copy_from_host(input.data(), device_input.bytes());
+
+    // Only A4 widths: below 17 (K=6144) or 8 (K=17408) a route table may choose A16, whose
+    // rounding is a different, independently qualified contract.
+    std::vector<std::int32_t> widths;
+    for (std::int32_t t = k == 6144 ? 17 : 8; t <= 48; ++t) { widths.push_back(t); }
+    for (const std::int32_t t : {49, 63, 64, 65, 127, 128, 129, 191, 192, 193, 383, 384, 385, 511,
+                                 512, 513, 1023, 1024, 1025}) {
+        widths.push_back(t);
+    }
+    int failures = 0;
+    std::vector<std::uint16_t> reference;
+    for (const std::int32_t t : widths) {
+        GuardedDeviceBuffer output(static_cast<std::size_t>(n) * t * sizeof(std::uint16_t));
+        output.copy_from_host(initial.data(), output.bytes());
+        Tensor x(device_input.data(), DType::BF16, {k, t});
+        Tensor residual(output.data(), DType::BF16, {n, t});
+        const std::size_t capacity = ops::linear_add_workspace_capacity_bytes(
+            QType::NVFP4, n, k, ops::LinearPolicy::AllowA4, t, t);
+        WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+        const std::string label =
+            "NVFP4 residual cancellation K=" + std::to_string(k) + " T=" + std::to_string(t);
+        try {
+            ops::linear_add(x, weight, residual, ops::LinearPolicy::AllowA4, workspace, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "synchronize cancellation LinearAdd");
+        } catch (const std::exception& error) {
+            if (!unsupported_arch_refusal(error)) { throw; }
+            std::cout << "SKIP " << label << ": " << error.what() << "\n";
+            return failures;
+        }
+        std::vector<std::uint16_t> actual(static_cast<std::size_t>(n) * t);
+        output.copy_to_host(actual.data(), output.bytes());
+        if (reference.empty()) { reference.assign(actual.begin(), actual.begin() + n); }
+        bool equal = true;
+        for (std::size_t i = 0; i < actual.size(); ++i) { equal &= actual[i] == reference[i % n]; }
+        if (!equal) {
+            std::cerr << label << ": identical columns changed with tile occupancy\n";
+            ++failures;
+        }
+        std::vector<double> observed(n);
+        for (std::int32_t row = 0; row < n; ++row) { observed[row] = bf16_to_f32(actual[row]); }
+        failures += verify_reduction(label, observed, oracle, kA4Tolerance);
+        failures += output.verify_guards(label);
+    }
+    failures += device_input.verify_guards("cancellation input");
+    failures += device_weight.verify_guards("cancellation weight");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -226,6 +343,10 @@ int main() {
     int failures = 0;
     failures += run_shape(5120, 6144, 811U);
     failures += run_shape(5120, 17408, 821U);
+    failures += run_shape(5120, 6144, 831U, true);
+    failures += run_shape(5120, 17408, 833U, true);
+    failures += check_residual_cancellation(6144);
+    failures += check_residual_cancellation(17408);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " NVFP4 linear_add\n";
     return failures == 0 ? 0 : 1;
 }

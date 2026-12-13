@@ -3,6 +3,8 @@
 #include "ninfer/ops/embedding.h"
 
 #include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "ninfer_bench_common.h"
 
 #include <cuda_bf16.h>
@@ -26,8 +28,9 @@ using namespace ninfer::bench;
 
 namespace {
 
-constexpr std::int32_t kVocab       = 248320;
-constexpr std::size_t kL2FlushBytes = 256ULL << 20;
+constexpr std::int32_t kVocab             = 248320;
+constexpr std::size_t kL2FlushBytes       = 256ULL << 20;
+const double kRtx5090SustainedReadGBs = bench::device_specs().sustained_read_gbs;
 
 enum class Profile {
     Q6D5120,

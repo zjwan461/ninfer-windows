@@ -21,6 +21,14 @@
 
 namespace {
 
+int current_process_id() noexcept {
+#ifdef _WIN32
+    return ::_getpid();
+#else
+    return ::getpid();
+#endif
+}
+
 using Json = nlohmann::json;
 
 int failures = 0;
@@ -279,13 +287,7 @@ void test_schema_validation() {
 void test_resolution_and_atomic_upserts() {
     const std::filesystem::path directory =
         std::filesystem::temp_directory_path() /
-        ("ninfer-context-cost-test-" + std::to_string(static_cast<long long>(
-#ifdef _WIN32
-             ::_getpid()
-#else
-             ::getpid()
-#endif
-                 )));
+        ("ninfer-context-cost-test-" + std::to_string(static_cast<long long>(current_process_id())));
     std::filesystem::create_directories(directory);
     const std::filesystem::path path = directory / "presets.json";
     try {
@@ -298,6 +300,30 @@ void test_resolution_and_atomic_upserts() {
             compiled.summary.transfer_source == ninfer::ContextCostPresetSource::CompiledDefault &&
                 compiled.summary.prefill_source == ninfer::ContextCostPresetSource::GenericDefault,
             "compiled transfer and prefill defaults did not resolve independently");
+
+        // The fork's own compiled machine preset: the 35B-A3B groupwise-int text signature, as
+        // reported by the loaded artifact on the fork host.
+        const auto rtx3090 = ninfer::runtime::resolve_context_machine_cost({
+            .hardware_class = "nvidia-geforce-rtx-3090-sm86",
+            .prefill_signature =
+                "ec5569f8250032ddd23568d599e4abf7e369d7a84971b2de3bd7fedfb9714dd1",
+        });
+        expect(rtx3090.summary.transfer_source == ninfer::ContextCostPresetSource::CompiledDefault &&
+                   rtx3090.summary.prefill_source ==
+                       ninfer::ContextCostPresetSource::CompiledDefault,
+               "RTX 3090 compiled defaults did not resolve for a measured artifact signature");
+
+        const auto rtx_pro_6000 = ninfer::runtime::resolve_context_machine_cost({
+            .hardware_class = "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120",
+            .prefill_signature =
+                "953e22d9b9a6639c09f7389d49084b059dea07720bc0121dfd9c154002459915",
+        });
+        expect(rtx_pro_6000.summary.transfer_source ==
+                       ninfer::ContextCostPresetSource::CompiledDefault &&
+                   rtx_pro_6000.summary.prefill_source ==
+                       ninfer::ContextCostPresetSource::CompiledDefault &&
+                   rtx_pro_6000.model.prefill.token_ns_q32 == 296'072'649'706'517,
+               "RTX PRO 6000 compiled defaults did not resolve for the NVFP4/FP8 signature");
 
         const auto measured = ninfer::runtime::resolve_context_machine_cost({
             .hardware_class    = compiled_identity.hardware_class,

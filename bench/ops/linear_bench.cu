@@ -11,12 +11,15 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "direct_bf16_weight.cuh"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
@@ -26,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -40,16 +44,15 @@ using ninfer::ops::LinearPolicy;
 
 namespace {
 
-constexpr double kRtx5090DramGBs          = 1792.0;
-constexpr double kRtx5090SustainedReadGBs = 1674.5;
-// NVIDIA's GB202 table reports dense/sparse pairs at boost clock. Keep input and accumulator
-// precision explicit for the qualified Tensor Core routes below.
-constexpr double kRtx5090Fp8Fp16AccumulateTFLOPs  = 838.0;
-constexpr double kRtx5090Fp8Fp32AccumulateTFLOPs  = 419.0;
-constexpr double kRtx5090Bf16Fp32AccumulateTFLOPs = 209.5;
-constexpr std::uint64_t kDefaultFlushBytes        = 256ULL << 20;
-constexpr int kDefaultWarmup                      = 3;
-constexpr int kDefaultRepeat                      = 20;
+// Hardware ceilings come from bench::device_specs(), which derives the DRAM spec from the device
+// and carries measured per-architecture sustained-read and tensor-core rates. They were literals
+// for the RTX 5090 before, which made every percentage column here wrong by 1.91x on sm_86.
+inline double dram_spec_gbs() { return bench::device_specs().dram_spec_gbs; }
+inline double sustained_read_gbs() { return bench::device_specs().sustained_read_gbs; }
+
+constexpr std::uint64_t kDefaultFlushBytes = 256ULL << 20;
+constexpr int kDefaultWarmup               = 3;
+constexpr int kDefaultRepeat               = 20;
 
 enum class TClass : std::uint8_t {
     Continuous,
@@ -122,7 +125,11 @@ struct Options {
     int repeat                = kDefaultRepeat;
     std::uint64_t flush_bytes = kDefaultFlushBytes;
     std::string csv_out;
+    // BF16, or FP32: a tensor-parallel rank's partial sum, for the formats whose Linear writes it.
+    DType out = DType::BF16;
 };
+
+std::uint64_t output_element_bytes(const Options& opt) { return opt.out == DType::FP32 ? 4 : 2; }
 
 struct BenchPoint {
     QType qtype;
@@ -184,11 +191,15 @@ struct LinearBenchWeight {
     [[nodiscard]] std::uint64_t model_weight_bytes() const noexcept { return model_bytes; }
 };
 
-__global__ void fill_bf16_kernel(__nv_bfloat16* values, std::uint64_t count) {
+// A short repeating ramp is L2- and compression-friendly in a way real activations are not; hash
+// each element's index instead so no window of the buffer repeats (see bench::make_bf16).
+__global__ void fill_bf16_kernel(__nv_bfloat16* values, std::uint64_t count, std::uint32_t seed) {
     const std::uint64_t begin  = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
     const std::uint64_t stride = gridDim.x * static_cast<std::uint64_t>(blockDim.x);
     for (std::uint64_t i = begin; i < count; i += stride) {
-        const float value = 0.5F - static_cast<float>(i % 251ULL) / 250.0F;
+        const std::uint32_t bits =
+            bench::detail::bench_fixture_hash32(static_cast<std::uint32_t>(i) ^ seed);
+        const float value = static_cast<float>(bits >> 8) * (1.0F / 16777216.0F) - 0.5F;
         values[i]         = __float2bfloat16(value);
     }
 }
@@ -227,7 +238,37 @@ std::string lower(std::string_view text) {
     return out;
 }
 
+// GGUF block formats: their names, and the byte offsets of each block's binary16 multipliers,
+// which the benchmark sets to finite values over otherwise random blocks.
+struct GgufBenchType {
+    QType qtype;
+    const char* name;
+    std::vector<int> half_fields;
+};
+
+const std::vector<GgufBenchType>& gguf_bench_types() {
+    static const std::vector<GgufBenchType> types = {
+        {QType::GGUF_Q8_0, "q8_0", {0}},       {QType::GGUF_Q2_K, "q2_k", {80, 82}},
+        {QType::GGUF_Q3_K, "q3_k", {108}},     {QType::GGUF_Q4_K, "q4_k", {0, 2}},
+        {QType::GGUF_Q5_K, "q5_k", {0, 2}},    {QType::GGUF_Q6_K, "q6_k", {208}},
+        {QType::GGUF_IQ2_XXS, "iq2_xxs", {0}}, {QType::GGUF_IQ2_XS, "iq2_xs", {0}},
+        {QType::GGUF_IQ2_S, "iq2_s", {0}},     {QType::GGUF_IQ3_XXS, "iq3_xxs", {0}},
+        {QType::GGUF_IQ3_S, "iq3_s", {0}},     {QType::GGUF_IQ4_NL, "iq4_nl", {0}},
+        {QType::GGUF_IQ4_XS, "iq4_xs", {0}},   {QType::GGUF_Q4_0, "q4_0", {0}},
+        {QType::GGUF_Q5_0, "q5_0", {0}},       {QType::GGUF_Q2_0, "q2_0", {0}},
+    };
+    return types;
+}
+
+const GgufBenchType* find_gguf_bench_type(QType qtype) {
+    for (const GgufBenchType& type : gguf_bench_types()) {
+        if (type.qtype == qtype) { return &type; }
+    }
+    return nullptr;
+}
+
 const char* qtype_name(QType qtype) {
+    if (const GgufBenchType* gguf = find_gguf_bench_type(qtype)) { return gguf->name; }
     switch (qtype) {
     case QType::Q4_G64_FP16:
         return "Q4";
@@ -237,6 +278,8 @@ const char* qtype_name(QType qtype) {
         return "Q6";
     case QType::Q8_G32_FP16:
         return "Q8";
+    case QType::T2_G128_FP16:
+        return "T2";
     case QType::BF16:
         return "BF16";
     case QType::NVFP4:
@@ -253,6 +296,8 @@ const char* policy_name(LinearPolicy policy) {
     if (policy == LinearPolicy::A16Only) { return "A16"; }
     if (policy == LinearPolicy::AllowA8) { return "A8"; }
     if (policy == LinearPolicy::AllowA4) { return "A4"; }
+    if (policy == LinearPolicy::AllowA8Int) { return "A8I"; }
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return "NVFP4I8"; }
     throw std::invalid_argument("unsupported Linear benchmark policy");
 }
 
@@ -262,9 +307,13 @@ QType parse_qtype(std::string_view text) {
     if (value == "q5" || value == "q5_g64_fp16") { return QType::Q5_G64_FP16; }
     if (value == "q6" || value == "q6_g64_fp16") { return QType::Q6_G64_FP16; }
     if (value == "q8" || value == "q8_g32_fp16") { return QType::Q8_G32_FP16; }
+    if (value == "t2" || value == "t2_g128_fp16") { return QType::T2_G128_FP16; }
     if (value == "bf16") { return QType::BF16; }
     if (value == "nvfp4") { return QType::NVFP4; }
     if (value == "fp8" || value == "fp8_e4m3fn_row_bf16") { return QType::FP8_E4M3FN_ROW_BF16; }
+    for (const GgufBenchType& type : gguf_bench_types()) {
+        if (value == type.name) { return type.qtype; }
+    }
     throw std::invalid_argument("unknown qtype: " + std::string(text));
 }
 
@@ -273,7 +322,10 @@ LinearPolicy parse_policy(std::string_view text) {
     if (value == "a16" || value == "a16only") { return LinearPolicy::A16Only; }
     if (value == "a8" || value == "allowa8") { return LinearPolicy::AllowA8; }
     if (value == "a4" || value == "allowa4") { return LinearPolicy::AllowA4; }
-    throw std::invalid_argument("Linear benchmark policy must be a16, a8, or a4");
+    if (value == "a8int" || value == "allowa8int") { return LinearPolicy::AllowA8Int; }
+    if (value == "nvfp4int8" || value == "allownvfp4int8") { return LinearPolicy::AllowNvfp4Int8; }
+    throw std::invalid_argument(
+        "Linear benchmark policy must be a16, a8, a4, a8int, or nvfp4int8");
 }
 
 std::uint64_t parse_u64(std::string_view text, const char* label) {
@@ -331,12 +383,17 @@ Sweep parse_sweep(std::string_view text) {
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage:\n"
-                 "  %s --qtype Q4|Q5|Q6|Q8|BF16|NVFP4|FP8 --n N --k K --t T [options]\n"
-                 "  %s --qtype Q4|Q5|Q6|Q8|BF16|NVFP4|FP8 --n N --k K --sweep START:END[:STEP] "
+                 "  %s --qtype Q4|Q5|Q6|Q8|T2|BF16|NVFP4|FP8 --n N --k K --t T [options]\n"
+                 "  %s --qtype Q4|Q5|Q6|Q8|T2|BF16|NVFP4|FP8 --n N --k K --sweep START:END[:STEP] "
                  "[options]\n"
-                 "  %s --suite qwen3_6_27b|qwen3_6_35b_a3b|all [options]\n\n"
+                 "  %s --suite qwen3_6_27b|qwen3_6_35b_a3b|all [options]\n"
+                 "  --qtype also takes a GGUF block type (q8_0, q2_k, q3_k, q4_k, q5_k, q6_k,\n"
+                 "  iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q4_0, q5_0, q2_0) over\n"
+                 "  random blocks.\n\n"
                  "Options:\n"
-                 "  --policy a16|a8|a4 Activation-compute policy (default a16).\n"
+                 "  --policy a16|a8|a4|a8int|nvfp4int8 Activation-compute policy (default a16).\n"
+                 "  --out bf16|fp32    Output dtype (default bf16); fp32 is a tensor-parallel\n"
+                 "                     rank's partial sum.\n"
                  "  --execution MODE   eager (default) or graph; time the complete Op.\n"
                  "  --graph-calls N    Calls per timed graph (1..64, default 1); report per call.\n"
                  "  --profile          Capture exactly one post-warmup public Linear call.\n"
@@ -394,6 +451,11 @@ Options parse_args(int argc, char** argv) {
                 checked_mul(parse_u64(next("flush-mib"), "flush-mib"), 1ULL << 20, "flush bytes");
         } else if (arg == "--csv-out") {
             opt.csv_out = next("csv output path");
+        } else if (arg == "--out") {
+            const std::string value = lower(next("out"));
+            if (value != "bf16" && value != "fp32")
+                throw std::invalid_argument("out must be bf16 or fp32");
+            opt.out = value == "fp32" ? DType::FP32 : DType::BF16;
         } else if (arg == "--help" || arg == "-h") {
             usage(argv[0]);
             std::exit(0);
@@ -516,7 +578,45 @@ std::vector<PointGroup> group_points(const std::vector<BenchPoint>& points) {
     return groups;
 }
 
+// Random GGUF blocks with finite multipliers, as the format's projections read them.
+LinearBenchWeight make_gguf_weight(const GgufBenchType& type, std::int32_t n, std::int32_t k) {
+    const GgufBlockShape block = gguf_block_shape(type.qtype);
+    if (k % block.elements != 0) {
+        throw std::invalid_argument("K must be a whole number of the format's blocks");
+    }
+    const std::uint64_t blocks = static_cast<std::uint64_t>(n) * (k / block.elements);
+    std::vector<std::uint8_t> bytes(blocks * block.bytes);
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (auto& b : bytes) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        b     = static_cast<std::uint8_t>(state >> 56);
+    }
+    for (std::uint64_t i = 0; i < blocks; ++i) {
+        for (const int offset : type.half_fields) {
+            const __half h = __float2half(0.002f + 0.018f * float((i * 2654435761ULL) % 1000) / 1000.0f);
+            std::memcpy(bytes.data() + i * block.bytes + offset, &h, sizeof(h));
+        }
+    }
+    LinearBenchWeight out;
+    out.storage = DeviceBuffer(bytes.size() + 4096);
+    out.storage.fill(0);
+    out.storage.copy_from_host(bytes.data(), bytes.size());
+    Weight& w  = out.weight;
+    w.qtype    = type.qtype;
+    w.layout   = QuantLayout::GgufBlocks;
+    w.qdata    = out.storage.p;
+    w.payload  = out.storage.p;
+    w.n = w.shape[0] = w.padded_shape[0] = n;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.ndim       = 2;
+    w.group_size = static_cast<std::uint32_t>(block.elements);
+    w.group      = block.elements;
+    out.model_bytes = bytes.size();
+    return out;
+}
+
 LinearBenchWeight make_weight(QType qtype, std::int32_t n, std::int32_t k) {
+    if (const GgufBenchType* gguf = find_gguf_bench_type(qtype)) { return make_gguf_weight(*gguf, n, k); }
     if (qtype == QType::BF16) {
         bench::DirectBf16Weight direct  = bench::make_direct_bf16_weight(n, k);
         const std::uint64_t model_bytes = direct.model_weight_bytes();
@@ -537,15 +637,14 @@ LinearBenchWeight make_weight(QType qtype, std::int32_t n, std::int32_t k) {
         throw std::overflow_error("padded K does not fit int32");
     }
     bench::PackedQuantizedWeight packed =
-        bench::make_row_split_weight(qtype, n, k, static_cast<std::int32_t>(padded_k_u64),
-                                     bench::QuantizedWeightFill{0x31, 0xa5, 0x3c00});
+        bench::make_row_split_weight(qtype, n, k, static_cast<std::int32_t>(padded_k_u64));
     const std::uint64_t model_bytes = packed.model_weight_bytes();
     return {std::move(packed.storage), packed.weight, model_bytes};
 }
 
 void fill_activation(DeviceBuffer& buffer, std::uint64_t elements, cudaStream_t stream) {
     fill_bf16_kernel<<<launch_grid(elements), 256, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(buffer.p), elements);
+        static_cast<__nv_bfloat16*>(buffer.p), elements, 101U);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -573,12 +672,26 @@ double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profi
     if (point.qtype == QType::FP8_E4M3FN_ROW_BF16 && point.policy == LinearPolicy::AllowA8 &&
         fp8_problem && fp8_tensor_route) {
         profile = "FP8_F32ACC";
-        return kRtx5090Fp8Fp32AccumulateTFLOPs;
+        return bench::device_specs().fp8_f32acc_tflops;
+    }
+    // Groupwise-int weights on an A16 policy bottom out in the dequantizing GEMM, which issues
+    // mma_bf16 with f32 accumulate. Reporting that ceiling is what makes it visible how much
+    // headroom an integer-activation route would actually be competing for.
+    const bool groupwise_int =
+        point.qtype == QType::Q4_G64_FP16 || point.qtype == QType::Q5_G64_FP16 ||
+        point.qtype == QType::Q6_G64_FP16 || point.qtype == QType::Q8_G32_FP16 ||
+        point.qtype == QType::T2_G128_FP16;
+    if (groupwise_int) {
+        const double peak = bench::device_specs().bf16_f32acc_tflops;
+        if (std::isfinite(peak)) {
+            profile = "BF16_F32ACC";
+            return peak;
+        }
     }
     if (point.qtype == QType::BF16 && point.policy == LinearPolicy::A16Only && point.n == 256 &&
         point.k == 5120) {
         profile = "BF16_F32ACC";
-        return kRtx5090Bf16Fp32AccumulateTFLOPs;
+        return bench::device_specs().bf16_f32acc_tflops;
     }
     profile = "";
     return std::numeric_limits<double>::quiet_NaN();
@@ -591,14 +704,15 @@ Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
     const std::uint64_t out_elements =
         checked_mul(static_cast<std::uint64_t>(point.n), point.t, "output elements");
     const std::uint64_t x_bytes     = checked_mul(x_elements, 2, "activation bytes");
-    const std::uint64_t out_bytes   = checked_mul(out_elements, 2, "output bytes");
+    const std::uint64_t out_bytes =
+        checked_mul(out_elements, output_element_bytes(opt), "output bytes");
     const std::uint64_t model_bytes = checked_add(
         checked_add(weight.model_weight_bytes(), x_bytes, "model bytes"), out_bytes, "model bytes");
     const double useful_flops = 2.0 * static_cast<double>(point.n) * static_cast<double>(point.k) *
                                 static_cast<double>(point.t);
     const double seconds = timing.median_us * 1.0e-6;
     const double memory_floor_us =
-        static_cast<double>(model_bytes) / (kRtx5090DramGBs * 1.0e9) * 1.0e6;
+        static_cast<double>(model_bytes) / (dram_spec_gbs() * 1.0e9) * 1.0e6;
 
     Result result;
     result.labels             = join_labels(point.labels);
@@ -616,8 +730,8 @@ Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
     result.min_us             = timing.min_us;
     result.p95_us             = timing.p95_us;
     result.effective_gbs      = static_cast<double>(model_bytes) / seconds / 1.0e9;
-    result.dram_spec_pct      = result.effective_gbs / kRtx5090DramGBs * 100.0;
-    result.sustained_read_pct = result.effective_gbs / kRtx5090SustainedReadGBs * 100.0;
+    result.dram_spec_pct      = result.effective_gbs / dram_spec_gbs() * 100.0;
+    result.sustained_read_pct = result.effective_gbs / sustained_read_gbs() * 100.0;
     result.useful_tflops      = useful_flops / seconds / 1.0e12;
     result.tensor_peak_tflops = registered_tensor_peak_tflops(point, result.tensor_profile);
     if (std::isfinite(result.tensor_peak_tflops)) {
@@ -652,7 +766,8 @@ std::vector<Result> run_group(const PointGroup& group, const Options& opt, Devic
 
     LinearBenchWeight weight = make_weight(group.qtype, group.n, group.k);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
-    DeviceBuffer out(checked_mul(out_elements, 2, "output allocation bytes"));
+    DeviceBuffer out(
+        checked_mul(out_elements, output_element_bytes(opt), "output allocation bytes"));
     const std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
         group.qtype, group.n, group.k, group.policy, min_t, max_t);
     DeviceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
@@ -667,7 +782,7 @@ std::vector<Result> run_group(const PointGroup& group, const Options& opt, Devic
 
     for (const BenchPoint& point : group.points) {
         Tensor activation(x.p, DType::BF16, {group.k, point.t});
-        Tensor output(out.p, DType::BF16, {group.n, point.t});
+        Tensor output(out.p, opt.out, {group.n, point.t});
         const auto launch = [&](cudaStream_t launch_stream) {
             ops::linear(activation, weight.weight, output, group.policy, workspace, launch_stream);
         };
@@ -708,7 +823,8 @@ void run_profile(const BenchPoint& point, const Options& opt, DeviceBuffer& flus
         checked_mul(static_cast<std::uint64_t>(point.n), point.t, "output allocation");
     LinearBenchWeight weight = make_weight(point.qtype, point.n, point.k);
     DeviceBuffer x(checked_mul(x_elements, 2, "activation allocation bytes"));
-    DeviceBuffer out(checked_mul(out_elements, 2, "output allocation bytes"));
+    DeviceBuffer out(
+        checked_mul(out_elements, output_element_bytes(opt), "output allocation bytes"));
     const std::size_t workspace_capacity = ops::linear_workspace_capacity_bytes(
         point.qtype, point.n, point.k, point.policy, point.t, point.t);
     DeviceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
@@ -717,7 +833,7 @@ void run_profile(const BenchPoint& point, const Options& opt, DeviceBuffer& flus
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     Tensor activation(x.p, DType::BF16, {point.k, point.t});
-    Tensor output(out.p, DType::BF16, {point.n, point.t});
+    Tensor output(out.p, opt.out, {point.n, point.t});
     const auto body = [&](cudaStream_t launch_stream) {
         ops::linear(activation, weight.weight, output, point.policy, workspace, launch_stream);
     };
@@ -738,8 +854,9 @@ void run_profile(const BenchPoint& point, const Options& opt, DeviceBuffer& flus
     bench::flush_l2(flush, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    const std::uint64_t x_bytes     = checked_mul(x_elements, 2, "activation bytes");
-    const std::uint64_t out_bytes   = checked_mul(out_elements, 2, "output bytes");
+    const std::uint64_t x_bytes = checked_mul(x_elements, 2, "activation bytes");
+    const std::uint64_t out_bytes =
+        checked_mul(out_elements, output_element_bytes(opt), "output bytes");
     const std::uint64_t model_bytes = checked_add(
         checked_add(weight.model_weight_bytes(), x_bytes, "model bytes"), out_bytes, "model bytes");
     const double useful_flops = 2.0 * static_cast<double>(point.n) * static_cast<double>(point.k) *
@@ -757,20 +874,21 @@ void run_profile(const BenchPoint& point, const Options& opt, DeviceBuffer& flus
 }
 
 void print_header(const Options& opt) {
-    std::printf("# execution=%s graph_calls=%d cuda_runtime=%d\n", opt.graph ? "graph" : "eager",
-                opt.graph_calls, CUDART_VERSION);
+    std::printf("# execution=%s graph_calls=%d out=%s cuda_runtime=%d\n",
+                opt.graph ? "graph" : "eager", opt.graph_calls,
+                opt.out == DType::FP32 ? "fp32" : "bf16", CUDART_VERSION);
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-    std::printf("# actual_gpu=%s sm=%d%d reference_gpu=RTX_5090\n", properties.name,
-                properties.major, properties.minor);
-    std::printf("# dram_spec_gbs=%.1f sustained_read_gbs=%.1f cache=%s\n", kRtx5090DramGBs,
-                kRtx5090SustainedReadGBs,
-                opt.graph_calls == 1 ? "cold" : "cold-before-graph-bundle");
-    std::printf("# dense_fp8_tensor_tflops fp16_acc=%.1f fp32_acc=%.1f\n",
-                kRtx5090Fp8Fp16AccumulateTFLOPs, kRtx5090Fp8Fp32AccumulateTFLOPs);
-    std::printf("# dense_bf16_tensor_tflops fp32_acc=%.1f\n", kRtx5090Bf16Fp32AccumulateTFLOPs);
+    std::printf("# actual_gpu=%s sm=%d%d reference_gpu=%s\n", properties.name, properties.major,
+                properties.minor, bench::device_specs().reference);
+    std::printf("# dram_spec_gbs=%.1f sustained_read_gbs=%.1f cache=cold\n", dram_spec_gbs(),
+                sustained_read_gbs());
+    std::printf("# dense_tensor_peak bf16_f32acc=%.1f int8=%.1f fp8_f16acc=%.1f fp8_f32acc=%.1f\n",
+                bench::device_specs().bf16_f32acc_tflops, bench::device_specs().int8_tops,
+                bench::device_specs().fp8_f16acc_tflops,
+                bench::device_specs().fp8_f32acc_tflops);
 }
 
 void print_results(const std::vector<Result>& results) {
@@ -835,8 +953,8 @@ void write_csv(const std::filesystem::path& path, const std::vector<Result>& res
             << ',' << result.n << ',' << result.k << ',' << result.t << ',' << result.weight_bytes
             << ',' << result.x_bytes << ',' << result.out_bytes << ',' << result.model_bytes << ','
             << result.useful_flops << ',' << result.median_us << ',' << result.min_us << ','
-            << result.p95_us << ',' << result.effective_gbs << ',' << kRtx5090DramGBs << ','
-            << result.dram_spec_pct << ',' << kRtx5090SustainedReadGBs << ','
+            << result.p95_us << ',' << result.effective_gbs << ',' << dram_spec_gbs() << ','
+            << result.dram_spec_pct << ',' << sustained_read_gbs() << ','
             << result.sustained_read_pct << ',' << result.useful_tflops << ','
             << result.tensor_profile << ',';
         if (std::isfinite(result.tensor_peak_tflops)) { out << result.tensor_peak_tflops; }

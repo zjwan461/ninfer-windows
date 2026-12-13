@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
-import torch
-
-from tools.artifact.formats import DirectFormat, get_format
-from .methods import cast_direct, fp8_row_maxabs, grouped_absmax, import_encoded
-from .model import Parameter
-from .sources.logical import LogicalSource, array_source
-from .sources.ninfer_artifact import NInferArtifactStore
-from .sources.mmproj import MmprojCheckpoint
-from .sources.prism_checkpoint import PrismCheckpoint
+from .methods import (
+    cast_direct,
+    fp8_row_maxabs,
+    grouped_absmax,
+    grouped_search,
+    import_encoded,
+)
+from .sources.compressed_tensors import compressed_matrix_source
 
 Q4 = "q4_g64_fp16"
 Q5 = "q5_g64_fp16"
@@ -21,12 +18,12 @@ Q8 = "q8_g32_fp16"
 FP8 = "fp8_e4m3fn_row_bf16"
 
 
-def _assign(recipe, name, format, *, source=None):
-    method = grouped_absmax if format in (Q4, Q5, Q6, Q8) else cast_direct
+def _assign(recipe, name, format, *, source=None, method=grouped_absmax):
+    method = method if format in (Q4, Q5, Q6, Q8) else cast_direct
     recipe.assign(name, format=format, method=method, source=source)
 
 
-def _optional(model, recipe):
+def _optional(model, recipe, *, method=grouped_absmax):
     for name, parameter in model.parameters.items():
         if not parameter.projection:
             continue
@@ -41,12 +38,8 @@ def _optional(model, recipe):
                 format = Q4
             else:
                 format = Q5
-            _assign(recipe, name, format)
-        elif name.startswith(("mtp/", "dflash/", "dflash2/", "dspine/")):
-            # The DSpine code bridge stays at BF16: its rounding defines the draft codes, and the
-            # last-write refinement reproduces that rounding exactly.
-            if "/bridge/" in name:
-                continue
+            _assign(recipe, name, format, method=method)
+        elif name.startswith(("mtp/", "dflash/", "dflash2/")):
             if name.endswith(
                 (
                     "/moe/router",
@@ -57,8 +50,8 @@ def _optional(model, recipe):
                 )
             ):
                 continue
-            _assign(recipe, name, Q8)
-    for backend in ("dflash", "dflash2", "dspine"):
+            _assign(recipe, name, Q8, method=method)
+    for backend in ("dflash", "dflash2"):
         if backend not in model.components:
             continue
         layers = model.components[backend]["config"]["num_hidden_layers"]
@@ -66,228 +59,34 @@ def _optional(model, recipe):
             prefix = f"{backend}/layers/{layer}/attention/"
             for role in ("key", "value"):
                 recipe.share(prefix + "context_" + role, prefix + role)
-    if "dspine" in model.components:
-        layers = model.components["dspine"]["config"]["num_hidden_layers"]
-        recipe.share(f"dspine/layers/{layers - 1}/bridge/read", "dspine/bridge/final_read")
 
 
-# The official dense Q4/Q5 mix: Q4 for the query/key and gate/up banks, Q5 for the rest.
-_MIX_Q4 = (
-    "/attention/query",
-    "/attention/key",
-    "/gdn/query",
-    "/gdn/key",
-    "/mlp/gate",
-    "/mlp/up",
-)
-
-
-def _mixed_format(name):
-    return Q4 if name.endswith(_MIX_Q4) else Q5
-
-
-def _dense_groupwise(model, recipe, vocabulary):
+def _dense_groupwise(model, recipe, vocabulary, gate_up=Q4, *, method=grouped_absmax):
     if "num_experts" in model.config:
         raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
-    _optional(model, recipe)
-    _assign(recipe, "text/token_embedding", vocabulary)
-    _assign(recipe, "text/output_head", vocabulary)
+    _optional(model, recipe, method=method)
+    _assign(recipe, "text/token_embedding", vocabulary, method=method)
+    _assign(recipe, "text/output_head", vocabulary, method=method)
     for name, parameter in model.parameters.items():
         if not name.startswith("text/layers/") or not parameter.projection:
             continue
         if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
             recipe.separate(name)
             continue
-        _assign(recipe, name, _mixed_format(name))
-
-
-def _permuted_columns(source: LogicalSource, columns: torch.Tensor) -> LogicalSource:
-    """`source` with its stored columns reordered: column j takes the source's column `columns[j]`.
-
-    Used where the file stores a projection's columns in llama.cpp's tiled value-head order and the
-    engine multiplies it against a grouped activation: reordering the weight at conversion time is
-    the same product without a runtime gather.
-    """
-
-    def read_values(begin: int, end: int) -> torch.Tensor:
-        k = source.shape[1]
-        index = torch.arange(begin, end)
-        row, column = torch.div(index, k, rounding_mode="floor"), index % k
-        stored = row * k + columns[column]
-        low, high = int(stored.min()), int(stored.max()) + 1
-        return source.values(low, high).index_select(0, stored - low)
-
-    return LogicalSource(source.shape, f"{source.label} columns grouped", read_values)
-
-
-def _tiled_to_grouped_columns(value_heads: int, key_heads: int, head_dim: int) -> torch.Tensor:
-    """The stored column each grouped column must take.
-
-    llama.cpp stores value heads tiled: grouped value head h sits at tiled position
-    ``h % per_key * key_heads + h // per_key``. ``COLUMN_ORDER`` selects which direction a converted
-    weight uses, so a wrong one can be bisected against a reference perplexity.
-    """
-    per_key = value_heads // key_heads
-    head = torch.arange(value_heads)
-    perm = (head % per_key) * key_heads + torch.div(head, per_key, rounding_mode="floor")
-    if COLUMN_ORDER == "identity":
-        inverse = head
-    elif COLUMN_ORDER == "forward":
-        inverse = perm
-    else:
-        inverse = torch.argsort(perm)
-    lane = torch.arange(head_dim)
-    return (inverse[:, None] * head_dim + lane[None, :]).reshape(-1)
-
-
-# Direction of the GDN output projection's column reorder: inverse (grouped), forward, identity.
-COLUMN_ORDER = "forward"
-
-
-def qwen3_8_27b_gguf(model, recipe, sources):
-    """A Qwen3.8-27B GGUF in its own ggml block formats (ISTA-DASLab's GSQ-RCO releases).
-
-    Every projection keeps its tensor's block type byte for byte (``import_encoded``), so nothing
-    is decoded and the file's per-tensor allocation survives. Two exceptions: the token table is
-    decoded and requantized because the embedding gather reads native grouped codes, and the
-    non-projection vectors keep their direct format from the GGUF's F32/BF16 words.
-    """
-    if "num_experts" in model.config:
-        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
-    gguf = sources["gguf"]
-    if not isinstance(gguf, PrismCheckpoint):
-        raise ValueError("qwen3_8_27b_gguf requires --source gguf=PATH.gguf")
-    _optional(model, recipe)
-    assigned: set[str] = set()
-    for name, parameter in list(model.parameters.items()):
-        if name in assigned:
-            continue
-        # The draft (MTP) block is a full transformer block in the same GGUF, so it takes its own
-        # tensors' block formats exactly like the main stack.
-        if not (name.startswith("text/") or name.startswith("mtp/")):
-            continue
-        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
-            recipe.separate(name)
-        if name == "text/token_embedding":
-            source = model.source(name, gguf)
-            model.parameters[name] = replace(parameter, source=source)
-            recipe.assign(
-                name,
-                format=Q6,
-                method=grouped_absmax,
-                source=source,
+        if name.endswith(("/mlp/gate", "/mlp/up")):
+            format = gate_up
+        elif name.endswith(
+            (
+                "/attention/query",
+                "/attention/key",
+                "/gdn/query",
+                "/gdn/key",
             )
-            assigned.add(name)
-            continue
-        if name.endswith("/gdn/output"):
-            # The stored columns are in llama.cpp's tiled value-head order while the engine feeds a
-            # grouped activation: reorder the weight's columns here and keep it on the Q5 kernel
-            # (n5120_k6144), instead of gathering the activation at every step. The permutation has
-            # to wrap the parameter's source factory: a job re-resolves its source through it, so a
-            # source swapped in only on the parameter would never be read.
-            columns = _tiled_to_grouped_columns(
-                int(model.config["linear_num_value_heads"]),
-                int(model.config["linear_num_key_heads"]),
-                int(model.config["linear_value_head_dim"]),
-            )
-            factory = parameter.source_factory
-
-            def permuted(store, format=None, _factory=factory, _columns=columns):
-                return _permuted_columns(_factory(store, format), _columns)
-
-            model.parameters[name] = replace(
-                parameter, source=permuted(gguf), source_factory=permuted
-            )
-            recipe.assign(
-                name,
-                format=Q5,
-                method=grouped_absmax,
-                source=model.parameters[name].source,
-            )
-            assigned.add(name)
-            continue
-        format = (
-            gguf.block_format(parameter.source_name)
-            if parameter.projection and parameter.source_name
-            else None
-        )
-        if format == "gguf_iq1_m":
-            # ggml multiplies IQ1_M on its vector-kernel range only; a wide product dequantizes and
-            # takes a BF16 GEMM, and a fused parent is not available unless both halves share one
-            # format. The MLP gate/up pair is therefore requantized to Q4 and shares one parent
-            # (0.5 GiB of the model, requantized at higher precision). Every other IQ1_M tensor -
-            # an attention gate, a fused qkv, an output projection, a lone up - is imported as it
-            # stands: those are single matrices whose wide calls keep the dequantize-and-GEMM route.
-            prefix = name.rsplit("/", 1)[0]
-            pair = [
-                member
-                for member in (prefix + "/gate", prefix + "/up")
-                if member in model.parameters
-            ]
-            members = pair if len(pair) == 2 else [name]
-            # Every IQ1_M tensor that Q4 can serve is requantized, not just the gate/up pair: a wide
-            # product with IQ1_M has no integer kernel, and this engine carries no cuBLAS fallback,
-            # so an imported IQ1_M matrix refuses prefill beyond 64 columns at run time. The Q4
-            # kernels are shape-specialised, so a tensor whose shape has no Q4 kernel (the MTP
-            # head's 2048x5120 is one) stays IQ1_M - it only ever runs at drafting width, where the
-            # vector kernel applies.
-            requantized = [member for member in members if _q4_covers(model, member)]
-            if requantized:
-                for member in requantized:
-                    recipe.assign(
-                        member,
-                        format=Q4,
-                        method=grouped_absmax,
-                        source=model.source(member, gguf),
-                    )
-                    assigned.add(member)
-                continue
-        if format is None:
-            model.parameters[name] = replace(parameter, source=model.source(name, gguf))
-            recipe.assign(name, source=model.parameters[name].source)
-            continue
-        model.parameters[name] = replace(parameter, source=model.source(name, gguf, format))
-        recipe.assign(
-            name,
-            format=format,
-            method=import_encoded,
-            source=model.parameters[name].source,
-            activation_policy="AllowA8",
-        )
-    if "vision" in model.components:
-        _mmproj_vision(model, recipe, sources.get("mmproj"))
-
-
-
-# Shapes the q4_g64_fp16 kernels cover (src/ops/linear/q4/q4_dispatch.cpp). A tensor outside this
-# table keeps its source block format: Q4 has nothing to multiply it with.
-_Q4_SHAPES = {
-    (1024, 5120), (4096, 5120), (5120, 6144), (5120, 17408), (6144, 5120), (7168, 5120),
-    (14336, 5120), (34816, 5120), (131072, 5120), (131072, 2048), (3456, 1152), (4304, 1152),
-}
-
-
-def _q4_covers(model, name: str) -> bool:
-    parameter = model.parameters.get(name)
-    shape = tuple(int(value) for value in getattr(parameter, "shape", ()) or ())
-    return len(shape) == 2 and (shape[0], shape[1]) in _Q4_SHAPES
-
-
-def _mmproj_vision(model, recipe, mmproj):
-    """Read every Vision parameter from a llama.cpp Qwen3-VL mmproj.
-
-    The GGUF release keeps its text stack and its Vision tower in separate files, so the tower's
-    operands come from the mmproj while their formats stay the ones `_optional` selected for a
-    Qwen3.5 Vision artifact.
-    """
-    if not isinstance(mmproj, MmprojCheckpoint):
-        raise ValueError("a vision component requires --source mmproj=PATH-mmproj.gguf")
-    for name, parameter in list(model.parameters.items()):
-        if not name.startswith("vision/"):
-            continue
-        source = model.source(name, mmproj)
-        model.parameters[name] = replace(parameter, source=source)
-        recipe.assign(name, source=source)
+        ):
+            format = Q4
+        else:
+            format = Q5
+        _assign(recipe, name, format, method=method)
 
 
 def qwen3_6_27b(model, recipe, sources):
@@ -298,89 +97,50 @@ def qwen3_8_27b(model, recipe, sources):
     _dense_groupwise(model, recipe, Q8)
 
 
-# The inputs of the dense text layers' Q4/Q5 GEMMs. With AllowA8 their prefill widths may run the
-# int8 tensor-core GEMMs (per-token 64-group activation quantization); decode stays A16.
-_PREFILL_A8 = (
-    "/attention/query",
-    "/attention/key",
-    "/attention/gate",
-    "/attention/value",
-    "/attention/output",
-    "/gdn/query",
-    "/gdn/key",
-    "/gdn/value",
-    "/gdn/z",
-    "/gdn/output",
-    "/mlp/gate",
-    "/mlp/up",
-    "/mlp/down",
-)
+def qwen3_8_27b_q6(model, recipe, sources):
+    _dense_groupwise(model, recipe, Q8, gate_up=Q6)
 
 
-def _import_stored(model, recipe, reference: NInferArtifactStore) -> None:
-    """Take every parameter, the indexed proposal head and the resources from `reference`, an
-    artifact of the same recipe: grouped-integer parents as stored codes and scales
-    (`import_encoded`), direct values as stored. Formats, parents and sharing stay those the
-    recipe already selected; a format that differs from the stored one fails. Parameters the
-    reference does not ship keep their own source and recipe, which is how a new component (for
-    example `dspine`) is added to an existing artifact."""
-    stored = set(reference.parameters())
-    for name, parameter in list(model.parameters.items()):
-        if name in recipe.aliases:
-            continue
-        if name not in stored:
-            # A source that adds a component the reference does not ship (for example `dspine`)
-            # keeps that component's own source and recipe: the reference supplies exactly the
-            # parameters it has.
-            continue
-        format = reference.stored_format(name)
-        if any(selection.format != format for selection in recipe.selections[name]):
-            raise ValueError(f"{name}: reference stores {format}, the recipe selects another format")
-        source = reference.parameter_source(name, parameter.shape)
-        model.parameters[name] = replace(parameter, source=source)
-        method = cast_direct if isinstance(get_format(format), DirectFormat) else import_encoded
-        recipe.assign(name, method=method, source=source)
-    proposal = reference.directory.components.get("text", {}).get("proposal")
-    if proposal is not None:
-        rows = proposal["rows"]
-        inputs = tuple(
-            component + "/final_hidden"
-            for component in ("mtp", "dflash", "dflash2", "dspine")
-            if component in model.components
-        )
-        head = reference.parameter_source("proposal/head", (rows, model.config["hidden_size"]))
-        ids = reference.parameter_source("proposal/token_ids", (rows,))
-        model.components["text"]["proposal"] = dict(proposal)
-        model.add(Parameter("proposal/head", head.shape, head, inputs=inputs, residency="proposal"))
-        model.add(
-            Parameter(
-                "proposal/token_ids", (rows,), ids, direct_format="int32", residency="proposal"
-            )
-        )
-        recipe.add_parameter("proposal/head")
-        recipe.add_parameter("proposal/token_ids")
-        recipe.assign(
-            "proposal/head",
-            format=reference.stored_format("proposal/head"),
-            method=import_encoded,
-        )
-    for object_id in model.resources:
-        model.resources[object_id] = reference.read_object(object_id)
+def qwen3_8_27b_imatrix(model, recipe, sources):
+    """Qwen3.8-27B sized for one 24 GB card: ``grouped_search`` with signed scales over every
+    text matrix, weighted by ``--source imatrix=PATH`` (a file from ``tools.convert.imatrix``);
+    a Q4 embedding, a Q6 head, and Q4 mixer outputs and MLP down in layers 36-63. Vision, MTP
+    and draft components keep the ``grouped_absmax`` formats of ``_optional``.
 
+    The Q4 MLP down (5120x17408) needs the Q4 ``linear_add`` route of that shape."""
 
-def qwen3_8_27b_a8(model, recipe, sources):
-    """`qwen3_8_27b` with AllowA8 on the inputs of the text layers' Q4/Q5 GEMMs.
-
-    With a `reference` source (an existing `qwen3_8_27b` artifact) the weights, the indexed
-    proposal head and the resources are copied from its stored words instead of quantized from
-    the BF16 checkpoint; `--model` then supplies only the configuration. Do not pass
-    `--proposal` in that case."""
-    _dense_groupwise(model, recipe, Q8)
-    if "reference" in sources:
-        _import_stored(model, recipe, sources["reference"])
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
+    _optional(model, recipe)
+    search = {
+        "method": grouped_search,
+        "parameters": {"imatrix": str(sources["imatrix"].path), "negative_scales": True},
+    }
+    recipe.assign("text/token_embedding", format=Q4, **search)
+    recipe.assign("text/output_head", format=Q6, **search)
     for name, parameter in model.parameters.items():
-        if name.startswith("text/layers/") and name.endswith(_PREFILL_A8):
-            recipe.assign(name, activation_policy="AllowA8")
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            recipe.separate(name)
+            continue
+        layer = int(name.split("/")[2])
+        if name.endswith(
+            (
+                "/attention/query",
+                "/attention/key",
+                "/gdn/query",
+                "/gdn/key",
+                "/mlp/gate",
+                "/mlp/up",
+            )
+        ):
+            format = Q4
+        elif name.endswith(("/attention/output", "/gdn/output", "/mlp/down")) and layer >= 36:
+            format = Q4
+        else:
+            format = Q5
+        recipe.assign(name, format=format, **search)
 
 
 def qwen3_6_35b_a3b(model, recipe, sources):
@@ -409,6 +169,234 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         else:
             format = Q8
         _assign(recipe, name, format)
+
+
+def _flash_next_expert_values(parameter):
+    """Keep fused HF expert banks from treating compressed codes as unscaled values."""
+    import torch
+
+    from .sources.logical import LogicalSource
+
+    source = parameter.source
+
+    def read(begin, end):
+        values = source.values(begin, end)
+        if values.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+            raise ValueError(f"{source.label}: HF expert banks require decoded floating-point "
+                             "values; fused FP8 source scales are not supported yet")
+        return values
+
+    return LogicalSource(source.shape, source.label, read)
+
+
+def flash_next_mtp_formats(model, recipe):
+    """The HF MTP block: Q4 routed experts, BF16 dense and shared projections."""
+    formats = {}
+    for name, parameter in model.parameters.items():
+        if not name.startswith("mtp/"):
+            continue
+        format = Q4 if "/moe/experts/" in name else parameter.direct_format
+        source = _flash_next_expert_values(parameter) if format == Q4 else None
+        _assign(recipe, name, format, source=source)
+        if format == Q4:
+            recipe.assign(name, activation_policy="AllowA8")
+        formats[name] = format
+    return formats
+
+
+def qwen3_8_flash_next(model, recipe, sources):
+    """HF BF16/block-FP8 quality candidate: Q4 gate/up, Q5 down; no sensitive-layer mask.
+
+    Dense GDN/QSA and shared experts use Q8, embedding Q8 and head Q6. HC, router,
+    indexer, PLE, vision and small GDN gates retain their direct representation.
+    The table comes from sharded HF BF16 rows (written as FP8) or an IQ4_NL GGUF.
+    """
+    from .qwen4_exp_ngram import configure_ngram
+    from .sources.safetensors import SafetensorsSource
+
+    if "text" in model.components and model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        raise ValueError("qwen3_8_flash_next requires Qwen3.8-Flash-Next mathematics")
+    if "mtp" in model.components and "mtp" in sources and not isinstance(sources["mtp"], SafetensorsSource):
+        raise ValueError("qwen3_8_flash_next requires an HF safetensors MTP source; "
+                         "use qwen3_8_flash_next_gguf to import an MTP GGUF")
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if name == "text/token_embedding":
+            _assign(recipe, name, Q8)
+        elif name == "text/output_head":
+            _assign(recipe, name, Q6)
+        elif parameter.projection:
+            if "/moe/experts/" in name:
+                format = Q5 if name.endswith("/down") else Q4
+                source = _flash_next_expert_values(parameter)
+            elif "/moe/shared/" in name or "/attention/" in name or (
+                "/gdn/" in name and not name.endswith(("/a_projection", "/b_projection"))
+            ):
+                format = Q8
+                source = None
+            else:
+                continue
+            _assign(recipe, name, format, source=source)
+            recipe.assign(name, activation_policy="AllowA8")
+    flash_next_mtp_formats(model, recipe)
+    if "ngram" in model.components:
+        configure_ngram(model, recipe, sources["ngram"])
+
+
+def qwen3_8_flash_next_q8(model, recipe, sources):
+    """qwen3_8_flash_next with every routed and shared expert (text and MTP) as GGUF Q8_0 banks
+    (8.5 bits a weight) in place of its Q4/Q5 and Q8 rows. GGUF banks take every expert placement:
+    the device, pinned host memory or the artifact's files (--expert-residency disk), the CPU
+    share and tensor parallelism; the other recipe's experts take neither disk residency nor
+    tensor parallelism. The rest of the model and the table are as qwen3_8_flash_next writes
+    them."""
+    import re
+
+    from .methods import import_encoded
+
+    qwen3_8_flash_next(model, recipe, sources)
+    expert = re.compile(r"(?:text|mtp)/.*/moe/(?:experts/\d+|shared)/(?:gate|up|down)")
+    for name, parameter in model.parameters.items():
+        if expert.fullmatch(name):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter, _flash_next_expert_values(parameter)),
+                          activation_policy="AllowA8")
+
+def qwen3_8_flash_next_nvfp4(model, recipe, sources):
+    """A ModelOpt NVFP4 checkpoint of the family (Qwen4-35B-A3B's: NVFP4 routed experts, the MTP
+    block's experts per-block FP8, the rest BF16): every text routed expert's codes and block
+    scales verbatim as ggml NVFP4 banks, its three matrix multipliers (`weight_scale_2`) in the
+    layer's `moe/expert_scales`, so the stored weights are the checkpoint's. The shared experts
+    and the MTP block's experts are GGUF Q8_0 banks as qwen3_8_flash_next_q8 writes them, and the
+    rest of the model and the table as qwen3_8_flash_next. Select it by name: the converter then
+    declares the multipliers (`expert_output_scales`)."""
+    import re
+
+    from .qwen4_exp_nvfp4 import expert_prefix, expert_scales_source, nvfp4_expert_source
+
+    if "text" in model.components and not model.config.get("expert_output_scales", False):
+        raise ValueError("qwen3_8_flash_next_nvfp4 stores each routed expert's multipliers: "
+                         "select it with --recipe, which declares them")
+    qwen3_8_flash_next(model, recipe, sources)
+    store = sources["base"] if "text" in model.components else None
+    routed = re.compile(r"text/layers/(\d+)/moe/experts/(\d+)/(gate|up|down)")
+    banks = re.compile(r"(?:text/layers/\d+|mtp/layer)/moe/(?:experts/\d+|shared)/(?:gate|up|down)")
+    scales = re.compile(r"text/layers/(\d+)/moe/expert_scales")
+    for name, parameter in model.parameters.items():
+        if match := routed.fullmatch(name):
+            layer = model.source_layers[int(match[1])]
+            prefix = expert_prefix(store, layer, int(match[2]), match[3])
+            recipe.assign(name, format="gguf_nvfp4", method=import_encoded,
+                          source=nvfp4_expert_source(store, prefix, parameter.shape),
+                          activation_policy="AllowA8")
+        elif banks.fullmatch(name):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter, _flash_next_expert_values(parameter)),
+                          activation_policy="AllowA8")
+        elif match := scales.fullmatch(name):
+            layer = model.source_layers[int(match[1])]
+            recipe.assign(name, format="fp32", method=cast_direct,
+                          source=expert_scales_source(store, layer, parameter.shape[0]))
+
+
+def qwen3_8_flash_next_nvfp4_hc8(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the hyper-connection matrices as Q8_0 rows (HC8, as the
+    model's GGUF conversions hold them) in place of the checkpoint's BF16: half the bytes a token
+    reads, at the cost of their rounding."""
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if _hyper_connection_matrix(name, parameter):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter))
+
+
+def _hyper_connection_matrix(name, parameter):
+    """Whether `name` is a matrix of a hyper-connection or of the final mixer."""
+    if not name.startswith(("text/", "mtp/")) or not parameter.projection:
+        return False
+    role = name.rsplit("/", 2)
+    return role[-2] in ("attn_hc", "mlp_hc", "final_mixer") and role[-1] in ("down", "up",
+                                                                             "inject")
+
+
+def _q8_0_source(parameter, source=None):
+    """A matrix (the parameter's source, or `source` with its values) as GGUF Q8_0 blocks, HC8's
+    rounding (qwen4_exp_preserve.hc8_source): an FP16 scale absmax / 127 for each 32 values,
+    then nearest-even codes against that rounded scale."""
+    import numpy as np
+    import torch
+
+    from .gguf_blocks import dequantize_q8_0
+    from .sources.logical import EncodedRows, LogicalSource
+
+    source, shape = source or parameter.source, parameter.shape
+    width = shape[1]
+    if width % 32:
+        raise ValueError(f"{parameter.name}: Q8_0 needs whole 32-value blocks")
+
+    def encoded(first, last):
+        values = source.rows(first, last).float().numpy().reshape(last - first, width // 32, 32)
+        scale = (np.abs(values).max(axis=-1) / np.float32(127)).astype("<f2")
+        if not np.isfinite(scale).all():
+            raise ValueError(f"{parameter.name}: Q8_0 scale exceeds FP16")
+        divisor = scale.astype(np.float32)[..., None]
+        normalized = np.divide(values, divisor, out=np.zeros_like(values), where=divisor > 0)
+        blocks = np.empty((*scale.shape, 34), dtype=np.uint8)
+        blocks[..., :2] = scale[..., None].view(np.uint8)
+        blocks[..., 2:] = np.clip(np.rint(normalized), -127, 127).astype(np.int8).view(np.uint8)
+        return EncodedRows("gguf_q8_0", torch.from_numpy(blocks.reshape(last - first, -1)),
+                           torch.empty(0, dtype=torch.float16))
+
+    def values(first, last):
+        low, high = first // width, -(-last // width)
+        decoded = dequantize_q8_0(encoded(low, high).codes.numpy()).reshape(-1)
+        return torch.from_numpy(decoded[first - low * width:last - low * width])
+
+    return LogicalSource(shape, parameter.source.label + "[HC8]", values, encoded)
+
+
+def qwen4_dense(model, recipe, sources):
+    """Dense Qwen4 (Qwen4ForCausalLM) from its HF BF16 checkpoint, sized for one 24 GB card at the
+    27B's geometry: Q4 MLP gate/up and Q5 down; GDN/QSA query and key Q4, their other projections
+    Q5 (Qwen3.8-27B's policy); hyper-connection matrices HC8 Q8_0 (the Flash-Next GGUF releases'
+    kernels, half the BF16 bytes); embedding Q8 and head Q6; the MTP block's MLP and attention Q8.
+    The indexer, vision, norms and the small GDN gates keep their direct representation. Dense
+    Qwen4 has no PLE and so no n-gram table."""
+    from .methods import import_encoded
+
+    if "text" in model.components and model.config.get("architectures") != ["Qwen4ForCausalLM"]:
+        raise ValueError("qwen4_dense requires dense Qwen4 mathematics")
+    for name, parameter in model.parameters.items():
+        if not name.startswith(("text/", "mtp/")):
+            continue
+        if name == "text/token_embedding":
+            _assign(recipe, name, Q8)
+            continue
+        if name == "text/output_head":
+            _assign(recipe, name, Q6)
+            continue
+        if not parameter.projection:
+            continue
+        mtp = name.startswith("mtp/")
+        if _hyper_connection_matrix(name, parameter):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter))
+            continue
+        if name.endswith(("/mlp/gate", "/mlp/up")):
+            format = Q8 if mtp else Q4
+        elif name.endswith("/mlp/down"):
+            format = Q8 if mtp else Q5
+        elif "/gdn/" in name and name.endswith(("/a_projection", "/b_projection")):
+            continue
+        elif "/attention/" in name or "/gdn/" in name:
+            format = Q8 if mtp else (
+                Q4 if name.endswith(("/attention/query", "/attention/key", "/gdn/query",
+                                     "/gdn/key")) else Q5)
+        else:
+            continue
+        _assign(recipe, name, format)
+        recipe.assign(name, activation_policy="AllowA8")
 
 
 def qwen3_6_27b_nvfp4(model, recipe, sources):
@@ -467,233 +455,184 @@ def qwen3_8_27b_nvfp4(model, recipe, sources):
         )
 
 
-# The stored ternary format of every Bonsai projection, head and embedding: scaled base 3,
-# the exact GGUF trits (design doc section 2 and 9.1).
-TERNARY_FORMAT = "t5_g128_fp16"
-
-_BONSAI_TERNARY = (
-    "/attention/query",
-    "/attention/key",
-    "/attention/gate",
-    "/attention/value",
-    "/attention/output",
-    "/gdn/query",
-    "/gdn/key",
-    "/gdn/value",
-    "/gdn/z",
-    "/gdn/output",
-    "/mlp/gate",
-    "/mlp/up",
-    "/mlp/down",
-)
-_MTP_CONFIG_FIELDS = (
-    "hidden_size",
-    "vocab_size",
-    "num_attention_heads",
-    "num_key_value_heads",
-    "head_dim",
-    "intermediate_size",
-    "rms_norm_eps",
-)
-
-
-def _bonsai_geometry(model, gguf: PrismCheckpoint) -> None:
-    config = model.config
-    meta = gguf.metadata
-    # A -mtp GGUF counts its nextn block in block_count, so the transformer stack is that minus the
-    # nextn layers; the draft block after it is not part of the text model.
-    nextn = meta.get("qwen35.nextn_predict_layers") or 0
-    expected = {
-        "hidden_size": meta.get("qwen35.embedding_length"),
-        "num_hidden_layers": meta.get("qwen35.block_count") - nextn,
-        "intermediate_size": meta.get("qwen35.feed_forward_length"),
-        "num_attention_heads": meta.get("qwen35.attention.head_count"),
-        "num_key_value_heads": meta.get("qwen35.attention.head_count_kv"),
-        "head_dim": meta.get("qwen35.attention.key_length"),
-        "linear_num_key_heads": meta.get("qwen35.ssm.group_count"),
-        "linear_key_head_dim": meta.get("qwen35.ssm.state_size"),
-        "linear_num_value_heads": meta.get("qwen35.ssm.time_step_rank"),
-        "linear_conv_kernel_dim": meta.get("qwen35.ssm.conv_kernel"),
-    }
-    for key, value in expected.items():
-        if config.get(key) != value:
-            raise ValueError(f"bonsai: config {key}={config.get(key)!r}, GGUF says {value!r}")
-    interval = meta.get("qwen35.full_attention_interval")
-    layers = [
-        "full_attention" if (i + 1) % interval == 0 else "linear_attention"
-        for i in range(config["num_hidden_layers"])
-    ]
-    if config["layer_types"] != layers:
-        raise ValueError("bonsai: config layer_types differ from the GGUF attention interval")
-    if config["tie_word_embeddings"]:
-        raise ValueError("bonsai: the Prism GGUF has an untied output head")
+def qwen3_8_27b_nvfp4_nvidia(model, recipe, sources):
+    """nvidia/Qwen3.8-27B-NVFP4 (ModelOpt AutoQuant) layout: every text MLP
+    projection is NVFP4; attention and GDN projections are per-row FP8. The
+    source output head is NVFP4, but the runtime registers the vocabulary
+    projection only for FP8, so it is dequantised and re-quantised there."""
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
+    _optional(model, recipe)
+    quantized = sources["quantized"]
+    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/") or name == "text/token_embedding":
+            continue
+        source = model.source(name, quantized)
+        if not parameter.projection or name.endswith(
+            ("/gdn/a_projection", "/gdn/b_projection")
+        ):
+            recipe.assign(name, source=source)
+            continue
+        if name == "text/output_head":
+            recipe.assign(
+                name,
+                format=FP8,
+                method=fp8_row_maxabs,
+                source=source,
+                activation_policy="AllowA8",
+            )
+            continue
+        format = (
+            "nvfp4"
+            if name.startswith("text/layers/") and "/mlp/" in name
+            else FP8
+        )
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            source=model.source(name, quantized, format),
+            activation_policy="AllowA4" if format == "nvfp4" else "AllowA8",
+        )
 
 
-# Formats of the MTP layer's projections (attention q/k/gate/v/output, MLP gate/up/down) for
-# the `bonsai2_27b_mtp_*` recipes, which requantize them from the reference's decoded values
-# to cut the draft cost (design doc section 9.1). `mtp/input_projection` ([5120,10240]) keeps
-# the copied Q8 words in every variant.
-BONSAI_MTP_LAYER_FORMATS = {
-    "q5": lambda name: Q5,
-    "q4": lambda name: Q4,
-    "q4q5": _mixed_format,
+def qwen3_8_27b_nvfp4_orcarouter(model, recipe, sources):
+    """orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors)
+    layout: MLP projections of layers 0..55 are NVFP4 packed; the last eight
+    layers' MLP projections and every attention/GDN projection are per-row
+    FP8; the embedding and output head remain BF16 and are re-quantised."""
+    if "num_experts" in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
+    _optional(model, recipe)
+    quantized = sources["quantized"]
+    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    recipe.assign("text/output_head", format=FP8, method=fp8_row_maxabs)
+    for name, parameter in model.parameters.items():
+        if (
+            not name.startswith("text/layers/")
+            or not parameter.projection
+        ):
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            recipe.assign(name, source=model.source(name, quantized))
+            continue
+        layer = int(name.split("/")[2])
+        format = "nvfp4" if ("/mlp/" in name and layer < 56) else FP8
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            source=model.source(name, quantized, format),
+            activation_policy="AllowA4" if format == "nvfp4" else "AllowA8",
+        )
+
+
+_MOE_EXPERT_SOURCE = {
+    "gate": "gate_proj",
+    "up": "up_proj",
+    "down": "down_proj",
 }
 
 
-def _bonsai_mtp(model, recipe, reference: NInferArtifactStore, layer_format=None) -> None:
-    """Copy MTP exactly: grouped-integer parents as stored words, direct values as stored.
+def _moe_encoded_source(store, parameter, name):
+    """Map one routed or shared expert matrix onto its per-expert NVFP4 prefix.
 
-    With `layer_format` (name -> format), the projections under `mtp/layers/` are instead
-    quantized with grouped absmax from the reference's decoded values."""
-    component = reference.directory.components.get("text", {}).get("config", {})
-    for key in _MTP_CONFIG_FIELDS:
-        if component.get(key) != model.config.get(key):
-            raise ValueError(f"bonsai: MTP reference {key} differs from the target config")
-    for name, parameter in model.parameters.items():
-        if not name.startswith("mtp/"):
-            continue
-        source = reference.parameter_source(name, parameter.shape)
-        format = reference.stored_format(name)
-        if layer_format is not None and parameter.projection and name.startswith("mtp/layers/"):
-            _assign(recipe, name, layer_format(name), source=source)
-        elif isinstance(get_format(format), DirectFormat):
-            recipe.assign(name, format=format, method=cast_direct, source=source)
-        else:
-            recipe.assign(name, format=format, method=import_encoded, source=source)
-
-
-def bonsai2_27b(model, recipe, sources, mtp_layer=None):
-    """Prism Ternary Bonsai 2: t5 projections, output head and embedding, copied MTP.
-
-    Sources: ``gguf`` (the PTQ1_0/PQ2_0 GGUF); with the ``mtp`` component, ``mtp`` (an
-    existing Qwen3.8-27B ``.ninfer`` whose MTP head is copied word for word, or with its layer
-    requantized to the `BONSAI_MTP_LAYER_FORMATS[mtp_layer]` formats); with the
-    ``vision`` component, ``mmproj`` (Prism's Qwen3-VL mmproj GGUF, not ternary), quantized
-    to the official Vision formats (Q4/Q5/Q6/Q8, the registered Vision kernels).
+    The MoE description reads routed experts out of a single fused `experts.gate_up_proj`
+    tensor with an offset, so the generic factory cannot reach an encoded source for them
+    and says so. The compressed-tensors checkpoint stores every expert as its own prefix,
+    which is a plain matrix, so the mapping is stated here once instead.
     """
-    if "num_experts" in model.config:
-        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
-    gguf = sources["gguf"]
-    if not isinstance(gguf, PrismCheckpoint):
-        raise ValueError("bonsai2_27b requires --source gguf=PATH.gguf")
-    _bonsai_geometry(model, gguf)
+    head, _, tail = name.partition("/moe/")
+    layer = head.rsplit("/", 1)[-1]
+    if tail.startswith("experts/"):
+        expert, _, role = tail[len("experts/") :].partition("/")
+        prefix = f"mlp.experts.{expert}."
+    else:
+        prefix, role = "mlp.shared_expert.", tail.rsplit("/", 1)[-1]
+    if role not in _MOE_EXPERT_SOURCE:
+        raise ValueError(f"{name}: unknown expert matrix {role!r}")
+    leaf = prefix + _MOE_EXPERT_SOURCE[role]
+    for root in ("model.language_model.layers.", "model.layers."):
+        prefix = f"{root}{layer}.{leaf}"
+        if store.has(prefix + ".weight_packed"):
+            return compressed_matrix_source(store, prefix, parameter.shape, "nvfp4")
+    raise ValueError(f"{name}: no NVFP4 source for {leaf} in {store.path}")
+
+
+def qwen3_6_35b_a3b_nvfp4(model, recipe, sources):
+    """`qwen3_6_35b_a3b` with routed and shared experts imported as NVFP4 instead of Q4/Q5.
+
+    Everything outside the experts keeps the representation of the groupwise recipe, so the
+    two artifacts differ in exactly one mechanism and are comparable to each other.
+    """
+    if "num_experts" not in model.config:
+        raise ValueError("this official recipe requires Qwen3.5 MoE mathematics")
+    quantized = sources["quantized"]
     _optional(model, recipe)
-    if "mtp" in model.components and "mtp" not in sources:
-        # Route B: the draft head is in the -mtp GGUF. _optional bound its formats with the default
-        # (model directory) source, so re-assign them with the checkpoint as an explicit source.
-        for name, parameter in list(model.parameters.items()):
-            if not name.startswith("mtp/"):
-                continue
-            # Every draft parameter takes an explicit source: a bare parameter rebind does not
-            # reach the assignment _optional already made, which is why the norms kept reading the
-            # model directory.
-            source = model.source(name, gguf)
-            if parameter.projection:
-                _assign(recipe, name, Q8, source=source)
-            else:
-                recipe.assign(name, method=cast_direct, source=source)
-    rotated = set()
-    for name, parameter in list(model.parameters.items()):
-        if not name.startswith("text/"):
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/layers/") or not parameter.projection:
             continue
-        source = model.source(name, gguf)
-        # The output head and --proposal read the primal-basis GGUF values.
-        model.parameters[name] = replace(parameter, source=source)
-        if name == "text/token_embedding":
-            # The rotated ternary table; the gather applies signs * H z' / 32 per row.
+        if name.endswith(
+            (
+                "/gdn/a_projection",
+                "/gdn/b_projection",
+                "/moe/router",
+                "/moe/shared_score",
+            )
+        ):
+            continue
+        if "/moe/experts/" in name or "/moe/shared/" in name:
             recipe.assign(
                 name,
-                format=TERNARY_FORMAT,
+                format="nvfp4",
                 method=import_encoded,
-                source=model.source(name, gguf, TERNARY_FORMAT),
+                source=_moe_encoded_source(quantized, parameter, name),
+                activation_policy="AllowA4",
             )
-        elif name == "text/output_head":
-            # The rotated ternary head; the runtime rotates a copy of its input.
-            recipe.assign(
-                name,
-                format=TERNARY_FORMAT,
-                method=import_encoded,
-                source=model.source(name, gguf, TERNARY_FORMAT),
-                activation_policy="AllowA8",
-            )
-            rotated.add("output_head")
-        elif name.startswith("text/layers/") and name.endswith(_BONSAI_TERNARY):
-            recipe.assign(
-                name,
-                format=TERNARY_FORMAT,
-                method=import_encoded,
-                source=model.source(name, gguf, TERNARY_FORMAT),
-                activation_policy="AllowA8",
-            )
-            rotated.add(name.split("/", 3)[3])
         else:
-            if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
-                recipe.separate(name)
-            recipe.assign(name, source=source)
-    signs = {}
-    for width, values in sorted(gguf.signs.items()):
-        name = f"text/hadamard/signs_{width}"
-        model.add(
-            Parameter(
-                name,
-                (width,),
-                array_source(values.to(torch.bfloat16), f"{gguf.path}:signs[{width}]"),
-            )
-        )
-        recipe.add_parameter(name)
-        signs[str(width)] = name
-    model.config["prism_hadamard"] = {
-        "version": 1,
-        "transform": "normalized-sylvester-walsh-hadamard",
-        "block_size": 1024,
-        "sign_mode": "explicit",
-        "sign_widths": sorted(gguf.signs),
-        "signs": signs,
-        "rotated_inputs": sorted(rotated),
-        "embedding_inverse": True,
-    }
-    if "mtp" in model.components:
-        layer_format = None if mtp_layer is None else BONSAI_MTP_LAYER_FORMATS[mtp_layer]
-        if "mtp" in sources:
-            _bonsai_mtp(model, recipe, sources["mtp"], layer_format)
-        elif layer_format is not None:
-            raise ValueError(
-                f"bonsai2_27b_mtp_{mtp_layer} requantizes a reference MTP layer and needs "
-                "--source mtp=<reference>.ninfer")
-    elif mtp_layer is not None:
-        raise ValueError(f"bonsai2_27b_mtp_{mtp_layer} requires the mtp component")
-    if "vision" in model.components:
-        _bonsai_vision(model, recipe, sources["mmproj"])
+            _assign(recipe, name, Q8)
+    # The op takes the routed experts as one plane per bank, so the banks the model declares have
+    # to become one parent each. Default packing keeps parents apart when their sources were
+    # quantised against different divisors, which is right where the consumer reads one divisor and
+    # wrong here: this plane is a stack by construction, and its kernels take the divisor from the
+    # row they are reading.
+    for names in model.packing_groups:
+        # Text layers only: the MTP component declares the same role names and keeps its groupwise
+        # Q8 experts, which this recipe does not assign and must not group.
+        if all(
+            name.startswith("text/layers/")
+            and ("/moe/experts/" in name or "/moe/shared/" in name)
+            for name in names
+        ):
+            recipe.group(names)
 
 
-def _bonsai_vision(model, recipe, mmproj):
-    """Read every Vision parameter from the mmproj; formats stay those of `_optional`."""
-    if not isinstance(mmproj, MmprojCheckpoint):
-        raise ValueError("bonsai2_27b vision requires --source mmproj=PATH-mmproj.gguf")
-    for name, parameter in list(model.parameters.items()):
-        if name.startswith("vision/"):
-            source = model.source(name, mmproj)
-            model.parameters[name] = replace(parameter, source=source)
-            recipe.assign(name, source=source)
-
-
-def _bonsai2_27b_mtp(layer):
-    def configure(model, recipe, sources):
-        bonsai2_27b(model, recipe, sources, mtp_layer=layer)
-
-    configure.__name__ = f"bonsai2_27b_mtp_{layer}"
-    return configure
+def loop_adapter(model, recipe, sources):
+    """A loop adapter overlay (--components loop or loop,mtp): its MTP head's projections in the
+    official Q8 format, the loop as stored (FP32)."""
+    if not model.overlay:
+        raise ValueError("loop_adapter converts a loop adapter overlay: --components loop[,mtp]")
+    _optional(model, recipe)
 
 
 RECIPES = {
+    "loop_adapter": loop_adapter,
+    "qwen3_8_flash_next": qwen3_8_flash_next,
+    "qwen3_8_flash_next_q8": qwen3_8_flash_next_q8,
+    "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
+    "qwen3_8_flash_next_nvfp4_hc8": qwen3_8_flash_next_nvfp4_hc8,
+    "qwen4_dense": qwen4_dense,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
-    "qwen3_8_27b_a8": qwen3_8_27b_a8,
+    "qwen3_8_27b_q6": qwen3_8_27b_q6,
+    "qwen3_8_27b_imatrix": qwen3_8_27b_imatrix,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
-    "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
+    "qwen3_8_27b_nvfp4_nvidia": qwen3_8_27b_nvfp4_nvidia,
+    "qwen3_8_27b_nvfp4_orcarouter": qwen3_8_27b_nvfp4_orcarouter,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
-    "bonsai2_27b": bonsai2_27b,
-    **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
+    "qwen3_6_35b_a3b_nvfp4": qwen3_6_35b_a3b_nvfp4,
 }
-

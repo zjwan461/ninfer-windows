@@ -2,7 +2,7 @@
 
 #include "core/weight.h"
 #include "core/arena.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/tensor.h"
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h"
 
@@ -40,9 +40,12 @@ struct Bf16GdnGatingPlan {
 
 enum class Bf16GdnNormGatingScheduleId {
     FusedSimt27,
+    FusedSimt35,
     Composed,
-    MmaCooperativeSplit32,
 };
+
+// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35.
+inline constexpr std::int32_t kFusedSimt35Columns = 16;
 
 struct Bf16GdnNormGatingPlan {
     Bf16GdnNormGatingScheduleId schedule;
@@ -56,11 +59,21 @@ bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept;
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& problem);
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
                                                     const Bf16GdnGatingProblem& problem);
+// The same for a device with `sm_count` multiprocessors instead of the current one. Cooperative
+// schedules need their whole grid resident, so which schedule a width gets depends on it.
+Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
+                                               std::int32_t sm_count);
+Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
+                                                    const Bf16GdnGatingProblem& problem,
+                                                    std::int32_t sm_count);
 
 std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::int32_t input_rows,
                                                      std::int32_t min_cols, std::int32_t max_cols);
 const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId schedule) noexcept;
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem);
+// The composed route takes the gating plan resident on a device with `sm_count` multiprocessors.
+Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
+                                                        std::int32_t sm_count);
 std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
                                                           std::int32_t input_rows,
                                                           std::int32_t min_cols,
@@ -81,6 +94,8 @@ void bf16_gdn_gating_dispatch(const Tensor& x, const Weight& a_weight, const Wei
 void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, float eps, Tensor& h,
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
-                                   Tensor& g, Tensor& beta, DeviceExecutionView execution);
+                                   Tensor& g, Tensor& beta, DeviceExecutionView execution,
+                                   const Tensor* signs = nullptr, void* vector_input = nullptr,
+                                   bool transposed = false);
 
 } // namespace ninfer::ops::detail

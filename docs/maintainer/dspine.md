@@ -1,220 +1,268 @@
-# DSpine draft
+# DSpine
 
-DSpine proposes a whole causal block with a small DFlash-shaped draft model and then folds a learned
-codebook message back into the draft's residual stream after **every** draft layer. The target
-verifies the block causally and stays the output authority, exactly as for
-[DFlash and DFlash2](dflash.md). NInfer implements DSpine as `--spec dspine` over an artifact that
-ships the `dspine` component; startup selects one speculative backend, the draft width and the
-proposal head.
+DSpine ([Tencent](https://github.com/Tencent/DSpine), "Draft in Parallel, Condition Through
+Depth: Adjacent Causal Injection for Speculative Decoding",
+[arXiv 2609.36173](https://arxiv.org/abs/2609.36173), Apache-2.0) is a masked-block drafter of the
+[DFlash](dflash.md) family. Its layers attend a ring of the target's tapped hidden states as
+DFlash's do, but causally inside the drafted block. After every layer a code bridge writes into each
+block column a message from the column before it, so the drafter carries the predicted
+predecessor's features through its depth. A serial refinement of the last write then chains the
+head's candidates into drafts.
 
-This reference owns the DSpine mathematics, the bridge's rounding points, the refinement and the
-backend's runtime contract. Scheduling, publication and common transactions are defined by
-[Engine architecture](engine-architecture.md).
+NInfer runs a DSpine drafter as its own artifact beside the model: `--spec dspine --draft-model
+PATH` (`draft-model` in a launch file). Every family takes one: the Qwen3.5 core (dense and MoE
+releases), Qwen3.8-Flash-Next with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2. A
+drafter is trained for one target, and startup refuses a drafter whose hidden width, vocabulary or
+target layer count differs from the model's (Inkling 2's vocabulary: the head's 201,024 stored
+rows, of which it scores 200,058; the drafter reads zero logits in the others). Tencent publishes one drafter, for Qwen3.8-27B
+([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3)). The other families'
+paths have run only in synthetic tests, against drafters of their geometry with random weights.
 
-## Configuration and geometry
+This reference owns the drafter's mathematics, artifact and state. [DFlash and DFlash2](dflash.md)
+defines the conditioning, verification and publication that DSpine shares, and
+[Engine architecture](engine-architecture.md) the scheduling.
 
-The component config is the checkpoint's `config.json`, normalized by
-[`draft_config`](../../tools/convert/qwen3_5.py). `dflash_config` carries `target_layer_ids`,
-`mask_token_id`, `draft_block_causal`, `block_size` and `code_bridge` (`code_size`, `rank`, `eps`,
-optional `kappa`, `feature_layers`, `head_topk`). Parsing and validation live in
-[`config.cpp`](../../src/models/qwen3_5/config.cpp).
+| Code | Owns |
+|---|---|
+| [`tools/convert/dspine.py`](../../tools/convert/dspine.py) | the checkpoint's validation and the `dspine` component |
+| [`models/dspine/config.h`](../../src/models/dspine/config.h), [`model.h`](../../src/models/dspine/model.h) | the config and the materialized drafter |
+| [`models/dspine/drafter.h`](../../src/models/dspine/drafter.h) | the context projection, the drafted block and the head-write table |
+| [`models/dspine/runtime.h`](../../src/models/dspine/runtime.h) | lanes, features and staging for Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2, and for Inkling 2's [DFlash2 drafter](dflash.md#inkling-2) |
+| [`ops/dspine.h`](../../include/ninfer/ops/dspine.h) | the bridge and refinement Ops |
 
-| Quantity | Qwen3.8-27B DSpine-b16 |
+## The artifact
+
+```bash
+python -m tools.convert --model CHECKPOINT --recipe dspine_q8 --out drafter.ninfer
+```
+
+converts a DSpine checkpoint (`DFlashDraftModel` whose `dflash_config` has
+`selected_prefix_code_bridge`) into an artifact whose only component is `dspine`, architecture
+`DSpineDraftModel`. The converter refuses what the engine does not implement: a block that is not
+causal, a terminal projection, a decode mode other than `serial`, writes other than independent
+ones after every layer, a refinement other than `exact_sender` version 1 over the head's top 16,
+DFlash2's convolution and selector fields, and version markers other than 1.
+
+| Recipe | Formats |
+|---|---|
+| `dspine_q8` | the layer and feature projections Q8 (groups of 32, FP16 scales); the bridge and its tables BF16 |
+| `dspine_bf16` | every weight BF16, as the checkpoint stores it |
+
+The bridge stays BF16 in both recipes, because the refinement's roundings depend on it. The layers
+bind as a DFlash drafter's do, and each layer's context K/V shares the data of its own K/V. The
+bridge parameters are:
+
+| Parameter | Shape | Source |
+|---|---|---|
+| `bridge/projection` | `[3R, C]` | the gate, predecessor-gate and value weights, one below the other |
+| `bridge/gate_bias` | `[R]` | the gate's bias |
+| `bridge/layers/i/read` | `[C, H]` | `early_read_weights[i]`, and `read_weight` for the last layer |
+| `bridge/layers/i/write` | `[H, R]` | `feature_write_weights[i]` |
+| `bridge/head_write` | `[R, H]` | the last layer's write, transposed |
+| `bridge/sender_table` | `[V, 2R]` | each token's predecessor-gate and value rows |
+
+The codebook is not stored. At inference its only use is a token's sender rows, which the converter
+evaluates as the reference's table builder does, with FP32 accumulation:
+
+```text
+sender_table[v] = BF16( BF16(sqrt(C) * codebook[v]) . [W_pred_gate; W_prev]^T )
+```
+
+The table that the refinement reads through the target's head depends on that head and its format,
+so the engine derives it when it loads the two together ([below](#candidates-and-the-refinement)).
+The checkpoint's `kappa` is a training parameter that inference does not read.
+
+Tencent's Qwen3.8-27B drafter, revision `5f54174d`:
+
+| Quantity | Value |
 |---|---:|
-| Hidden width H | 5120 |
-| Draft layers | 5 (all sliding attention) |
+| Hidden width H / vocabulary V | 5120 / 248320 (the target's) |
+| Layers | 5, sliding window 8192 |
 | Intermediate width | 17408 |
 | Q heads / KV heads / head dimension | 32 / 8 / 128 |
-| Target block IDs | `[1,16,31,46,61]` |
-| Sliding-window scalar S | 8192 |
-| Norm epsilon / RoPE theta | `1e-6` / `1e7` |
-| Draft block width W (trained) | 16 |
-| Code size C / rank R | 1024 / 512 |
-| Code-bridge epsilon | 1e-6 |
-| Refinement width K | 16 |
+| Target layers tapped | `[1,16,31,46,61]` of 64 |
+| Block | 16: the anchor and 15 masks |
+| Mask token | 248070 |
+| Code width C / message rank R | 1024 / 512 |
+| Norm and bridge epsilon / RoPE theta | `1e-6` / `1e7` |
+| Parameters | 2,025,912,064, BF16 in the checkpoint |
 
-Startup accepts `--draft-tokens K` in `1..15` and concurrency in `1..8`; the served block width
-`W=K+1` may be narrower than the trained 16 but never wider, because the bridge's anchor and
-predecessor rows are defined per block. `head_topk` must be 16: the sparse acceptance Op and the
-proposal ring are sixteen wide.
+The config accepts 32 query and 8 KV heads of 128 (the attention Op's profile), a rank that is a
+multiple of 32 up to 512, a block of 2 to 16, a trained window of 2048, 4096 or 8192, norm epsilon
+`1e-6` and RoPE theta `1e7`, and refuses other values.
 
-The DSpine draft keeps only fixed cyclic draft state (five sliding layers of capacity 8192) and no
-paged Full backend KV, so `backend_frontier_at` reports zero like DFlash2.
+## Conditioning and context
 
-## Block forward
+The drafter conditions on the target as [DFlash](dflash.md#target-conditioning-and-context) does:
+the tapped layers' features side by side, projected and normalized into `c_t`, and each layer's
+context K and V projected from `c_t`. The family defines a tap:
 
-```
-x       = embedding(block_ids)                       // anchor + K mask tokens
-residual= x
-x_in    = layer[0].input_norm(x)
-for i in 0..L-1:
-    attn = attention(x_in, ctx_kv[i], block-causal, |p - p_q| < 8192)
-    h    = residual + attn
-    mlp  = mlp(post_attention_norm(h))
-    raw  = h + mlp                                   // pre-bridge residual
-    x_in, residual = bridge(raw, layer i)            // next input already normalized
-```
-
-Attention is causal *inside* the block: a proposal row sees every context row inside the window and
-only the block rows at or before itself. That is `SlidingWindowMask::BlockCausal` in
-[`sliding_window_attention`](../../include/ninfer/ops/sliding_window_attention.h); DFlash and
-DFlash2 keep `ContextWindow`, where every live block row is visible.
-
-## The bridge's eight BF16 rounding points
-
-The bridge math is taken from the reference implementation
-([`bridge.py`](https://github.com/Tencent/DSpine/blob/main/dspine_mlx/dspine_mlx/bridge.py)) and
-must not be "improved". Each numbered point is a place where a value is rounded to BF16 and later
-read back; the refinement reproduces the same rounding, so changing any of them changes the draft
-tokens.
-
-Read, after the layer's MLP (`raw` is the BF16 residual buffer, `f = FP32(raw)`,
-`n = b*W + t` column of the block):
-
-1. `rms = sqrt(max(mean(f*f), 1.1754943508222875e-38))` — the FP32 *tiny* floor, not `rms_norm_eps`.
-2. `xnorm = BF16(f / (rms + eps))` — epsilon is added to the denominator.
-3. `projected = FP32(xnorm) @ read[layer]^T` (FP32 accumulation), then
-   `codes = BF16(sqrt(C) * projected / (||projected||_2 + eps))`.
-4. The block's anchor column is replaced by `BF16(sqrt(C) * codebook[anchor])`, which is what makes
-   the anchor row's message well defined.
-5. `packed = BF16(FP32(codes) @ [G_q; G_p; A]^T)` — the whole `[3R, C]` projection is rounded once.
-
-Write, `msg` and `delta`:
-
-6. `msg[r] = BF16(sigmoid(q[r] + s[r - 1] + gate_bias[r]) * v[r - 1])` for `r = t > 0`, zero on the
-   anchor row. `q`, `s` and `v` are the FP32 halves of `packed`; `s` and `v` come from the same
-   request's previous block row, one column lower.
-7. `out = BF16(f + (t != 0 ? rms * (msg @ write[layer]^T) : 0))` — the anchor row never receives a
-   delta, and the delta carries the *stored* `rms` factor.
-8. `next = BF16(BF16(out * rsqrt(mean(out^2) + eps)) * next_norm)` — the normalized value is rounded
-   to BF16 *before* the gain is applied, i.e. two roundings, and `next_norm` is the next layer's
-   `input_layernorm.weight` (or the final `norm.weight` for the last layer).
-
-The Op is [`dspine_bridge_read`](../../include/ninfer/ops/dspine.h) /
-`dspine_bridge_write`, implemented in
-[`dspine.cu`](../../src/ops/dspine/dspine.cu). Bridge tensors stay BF16 in the artifact: 563 MiB for
-the whole bridge, and quantizing it would change the codes and shorten the accepted prefix.
-
-## Serial last-write refinement
-
-`linear_topk` produces the stable top-16 candidate ids of every proposal row
-(`F(1..K)` positions) from the final normalized block rows. The last layer's *write* is then redone
-per candidate sender, in FP32 except at the stored rounding points:
-
-```
-sender(row 0)  = anchor          sender(row i>0) = candidates[i-1]
-e              = BF16(sqrt(C) * codebook[sender])
-tsv            = BF16(FP32(e) @ [G_p; A]^T)                    // per half
-m              = sigmoid(q + tsv_gate + gate_bias) * tsv_value  // FP32
-head_row       = BF16 target head row of the candidate
-a              = BF16(FP32(head_row) * norm_weight)
-base[c]        = sum_h FP32(head_row) * norm_weight * FP32(raw)
-tg[c]          = BF16(FP32(a) @ write[L-1]^T)
-table[i,s,c]   = base[c] + rms * sum_r m[s][r] * FP32(tg[c][r])
-```
-
-`table` is FP32. The greedy chain walks it as `j = argmax_c table[0,0,c]`, then
-`j = argmax_c table[i,j,c]`, with exact ties resolved by the lower candidate token id. The sampled
-path exponentiates `table[i,sender,:] / temperature`, applies the joint top-k/top-p/min-p filter,
-renormalizes, draws with the counter-based uniform at
-`(seed, position, kSamplePurposeDSpineProposal)` and stores exactly that filtered distribution as
-`proposal_q`, so the target's standard speculative rejection applies unchanged.
-
-Implementation: `dspine_refine_score` (head-row gather, `tg` GEMM, table) and `dspine_refine_chain`
-(chain walk, sampling) in [`dspine.cu`](../../src/ops/dspine/dspine.cu).
-
-### Deliberate differences from the reference
-
-- **No vocabulary-wide `TG`/`TSV` tables.** The reference precomputes `[V,R]` and `[V,2R]` BF16
-  tables (about 762 MB). NInfer computes the same values for the 16 candidates of each proposal row
-  and for the sender tokens of the round, which costs well under a tenth of a millisecond on the
-  4080 SUPER and keeps the stored head rounding out of a second artifact.
-- **One table for greedy and sampling.** The reference's sampled path recomputes the refined rows in
-  FP32; NInfer samples the same BF16-rounded table the greedy chain walks. The stored `proposal_q`
-  is the distribution the draft was actually drawn from, so the verifier's rejection remains exact
-  for that distribution.
-- **`kappa` is parsed but not used.** The reference reads it from the config and never applies it.
-- **Full proposal head only.** `--lm-head-draft` is rejected: a 131072-row shortlist changes the
-  top-16 candidate set and shortens the accepted prefix.
-
-## Runtime wiring
-
-- `SpeculativeBackend::DSpine` shares the masked-draft path (`is_masked_draft_backend`): draft
-  context append, `DFlashDecodeState`, workspace planning, commit/materialization and the
-  target-verify transaction are the DFlash ones.
-- `DFlashDecodeState::candidate_ids` (`[16,K,B]` I32) and `proposal_q` (`[16,K,B]` FP32) are
-  allocated for both sparse backends; `linear_topk` writes the candidates in place and the verifier
-  reads the same sets the refinement scored.
-- Verification uses `speculative_accept_sparse_drafts`, so sampled rounds run distribution-correct
-  rejection sampling against the target distribution.
-- The proposal workspace is `workspace::dspine_round`: two residual streams (the write must keep
-  the pre-write `raw` stream), the per-layer bridge operands, and the refinement buffers.
-- The draft block is a `[H, W, B]` tensor; the attention and MLP projections take it flattened to
-  `[H, W*B]`, so every concurrency in `1..8` uses the same Op shapes. The anchor row, the
-  predecessor row and the candidate columns are all lane-local.
-- CUDA Graph profiles for DSpine use the DFlash2 scheme (one executable per width range), because
-  the bridge and refinement nodes change route with the visible context inside a range.
-
-Ops and profiles added for this backend:
-
-| Change | Where |
+| Family | Feature of target layer l at position t |
 |---|---|
-| Sliding window 8192 and the block-causal mask | `sliding_window_attention`, `kv_cache_append` cyclic capacity 8192 |
-| Q8 `[5120,4096]` residual projection (the draft attention output) | `linear_add` Q8 plan and launchers |
-| Bridge and refinement Ops | `src/ops/dspine/`, `include/ninfer/ops/dspine.h` |
+| Qwen3.5 core | the residual after block l (DFlash's taps) |
+| Qwen3.8-Flash-Next | the mean of the four hyper-connection streams after block l (DFlash2's taps) |
+| Gemma 4, Flint | the residual after block l |
+| DeepSeek-V4.1 | the mean of the residual streams after block l |
+| Inkling 2 | the state after visit l: its target layers are the 48 visits, each core layer counted once a pass |
 
-## Numerical qualification
+A feature is rounded to BF16 when it is stored. The context of a sequence lives in a ring of K/V
+slots per drafter layer. Its capacity is the smallest of 2048, 4096 and 8192 that holds
+`max_context + block` positions, at most the trained window, and the attention reads it with a
+window equal to its capacity. A narrower window than the trained one is exact: no visible key is
+farther away than it. The Qwen3.8-27B drafter takes a ring of 2048 positions up to a 2,032-token
+context, 4096 up to 4,080 tokens and 8192 beyond.
 
-The bridge and refinement were compared against an independent host oracle: the original BF16
-checkpoint's tensors, the artifact's Q8 head rows and the engine's own per-layer inputs. One round
-of `--spec dspine --draft-tokens 15`, batch 1, `--no-cuda-graph`, on the Qwen3.8-27B artifact:
+```text
+ring bytes = layers * 2 (K, V) * 2 bytes * KV heads * head_dim * capacity
+           = 5 * 2 * 2 * 8 * 128 * 8192 = 160 MiB a lane (40 MiB at 2048)
+```
 
-| Quantity | Result |
+## The drafted block
+
+The block holds the anchor `a`, the token at the frontier F, and K masks at positions `F+1..F+K`,
+with K at most the trained block less one. Column i attends the ring's context and the block
+columns `j <= i`, each key at a distance below the window
+([`sliding_window_attention.h`](../../include/ninfer/ops/sliding_window_attention.h),
+`SlidingWindowMask::Causal`). Each layer runs DFlash's backbone up to its MLP output:
+
+```text
+n   = plain_rmsnorm(x, input_norm)                    (x: the token rows, then each bridge's out)
+y   = x + W_output attention(q, k, v)                 (q, k, v as DFlash)
+raw = y + W_down(SiLU(W_gate m) * W_up m),  m = plain_rmsnorm(y, post_attention_norm)
+```
+
+The bridge after layer l writes into every column but the anchor's:
+
+```text
+rms_i     = sqrt(max(mean_h raw_i^2, FLT_MIN))
+p_i       = W_read^l BF16(raw_i / (rms_i + e_b))
+code_i    = BF16(sqrt(C) * p_i / (|p_i| + e_b))
+[g_i; s_i; w_i] = W_bridge code_i                     (receiver gate, sender gate, sender value)
+msg_0     = 0
+msg_i     = BF16(sigmoid(g_i + s_(i-1) + b) * w_(i-1))         i >= 1
+out_0     = raw_0
+out_i     = BF16(raw_i + rms_i * W_write^l msg_i)              i >= 1
+```
+
+The converter stores a layer's query, key and value as rows of one parent, and its gate and up as
+rows of another, as it does a DFlash drafter's. Where those parents and the output and down
+projections have a registered fused form (the `dspine_q8` drafter for Qwen3.8-27B: Q8 parents
+`[6144,5120]` and `[34816,5120]`, down `[5120,17408]`), a layer projects q, k and v in one pass
+(`attn_input_proj`), normalizes and rotates q and k in place in one Op (`rmsnorm_rope`, up to 16
+columns in up to 8 rows), gates the MLP inside its projection (`linear_swiglu`) and adds the down
+projection into the residual as it computes it (`linear_add`), as it does an output projection of a
+registered form (the 27B drafter's `[5120,4096]` has none). The context's K and
+V project in one pass where `linear_pair` takes them. Each fused Op is qualified against its own
+FP64 oracle; a fused layer rounds at fewer points than the separate Ops, so its drafts may differ
+in the last bits, never the verified output.
+
+The anchor is a known token, so column 1 reads its sender rows `[s_0; w_0]` from the sender table
+at `a`, not from the anchor column's own code. `out` is the next layer's x and, normalized by the
+next layer's input norm or after the last layer by the final norm, its n. The last layer also keeps
+the final norm's denominator `d_i = sqrt(mean_h out_i^2 + e)` for the refinement.
+[`dspine.h`](../../include/ninfer/ops/dspine.h) states every rounding point.
+
+## Candidates and the refinement
+
+The target's own head maps each mask column's final hidden `h_i` to logits `u_i`; Gemma 4's head
+runs without its final soft cap, since the refinement needs logits linear in the hidden. The 16
+best candidates of each row come from the public vocabulary. On the Qwen3.5 core a Q8, FP8 or T2
+head of 248,320 rows by 5120 ranks them in the same pass that projects the hidden, with FP32 scores
+and no dense logits (`linear_topk`); every other head writes its logits and `candidate_topk` ranks
+them. With `--lm-head-draft` the candidates come from the artifact's proposal head instead: its
+131,072 rows, the shortlist DFlash2 drafts with, ranked the same way and mapped to their token ids.
+A token outside the shortlist is then never drafted; the head-write table still comes from the full
+head, so every candidate's table row is the full head's. Draft row i is
+block column `n = i+1`. Its sender t is the anchor for row 0 and the previous row's draft otherwise,
+and an edge to candidate c replaces the column's own message by the one that t sends:
+
+```text
+m_t[r]    = sigmoid(g_n[r] + sender_table[t, r] + b[r]) * sender_table[t, R + r]
+edge(t,c) = d_n * u_i[c] + rms_n * sum_r (m_t[r] - msg_n[r]) * TG[C_i[c], r]
+TG[v, r]  = BF16( Head(w_final * W_write^last[:, r])[v] )
+```
+
+`d_n * u_i[c]` is the candidate's logit before the final norm's division, and the sum adds what t's
+message would add to it through the head. An edge is thus the logit, times `d_n`, that the
+candidate would take had the last write carried t's message, with the column's own norm
+denominator. The engine derives the head-write table TG once at startup, running the target's head
+over the R columns of the last write scaled by the final norm's weight. It takes `R * V * 2` bytes,
+243 MiB for the Qwen3.8-27B drafter, on the head's device.
+
+A row at temperature 0 takes the candidate of greatest edge (the lowest id on a tie). A row at
+temperature T draws from `softmax(edge / (d_n * T))` over the 16 candidates, truncated by the
+request's top-k, top-p and min-p and renormalized, with the key of the request's seed, position
+`F+i` and the DSpine proposal purpose; the Op records that law as the proposal's q. A draft's
+confidence is its probability under `softmax(edge / d_n)`.
+
+The reference computes the greedy score as `Head(w_final * raw_n) + rms_n * m_t . TG`, in FP32 from
+the stored raw row. NInfer evaluates the same quantity from the head's output, so the two round
+differently. The reference's sampled walk also normalizes each sender's refined row by that row's
+own RMS and reads the sender rows in FP32 from the codebook. NInfer keeps the column's `d_n` and
+the BF16 sender table in both walks. The target verifies against the recorded q, so these
+differences can change acceptance only, not the output distribution.
+
+## Verification by family
+
+| Family | Drafts a round | Proposal | Acceptance | `--draft-min-p P` |
+|---|---|---|---|---|
+| Qwen3.5 core | 1 to min(15, block − 1); with `--adaptive-mtp` the window K or K/2 a round | greedy, or sampled at the request's temperature | DFlash2's: greedy prefix, or rejection sampling against the recorded q | refused |
+| Qwen3.8-Flash-Next, Edge0 | 1 to min(15, block − 1) | greedy | coupled, as MTP's | verifies through the first draft of confidence at or below P |
+| Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 | 1 to 7 | greedy | coupled: the target's keyed draws in plain decode rows | as Flash-Next |
+
+Every family commits only tokens that the target selects, so the output is the target's at any
+temperature. `--gumbel-sampling` changes only the target's draws: the greedy proposals stay greedy
+and the Qwen3.5 core keeps rejection sampling, as DFlash2 does. A DSpine round runs no n-gram copy
+proposal unless `--ngram-draft-tokens` sets its width, at least the draft window (the Qwen3.5 core).
+A copy round of several requests runs the drafter at that width as well, for the rows without a
+copy, so above one request the width is at most the block less one. Under `--adaptive-mtp` the
+Qwen3.5 core drafts and verifies each round without a copy at the window K or at K/2, whichever
+the measured survival and round time favor ([Adaptive MTP](../serving.md#adaptive-mtp)). The
+block is causal, so a narrow round drafts the first K/2 drafts of the wide round, up to the
+rounding of kernels that take another route at the other width; a DFlash or DFlash2 block attends
+both ways and drafts other tokens at another width.
+
+## State
+
+**Qwen3.5 core.** The ring is the masked draft's local state, one per state image, so checkpoints,
+forks, Host replicas and the hybrid prefix cache carry it as they carry DFlash2's
+([backend storage](dflash.md#backend-storage-and-lifecycle)). Pending features and their catch-up
+are DFlash's. The head-write table is a persistent tensor beside the draft context, and the drafter's
+weights load on the head's device (rank 0 of pipeline stages or tensor parallelism). Session
+persistence (`--slot-save-path`) refuses DSpine as it refuses DFlash and DFlash2. The Legacy disk
+tier keys its directory by the drafter's artifact as well as the model's, so one drafter's ring
+never seeds another's.
+
+**Qwen3.8-Flash-Next and Edge0.** The drafter takes DFlash2's place in the executor: its features, ring lanes,
+commits and CUDA Graphs, with DSpine's ring capacity, on one device or on the head's device under
+tensor parallelism; pipeline stages are refused. The context cache's store name carries the
+drafter's artifact digest and ring capacity.
+
+**Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2** keep their own sequences, so
+[`dspine::Runtime`](../../src/models/dspine/runtime.h) holds the drafter's state beside them (and
+Inkling 2's [DFlash2 drafter's](dflash.md#inkling-2), with a ring of its trained window): a ring
+lane per sequence and one more per sequence with checkpoints, the head-write table, the features of
+a pass, and pinned staging. A pass stores the taps of the rows it computes. A prompt chunk commits
+its last window of rows into the sequence's lane; a decode step commits its rows with
+`commit_rows`, which is device work only, so a decode graph may capture it; a verification commits
+the rows it keeps. Branch passes commit nothing. A snapshot copies the lane with the target's state,
+and a context-cache image carries the lane's slots of the positions it holds. A rewind leaves the
+lane's later positions in place, and the sequence writes them again before a proposal reads them.
+Only a ring that has wrapped (a context longer than its capacity) then holds keys of positions given
+back in its oldest slots, which can lower acceptance and leaves the output exact. DeepSeek-V4.1's
+hold state takes no lane, with the same consequence. Proposals for up to eight sequences run as one
+block, eagerly.
+
+When the drafter taps one of DeepSeek-V4.1's decoder blocks (those after its last KV source block),
+the [prefill tail](../deepseek-v41.md#the-prefill-tail) is off: the drafter reads that block's output
+at every row the sequence keeps.
+
+## Tests
+
+| Test | Checks |
 |---|---|
-| `rms` per layer | max abs error `6.1e-5` |
-| `codes` per layer | ≥ 99.95% bit-identical BF16, max abs error `2e-3` |
-| `packed` per layer | ≥ 98.9% bit-identical BF16, max abs error `3.1e-2` |
-| bridge `out` per layer | ≥ 99.99% bit-identical BF16, max abs error `2.0` on residuals of magnitude ~1e3 |
-| `next` (last layer) | 99.999% bit-identical, max abs error `4.8e-7` |
-| refinement `base` | max abs error `3.9` on scores of ~1e4 (4e-4 relative) |
-| refinement `table` | max abs error `21` on ~7e3 (3e-3 relative, the BF16 `tg` rounding) |
-| draft tokens | identical |
-
-Causal prefix stability: with the same prompt, `--draft-tokens 7` produced exactly the first seven
-draft tokens of `--draft-tokens 15` in the same round. The current evidence for the mask itself is
-the Op oracle: `test_sliding_window_attention` now runs `BlockCausal` at window 8192 for widths
-1, 2, 7 and 16 and batches 1, 4 and 8, including contexts on both sides of the window boundary and
-CUDA-graph replay, against the naive FP64 predicate.
-
-Measured on the 32 GB RTX 4080 SUPER (80 SM `build-4080s`, 20.6 GB artifact, `--kv-dtype rk4v4-e8`,
-thinking off, same code prompt, CUDA Graphs on):
-
-| Backend | Draft | Sampling | Acceptance | tok/round | Decode |
-|---|---:|---|---:|---:|---:|
-| DFlash2 (`qwen3_8_27b_a8.ninfer`) | 15 | greedy | 63.8% | 10.53 | 226.1 tok/s |
-| DSpine (`qwen3_8_27b_a8_dspine.ninfer`) | 15 | greedy | 64.0% | 10.60 | 233.2 tok/s |
-| DSpine | 7 | greedy | 80.8% | 6.62 | 157.1 tok/s |
-| DFlash2 | 15 | temp 0.8, top-k 20 | 59.4% | 9.77 | 221.7 tok/s |
-| DSpine | 15 | temp 0.8, top-k 20 | 54.1% | 9.07 | 198.5 tok/s |
-
-Both artifacts carry the same text weights (the new artifact imports them from the published one),
-so the comparison is like-for-like. At equal draft width the two drafts are close and DFlash2 is
-sometimes ahead; the published comparison pairs DSpine(16) with DFlash2(8), and at *that* pairing
-NInfer reproduces the direction of the published table:
-
-| Prompt (greedy, thinking off) | DSpine 15 | DFlash2 8 | Ratio | DFlash2 15 |
-|---|---:|---:|---:|---:|
-| merge-sorted function | 10.60 | 7.95 | 1.33 | 10.53 |
-| HumanEval-style completion | 9.15 | 7.93 | 1.15 | 10.82 |
-| grade-school word problem | 5.54 | 5.54 | 1.00 | 6.54 |
-
-The published evaluation is BF16 with `xhigh` reasoning over 4096 tokens on GSM8K/MATH/HumanEval,
-so magnitudes are not comparable; the graded word problem is the one case here where DSpine does not
-lead, and a Q8 target (Q8 features and head, versus BF16 in the reference) plausibly costs DSpine
-more than DFlash2 because the code bridge re-encodes the target residual at every layer. A BF16
-draft backbone is not loadable in NInfer: the fused QKV input projection requires Q8.
-
-Concurrency was exercised through `ninfer-serve --max-concurrency 2 --spec dspine --draft-tokens
-15`: two simultaneous requests with different prompts produced distinct, coherent answers and
-per-lane draft counters (112 drafted/55 accepted and 295/42), with no startup or round error. The
-B=2 CUDA Graph profiles capture and install normally.
+| `tests/convert/test_dspine.py` | the converter's refusals, parameter layout and sender table against the formula |
+| `tests/ops/test_dspine.cpp` | each Op against an FP64 oracle of its formula, on represented inputs |
+| `tests/ops/test_sliding_window_attention.cpp`, `test_kv_cache_append.cpp` | the causal mask and the 8192-slot ring |
+| `tests/models/dspine/runtime_check.py` | the runtime and drafter over a converted random drafter against an FP64 model: drafts, confidences, lanes, copies and images |
+| `tests/test_cli_options.cpp`, `tests/test_serve_options.cpp` | the options and their refusals |

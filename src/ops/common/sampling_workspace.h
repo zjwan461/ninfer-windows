@@ -18,28 +18,30 @@ inline constexpr int kSamplerTileItems           = 256;
 inline constexpr int kSamplerItemsPerThread      = 2;
 inline constexpr int kSamplerPartialTileItems    = kSamplerBlock * kSamplerItemsPerThread;
 inline constexpr int kSamplerGroupBlock          = 256;
-inline constexpr int kSamplerGroupItemsPerThread = 2;
-inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSamplerGroupItemsPerThread;
-inline constexpr int kSamplerPartialsPerGroup    = 25;
-inline constexpr int kSamplerFastCandidates      = 20;
-inline constexpr int kSamplerCandidateCap        = kSamplerFastCandidates;
+// Every merge level takes the top `cap` keys of up to one warp's worth of sorted lists: a group
+// merges this many partial tiles, and the last group merges the groups.
+inline constexpr int kSamplerPartialsPerGroup    = 32;
+// The public top-k cap: top_k<=0 or above it keeps this many candidates.
+inline constexpr int kSamplerCandidateCap        = 64;
 inline constexpr int kSamplerMaxColumns          = 16;
+inline constexpr int kSpeculativeSamplerMaxColumns = 64;
 
-static_assert(kSamplerPartialsPerGroup * kSamplerCandidateCap <= kSamplerGroupTileItems,
-              "group merge tile must hold one group's candidates");
+// One warp sorts 32 lanes x kSamplerItemsPerThread keys of a partial tile and keeps the first cap.
+static_assert(kSamplerCandidateCap <= 32 * kSamplerItemsPerThread,
+              "a warp's sorted tile slice must hold the candidate cap");
 
 __host__ __device__ inline int sampler_group_count(int partial_blocks) {
     return div_up(partial_blocks, kSamplerPartialsPerGroup);
 }
 
-// The multi-block route is deliberately finite. A single final merge tile must
-// hold every group candidate and the registered sampling/speculative routes use at most sixteen
-// columns.
+// The multi-block route is deliberately finite: the last group merges every group's list in one
+// warp. Ordinary sampling retains its 16-column route; speculative verification explicitly opts
+// into up to 64 columns.
 __host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols, int partial_blocks,
-                                                      int group_count) {
-    return vocab > kSamplerTileItems && cols > 0 && cols <= kSamplerMaxColumns &&
-           partial_blocks > 0 && group_count > 0 &&
-           (group_count * kSamplerCandidateCap) <= kSamplerGroupTileItems;
+                                                      int group_count,
+                                                      int max_columns = kSamplerMaxColumns) {
+    return vocab > kSamplerTileItems && cols > 0 && cols <= max_columns && partial_blocks > 0 &&
+           group_count > 0 && group_count <= kSamplerPartialsPerGroup;
 }
 
 struct SamplingWorkspace {
@@ -77,14 +79,17 @@ struct SamplingWorkspaceLayout {
     }
 };
 
-inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token_domain,
-                                                              std::int32_t columns) {
+inline SamplingWorkspaceLayout
+make_sampling_workspace_layout(std::int32_t token_domain, std::int32_t columns,
+                               std::int32_t max_columns = kSamplerMaxColumns) {
     SamplingWorkspaceLayout out;
     if (token_domain <= 0 || columns <= 0) { return out; }
 
     const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
     const std::int32_t groups         = sampler_group_count(partial_blocks);
-    if (!sampler_multiblock_ok(token_domain, columns, partial_blocks, groups)) { return out; }
+    if (!sampler_multiblock_ok(token_domain, columns, partial_blocks, groups, max_columns)) {
+        return out;
+    }
 
     out.multiblock     = true;
     out.partial_stride = partial_blocks + groups;

@@ -104,8 +104,9 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    const bool registered_heads    = qk_heads == 16 && (value_heads == 48 || value_heads == 32);
-    if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumRows) {
+    const bool whole_heads = qk_heads > 0 && value_heads >= qk_heads && value_heads % qk_heads == 0;
+    if (!whole_heads || width < 1 || width > 64 || rows <= 0 || rows > kMaximumRows ||
+        (width > 16 && rows != 1)) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
     if (states.ne[3] <= 0) {
@@ -117,8 +118,8 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     require_tensor(v, DType::BF16, {kStateDim, value_heads, width, rows}, 2, kOp, "v");
     require_tensor(g, DType::FP32, {value_heads, width, rows}, 4, kOp, "g");
     require_tensor(beta, DType::FP32, {value_heads, width, rows}, 4, kOp, "beta");
-    require_tensor(states, DType::FP32, {kStateDim, kStateDim, value_heads, states.ne[3]}, 16, kOp,
-                   "states");
+    require_tensor(states, states.dtype == DType::FP16 ? DType::FP16 : DType::FP32,
+                   {kStateDim, kStateDim, value_heads, states.ne[3]}, 16, kOp, "states");
     require_tensor(initial_slots, DType::I32, {rows}, 4, kOp, "initial state slots");
     if (valid_columns.data != nullptr) {
         require_tensor(valid_columns, DType::I32, {rows}, 4, kOp, "valid columns");
@@ -152,18 +153,24 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
 }
 
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    const bool geometry_48 = spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    const bool geometry_30 = spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
-                             spec.conv_channels == 8192;
-    return geometry_48 || geometry_30;
+    // Any number of layers: a pipeline stage folds only the layers it holds. Whole key heads with
+    // their value heads, and the convolution channels of their q, k and v (a tensor-parallel rank
+    // folds its share). The fold publishes the channels in tiles of 128 from eight tiles per value
+    // head, so the value heads must reach every channel tile.
+    if (spec.layers <= 0 || spec.qk_heads <= 0 || spec.value_heads < spec.qk_heads ||
+        spec.value_heads % spec.qk_heads != 0) {
+        return false;
+    }
+    const std::int64_t channels = 2LL * spec.qk_heads * kStateDim +
+                                  static_cast<std::int64_t>(spec.value_heads) * kStateDim;
+    return spec.conv_channels == channels && channels / 128 <= 8LL * spec.value_heads;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 16 ||
+        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 64 ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
@@ -200,12 +207,16 @@ void validate_fold_states(const GdnReplayRecords& records,
     }
     require_tensor(states.conv_layer0, DType::BF16, {record.conv_channels, 3, state.slot_count},
                    256, kOp, "conv state layer 0");
-    require_tensor(states.recurrent_layer0, DType::FP32,
+    const DType recurrent_dtype = states.recurrent_layer0.dtype == DType::FP16 ? DType::FP16
+                                                                              : DType::FP32;
+    require_tensor(states.recurrent_layer0, recurrent_dtype,
                    {kStateDim, kStateDim, record.value_heads, state.slot_count}, 256, kOp,
                    "recurrent state layer 0");
     if (states.conv_layer_stride_bytes <= 0 || states.recurrent_layer_stride_bytes <= 0 ||
         states.conv_layer_stride_bytes % static_cast<std::int64_t>(sizeof(std::uint16_t)) != 0 ||
-        states.recurrent_layer_stride_bytes % static_cast<std::int64_t>(sizeof(float)) != 0 ||
+        states.recurrent_layer_stride_bytes %
+                static_cast<std::int64_t>(recurrent_dtype == DType::FP16 ? 2 : 4) !=
+            0 ||
         static_cast<std::uint64_t>(states.conv_layer_stride_bytes) < states.conv_layer0.bytes() ||
         static_cast<std::uint64_t>(states.recurrent_layer_stride_bytes) <
             states.recurrent_layer0.bytes()) {
@@ -260,9 +271,14 @@ void require_records_disjoint_from_states(const GdnReplayRecords& records,
 
 detail::gated_delta_net::GdnReplayFoldKernelRows
 validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                   std::span<const GdnReplayFoldRow> rows) {
-    if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity)) {
+                   std::span<const GdnReplayFoldRow> rows, std::int32_t active_width) {
+    // Past 16 columns only a single-row copy round records transitions.
+    if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity) ||
+        (active_width > 16 && rows.size() != 1)) {
         throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
+    }
+    if (active_width <= 0 || active_width > records.spec.width) {
+        throw std::invalid_argument("gdn_replay_fold: active width is out of range");
     }
     detail::gated_delta_net::GdnReplayFoldKernelRows packed{};
     for (std::size_t row = 0; row < rows.size(); ++row) {
@@ -272,7 +288,7 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
             rows[row].destination_state_slot >= states.spec.slot_count) {
             throw std::invalid_argument("gdn_replay_fold: linear state slot is out of range");
         }
-        if (rows[row].commit_columns < 0 || rows[row].commit_columns > records.spec.width) {
+        if (rows[row].commit_columns < 0 || rows[row].commit_columns > active_width) {
             throw std::invalid_argument("gdn_replay_fold: commit extent is out of range");
         }
         for (std::size_t previous = 0; previous < row; ++previous) {
@@ -312,11 +328,12 @@ GdnReplayFoldPlan::GdnReplayFoldPlan(const GdnReplayRecords& records,
     require_records_disjoint_from_states(records_, states_);
 }
 
-void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) const {
+void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, std::int32_t active_width,
+                                cudaStream_t stream) const {
     const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
-        validate_fold_rows(records_, states_, rows);
-    detail::gated_delta_net::launch_replay_fold(records_, states_, packed,
-                                                static_cast<std::int32_t>(rows.size()), stream);
+        validate_fold_rows(records_, states_, rows, active_width);
+    detail::gated_delta_net::launch_replay_fold(
+        records_, states_, packed, static_cast<std::int32_t>(rows.size()), active_width, stream);
 }
 
 } // namespace ninfer::ops

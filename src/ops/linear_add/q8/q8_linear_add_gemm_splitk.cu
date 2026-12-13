@@ -1,7 +1,9 @@
 #include "core/weight.h"
 #include "ops/linear_add/q8/q8_linear_add_kernels.h"
 
-#include "core/device.h"
+#include "ops/linear_add/q8/q8_linear_add_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
+#include "core/device_launch.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
 #include "ops/linear/q8/q8_ksplit_grouped_mma.cuh"
 
@@ -17,7 +19,7 @@ namespace {
 constexpr int kRows           = 2048;
 constexpr int kRowsPerCta     = 16;
 constexpr int kFirstExactCols = 2;
-#if defined(NINFER_SM86)
+#if defined(NINFER_SM8X_COMPAT)
 constexpr int kLastExactCols = 32;
 #else
 constexpr int kLastExactCols = 48;
@@ -33,7 +35,7 @@ void launch_active_cols(const Tensor& x, const Weight& weight, Tensor& residual_
                              : ActiveCols <= 32 ? 32
                              : ActiveCols <= 40 ? 40
                                                 : 48;
-#if defined(NINFER_SM86)
+#if defined(NINFER_SM8X_COMPAT)
     constexpr int KWarps = ActiveCols <= 32 ? 8 : 4;
 #else
     constexpr int KWarps =
@@ -69,6 +71,14 @@ constexpr auto kK4096ProjectionLaunchers = make_projection_launchers<4096>(
 constexpr auto kK6144ProjectionLaunchers = make_projection_launchers<6144>(
     std::make_index_sequence<kLastExactCols - kFirstExactCols + 1>{});
 
+// The sm_86 tail paths below slice tokens into kLastExactCols groups and can leave a single-column
+// tail (T = 33, 65, 97): it takes the one-column route of both K tables, the decode kernel, which
+// is compiled for each K.
+void launch_single_column_tail(const Tensor& x, const Weight& weight, Tensor& residual_out,
+                               cudaStream_t stream) {
+    q8_linear_add_decode_r16_launch(x, weight, residual_out, stream);
+}
+
 template <int Hidden, int TileCols, int KSplits, int NGroups, int MinBlocks>
 void launch_medium(const Tensor& x, Tensor& residual_out, const Weight& weight,
                    cudaStream_t stream) {
@@ -93,12 +103,14 @@ void dispatch_medium_shape(const Tensor& x, const Weight& weight, Tensor& residu
 
 void q8_linear_add_splitk_mma_launch(const Tensor& x, const Weight& weight, Tensor& residual_out,
                                      cudaStream_t stream) {
-    // The public contract is T=2..48 on every part; sm_86/sm_89 serve 33..48 by chunking
-    // through the 32-column exact routes below (kLastExactCols is 32 there).
+    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_linear_add_splitk_mma_launch(x, weight, residual_out, stream);
+        return;
+    }
     if (x.ne[1] < kFirstExactCols || x.ne[1] > 48) {
         throw std::invalid_argument("Q8 linear_add split-K MMA requires exact T=2..48");
     }
-#if defined(NINFER_SM86)
+#if defined(NINFER_SM8X_COMPAT)
     if (x.ne[1] > kLastExactCols) {
         std::int32_t offset = 0;
         while (x.ne[1] - offset >= kLastExactCols) {
@@ -111,11 +123,7 @@ void q8_linear_add_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
         if (tail == 1) {
             const Tensor x_slice = x.slice(1, offset, 1);
             Tensor residual_slice = residual_out.slice(1, offset, 1);
-            if (weight.k == 6144) {
-                q8_linear_add_decode_r16_launch(x_slice, weight, residual_slice, stream);
-            } else {
-                q8_linear_add_simt_r8_c4_launch(false, x_slice, weight, residual_slice, stream);
-            }
+            launch_single_column_tail(x_slice, weight, residual_slice, stream);
         } else if (tail >= kFirstExactCols) {
             const Tensor x_slice = x.slice(1, offset, tail);
             Tensor residual_slice = residual_out.slice(1, offset, tail);
@@ -134,22 +142,22 @@ void q8_linear_add_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
 
 void q8_linear_add_medium_splitk_launch(const Tensor& x, const Weight& weight, Tensor& residual_out,
                                         cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_linear_add_medium_splitk_launch(x, weight, residual_out, stream);
+        return;
+    }
     const std::int32_t t = x.ne[1];
     if ((weight.k != 4096 && weight.k != 6144) || t < 49 || t > 128) {
         throw std::invalid_argument("Q8 linear_add medium split-K requires T=49..128");
     }
-#if defined(NINFER_SM86)
+#if defined(NINFER_SM8X_COMPAT)
     std::int32_t offset = 0;
     while (offset < t) {
         const std::int32_t count = std::min<std::int32_t>(kLastExactCols, t - offset);
         const Tensor x_slice = x.slice(1, offset, count);
         Tensor residual_slice = residual_out.slice(1, offset, count);
         if (count == 1) {
-            if (weight.k == 6144) {
-                q8_linear_add_decode_r16_launch(x_slice, weight, residual_slice, stream);
-            } else {
-                q8_linear_add_simt_r8_c4_launch(false, x_slice, weight, residual_slice, stream);
-            }
+            launch_single_column_tail(x_slice, weight, residual_slice, stream);
         } else {
             q8_linear_add_splitk_mma_launch(x_slice, weight, residual_slice, stream);
         }

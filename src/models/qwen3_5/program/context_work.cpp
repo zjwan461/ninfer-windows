@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::models::qwen3_5::detail {
 
@@ -211,15 +212,31 @@ detail::PhysicalResources checked_resource_sum(detail::PhysicalResources left,
     };
 }
 
+namespace {
+
+std::string describe_resources(const detail::PhysicalResources& value) {
+    return "{lanes " + std::to_string(value.device.active_lanes) + ", state " +
+           std::to_string(value.device.state_slots) + ", main " +
+           std::to_string(value.device.main_kv_pages) + ", backend " +
+           std::to_string(value.device.backend_kv_pages) + ", host state " +
+           std::to_string(value.host.state_slots) + ", host KV bytes " +
+           std::to_string(value.host.kv_bytes) + "}";
+}
+
+} // namespace
+
 detail::PhysicalResources checked_resource_difference(detail::PhysicalResources value,
-                                                      detail::PhysicalResources removed) {
+                                                      detail::PhysicalResources removed,
+                                                      const char* site) {
     if (removed.device.active_lanes > value.device.active_lanes ||
         removed.device.state_slots > value.device.state_slots ||
         removed.device.main_kv_pages > value.device.main_kv_pages ||
         removed.device.backend_kv_pages > value.device.backend_kv_pages ||
         removed.host.state_slots > value.host.state_slots ||
         removed.host.kv_bytes > value.host.kv_bytes) {
-        throw std::logic_error("Qwen3.5 resource subtraction underflow");
+        throw std::logic_error(std::string("Qwen3.5 resource subtraction underflow at ") + site +
+                               ": " + describe_resources(value) + " - " +
+                               describe_resources(removed));
     }
     return detail::PhysicalResources{
         .device =
@@ -264,31 +281,38 @@ detail::PhysicalResources positive_resource_difference(detail::PhysicalResources
 }
 
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
-                                                                      std::uint32_t verify_drafts,
-                                                                      std::uint32_t k,
+                                                                      std::uint32_t verify_window,
+                                                                      std::uint32_t draft_window,
                                                                       std::uint32_t capacity) {
     const auto visible = [capacity](std::uint64_t value) {
         return static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity, value));
     };
     execution::MtpCausalAttentionEnvelopes out;
-    // Target verify and the MTP alignment batch see E+(W-1)+1 keys; the AR steps continue from
-    // the committed frontier, at most E+W, for K-1 more positions.
-    out.target_verify = {1, visible(static_cast<std::uint64_t>(max_frontier) + verify_drafts + 1ULL)};
+    // Only a copy round verifies past 16 columns; the flag lets a single row keep the verify
+    // route through 64.
+    out.target_verify = {1,
+                         visible(static_cast<std::uint64_t>(max_frontier) + verify_window + 1ULL),
+                         false, verify_window > 15};
     out.batch         = out.target_verify;
-    for (std::uint32_t step = 0; step + 1 < k; ++step) {
+    for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
         out.ar[step] = {
-            1, visible(static_cast<std::uint64_t>(max_frontier) + verify_drafts + step + 2ULL)};
+            1, visible(static_cast<std::uint64_t>(max_frontier) + verify_window + step + 2ULL)};
     }
     return out;
 }
 
-execution::DFlashEnvelopes dflash_envelopes(std::uint32_t min_frontier, std::uint32_t max_frontier,
-                                            std::uint32_t k) {
+execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
+                                                                      std::uint32_t k,
+                                                                      std::uint32_t capacity) {
+    return mtp_causal_attention_envelopes(max_frontier, k, k, capacity);
+}
+
+execution::DFlashEnvelopes dflash_envelopes(std::uint32_t min_frontier,
+                                            std::uint32_t max_frontier) {
     (void)min_frontier;
     return execution::DFlashEnvelopes{
-        .local  = {0, max_frontier},
-        .full   = {0, max_frontier},
-        .append = {0, k + 1},
+        .local = {0, max_frontier},
+        .full  = {0, max_frontier},
     };
 }
 

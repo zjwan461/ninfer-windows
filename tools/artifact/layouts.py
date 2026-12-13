@@ -15,14 +15,13 @@ from typing import Sequence
 
 
 from .formats import (
+    GGUF_FORMATS,
     DirectFormat,
     Fp8RowFormat,
-    GGUF_FORMATS,
     GgufFormat,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
-    TernaryFormat,
     get_format,
 )
 
@@ -67,6 +66,16 @@ class BlockScaleGeometry:
     scale_plane_offset: int
     scale_plane_bytes: int
     weight_divisor_offset: int
+    weight_divisor_count: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class GgufBlocksGeometry:
+    n: int
+    k: int
+    blocks_per_row: int
+    row_bytes: int
     payload_bytes: int
 
 
@@ -81,32 +90,20 @@ class RowScaleGeometry:
 
 
 @dataclass(frozen=True, slots=True)
-class TernaryGeometry:
+class RowInterleavedGeometry:
     n: int
     k: int
-    groups_per_row: int
-    code_row_bytes: int
-    scale_row_bytes: int
-    code_plane_bytes: int
-    scale_plane_offset: int
-    scale_plane_bytes: int
-    payload_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class GgufBlocksGeometry:
-    n: int
-    k: int
-    blocks_per_row: int
     row_bytes: int
     payload_bytes: int
 
 
-CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32")))
+CONTIGUOUS_LE_V1 = Layout(
+    "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp16", "uint16"))
+)
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
     256,
-    frozenset(("q4_g64_fp16", "q5_g64_fp16", "q6_g64_fp16", "q8_g32_fp16")),
+    frozenset(("q2_g64_fp16", "q4_g64_fp16", "q5_g64_fp16", "q6_g64_fp16", "q8_g32_fp16", "mxfp8", "t2_g128_fp16")),
 )
 BLOCK_SCALE_K16_M128X4_V1 = Layout(
     "block_scale_k16_m128x4_v1",
@@ -118,10 +115,8 @@ ROW_SCALE_V1 = Layout(
     256,
     frozenset(("fp8_e4m3fn_row_bf16",)),
 )
-TERNARY_ROW_K128_V1 = Layout(
-    "ternary_row_k128_v1",
-    256,
-    frozenset(("t5_g128_fp16",)),
+ROW_INTERLEAVED_V1 = Layout(
+    "row_interleaved_v1", 256, frozenset(("fp8_e4m3fn_row_fp16",))
 )
 GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
 
@@ -133,7 +128,7 @@ LAYOUTS = MappingProxyType(
             ROW_SPLIT_K128_V1,
             BLOCK_SCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
-            TERNARY_ROW_K128_V1,
+            ROW_INTERLEAVED_V1,
             GGUF_BLOCKS_V1,
         )
     }
@@ -198,13 +193,16 @@ def row_split_geometry(
     n, k = _shape(shape, rank=2)
     k_pad = align_up(k, K_ALIGNMENT)
     groups_per_row = k_pad // spec.group_size
-    base_bytes_per_group = spec.group_size if spec.bits == 8 else spec.group_size // 2
+    # 2- and 8-bit codes pack whole; 4/5/6-bit codes keep a 4-bit base plane plus a high plane.
+    base_bytes_per_group = (
+        spec.group_size * spec.bits // 8 if spec.bits in (2, 8) else spec.group_size // 2
+    )
     high_bytes_per_group = (
-        0 if spec.bits in (4, 8) else spec.group_size * (spec.bits - 4) // 8
+        0 if spec.bits in (2, 4, 8) else spec.group_size * (spec.bits - 4) // 8
     )
     base_row_bytes = groups_per_row * base_bytes_per_group
     high_row_bytes = groups_per_row * high_bytes_per_group
-    scale_row_bytes = groups_per_row * 2
+    scale_row_bytes = groups_per_row * spec.scale_bytes
     base_bytes = n * base_row_bytes
     high_bytes = n * high_row_bytes
     scale_bytes = n * scale_row_bytes
@@ -231,7 +229,7 @@ def row_split_geometry(
 
 
 def block_scale_geometry(
-    format: str | Nvfp4Format, shape: Sequence[int]
+    format: str | Nvfp4Format, shape: Sequence[int], divisors: int = 1
 ) -> BlockScaleGeometry:
     spec = _format(format)
     if not isinstance(spec, Nvfp4Format):
@@ -241,6 +239,15 @@ def block_scale_geometry(
         raise ValueError(
             "block_scale_k16_m128x4_v1 requires N divisible by 128 "
             "and K divisible by 64"
+        )
+    if divisors < 1 or n % divisors:
+        raise ValueError("NVFP4 divisor count must divide the plane's rows")
+    # Each divisor covers one source matrix, and a 128-row scale tile may not span two of them:
+    # the swizzled scale plane is addressed in whole tiles and the engine takes the divisor from
+    # the row.
+    if divisors > 1 and (n // divisors) % 128:
+        raise ValueError(
+            "each NVFP4 divisor must cover a whole number of 128-row scale tiles"
         )
     code_plane_bytes = n * k // 2
     scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
@@ -255,7 +262,8 @@ def block_scale_geometry(
         scale_plane_offset=scale_plane_offset,
         scale_plane_bytes=scale_plane_bytes,
         weight_divisor_offset=weight_divisor_offset,
-        payload_bytes=weight_divisor_offset + 4,
+        weight_divisor_count=divisors,
+        payload_bytes=weight_divisor_offset + 4 * divisors,
     )
 
 
@@ -263,8 +271,8 @@ def row_scale_geometry(
     format: str | Fp8RowFormat, shape: Sequence[int]
 ) -> RowScaleGeometry:
     spec = _format(format)
-    if not isinstance(spec, Fp8RowFormat):
-        raise ValueError("row_scale_v1 requires a row-scaled FP8 format")
+    if not isinstance(spec, Fp8RowFormat) or spec.scale_dtype != "bf16":
+        raise ValueError("row_scale_v1 requires FP8 with BF16 row scales")
     n, k = _shape(shape, rank=2)
     code_plane_bytes = n * k
     scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
@@ -279,50 +287,33 @@ def row_scale_geometry(
     )
 
 
-def ternary_geometry(
-    format: str | TernaryFormat, shape: Sequence[int]
-) -> TernaryGeometry:
-    """Row-major base-3 code plane, then a 256-aligned row-major FP16 scale plane."""
+def row_interleaved_geometry(
+    format: str | Fp8RowFormat, shape: Sequence[int]
+) -> RowInterleavedGeometry:
     spec = _format(format)
-    if not isinstance(spec, TernaryFormat):
-        raise ValueError("ternary_row_k128_v1 requires a ternary format")
+    if not isinstance(spec, Fp8RowFormat) or spec.scale_dtype != "fp16":
+        raise ValueError("row_interleaved_v1 requires FP8 with FP16 row scales")
     n, k = _shape(shape, rank=2)
-    if k % K_ALIGNMENT or k % spec.group_size:
-        raise ValueError(
-            f"ternary_row_k128_v1 requires K divisible by {K_ALIGNMENT}, got {k}"
-        )
-    groups_per_row = k // spec.group_size
-    code_row_bytes = spec.code_row_bytes(k)
-    scale_row_bytes = groups_per_row * 2
-    code_plane_bytes = n * code_row_bytes
-    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
-    scale_plane_bytes = n * scale_row_bytes
-    return TernaryGeometry(
-        n=n,
-        k=k,
-        groups_per_row=groups_per_row,
-        code_row_bytes=code_row_bytes,
-        scale_row_bytes=scale_row_bytes,
-        code_plane_bytes=code_plane_bytes,
-        scale_plane_offset=scale_plane_offset,
-        scale_plane_bytes=scale_plane_bytes,
-        payload_bytes=scale_plane_offset + scale_plane_bytes,
-    )
+    return RowInterleavedGeometry(n, k, k + 2, n * (k + 2))
 
 
 def gguf_blocks_geometry(
     format: str | GgufFormat, shape: Sequence[int]
 ) -> GgufBlocksGeometry:
-    """Rows of whole ggml blocks: no padding, no plane split, no added scales."""
     spec = _format(format)
     if not isinstance(spec, GgufFormat):
         raise ValueError("gguf_blocks_v1 requires a ggml block format")
     n, k = _shape(shape, rank=2)
-    row_bytes = spec.row_bytes(k)
+    if k % spec.block_elements:
+        raise ValueError(
+            f"gguf_blocks_v1 requires K divisible by {spec.block_elements}, got {k}"
+        )
+    blocks_per_row = k // spec.block_elements
+    row_bytes = blocks_per_row * spec.block_bytes
     return GgufBlocksGeometry(
         n=n,
         k=k,
-        blocks_per_row=k // spec.block_elements,
+        blocks_per_row=blocks_per_row,
         row_bytes=row_bytes,
         payload_bytes=n * row_bytes,
     )
@@ -332,9 +323,14 @@ def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
     shape: Sequence[int],
+    divisors: int = 1,
 ) -> int:
     layout_spec = _layout(layout)
     numeric_spec = _format(format)
+    if divisors != 1 and layout_spec is not BLOCK_SCALE_K16_M128X4_V1:
+        raise ValueError(
+            f"layout {layout_spec.name!r} stores one divisor, not {divisors}"
+        )
     if numeric_spec.name not in layout_spec.formats:
         raise ValueError(
             f"layout {layout_spec.name!r} does not accept format {numeric_spec.name!r}"
@@ -353,15 +349,13 @@ def encoded_size(
     if layout_spec is BLOCK_SCALE_K16_M128X4_V1:
         if not isinstance(numeric_spec, Nvfp4Format):
             raise ValueError("block_scale_k16_m128x4_v1 requires NVFP4")
-        return block_scale_geometry(numeric_spec, shape).payload_bytes
+        return block_scale_geometry(numeric_spec, shape, divisors).payload_bytes
     if layout_spec is ROW_SCALE_V1:
         if not isinstance(numeric_spec, Fp8RowFormat):
             raise ValueError("row_scale_v1 requires a row-scaled FP8 format")
         return row_scale_geometry(numeric_spec, shape).payload_bytes
-    if layout_spec is TERNARY_ROW_K128_V1:
-        if not isinstance(numeric_spec, TernaryFormat):
-            raise ValueError("ternary_row_k128_v1 requires a ternary format")
-        return ternary_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is ROW_INTERLEAVED_V1:
+        return row_interleaved_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGUF_BLOCKS_V1:
         if not isinstance(numeric_spec, GgufFormat):
             raise ValueError("gguf_blocks_v1 requires a ggml block format")

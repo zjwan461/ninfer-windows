@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
-import struct
 
 import pytest
 from safetensors.torch import save_file
 import torch
 
-from tools.convert.qwen3_5 import build_model, draft_config, text_config
+from tools.convert.qwen3_5 import build_model, draft_config, text_config, vision_config
 from tools.convert.sources.safetensors import SafetensorsSource
 
 
@@ -88,6 +87,18 @@ def _checkpoint(path, config, tensors):
     return SafetensorsSource(path)
 
 
+def test_vision_direct_format_preserves_fp32_metadata():
+    config = _config()
+    text = text_config(config, mtp=False)
+    assert "direct_format" not in vision_config(config, text)
+    for format in ("bf16", "fp32"):
+        config["vision_config"]["direct_format"] = format
+        assert vision_config(config, text)["direct_format"] == format
+    config["vision_config"]["direct_format"] = "fp16"
+    with pytest.raises(ValueError, match="direct_format"):
+        vision_config(config, text)
+
+
 def _values(model, name):
     parameter = model.parameters[name]
     return parameter.source.values().reshape(parameter.shape)
@@ -146,6 +157,53 @@ def test_model_mapping_preserves_query_gate_gdn_mtp_and_vision_axes(tmp_path):
         with _checkpoint(tmp_path / "patch-source", other_config, tensors) as other:
             selected = model.source("vision/patch_embedding", other).values()
             assert torch.equal(selected.reshape(8, 12), patch.reshape(8, 12))
+
+
+def test_mtp_companion_replaces_the_checkpoint_head(tmp_path):
+    q_gate = torch.arange(32 * 16).float().reshape(32, 16)
+    tensors = {
+        "model.language_model.layers.1.self_attn.q_proj.weight": q_gate,
+        "mtp.layers.0.self_attn.q_proj.weight": q_gate + 1000,
+    }
+    head = tmp_path / "head.safetensors"
+    save_file({"mtp.layers.0.self_attn.q_proj.weight": q_gate + 2000}, head)
+    with _checkpoint(tmp_path / "source", _config(), tensors) as source:
+        with SafetensorsSource(head) as companion:
+            model = build_model(
+                source, components=("text", "mtp"), companions={"mtp": companion}
+            )
+            query = q_gate.reshape(2, 2, 8, 16)[:, 0].reshape(16, 16)
+            assert torch.equal(
+                _values(model, "mtp/layers/0/attention/query"), query + 2000
+            )
+            assert torch.equal(_values(model, "text/layers/1/attention/query"), query)
+
+
+def test_mtp_companion_gain_norms_become_offsets(tmp_path):
+    # The looped release's calibrated head stores its norms as gains (1 + w); an HF head stores w.
+    def head(path, values):
+        names = ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm",
+                 "layers.0.input_layernorm", "layers.0.post_attention_layernorm")
+        tensors = {f"mtp.{name}.weight": values(16) for name in names}
+        tensors |= {f"mtp.layers.0.self_attn.{name}.weight": values(8)
+                    for name in ("q_norm", "k_norm")}
+        save_file(tensors, path)
+        return tensors
+
+    gains = head(tmp_path / "gains.safetensors", lambda n: torch.linspace(0.6, 2.0, n))
+    offsets = head(tmp_path / "offsets.safetensors", lambda n: torch.linspace(-0.4, 1.0, n))
+    with _checkpoint(tmp_path / "source", _config(), {}) as source:
+        for path, stored, shift in (("gains", gains, 1.0), ("offsets", offsets, 0.0)):
+            with SafetensorsSource(tmp_path / f"{path}.safetensors") as companion:
+                model = build_model(
+                    source, components=("text", "mtp"), companions={"mtp": companion}
+                )
+                for name, role in (("mtp.norm.weight", "mtp/final_norm"),
+                                   ("mtp.pre_fc_norm_hidden.weight", "mtp/hidden_norm"),
+                                   ("mtp.layers.0.self_attn.k_norm.weight",
+                                    "mtp/layers/0/attention/key_norm")):
+                    assert torch.allclose(_values(model, role).float(),
+                                          stored[name] - shift, atol=1e-2), (path, role)
 
 
 def test_expert_bank_uses_expert_major_gate_up_and_down_ranges(tmp_path):
@@ -382,6 +440,12 @@ def test_rope_aliases_preserve_supported_parameters_and_reject_changed_mathemati
     draft["rope_scaling"] = {"rope_type": "linear", "factor": 2, "rope_theta": 500_000}
     with pytest.raises(ValueError, match="rope_type"):
         draft_config(draft, target, "dflash")
+    del draft["rope_scaling"]
+    # A Qwen3.5 target has no hyper-connection streams for a drafter to read at its taps, and a
+    # DFlash drafter reads the residual only.
+    draft["dflash_config"]["target_feature"] = "attention_read"
+    with pytest.raises(ValueError, match="target_feature"):
+        draft_config(draft, target, "dflash")
 
 
 def test_selected_vision_processor_geometry_is_checked_before_conversion(tmp_path):
@@ -403,232 +467,218 @@ def test_selected_vision_processor_geometry_is_checked_before_conversion(tmp_pat
                 )
 
 
-def _dspine_draft(layers=2, block_size=4, head_topk=2):
+def _loop_config():
+    config = _config()
+    config["text_config"].update(
+        num_hidden_layers=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+    )
+    return config
+
+
+def _loop_metadata(**changes):
+    loop = {
+        "core_start": 1,
+        "core_end": 3,
+        "mode": "gated_workspace",
+        "mixer_rank": 8,
+        "entry_rank": 8,
+        "lora_rank": 4,
+        "lora_alpha": 4.0,
+        "lora_targets": "routing_and_out",
+        "coda_lora_rank": 4,
+        "coda_lora_layers": 1,
+        "per_pass_conditioning": True,
+        "enable_dflash_bridges": False,
+        "max_passes": 4,
+    }
+    loop.update(changes)
+    return {"version": 2, "loop_config": loop, "step": 1, "T_max": 3}
+
+
+def _loop_tensors():
+    """A loop adapter over _loop_config(): core layers 1 (attention) and 2 (GDN), coda layer 3."""
+    h, slots = 16, 3
+    shapes = {
+        "workspace_entry.norm_s.weight": (h,),
+        "workspace_entry.norm_a.weight": (h,),
+        "workspace_entry.entry_a": (8, 2 * h),
+        "workspace_entry.entry_b": (h, 8),
+    }
+    for field in ("g_state", "g_mix"):
+        shapes[f"workspace_entry.{field}_base"] = (h,)
+        shapes[f"workspace_entry.{field}_pass"] = (slots, h)
+        shapes[f"workspace_entry.{field}_rem"] = (slots, h)
+    attention = {"self_attn.q_proj": (h, 32), "self_attn.k_proj": (h, 8),
+                 "self_attn.v_proj": (h, 8), "self_attn.o_proj": (16, h)}
+    gdn = {"linear_attn.in_proj_qkv": (h, 16), "linear_attn.in_proj_a": (h, 2),
+           "linear_attn.in_proj_b": (h, 2), "linear_attn.out_proj": (8, h)}
+    mlp = {"mlp.up_proj": (h, 24), "mlp.down_proj": (24, h)}
+    for step, modules in ((0, attention), (1, gdn)):
+        m = f"core_steps.{step}.mixer."
+        shapes[m + "norm.weight"] = (h,)
+        shapes[m + "mix_a"] = (8, h)
+        shapes[m + "mix_b"] = (h, 8)
+        for base, field in (("delta_kappa", "dkappa"), ("gamma", "gamma")):
+            shapes[m + base] = (h,)
+            shapes[m + field + "_pass"] = (slots, h)
+            shapes[m + field + "_rem"] = (slots, h)
+        for module, (inputs, outputs) in {**modules, **mlp}.items():
+            p = f"core_steps.{step}.layer.{module}."
+            shapes[p + "lora_a"] = (4, inputs)
+            shapes[p + "lora_b"] = (outputs, 4)
+            shapes[p + "pass_delta"] = (slots, 4)
+            shapes[p + "rem_delta"] = (slots, 4)
+    for module, (inputs, outputs) in {**attention, **mlp}.items():
+        shapes[f"coda.0.{module}.lora_a"] = (4, inputs)
+        shapes[f"coda.0.{module}.lora_b"] = (outputs, 4)
     return {
-        "architectures": ["DFlashDraftModel"],
-        "model_type": "qwen3",
-        "hidden_size": 16,
-        "vocab_size": 8,
-        "draft_vocab_size": 8,
-        "num_target_layers": 2,
-        "num_hidden_layers": layers,
-        "intermediate_size": 24,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 1,
-        "head_dim": 8,
-        "max_position_embeddings": 128,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 1e7,
-        "rope_parameters": {"rope_theta": 1e7, "rope_type": "default"},
-        "hidden_act": "silu",
-        "attention_bias": False,
-        "is_causal": True,
-        "tie_word_embeddings": False,
-        "block_size": block_size,
-        "layer_types": ["sliding_attention"] * layers,
-        "sliding_window": 32,
-        "code_bridge_second_pass": {
-            "mode": "serial_table",
-            "first_exact": layers - 1,
-            "head_topk": head_topk,
-        },
-        "dflash_config": {
-            "target_layer_ids": [1, 0],
-            "mask_token_id": 7,
-            "draft_block_causal": True,
-            "selected_prefix_terminal": False,
-            "selected_prefix_decode_mode": "serial",
-            "selected_prefix_feature_writes": True,
-            "selected_prefix_feature_write_mode": "independent",
-            "selected_prefix_code_bridge": {
-                "code_size": 4,
-                "rank": 2,
-                "eps": 1e-6,
-                "kappa": 10.0,
-            },
-            "selected_prefix_feature_layers": list(range(1, layers + 1)),
-            "selected_prefix_last_write_refine": {
-                "kind": "exact_sender",
-                "version": 1,
-                "head_topk": head_topk,
-                "weight": 1.0,
-            },
-        },
+        name: torch.arange(index * 1000, index * 1000 + torch.Size(shape).numel(),
+                           dtype=torch.float32).reshape(shape)
+        for index, (name, shape) in enumerate(sorted(shapes.items()))
     }
 
 
-def _dspine_tensors(layers=2):
-    h, code, rank, inter = 16, 4, 2, 24
-    tensors = {
-        "fc.weight": torch.arange(h * 32).float().reshape(h, 32),
-        "hidden_norm.weight": torch.arange(h).float() + 1,
-        "norm.weight": torch.arange(h).float() + 2,
-        "selected_prefix_bridge.codebook": torch.arange(8 * code).float().reshape(
-            8, code
-        ),
-        "selected_prefix_bridge.gate.weight": torch.arange(rank * code).float()
-        .reshape(rank, code)
-        + 3,
-        "selected_prefix_bridge.gate.bias": torch.arange(rank).float() + 4,
-        "selected_prefix_bridge.predecessor_gate.weight": torch.arange(rank * code)
-        .float()
-        .reshape(rank, code)
-        + 5,
-        "selected_prefix_bridge.prev.weight": torch.arange(rank * code).float()
-        .reshape(rank, code)
-        + 6,
-        "selected_prefix_bridge.read_weight": torch.arange(code * h).float()
-        .reshape(code, h)
-        + 7,
-        "selected_prefix_bridge.early_read_weights": torch.stack(
-            [torch.full((code, h), float(10 + layer)) for layer in range(layers - 1)]
-        ),
-        "selected_prefix_bridge.feature_write_weights": torch.stack(
-            [torch.full((h, rank), float(20 + layer)) for layer in range(layers)]
-        ),
-        "selected_prefix_bridge.out.weight": torch.zeros(code, rank),
-        "draft_block_causal_version": torch.tensor(1, dtype=torch.int64),
-        "last_write_refine_version": torch.tensor(1, dtype=torch.int64),
-        "selected_prefix_bridge.independent_write_version": torch.tensor(
-            1, dtype=torch.int64
-        ),
-        "selected_prefix_bridge.terminal_disabled_version": torch.tensor(
-            1, dtype=torch.int64
-        ),
-    }
-    for layer in range(layers):
-        p = f"layers.{layer}."
-        tensors.update(
-            {
-                p + "input_layernorm.weight": torch.ones(h),
-                p + "post_attention_layernorm.weight": torch.ones(h),
-                p + "self_attn.q_proj.weight": torch.ones(h, h),
-                p + "self_attn.k_proj.weight": torch.ones(h // 2, h),
-                p + "self_attn.v_proj.weight": torch.ones(h // 2, h),
-                p + "self_attn.o_proj.weight": torch.ones(h, h),
-                p + "self_attn.q_norm.weight": torch.ones(h // 2),
-                p + "self_attn.k_norm.weight": torch.ones(h // 2),
-                p + "mlp.gate_proj.weight": torch.ones(inter, h),
-                p + "mlp.up_proj.weight": torch.ones(inter, h),
-                p + "mlp.down_proj.weight": torch.ones(h, inter),
+def test_loop_adapter_maps_every_tensor_as_stored(tmp_path):
+    tensors = _loop_tensors()
+    adapter = tmp_path / "adapter.safetensors"
+    save_file(tensors, adapter)
+    with _checkpoint(tmp_path / "source", _loop_config(), {}) as source:
+        with SafetensorsSource(adapter) as companion:
+            model = build_model(source, components=("text", "mtp", "loop"),
+                                companions={"loop": companion}, loop_metadata=_loop_metadata(),
+                                mtp_hidden="pre_norm")
+            loop = model.components["loop"]
+            assert loop["target"] == "text"
+            assert loop["config"] == {
+                "architectures": ["LoopedQwen3_5Adapter"], "core_layers": [1, 3],
+                "coda_lora_layers": 1, "lora_rank": 4, "lora_alpha": 4.0, "mixer_rank": 8,
+                "entry_rank": 8, "gate_slots": 3, "trained_passes": 3, "max_passes": 4,
+                "passes": 3,
+                "loop_cd": {"omega": 0.15, "reference": "previous", "rms_match": True},
             }
-        )
-    return tensors
+            assert model.components["mtp"]["config"]["hidden_input"] == "pre_norm"
+            names = [name for name in model.parameters if name.startswith("loop/")]
+            assert all(model.parameters[name].direct_format == "fp32" for name in names)
+            assert all(not model.parameters[name].inputs for name in names)
+            # 4 entry tensors + 6 gates; per core layer 3 + 6 mixer tensors and 4 per LoRA target
+            # (the query's up split in two); the coda layer 2 per target (query 3).
+            assert len(names) == 10 + 2 * 9 + (6 * 4 + 1) + 6 * 4 + (6 * 2 + 1)
+            b = tensors["core_steps.0.layer.self_attn.q_proj.lora_b"]
+            split = b.reshape(2, 2, 8, 4)
+            assert torch.equal(_values(model, "loop/layers/1/attention/query_lora/up_query"),
+                               split[:, 0].reshape(16, 4))
+            assert torch.equal(_values(model, "loop/layers/1/attention/query_lora/up_gate"),
+                               split[:, 1].reshape(16, 4))
+            for name, source in (
+                ("loop/entry/down", "workspace_entry.entry_a"),
+                ("loop/entry/state_gate_remaining", "workspace_entry.g_state_rem"),
+                ("loop/layers/2/mixer/kappa_pass", "core_steps.1.mixer.dkappa_pass"),
+                ("loop/layers/2/gdn/qkv_lora/up", "core_steps.1.layer.linear_attn.in_proj_qkv.lora_b"),
+                ("loop/layers/2/mlp/down_lora/remaining_gate", "core_steps.1.layer.mlp.down_proj.rem_delta"),
+                ("loop/layers/3/attention/output_lora/down", "coda.0.self_attn.o_proj.lora_a"),
+            ):
+                assert torch.equal(_values(model, name), tensors[source])
+            assert "loop/layers/3/mlp/up_lora/pass_gate" not in model.parameters
 
 
-def test_dspine_bridge_config_is_normalized_and_every_layer_writes(tmp_path):
-    draft = _dspine_draft()
-    with (
-        _checkpoint(tmp_path / "text", _config(), {"unused": torch.ones(1)}) as base,
-        _checkpoint(tmp_path / "dspine", draft, _dspine_tensors()) as companion,
-    ):
-        model = build_model(
-            base, components=("text", "dspine"), companions={"dspine": companion}
-        )
-        config = model.components["dspine"]["config"]
-        assert config["architectures"] == ["DFlashDraftModel"]
-        bridge = config["dflash_config"]
-        assert bridge["draft_block_causal"] is True
-        assert bridge["block_size"] == 4
-        assert bridge["code_bridge"] == {
-            "code_size": 4,
-            "rank": 2,
-            "eps": struct.unpack("<f", struct.pack("<f", 1e-6))[0],
-            "kappa": struct.unpack("<f", struct.pack("<f", 10.0))[0],
-            "feature_layers": [0, 1],
-            "head_topk": 2,
-        }
-        assert model.parameters["dspine/feature_projection"].shape == (16, 32)
-        assert model.parameters["text/output_head"].inputs == (
-            "text/final_hidden",
-            "dspine/final_hidden",
-        )
-        # The last draft layer reads the final projection; earlier layers slice the early bank.
-        assert torch.equal(
-            _values(model, "dspine/layers/1/bridge/read"),
-            torch.arange(4 * 16).float().reshape(4, 16) + 7,
-        )
-        assert torch.equal(
-            _values(model, "dspine/layers/0/bridge/read"),
-            torch.full((4, 16), 10.0),
-        )
-        for layer in range(2):
-            assert torch.equal(
-                _values(model, f"dspine/layers/{layer}/bridge/write"),
-                torch.full((16, 2), float(20 + layer)),
-            )
-        assert torch.equal(
-            _values(model, "dspine/bridge/codebook"),
-            torch.arange(32).float().reshape(8, 4),
-        )
+def test_loop_adapter_refuses_foreign_tensors_and_metadata(tmp_path):
+    tensors = _loop_tensors()
+    extra = tmp_path / "extra.safetensors"
+    save_file({**tensors, "coda.1.mlp.up_proj.lora_a": torch.zeros(4, 16)}, extra)
+    with _checkpoint(tmp_path / "source", _loop_config(), {}) as source:
+        with SafetensorsSource(extra) as companion:
+            with pytest.raises(ValueError, match="without a parameter"):
+                build_model(source, components=("text", "loop"),
+                            companions={"loop": companion}, loop_metadata=_loop_metadata())
+            for change in ({"mode": "plain"}, {"core_end": 5}, {"coda_lora_rank": 8},
+                           {"per_pass_conditioning": False}, {"mixer_rank": 6}):
+                with pytest.raises(ValueError):
+                    build_model(source, components=("text", "loop"),
+                                companions={"loop": companion},
+                                loop_metadata=_loop_metadata(**change))
+        with pytest.raises(ValueError, match="pre_norm requires mtp"):
+            build_model(source, mtp_hidden="pre_norm")
 
 
-@pytest.mark.parametrize(
-    "mutate, message",
-    [
-        (lambda raw: raw["dflash_config"].pop("draft_block_causal"), "draft_block_causal"),
-        (
-            lambda raw: raw["code_bridge_second_pass"].update(first_exact=0),
-            "first_exact",
-        ),
-        (lambda raw: raw["dflash_config"].update(conv_kernel_size=2), "convolution"),
-        (
-            lambda raw: raw["dflash_config"]["selected_prefix_last_write_refine"].update(
-                head_topk=4
-            ),
-            "refinement width",
-        ),
-        (lambda raw: raw["dflash_config"].update(selected_prefix_feature_layers=[1]), "bridge write"),
-        (lambda raw: raw.update(block_size=1), "block_size"),
-        (
-            lambda raw: (
-                raw["code_bridge_second_pass"].update(head_topk=48),
-                raw["dflash_config"]["selected_prefix_last_write_refine"].update(
-                    head_topk=48
-                ),
-            ),
-            "power of two",
-        ),
-        (
-            lambda raw: raw["dflash_config"].update(selected_prefix_decode_mode="parallel"),
-            "decode_mode",
-        ),
-    ],
-)
-def test_dspine_config_rejects_unsupported_checkpoints(mutate, message):
-    raw = deepcopy(_dspine_draft())
-    mutate(raw)
-    with pytest.raises(ValueError, match=message):
-        draft_config(raw, _config()["text_config"], "dspine")
+def _mtp_head():
+    """A full-attention MTP head over _loop_config()'s text widths."""
+    h, q, kv, inter = 16, 2 * 2 * 8, 8, 24
+    shapes = {"mtp.fc.weight": (h, 2 * h), "mtp.pre_fc_norm_embedding.weight": (h,),
+              "mtp.pre_fc_norm_hidden.weight": (h,), "mtp.norm.weight": (h,),
+              "mtp.layers.0.input_layernorm.weight": (h,),
+              "mtp.layers.0.post_attention_layernorm.weight": (h,),
+              "mtp.layers.0.self_attn.q_proj.weight": (q, h),
+              "mtp.layers.0.self_attn.k_proj.weight": (kv, h),
+              "mtp.layers.0.self_attn.v_proj.weight": (kv, h),
+              "mtp.layers.0.self_attn.o_proj.weight": (h, 16),
+              "mtp.layers.0.self_attn.q_norm.weight": (8,),
+              "mtp.layers.0.self_attn.k_norm.weight": (8,),
+              "mtp.layers.0.mlp.gate_proj.weight": (inter, h),
+              "mtp.layers.0.mlp.up_proj.weight": (inter, h),
+              "mtp.layers.0.mlp.down_proj.weight": (h, inter)}
+    return {name: (torch.arange(torch.Size(shape).numel()).float() * 0.37 + index).sin()
+            .reshape(shape) for index, (name, shape) in enumerate(sorted(shapes.items()))}
 
 
-def test_dspine_recipe_quantizes_the_backbone_and_keeps_the_bridge_at_bf16(tmp_path):
-    from tools.convert.official_recipes import qwen3_8_27b
+def test_loop_adapter_overlay_holds_only_its_components(tmp_path):
+    from tools.artifact.codecs.direct import decode_direct
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import ArtifactError, binding_parts, parse_directory
+    from tools.convert.official_recipes import RECIPES
+    from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
 
-    with (
-        _checkpoint(tmp_path / "text", _config(), {"unused": torch.ones(1)}) as base,
-        _checkpoint(
-            tmp_path / "dspine", _dspine_draft(), _dspine_tensors()
-        ) as companion,
-    ):
-        model = build_model(
-            base, components=("text", "dspine"), companions={"dspine": companion}
-        )
+    tensors = _loop_tensors()
+    save_file(tensors, tmp_path / "adapter.safetensors")
+    save_file(_mtp_head(), tmp_path / "head.safetensors")
+    output = tmp_path / "adapter.ninfer"
+    with (_checkpoint(tmp_path / "source", _loop_config(), {}) as source,
+          SafetensorsSource(tmp_path / "adapter.safetensors") as loop,
+          SafetensorsSource(tmp_path / "head.safetensors") as head):
+        model = build_model(source, components=("loop", "mtp"),
+                            companions={"loop": loop, "mtp": head},
+                            loop_metadata=_loop_metadata(), mtp_hidden="pre_norm")
+        assert model.overlay and set(model.components) == {"loop", "mtp"}
+        assert all(c["target"] == "text" for c in model.components.values())
+        assert all(name.startswith(("loop/", "mtp/")) for name in model.parameters)
+        assert not model.resources
         recipe = Recipe(model)
-        qwen3_8_27b(model, recipe, {})
-        # The last layer's read is the refinement's final read: one stored tensor, two names.
-        assert recipe.aliases["dspine/layers/1/bridge/read"] == "dspine/bridge/final_read"
-        for name in (
-            "dspine/bridge/codebook",
-            "dspine/bridge/gate_projection",
-            "dspine/bridge/gate_bias",
-            "dspine/bridge/predecessor_projection",
-            "dspine/bridge/value_projection",
-            "dspine/bridge/final_read",
-            "dspine/layers/0/bridge/read",
-            "dspine/layers/0/bridge/write",
-        ):
-            assert {s.format for s in recipe.selections[name]} == {"bf16"}, name
-        for name in ("dspine/feature_projection", "dspine/layers/0/attention/query"):
-            assert {s.format for s in recipe.selections[name]} == {"q8_g32_fp16"}, name
+        RECIPES["loop_adapter"](model, recipe, {})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=4)
+        with pytest.raises(ValueError, match="selects loop"):
+            build_model(source, components=("mtp",))
+        with pytest.raises(ValueError, match="no frontend resources"):
+            build_model(source, components=("loop",), companions={"loop": loop},
+                        loop_metadata=_loop_metadata(), resource_overrides={"tokenizer.json": "x"})
+        text = build_model(source)
+        with pytest.raises(ValueError, match="loop_adapter converts"):
+            RECIPES["loop_adapter"](text, Recipe(text), {})
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        assert directory.metadata["overlay"] is True and len(directory.files) == 1
+        assert set(directory.components) == {"loop", "mtp"}
+        assert directory.components["mtp"]["config"]["hidden_input"] == "pre_norm"
+        assert all(name.startswith(("loop/", "mtp/")) for name in directory.bindings)
+
+        def stored(name):
+            (parent, begin, end), = binding_parts(directory.bindings[name], artifact.by_id)
+            return artifact.object(parent), begin, end
+
+        assert stored("mtp/input_projection")[0].format == "q8_g32_fp16"
+        obj, begin, end = stored("loop/entry/down")
+        assert obj.format == "fp32"
+        value = decode_direct(artifact.read_object(obj.id), "fp32", obj.shape).flatten()
+        assert torch.equal(value[begin:end].reshape(8, 32), tensors["workspace_entry.entry_a"])
+        raw = directory.to_json()
+    for change, message in (
+        (lambda d: d["components"]["loop"].update(target="mtp"), "targets a base component"),
+        (lambda d: d["components"]["loop"].pop("target"), "needs a target"),
+        (lambda d: d["bindings"].update({"text/extra": d["bindings"]["loop/entry/down"]}),
+         "outside the overlay"),
+        (lambda d: d["metadata"].update(overlay="yes"), "must be a boolean"),
+    ):
+        bad = deepcopy(raw)
+        change(bad)
+        with pytest.raises(ArtifactError, match=message):
+            parse_directory(bad, entry_name=output.name)

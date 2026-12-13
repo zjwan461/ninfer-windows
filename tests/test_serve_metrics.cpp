@@ -1,52 +1,30 @@
-#include "serve/monitor_page.h"
 #include "serve/serve_metrics.h"
 
-#include <nlohmann/json.hpp>
-
-#include <cmath>
-#include <cstdio>
-#include <fstream>
-#include <iterator>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
-using ninfer::serve::GenerationMetrics;
-using ninfer::serve::GenerationOutcome;
-using ninfer::serve::ServeMetrics;
+using namespace ninfer::serve;
 
-int check(bool ok, const char* label) {
-    if (!ok) { std::printf("FAIL %s\n", label); }
-    return ok ? 0 : 1;
+int check(bool condition, const char* message) {
+    if (condition) { return 0; }
+    std::cerr << message << '\n';
+    return 1;
 }
 
-std::map<std::string, double> parse(const std::string& body) {
-    std::map<std::string, double> values;
+std::map<std::string, double> samples(const std::string& body) {
+    std::map<std::string, double> out;
     std::istringstream lines(body);
     std::string line;
     while (std::getline(lines, line)) {
+        if (line.empty() || line[0] == '#') { continue; }
         const auto space = line.find(' ');
-        if (space == std::string::npos) { continue; }
-        values[line.substr(0, space)] = std::stod(line.substr(space + 1));
+        out[line.substr(0, space)] = std::stod(line.substr(space + 1));
     }
-    return values;
-}
-
-GenerationOutcome outcome(int prompt, std::uint32_t cached, int completion, double prefill_s,
-                          double decode_s, std::uint64_t drafted, std::uint64_t accepted) {
-    GenerationOutcome out;
-    out.prompt_tokens                        = prompt;
-    out.completion_tokens                    = completion;
-    out.metrics.prefix_cache_hit_tokens      = cached;
-    out.metrics.prefill_seconds              = prefill_s;
-    out.metrics.decode_seconds               = decode_s;
-    out.metrics.speculative_draft_tokens     = drafted;
-    out.metrics.speculative_accepted_tokens  = accepted;
-    // A third of the drafts and of the accepted drafts came from the n-gram pool.
-    out.metrics.speculative_ngram_draft_tokens    = drafted / 3;
-    out.metrics.speculative_ngram_accepted_tokens = accepted / 3;
     return out;
 }
 
@@ -54,135 +32,167 @@ GenerationOutcome outcome(int prompt, std::uint32_t cached, int completion, doub
 
 int main() {
     int failures = 0;
+    LoadCapacity capacity;
+    capacity.max_concurrency    = 4;
+    capacity.kv_capacity_tokens = 131072;
+    capacity.kv_capacity_pages  = 2048;
+
+    LoadSample sample;
+    sample.uptime_seconds                      = 30.0;
+    sample.admitted_requests                   = 5;
+    sample.stats.computed_prefill_tokens       = 9000;
+    sample.stats.committed_decode_tokens       = 80;
+    sample.stats.prefill_seconds_total         = 3.0;
+    sample.stats.decode_seconds_total          = 4.0;
+    sample.stats.decode_rounds                 = 10;
+    sample.stats.decode_row_rounds             = 25;
+    sample.stats.device_main_kv_occupied_pages = 512;
+    sample.stats.running_requests              = 3;
+    sample.stats.waiting_requests              = 2;
+    sample.stats.reused_prompt_tokens          = 700;
+    sample.stats.engine_recoveries             = 1;
+    sample.stats.root_selections               = 3;
+    sample.stats.private_endpoint_selections   = 9;
+    sample.stats.pressure_checkpoints_dropped  = 4;
+    sample.stats.main_kv_h2d_bytes             = 1 << 20;
+    sample.stats.host_state_occupied_slots     = 6;
+    sample.stats.waiting_expired_requests      = 2;
+    sample.stats.cancelled_prefills_salvaged   = 1;
+    sample.stats.paced_prefill_steps           = 3;
+    sample.stats.paced_prefill_deferred_tokens = 4608;
 
     ServeMetrics metrics;
-    // The four llamacpp counters flow straight from the Engine's live totals.
-    ninfer::RuntimeStats live;
-    const auto empty = parse(metrics.render(1, live));
-    failures += check(empty.at("llamacpp:prompt_tokens_total") == 0.0, "starts at zero");
-    const auto never = metrics.last_completed();
-    failures += check(never.prompt_tokens == 0 && never.cached_tokens == 0,
-                      "last completed starts at zero");
-    failures += check(empty.at("ninfer:requests_total") == 0.0, "requests start at zero");
-    failures += check(empty.at("llamacpp:requests_processing") == 0.0, "idle processing");
-    failures += check(empty.at("llamacpp:requests_deferred") == 0.0, "idle deferred");
+    GenerationOutcome outcome;
+    outcome.completion_tokens                   = 40;
+    outcome.metrics.prefill_seconds             = 100.0; // per-request wall time is not a rate input
+    outcome.metrics.decode_seconds              = 100.0;
+    outcome.metrics.prefix_cache_hit_tokens     = 300;
+    outcome.metrics.speculative_draft_tokens    = 30;
+    outcome.metrics.speculative_accepted_tokens = 21;
+    outcome.bad_words = ninfer::BadWordsStats{.rewinds = 2, .dropped_tokens = 5, .rewind_seconds = 0.25};
+    metrics.record_done(outcome);
+    metrics.record_done(outcome);
+    metrics.record_failure();
+    metrics.record_rejection();
+    metrics.record_rejection();
 
-    // Two in-flight requests against one execution lane: FIFO order says the
-    // older one processes and the newer one is deferred.
-    metrics.begin_request(7, 500);
-    metrics.begin_request(8, 900);
-    const auto busy = parse(metrics.render(1, live));
-    failures += check(busy.at("llamacpp:requests_processing") == 1.0, "one processing");
-    failures += check(busy.at("llamacpp:requests_deferred") == 1.0, "one deferred");
-    const auto active = metrics.active_snapshot();
-    failures += check(active.size() == 2 && active[0].first == 7 && active[0].second == 500,
-                      "snapshot FIFO order");
-    metrics.end_request(7);
-    metrics.end_request(7); // idempotent
-    metrics.end_request(8);
-    const auto drained = parse(metrics.render(1, live));
-    failures += check(drained.at("llamacpp:requests_processing") == 0.0, "drained processing");
-    failures += check(drained.at("llamacpp:requests_deferred") == 0.0, "drained deferred");
+    const std::string body = metrics.render(capacity, sample);
+    const auto values      = samples(body);
+    failures += check(body.find("# TYPE llamacpp:prompt_tokens_total counter") != std::string::npos &&
+                          body.find("# TYPE llamacpp:requests_processing gauge") !=
+                              std::string::npos,
+                      "series carry their Prometheus type");
+    failures += check(values.at("llamacpp:prompt_tokens_total") == 9000.0 &&
+                          values.at("llamacpp:prompt_seconds_total") == 3.0 &&
+                          values.at("llamacpp:tokens_predicted_total") == 80.0 &&
+                          values.at("llamacpp:tokens_predicted_seconds_total") == 4.0,
+                      "token and seconds counters come from the Engine's live per-unit totals");
+    failures += check(values.at("llamacpp:predicted_tokens_seconds") == 20.0 &&
+                          values.at("llamacpp:prompt_tokens_seconds") == 3000.0,
+                      "average throughputs divide the matching live counters");
+    failures += check(values.at("llamacpp:n_decode_total") == 10.0 &&
+                          values.at("llamacpp:n_busy_slots_per_decode") == 2.5,
+                      "decode rounds and their average batch are reported");
+    failures += check(values.at("llamacpp:kv_cache_usage_ratio") == 0.25 &&
+                          values.at("llamacpp:kv_cache_tokens") == 32768.0,
+                      "KV occupancy is reported in pages and tokens");
+    failures += check(values.at("llamacpp:requests_processing") == 3.0 &&
+                          values.at("llamacpp:requests_deferred") == 2.0 &&
+                          values.at("ninfer:requests_admitted") == 5.0,
+                      "request gauges follow the Engine snapshot and ingress");
+    failures += check(values.at("ninfer:requests_total") == 2.0 &&
+                          values.at("ninfer:requests_failed_total") == 1.0 &&
+                          values.at("ninfer:requests_rejected_total") == 2.0,
+                      "completed, failed and rejected requests are counted separately");
+    failures += check(values.at("ninfer:prefix_cache_hit_tokens_total") == 600.0 &&
+                          values.at("ninfer:draft_tokens_total") == 60.0 &&
+                          values.at("ninfer:draft_accepted_tokens_total") == 42.0 &&
+                          values.at("ninfer:reused_prompt_tokens_total") == 700.0 &&
+                          values.at("ninfer:engine_recoveries_total") == 1.0,
+                      "ninfer series accumulate reuse, speculation and recoveries");
+    failures += check(values.at("ninfer:bad_words_rewinds_total") == 4.0 &&
+                          values.at("ninfer:bad_words_dropped_tokens_total") == 10.0 &&
+                          values.at("ninfer:bad_words_rewind_seconds_total") == 0.5,
+                      "banned-word rewinds, dropped tokens and their delay accumulate");
+    const auto at = [&](const char* series) { return values.at(series); };
+    failures += check(at("ninfer:context_selections_total{source=\"root\"}") == 3.0 &&
+                          at("ninfer:context_selections_total"
+                             "{source=\"private_endpoint\"}") == 9.0 &&
+                          at("ninfer:context_pressure_events_total"
+                             "{event=\"checkpoint_dropped\"}") == 4.0 &&
+                          at("ninfer:context_transfer_bytes_total"
+                             "{object=\"main_kv\",direction=\"h2d\"}") == 1048576.0 &&
+                          at("ninfer:context_occupancy{pool=\"host_state_slots\"}") == 6.0 &&
+                          body.find("# TYPE ninfer:context_selections_total counter") !=
+                              std::string::npos &&
+                          body.find("# TYPE ninfer:context_occupancy gauge") != std::string::npos,
+                      "context-cache selections, pressure, transfers and occupancy are exported");
+    failures += check(at("ninfer:waiting_expired_requests_total") == 2.0 &&
+                          at("ninfer:waiting_cancelled_requests_total") == 0.0 &&
+                          at("ninfer:cancelled_prefills_salvaged_total") == 1.0,
+                      "abandoned and cancelled requests are counted");
+    failures += check(at("ninfer:paced_prefill_steps_total") == 3.0 &&
+                          at("ninfer:paced_prefill_deferred_tokens_total") == 4608.0,
+                      "paced prefill steps and their deferred tokens are exported");
 
-    // Cold request: whole prompt computed.
-    metrics.record(outcome(1000, 0, 200, 0.5, 4.0, 300, 150));
-    const auto cold = metrics.last_completed();
-    failures += check(cold.prompt_tokens == 1000 && cold.cached_tokens == 0,
-                      "last completed after cold request");
-    // Warm request: 900 of 1200 prompt tokens served from the prefix cache -
-    // only the 300 computed tokens may count toward the prompt counter.
-    metrics.record(outcome(1200, 900, 100, 0.1, 2.0, 150, 75));
-    const auto warm = metrics.last_completed();
-    failures += check(warm.prompt_tokens == 1200 && warm.cached_tokens == 900,
-                      "last completed after warm request");
+    failures += check(body.find("ninfer:gpu_") == std::string::npos,
+                      "no GPU reading gives no GPU series");
 
-    live.computed_prefill_tokens = 1300;
-    live.prefill_seconds_total   = 0.6;
-    live.committed_decode_tokens = 300;
-    live.decode_seconds_total    = 6.0;
-    const auto values = parse(metrics.render(1, live));
-    failures += check(values.at("llamacpp:prompt_tokens_total") == 1300.0, "live prefill tokens");
-    failures += check(values.at("llamacpp:prompt_seconds_total") == 0.6, "live prefill seconds");
-    failures += check(values.at("llamacpp:tokens_predicted_total") == 300.0, "live decode tokens");
-    failures += check(values.at("llamacpp:tokens_predicted_seconds_total") == 6.0,
-                      "live decode seconds");
-    failures += check(values.at("ninfer:requests_total") == 2.0, "request count");
-    failures += check(values.at("ninfer:prefix_cache_hit_tokens_total") == 900.0, "cache hits");
-    failures += check(values.at("ninfer:draft_tokens_total") == 450.0, "draft tokens");
-    failures += check(values.at("ninfer:draft_accepted_tokens_total") == 225.0, "accepted tokens");
-    failures += check(values.at("ninfer:ngram_draft_tokens_total") == 150.0, "n-gram draft tokens");
-    failures += check(values.at("ninfer:ngram_draft_accepted_tokens_total") == 75.0,
-                      "n-gram accepted tokens");
+    std::vector<ninfer::GpuReading> gpus(2);
+    gpus[0].device                     = 0;
+    gpus[0].utilization_percent        = 97;
+    gpus[0].memory_utilization_percent = 61;
+    gpus[0].memory_used_bytes          = 23ull << 30;
+    gpus[0].memory_total_bytes         = 24ull << 30;
+    gpus[0].temperature_celsius        = 71;
+    gpus[0].power_watts                = 341.5;
+    gpus[0].power_limit_watts          = 350.0;
+    gpus[0].sm_clock_mhz               = 1755;
+    gpus[0].memory_clock_mhz           = 9751;
+    gpus[1].device                     = 3;
+    gpus[1].utilization_percent        = 4;
+    const std::string gpu_body = metrics.render(capacity, sample, gpus);
+    const auto gpu_values      = samples(gpu_body);
+    const auto gpu             = [&](const char* series) { return gpu_values.at(series); };
+    failures += check(gpu("ninfer:gpu_utilization_percent{device=\"0\"}") == 97.0 &&
+                          gpu("ninfer:gpu_utilization_percent{device=\"3\"}") == 4.0 &&
+                          gpu("ninfer:gpu_memory_used_bytes{device=\"0\"}") == 24696061952.0 &&
+                          gpu("ninfer:gpu_power_watts{device=\"0\"}") == 341.5 &&
+                          gpu("ninfer:gpu_power_limit_watts{device=\"0\"}") == 350.0 &&
+                          gpu("ninfer:gpu_sm_clock_mhz{device=\"0\"}") == 1755.0 &&
+                          gpu("ninfer:gpu_memory_clock_mhz{device=\"0\"}") == 9751.0 &&
+                          gpu("ninfer:gpu_temperature_celsius{device=\"0\"}") == 71.0,
+                      "GPU readings are exported per CUDA device");
+    failures += check(gpu_values.count("ninfer:gpu_power_watts{device=\"3\"}") == 0 &&
+                          gpu_body.find("# TYPE ninfer:gpu_power_watts gauge") != std::string::npos,
+                      "a field NVML did not read gives no sample, not a zero");
 
-    // A cache hit reported larger than the prompt must clamp, not underflow.
-    metrics.record(outcome(10, 50, 1, 0.0, 0.1, 0, 0));
-    const auto residue = metrics.last_completed();
-    failures += check(residue.prompt_tokens == 10 && residue.cached_tokens == 10,
-                      "last completed cache clamped to prompt");
+    // An Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next)
+    // counts its device KV in tokens, the compatibility gauges included, and publishes no pools
+    // it does not have.
+    LoadCapacity pageless      = capacity;
+    pageless.kv_capacity_pages = 0;
+    LoadSample unpaged         = sample;
+    unpaged.stats.device_main_kv_occupied_pages = 0;
+    unpaged.stats.device_kv_occupied_tokens     = 65536;
+    const auto own = samples(metrics.render(pageless, unpaged));
+    failures += check(own.at("llamacpp:kv_cache_tokens") == 65536.0 &&
+                          own.at("llamacpp:kv_cache_usage_ratio") == 0.5 &&
+                          own.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 65536.0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_main_kv_pages\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_state_slots\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"host_kv_bytes\"}") == 1,
+                      "an Engine without KV pages reports its device KV tokens");
+    failures += check(values.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 32768.0,
+                      "a paged Engine's KV tokens follow its pages");
 
-    // Monitor snapshot: the static context, live KV/scheduler gauges, Engine totals since the
-    // attach baseline (the warmup generation excluded), one row per retained-conversation cell,
-    // and the completed requests newest first.
-    ServeMetrics::MonitorContext context{"bonsai-27b", 262144, 3, 262144, 4096, 2};
-    ninfer::RuntimeStats baseline;
-    baseline.computed_prefill_tokens = 60;
-    baseline.prefill_seconds_total   = 0.1;
-    baseline.committed_decode_tokens = 3;
-    baseline.decode_seconds_total    = 0.02;
-    live.device_main_kv_occupied_pages = 1400;
-    live.running_requests              = 1;
-    live.waiting_requests              = 2;
-    std::vector<ninfer::SlotState> slots(6);
-    slots[0].processing    = true;
-    slots[0].prompt_tokens = 86266;
-    slots[0].cached_tokens = 85133;
-    slots[1].retained      = true;
-    const auto monitor =
-        nlohmann::json::parse(metrics.render_monitor(context, live, baseline, slots));
-    failures += check(monitor.at("model") == "bonsai-27b" && monitor.at("lanes") == 3 &&
-                          monitor.at("draft_window") == 2,
-                      "monitor context");
-    failures += check(monitor.at("kv").at("pages") == 4096 &&
-                          monitor.at("kv").at("occupied_pages") == 1400,
-                      "monitor kv occupancy");
-    failures += check(monitor.at("scheduler").at("running") == 1 &&
-                          monitor.at("scheduler").at("waiting") == 2,
-                      "monitor scheduler gauges");
-    const auto& totals = monitor.at("totals");
-    failures += check(totals.at("requests") == 3 && totals.at("prefill_tokens") == 1240 &&
-                          totals.at("decode_tokens") == 297 &&
-                          std::abs(totals.at("decode_seconds").get<double>() - 5.98) < 1e-9,
-                      "monitor totals exclude the warmup baseline");
-    // Completed prompts 1000 + 1200 + 10; reuse clamped to each prompt: 0 + 900 + 10.
-    failures += check(totals.at("prompt_tokens") == 2210 &&
-                          totals.at("cached_prompt_tokens") == 910,
-                      "monitor prompt reuse totals");
-    const auto& slot_rows = monitor.at("slots");
-    failures += check(slot_rows.size() == 6 && slot_rows[0].at("processing") == true &&
-                          slot_rows[0].at("prompt_tokens") == 86266 &&
-                          slot_rows[1].at("retained") == true,
-                      "monitor slot rows");
-    const auto& recent = monitor.at("recent");
-    failures += check(recent.size() == 3 && recent[0].at("sequence") == 3 &&
-                          recent[0].at("cached_tokens") == 10 && recent[2].at("sequence") == 1 &&
-                          recent[1].at("drafted") == 150 && recent[1].at("accepted") == 75,
-                      "monitor recent requests newest first");
-
-    // The recent list keeps the latest kRecentRequests completions.
-    for (int i = 0; i < 40; ++i) metrics.record(outcome(100 + i, 0, 10, 0.1, 0.2, 0, 0));
-    const auto kept = metrics.recent_requests();
-    failures += check(kept.size() == ServeMetrics::kRecentRequests && kept.front().sequence == 43 &&
-                          kept.front().prompt_tokens == 139 &&
-                          kept.back().sequence == 43 - ServeMetrics::kRecentRequests + 1,
-                      "recent requests bounded");
-
-    // The page compiled into the server is the source page, byte for byte.
-    std::ifstream page_file(std::string(NINFER_SOURCE_DIR) + "/src/serve/monitor_page.html",
-                            std::ios::binary);
-    const std::string page_source{std::istreambuf_iterator<char>(page_file), {}};
-    failures += check(!page_source.empty() && ninfer::serve::monitor_page() == page_source,
-                      "embedded monitor page matches its source");
-
-    std::printf("%s serve metrics\n", failures == 0 ? "OK" : "FAIL");
-    return failures == 0 ? 0 : 1;
+    const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
+    failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&
+                          empty.at("llamacpp:prompt_tokens_seconds") == 0.0 &&
+                          empty.at("llamacpp:kv_cache_usage_ratio") == 0.0 &&
+                          empty.at("ninfer:requests_total") == 0.0,
+                      "an idle server reports zero rather than a division by zero");
+    if (failures != 0) { return 1; }
+    std::cout << "serve metrics render llama.cpp-compatible Prometheus series\n";
+    return 0;
 }

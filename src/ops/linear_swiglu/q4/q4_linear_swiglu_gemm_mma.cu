@@ -3,20 +3,18 @@
 
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_gemm_mma.cuh"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/math.h"
-#include "ops/common/rowsplit_tall_a8_mma.cuh"
-#include "ops/common/rowsplit_tall_mma.cuh"
 #include "ops/common/token_slices.h"
 
 #include <cstdint>
-#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
 
-using GateUpC40Cfg = GemmCfg<64, 40, 64, 64, 8, 2, 1, false, true, true>;
-constexpr std::int32_t kTallTokens = 128;
+using GateUpC40Cfg  = GemmCfg<64, 40, 64, 64, 8, 2, 1, false, true, true>;
+using GateUpC48Cfg  = GemmCfg<64, 48, 64, 64, 8, 2, 1, false, true, true>;
+using GateUpC128Cfg = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, true>;
 
 template <class Cfg, bool Full>
 void launch_folded(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -54,67 +52,32 @@ void launch_route(const Tensor& x, const Weight& weight, Tensor& out, cudaStream
     });
 }
 
-rowsplit_tall::SwiGluQ4Problem folded_problem(const Weight& weight, Tensor& out, std::int32_t k) {
-    const std::int32_t intermediate = out.ne[0];
-    if (intermediate % 64 != 0 || k % 64 != 0 || weight.padded_shape[1] != k) {
-        throw std::invalid_argument("q4 linear_swiglu: pipelined GEMM shape is unsupported");
-    }
-    return {static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(out.data),
-            intermediate};
-}
-
 } // namespace
 
-void q4_linear_swiglu_a8_mma_folded_pipelined_r64_c128_launch(const A8G64Activation& x,
-                                                              const Weight& weight, Tensor& out,
-                                                              cudaStream_t stream) {
-    const std::int32_t k = x.q.ne[0];
-    const auto problem   = folded_problem(weight, out, k);
-    rowsplit_tall_a8::launch<kTallTokens>(problem, problem.intermediate / 64,
-                                          static_cast<const std::int8_t*>(x.q.data),
-                                          static_cast<const float*>(x.scale.data), k, x.q.ne[1],
-                                          stream);
+void q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(const Tensor& x, const Weight& weight,
+                                                          Tensor& out, cudaStream_t stream) {
+    launch_route<GateUpC128Cfg>(x, weight, out, stream);
 }
 
-void q4_linear_swiglu_a8_quantized_mma_folded_pipelined_r64_c128_launch(const A8G64Activation& x,
-                                                                        const Weight& weight,
-                                                                        A8G64Activation& out,
-                                                                        cudaStream_t stream) {
-    const std::int32_t k      = x.q.ne[0];
-    const std::int32_t tokens = x.q.ne[1];
-    Tensor unused(nullptr, DType::BF16, {out.q.ne[0], tokens});
-    const rowsplit_tall_a8::SwiGluQ4QuantizedProblem problem{
-        folded_problem(weight, unused, k), static_cast<std::int8_t*>(out.q.data),
-        static_cast<float*>(out.scale.data), tokens};
-    if (out.q.ne[1] != tokens || out.scale.ne[0] != tokens ||
-        out.scale.ne[1] != problem.folded.intermediate / 64 ||
-        (reinterpret_cast<std::uintptr_t>(out.q.data) & 15) != 0) {
-        throw std::invalid_argument("q4 linear_swiglu: invalid quantized output");
-    }
-    rowsplit_tall_a8::launch<kTallTokens>(problem, problem.folded.intermediate / 64,
-                                          static_cast<const std::int8_t*>(x.q.data),
-                                          static_cast<const float*>(x.scale.data), k, tokens,
-                                          stream);
+void q4_linear_swiglu_mma_split_half_pair_r32_c40_launch(const Tensor& x, const Weight& weight,
+                                                         Tensor& out, cudaStream_t stream) {
+    launch_route<GateUpC40Cfg>(x, weight, out, stream);
 }
 
-void q4_linear_swiglu_mma_folded_pipelined_r64_c128_launch(const Tensor& x, const Weight& weight,
-                                                           Tensor& out, cudaStream_t stream) {
-    const std::int32_t k = x.ne[0];
-    const auto problem   = folded_problem(weight, out, k);
-    rowsplit_tall::launch<kTallTokens>(problem, problem.intermediate / 64,
-                                       static_cast<const __nv_bfloat16*>(x.data), k, x.ne[1],
-                                       stream);
+void q4_linear_swiglu_mma_split_half_pair_r32_c48_launch(const Tensor& x, const Weight& weight,
+                                                         Tensor& out, cudaStream_t stream) {
+    launch_route<GateUpC48Cfg>(x, weight, out, stream);
 }
 
-void q4_linear_swiglu_mma_folded_pipelined_r64_c128_tail_launch(const Tensor& x,
-                                                                const Weight& weight, Tensor& out,
-                                                                cudaStream_t stream) {
-    // The pipelined kernel serves a wide extent in 128-column tiles. A remainder of at most
-    // kNarrowTailCols columns measured cheaper on the narrow routes than a 128-wide tile that
-    // would be almost entirely empty, so that remainder is launched on its own; any wider
+void q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(const Tensor& x,
+                                                               const Weight& weight, Tensor& out,
+                                                               cudaStream_t stream) {
+    // One 128-column folded tile is the widest block the 48 KiB static shared budget allows, so a
+    // wider extent is served by several of them in one multi-column-tile launch. A remainder of at
+    // most kNarrowTailCols columns measured cheaper on the narrow routes than a second 128-wide
+    // tile that would be almost entirely empty, so that remainder is launched on its own; any wider
     // remainder keeps the single wide launch.
-    constexpr std::int32_t kBlockCols      = kTallTokens;
+    constexpr std::int32_t kBlockCols     = GateUpC128Cfg::BN;
     constexpr std::int32_t kNarrowTailCols = 40;
     constexpr std::int32_t kExactTailCols  = 24;
 
@@ -122,14 +85,14 @@ void q4_linear_swiglu_mma_folded_pipelined_r64_c128_tail_launch(const Tensor& x,
     const std::int32_t blocks = tokens / kBlockCols;
     const std::int32_t tail   = tokens - blocks * kBlockCols;
     if (blocks == 0 || tail == 0 || tail > kNarrowTailCols) {
-        q4_linear_swiglu_mma_folded_pipelined_r64_c128_launch(x, weight, out, stream);
+        q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x, weight, out, stream);
         return;
     }
 
     const std::int32_t wide_cols = blocks * kBlockCols;
     const Tensor x_wide = x.slice(1, 0, wide_cols);
     Tensor out_wide     = out.slice(1, 0, wide_cols);
-    q4_linear_swiglu_mma_folded_pipelined_r64_c128_launch(x_wide, weight, out_wide, stream);
+    q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x_wide, weight, out_wide, stream);
     const Tensor x_tail = x.slice(1, wide_cols, tail);
     Tensor out_tail     = out.slice(1, wide_cols, tail);
     if (tail == 1) {

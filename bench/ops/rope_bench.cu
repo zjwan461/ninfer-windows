@@ -6,7 +6,8 @@
 //   ncu ... ./ninfer_rope_bench --text --geometry dflash --tokens 1024 --profile
 //   ./ninfer_rope_bench --vision --patches 8,256,4096,49152,65536
 // Add --control for the same-grid, same-payload fixed-resource control.
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer_bench_common.h"
 #include "ops/kernel/rope.cuh"
@@ -31,10 +32,9 @@ constexpr int kDflashHeadDim          = 128;
 constexpr int kDflashRotaryDim        = 128;
 constexpr int kDflashQHeads           = 32;
 constexpr int kDflashKHeads           = 8;
-constexpr int kTextChunkMaxTokens = 1024;
-// Mirrors the production launcher: six 256-thread CTAs per SM bound the resident wave.
-constexpr int kLargeBlockCtasPerSm = 6;
-constexpr float kTextTheta         = 1.0e7F;
+constexpr int kTextChunkMaxTokens     = 1024;
+constexpr int kLargeBlockWaveCapacity = 1020;
+constexpr float kTextTheta            = 1.0e7F;
 constexpr int kVisionHeadDim          = 72;
 constexpr int kVisionHeads            = 16;
 constexpr float kVisionTheta          = 10'000.0F;
@@ -215,7 +215,7 @@ int production_text_block(int tokens) {
     int block = 128;
     if (tokens <= 6) {
         block = (QHeads + KHeads) * 32;
-    } else if (tokens <= kLargeBlockCtasPerSm * device_sm_count()) {
+    } else if (tokens <= kLargeBlockWaveCapacity) {
         block = 256;
     } else if (tokens <= kTextChunkMaxTokens) {
         block = 192;

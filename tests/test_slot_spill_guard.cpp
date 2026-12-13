@@ -13,7 +13,7 @@ int check(bool condition, const char* message) {
 
 } // namespace
 
-// The D3 rules: an explicit save or restore sets the per-path mark, a spill may not fall
+// An explicit save or restore sets the per-path mark, a spill may not fall
 // below it, equal is allowed, a deeper spill raises it, an unknown path is never blocked.
 int main() {
     int failures = 0;
@@ -45,6 +45,17 @@ int main() {
     guard.note_authoritative("/slots/other.bin", 5); // paths are independent
     failures += check(!guard.blocks(f, 20'000) && guard.blocks("/slots/other.bin", 4).has_value(),
                       "marks bled between paths");
+
+    // A spill queued before an explicit claim of its path is superseded; one queued after is not.
+    const std::string g         = "/slots/claimed.bin";
+    const auto queued_before    = guard.generation(g);
+    guard.claim(g);
+    const auto queued_after     = guard.generation(g);
+    failures += check(queued_before != guard.generation(g),
+                      "a claim did not supersede a spill queued before it");
+    failures += check(queued_after == guard.generation(g),
+                      "a spill queued after the claim was superseded");
+    failures += check(guard.generation(f) == 0U, "a claim advanced another path's generation");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

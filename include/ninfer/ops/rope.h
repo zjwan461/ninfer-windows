@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 
+#include <cstdint>
 #include <cuda_runtime.h> // cudaStream_t
 
 namespace ninfer::ops {
@@ -36,8 +37,63 @@ namespace ninfer::ops {
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
           cudaStream_t stream);
 
-// Single-tensor form with the same formula and storage contract. The head count comes directly
-// from x; Q versus K role does not change the transformation.
+// Single-tensor form with the same formula and storage contract, also accepting FP32 at
+// D256/R64 for Text 1-D and Text MRoPE, including YaRN. FP32 output stays FP32; unrotated
+// dimensions remain bit-exact. The head count comes directly from x; Q versus K role does not
+// change the transformation. The pair form remains BF16.
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaStream_t stream);
+
+/**
+ * YaRN, Qwen's way past a model's native window (Peng et al.; Hugging Face's `yarn` rope type with
+ * beta_fast=32 and beta_slow=1). With s=factor, L=native_context and R=rotary_dim, the correction
+ * range [lo,hi] holds the pairs whose wavelength 2*pi/theta^(-2i/R) fits between 32 times and once
+ * into L, rounded outward; pair i takes
+ *
+ *   inv_freq[i] = theta^(-2i/R) * ((1 - ramp(i)) + ramp(i)/s),  ramp(i) = clamp((i-lo)/(hi-lo), 0,
+ * 1),
+ *
+ * and cos and sin both carry the attention factor 0.1*ln(s)+1. factor<=1 leaves RoPE unscaled.
+ *
+ * Independently, linear position interpolation past a threshold T with factor f rotates a position
+ * p > T at T + (p - T) / f, in floating point, so positions up to T keep their exact angles.
+ * interpolation_factor<=1 leaves positions unscaled. Text 1-D and Text MRoPE at D256/R64 only.
+ */
+struct RopeYarn {
+    float factor                          = 1.0F;
+    std::uint32_t native_context          = 0;
+    float interpolation_factor            = 1.0F;
+    std::uint32_t interpolation_threshold = 0;
+
+    [[nodiscard]] bool active() const noexcept {
+        return factor > 1.0F || interpolation_factor > 1.0F;
+    }
+};
+
+void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& yarn, Tensor& q,
+          Tensor& k, cudaStream_t stream);
+
+void rope(const Tensor& positions, int rotary_dim, float theta, const RopeYarn& yarn, Tensor& x,
+          cudaStream_t stream);
+
+/**
+ * The rotation YaRN gives a schedule of inverse frequencies, for a kernel that rotates with its
+ * own frequencies rather than through `rope`: Flash-Next's block indexer and Gemma 4's attention.
+ * The schedule is theta^(-2i/dim) for the first `pairs` pairs (pairs <= dim/2 <= 128): Qwen's
+ * quarter-head rotation is dim 64 with all 32 pairs, Gemma 4's proportional RoPE dim 512 (the
+ * whole head) with its first 64 pairs rotated. Each pair's frequency takes the ramp of `rope`
+ * above, with the correction range and the ramp in pair indices of that schedule, and is rounded
+ * to FP32 as the kernels take it; cos and sin carry the attention factor. A factor of one leaves
+ * the schedule unscaled with attention factor one.
+ */
+struct RopeYarnFrequencies {
+    float inverse_frequency[128] = {};
+    int pairs                    = 0;
+    float attention_factor       = 1.0F;
+};
+
+// Requires an even dim, 1 <= pairs <= dim/2 <= 128, a positive finite theta, a finite YaRN factor
+// of at least one over a nonzero native context, and no linear position interpolation.
+[[nodiscard]] RopeYarnFrequencies rope_yarn_frequencies(int dim, int pairs, float theta,
+                                                        const RopeYarn& yarn);
 
 } // namespace ninfer::ops

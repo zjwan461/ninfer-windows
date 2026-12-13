@@ -1,6 +1,5 @@
-#include "core/weight_view.h"
-
 #include "core/qtype.h"
+#include "core/weight_view.h"
 
 #include <algorithm>
 #include <limits>
@@ -37,12 +36,14 @@ std::int32_t dimension(std::uint64_t n) {
 std::uint64_t word_bytes(QType format) {
     switch (format) {
     case QType::BF16:
+    case QType::FP16:
+    case QType::UINT16:
         return 2;
     case QType::FP32:
     case QType::INT32:
         return 4;
     default:
-        throw std::invalid_argument("direct weight requires BF16, FP32 or INT32");
+        throw std::invalid_argument("direct weight requires BF16, FP16, UINT16, FP32 or INT32");
     }
 }
 
@@ -54,8 +55,11 @@ DType direct_dtype(QType format) {
         return DType::FP32;
     case QType::INT32:
         return DType::I32;
+    case QType::FP16:
+        return DType::FP16;
     default:
-        throw std::invalid_argument("quantized weight cannot be bound as a direct tensor");
+        // UINT16 words have no tensor dtype: their consumer addresses them (direct_words).
+        throw std::invalid_argument("this weight cannot be bound as a direct tensor");
     }
 }
 
@@ -79,10 +83,14 @@ std::uint64_t weight_element_count(std::span<const std::uint64_t> shape) {
 }
 
 WeightGeometry weight_geometry(QType format, QuantLayout layout,
-                               std::span<const std::uint64_t> shape) {
+                               std::span<const std::uint64_t> shape, std::uint64_t divisors) {
+    if (divisors == 0 || (divisors != 1 && format != QType::NVFP4)) {
+        throw std::invalid_argument("only an NVFP4 plane carries more than one divisor");
+    }
     WeightGeometry out;
-    out.format = format;
-    out.layout = layout;
+    out.format        = format;
+    out.divisor_count = divisors;
+    out.layout        = layout;
     out.shape.assign(shape.begin(), shape.end());
     out.elements = weight_element_count(shape);
     if (layout == QuantLayout::Contiguous) {
@@ -97,9 +105,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     const auto n       = shape[0];
     const auto k       = shape[1];
     out.padded_columns = k;
-    if (layout == QuantLayout::RowSplit) {
-        std::uint64_t high_per_group = 0;
+    if (is_row_split(layout)) {
+        std::uint64_t code_per_group  = 32;
+        std::uint64_t high_per_group  = 0;
+        std::uint64_t scale_per_group = 2;
         switch (format) {
+        case QType::Q2_G64_FP16:
+            out.group_size = 64;
+            code_per_group = 16;
+            break;
         case QType::Q4_G64_FP16:
             out.group_size = 64;
             break;
@@ -114,18 +128,34 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         case QType::Q8_G32_FP16:
             out.group_size = 32;
             break;
+        case QType::MXFP8:
+            out.group_size  = 32;
+            scale_per_group = 1;
+            break;
+        case QType::T2_G128_FP16:
+            out.group_size = 128;
+            break;
         default:
             throw std::invalid_argument("RowSplit requires a grouped integer format");
         }
         out.padded_columns      = aligned(k, 128);
         const auto groups       = out.padded_columns / out.group_size;
-        out.code_bytes_per_row  = mul(groups, 32);
+        out.code_bytes_per_row  = mul(groups, code_per_group);
         out.high_bytes_per_row  = mul(groups, high_per_group);
-        out.scale_bytes_per_row = mul(groups, 2);
+        out.scale_bytes_per_row = mul(groups, scale_per_group);
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.high_offset         = aligned(out.code_bytes, 256);
         out.high_bytes          = mul(n, out.high_bytes_per_row);
         out.scale_offset        = add(out.high_offset, aligned(out.high_bytes, 256));
+    } else if (layout == QuantLayout::GgufBlocks) {
+        const auto block = gguf_block_shape(format);
+        if (!is_gguf(format) || k % std::uint64_t(block.elements)) {
+            throw std::invalid_argument("GgufBlocks requires a ggml block format over whole blocks");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::RowScale) {
         if (format != QType::FP8_E4M3FN_ROW_BF16) {
             throw std::invalid_argument("RowScale requires row-scaled FP8");
@@ -135,6 +165,19 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = 2;
         out.code_bytes          = out.elements;
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::RowInterleaved) {
+        if (format != QType::FP8_E4M3FN_ROW_FP16) {
+            throw std::invalid_argument("RowInterleaved requires FP8 with FP16 row scales");
+        }
+        out.group_size          = k;
+        out.code_bytes_per_row  = k;
+        out.scale_bytes_per_row = 2;
+        out.row_stride_bytes    = add(k, 2);
+        out.code_bytes          = out.elements;
+        out.scale_offset        = k;
+        out.scale_bytes         = mul(n, 2);
+        out.bytes               = mul(n, out.row_stride_bytes);
+        return out;
     } else if (layout == QuantLayout::BlockScaleK16M128x4) {
         if (format != QType::NVFP4 || n % 128 || k % 64) {
             throw std::invalid_argument("NVFP4 BlockScale requires N%128=0 and K%64=0");
@@ -144,41 +187,23 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 16;
         out.code_bytes          = out.elements / 2;
         out.scale_offset        = aligned(out.code_bytes, 256);
-    } else if (layout == QuantLayout::TernaryRowK128) {
-        // Ternary code rows (code c means c - 1) of 13-byte scaled base-3 units of 64 columns
-        // (T5_G128_FP16), then FP16 scales per 128 columns.
-        if (format != QType::T5_G128_FP16 || k % 128) {
-            throw std::invalid_argument("TernaryRowK128 requires T5_G128_FP16 and K%128=0");
-        }
-        out.group_size          = 128;
-        out.code_bytes_per_row  = k / 64 * 13;
-        out.scale_bytes_per_row = k / 128 * 2;
-        out.code_bytes          = mul(n, out.code_bytes_per_row);
-        out.scale_offset        = aligned(out.code_bytes, 256);
-    } else if (layout == QuantLayout::GgufBlocks) {
-        // Rows of whole ggml blocks, as a GGUF stores them: no padding, no plane split and no added
-        // scales, so the payload is exactly the row bytes the GGUF holds for the tensor.
-        const auto block = gguf_block_shape(format);
-        if (block.elements == 0) {
-            throw std::invalid_argument("GgufBlocks requires a ggml block format");
-        }
-        if (k % block.elements) {
-            throw std::invalid_argument("GgufBlocks requires K to be a whole number of blocks");
-        }
-        out.group_size         = block.elements;
-        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
-        out.code_bytes         = mul(n, out.code_bytes_per_row);
-        out.scale_offset       = out.code_bytes;
-        out.bytes              = out.code_bytes;
-        return out;
     } else {
         throw std::invalid_argument("unknown quantized weight layout");
     }
     out.scale_bytes = mul(n, out.scale_bytes_per_row);
     out.bytes       = add(out.scale_offset, out.scale_bytes);
     if (format == QType::NVFP4) {
+        if (n % divisors) {
+            throw std::invalid_argument("divisor count must divide the plane's rows");
+        }
+        // Every other structural NVFP4 rule is checked here rather than left to the operator, and
+        // this one belongs with them: a divisor that covered part of a 128-row scale tile would
+        // make two rows of one tile disagree about which word they were quantised against.
+        if (divisors > 1 && (n / divisors) % 128) {
+            throw std::invalid_argument("each NVFP4 divisor must cover whole 128-row scale tiles");
+        }
         out.divisor_offset = out.bytes;
-        out.bytes          = add(out.bytes, 4);
+        out.bytes          = add(out.bytes, mul(divisors, 4));
     }
     return out;
 }
@@ -224,7 +249,10 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         return geometry.scale_offset + (row / 128 * (geometry.shape[1] / 64) + group / 4) * 512 +
                inner % 32 * 16 + inner / 32 * 4 + group % 4;
     }
-    return geometry.scale_offset + row * geometry.scale_bytes_per_row + group * 2;
+    const auto stride = geometry.row_stride_bytes ? geometry.row_stride_bytes
+                                                  : geometry.scale_bytes_per_row;
+    const std::uint64_t scale_bytes = geometry.format == QType::MXFP8 ? 1 : 2;
+    return geometry.scale_offset + row * stride + group * scale_bytes;
 }
 
 WeightRowPlanes weight_row_planes(const WeightRegion& region) {
@@ -238,9 +266,19 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     WeightRowPlanes out;
     out.row_begin       = region.begin / g.shape[1];
     out.row_count       = (region.end - region.begin) / g.shape[1];
+    // Slicing a row range is plain pointer arithmetic below, which stays correct under the panel
+    // layout only while the slice starts on a panel boundary. Every row map in the tree splits on a
+    // multiple of 64, so this never fires -- but nothing else enforces it, and a mis-sliced parent
+    // would compute silently wrong rather than fail.
+    if (g.layout == QuantLayout::RowSplitPanel && out.row_begin % kRowSplitPanelRows) {
+        throw std::invalid_argument("panel-major row slice must begin on a panel boundary");
+    }
     out.code_row_bytes  = g.code_bytes_per_row;
     out.high_row_bytes  = g.high_bytes_per_row;
     out.scale_row_bytes = g.scale_bytes_per_row;
+    if (g.row_stride_bytes) {
+        out.code_row_bytes = out.scale_row_bytes = g.row_stride_bytes;
+    }
     out.codes           = parent.data + out.row_begin * out.code_row_bytes;
     if (g.high_bytes) {
         out.high = parent.data + g.high_offset + out.row_begin * out.high_row_bytes;
@@ -304,20 +342,28 @@ Weight native_weight(const WeightView& view, float input_divisor) {
     out.group                = g.group_size ? dimension(g.group_size) : 0;
     out.weight_scale_divisor = region.parent->weight_scale_divisor;
     out.input_scale_divisor  = input_divisor;
-    if (g.layout == QuantLayout::RowSplit || g.layout == QuantLayout::TernaryRowK128) {
-        out.scale_dtype = DType::FP16;
-        out.scale_ne[0] = dimension(g.padded_columns / g.group_size);
-        out.scale_ne[1] = out.n;
-        out.scale_nb[0] = 2;
-        out.scale_nb[1] = static_cast<std::int64_t>(g.scale_bytes_per_row);
+    if (is_row_split(g.layout)) {
+        const std::int64_t scale_bytes = g.format == QType::MXFP8 ? 1 : 2;
+        out.scale_dtype                = g.format == QType::MXFP8 ? DType::U8 : DType::FP16;
+        out.scale_ne[0]                = dimension(g.padded_columns / g.group_size);
+        out.scale_ne[1]                = out.n;
+        out.scale_nb[0]                = scale_bytes;
+        out.scale_nb[1]                = static_cast<std::int64_t>(g.scale_bytes_per_row);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
     } else if (g.layout == QuantLayout::RowScale) {
         out.scale_dtype = DType::BF16;
         out.scale_ne[0] = out.n;
         out.scale_nb[0] = 2;
         out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(out.n) * 2;
+    } else if (g.layout == QuantLayout::RowInterleaved) {
+        out.scale_dtype = DType::FP16;
+        out.scale_ne[0] = out.n;
+        out.scale_nb[0] = static_cast<std::int64_t>(g.row_stride_bytes);
+        out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[0] * out.n;
     } else if (g.layout == QuantLayout::BlockScaleK16M128x4) {
-        out.scale_dtype = DType::FP8_E4M3FN;
+        out.scale_dtype         = DType::FP8_E4M3FN;
+        out.weight_divisors     = region.parent->data + g.divisor_offset;
+        out.weight_divisor_rows = dimension(g.shape[0] / g.divisor_count);
     }
     return out;
 }

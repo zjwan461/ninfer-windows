@@ -8,7 +8,7 @@ User methods accept the same PrepareRequest and return a PreparedMethod.
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 import struct
 from typing import Callable, Mapping
@@ -16,8 +16,8 @@ from typing import Callable, Mapping
 import torch
 
 from tools.artifact.formats import (
+    GGUF_FORMATS,
     DirectFormat,
-    GgufFormat,
     QuantFormat,
     get_format,
     valid_positive_fp32_word,
@@ -26,7 +26,8 @@ from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
-from .quantization.groupwise import quantize_matrix
+from . import imatrix
+from .quantization.groupwise import quantize_matrix, search_quantize_matrix
 from .sources.logical import EncodedRows, LogicalSource
 
 UseKey = tuple[str, str]
@@ -131,10 +132,13 @@ class PrepareRequest:
             raise ValueError("encoded method input range is invalid")
         first = pieces[0]
         if any(
-            (p.format, p.weight_divisor) != (first.format, first.weight_divisor)
+            (p.format, p.weight_divisor, p.packed, p.input_columns) !=
+            (first.format, first.weight_divisor, first.packed, first.input_columns)
             for p in pieces
         ):
-            raise ValueError("encoded inputs cannot share one parent format/divisor")
+            raise ValueError(
+                "encoded inputs cannot share one parent format/divisor/input order"
+            )
         if len(pieces) == 1:
             return first
         return EncodedRows(
@@ -142,11 +146,19 @@ class PrepareRequest:
             torch.cat([p.codes for p in pieces]),
             torch.cat([p.scales for p in pieces]),
             first.weight_divisor,
+            first.packed,
+            first.input_columns,
         )
 
 
 Method = Callable[[PrepareRequest], PreparedMethod]
-_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32}
+_DIRECT_DTYPES = {
+    "bf16": torch.bfloat16,
+    "fp32": torch.float32,
+    "int32": torch.int32,
+    "fp16": torch.float16,
+    "uint16": torch.uint16,
+}
 
 
 def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
@@ -168,7 +180,7 @@ def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
 
 
 def cast_direct(request: PrepareRequest) -> PreparedMethod:
-    """Convert values at the explicit target BF16/FP32/INT32 boundary."""
+    """Convert values at the explicit target direct-format boundary (UINT16 words pass unchanged)."""
     if not isinstance(get_format(request.target.format), DirectFormat):
         raise ValueError("cast_direct requires a direct target format")
     _preflight(request)
@@ -188,6 +200,13 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
                 raise ValueError(
                     "int32 conversion source is outside the representable range"
                 )
+            # Stored words, not numbers: a UINT16 target takes UINT16 source words only, and an
+            # FP16 target only values it represents exactly.
+            if dtype == torch.uint16 and values.dtype != torch.uint16:
+                raise ValueError("uint16 targets take unsigned 16-bit source words")
+            if dtype == torch.float16 and values.dtype != torch.float16 and not bool(
+                    (values.to(torch.float16).to(values.dtype) == values).all()):
+                raise ValueError("fp16 conversion source is not exactly representable")
             values = values.to(dtype=dtype)
             output.write_values(begin, values)
 
@@ -201,6 +220,8 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
         or len(request.target.shape) != 2
     ):
         raise ValueError("grouped_absmax requires a grouped-integer matrix target")
+    if request.target.format == "q2_g64_fp16":
+        raise ValueError("q2_g64_fp16 requires import_encoded from trained GSQ Q2_0 codes")
     _preflight(request)
     n, k = request.target.shape
 
@@ -220,43 +241,121 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
-def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
-    """Round inputs to BF16, then quantize to FP8 codes with BF16 row scales."""
-    if request.target.format != "fp8_e4m3fn_row_bf16" or len(request.target.shape) != 2:
-        raise ValueError("fp8_row_maxabs requires the row-scaled FP8 matrix format")
-    _preflight(request)
+def grouped_search(request: PrepareRequest) -> PreparedMethod:
+    """Grouped integer codes whose FP16 scales minimize importance-weighted rounding error.
+
+    Parameters: ``imatrix`` (optional path written by ``tools.convert.imatrix``; the vectors of
+    the target's logical parameters weight each input channel) and ``negative_scales`` (optional
+    bool, default false; admits full-range scales that map a group's largest value onto the most
+    negative code). See ``search_quantize_matrix``.
+    """
+    if (
+        not isinstance(get_format(request.target.format), QuantFormat)
+        or len(request.target.shape) != 2
+    ):
+        raise ValueError("grouped_search requires a grouped-integer matrix target")
+    if request.target.format == "q2_g64_fp16":
+        raise ValueError("q2_g64_fp16 requires import_encoded from trained GSQ Q2_0 codes")
+    unknown = set(request.parameters) - {"imatrix", "negative_scales"}
+    if unknown:
+        raise ValueError(
+            f"{request.target.id}: unknown grouped_search parameters {sorted(unknown)}"
+        )
+    negative = request.parameters.get("negative_scales", False)
+    if not isinstance(negative, bool):
+        raise ValueError("grouped_search negative_scales must be a bool")
+    _preflight(replace(request, parameters={}))
     n, k = request.target.shape
+    importance = None
+    if request.parameters.get("imatrix"):
+        vectors = imatrix.load(str(request.parameters["imatrix"]))
+        found = [
+            vectors[item.parameter] for item in request.inputs if item.parameter in vectors
+        ]
+        if found:
+            if any(tuple(vector.shape) != (k,) for vector in found):
+                raise ValueError(
+                    f"{request.target.id}: imatrix vector length differs from K={k}"
+                )
+            # Packed inputs read one activation, so their vectors agree up to calibration noise.
+            importance = torch.stack(found).mean(dim=0)
 
     def produce(output):
         for begin in range(0, n, request.rows_per_chunk):
             end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            if not values.dtype.is_floating_point:
+                raise TypeError(
+                    "grouped_search source must provide floating-point values"
+                )
+            encoded = search_quantize_matrix(
+                values,
+                request.target.format,
+                importance=importance,
+                negative_scales=negative,
+                device=request.device,
+            )
+            output.write_codes(begin, encoded.codes, encoded.scales)
+
+    return request.job(produce=produce)
+
+
+def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
+    """Round inputs to BF16, then quantize to FP8 codes with the target's row scales."""
+    if request.target.format not in ("fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16") or len(request.target.shape) != 2:
+        raise ValueError("fp8_row_maxabs requires the row-scaled FP8 matrix format")
+    _preflight(request)
+    n, k = request.target.shape
+    scale_dtype = torch.float16 if request.target.format.endswith("_fp16") else torch.bfloat16
+    # Rows quantize independently, so the chunk only sets the cost per call: narrow matrices such
+    # as the 160M-row n-gram table of width 128 read at least 2M values a chunk.
+    chunk = max(request.rows_per_chunk, (1 << 21) // k)
+
+    def produce(output):
+        for begin in range(0, n, chunk):
+            end = min(n, begin + chunk)
             values = (
                 request.values(begin * k, end * k)
                 .reshape(end - begin, k)
                 .to(torch.bfloat16)
             )
-            encoded = quantize_bf16_rows(values)
+            encoded = quantize_bf16_rows(values, scale_dtype=scale_dtype)
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
-    """Preserve the source's exact codes, scales and, for NVFP4, weight divisor.
-
-    Accepts every encoded matrix format: NVFP4, row-scaled FP8, grouped integers
-    (for example Q8 rows copied from an existing artifact) and ternary. A ggml block target takes
-    the source's whole block rows (``EncodedRows.codes`` as uint8 ``[rows, row_bytes]``), which are
-    written unchanged -- such a source supplies no separate scales.
-    """
+    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/GGUF source codes, scales, weight divisor and
+    stored input order."""
     if (
-        isinstance(get_format(request.target.format), DirectFormat)
-        or len(request.target.shape) != 2
-    ):
+        request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16",
+                                      "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16", "mxfp8")
+        and request.target.format not in GGUF_FORMATS
+    ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")
     _preflight(request, values=False)
     auxiliaries = {}
-    weight_divisor = None
+    # The sources of one parent read one activation tensor, which is quantised once, and the
+    # consumer holds one `input_scale_divisor` for the whole plane - so exactly one of their
+    # calibrated divisors can survive. It cancels in the GEMM's alpha, so the choice only decides
+    # where a block scale lands on the e4m3 grid; the smallest is taken, the one direction that
+    # cannot saturate another source's blocks upward.
+    #
+    # This is decided by the number of sources, not by `divisors`: the two are calibrated apart, so
+    # sources that agree on their weight divisor - which collapses `divisors` to one - can still
+    # disagree here, and keeping both words has the bank refused at bind.
+    activation_divisor = None
+    if request.target.format == "nvfp4" and len(request.inputs) > 1:
+        words = [
+            item.source.input_divisor()
+            for item in request.inputs
+            if item.source.input_divisor is not None
+        ]
+        if words:
+            activation_divisor = min(
+                words, key=lambda word: struct.unpack("<f", word)[0]
+            )
     for item in request.inputs:
         source = item.source
         if source.read_encoded is None:
@@ -267,12 +366,6 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
                 f"{item.parameter}: source {first.format} differs from target {request.target.format}"
             )
         if first.format == "nvfp4":
-            if weight_divisor is None:
-                weight_divisor = first.weight_divisor
-            elif first.weight_divisor != weight_divisor:
-                raise ValueError(
-                    "NVFP4 weight divisors differ; choose separate parents or a conversion method"
-                )
             for parameter, input_name in item.uses:
                 key = (parameter, input_name, "activation_input_divisor")
                 if key in request.auxiliary_overrides:
@@ -283,8 +376,18 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
                             f"{parameter}: supply an activation divisor for AllowA4"
                         )
                     auxiliaries[key] = AuxiliaryValue.activation_divisor(
-                        source.input_divisor()
+                        activation_divisor
+                        if activation_divisor is not None
+                        else source.input_divisor()
                     )
+        # Rows stored over permuted input columns keep that order, so every Use of the parameter
+        # reads its input through it (see EncodedRows.input_columns).
+        if first.input_columns is not None:
+            gather = AuxiliaryValue(
+                "int32", (request.target.shape[1],), first.input_columns
+            )
+            for parameter, input_name in item.uses:
+                auxiliaries[(parameter, input_name, "input_columns")] = gather
     n = request.target.shape[0]
     chunk = (
         max(128, request.rows_per_chunk // 128 * 128)
@@ -293,12 +396,23 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
     )
 
     def produce(output):
-        for begin in range(0, n, chunk):
-            words = request.encoded_rows(begin, min(n, begin + chunk))
-            if isinstance(get_format(request.target.format), GgufFormat):
-                output.write_blocks(begin, words.codes)
-            else:
-                output.write_codes(begin, words.codes, words.scales, words.weight_divisor)
+        # A stacked plane starts a new run of chunks at every source boundary, because a chunk that
+        # straddled two sources would carry two divisors and a row block carries one. A plane of one
+        # source keeps the single run it always had, so its chunking is untouched.
+        bounds = [n]
+        if request.target.divisors > 1:
+            bounds = []
+            edge = 0
+            for item in request.inputs:
+                edge += item.source.shape[0]
+                bounds.append(edge)
+        cursor = 0
+        for edge in bounds:
+            for begin in range(cursor, edge, chunk):
+                words = request.encoded_rows(begin, min(edge, begin + chunk))
+                output.write_codes(begin, words.codes, words.scales, words.weight_divisor,
+                                   packed=words.packed)
+            cursor = edge
 
     return request.job(produce=produce, auxiliaries=auxiliaries)
 
@@ -306,6 +420,7 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
 METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
     "grouped_absmax": grouped_absmax,
+    "grouped_search": grouped_search,
     "fp8_row_maxabs": fp8_row_maxabs,
     "import_encoded": import_encoded,
 }

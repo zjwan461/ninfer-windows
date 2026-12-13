@@ -5,7 +5,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 
 #include <cuda_runtime.h>
 
@@ -52,6 +52,8 @@ namespace ninfer::ops {
  *   or materialize the projection and may choose their natural accumulator, activation
  *   quantization, staging, and workspace precision; those private choices are not semantic
  *   rounding boundaries.
+ *   Within an arithmetic profile, full versus partial private token tiles must preserve each
+ *   column's residual result; a live-column predicate must not change scaling/addition rounding.
  *
  * Compute policy:
  *   All policies permit the A16 implementations of Q4, Q5, Q8 and BF16. NVFP4 uses A16 for
@@ -71,7 +73,10 @@ namespace ninfer::ops {
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceArena& ws,
                 cudaStream_t stream);
 
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for `w`: a GGUF weight that reads it takes it instead of quantizing x. Other formats
+// ignore it.
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy policy,
-                WorkspaceArena& ws, cudaStream_t stream);
+                WorkspaceArena& ws, cudaStream_t stream, const void* vector_input = nullptr);
 
 } // namespace ninfer::ops

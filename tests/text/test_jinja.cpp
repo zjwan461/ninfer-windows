@@ -1,6 +1,11 @@
 #include "text/jinja.h"
 
 #include <atomic>
+#include <cstdio>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -39,6 +44,9 @@ int language_semantics() {
         {"{{ text|trim }}|{{ text.split()|tojson }}|{{ text.rsplit(none,1)|tojson }}",
          {{"text", "\u0085北京\u3000two\tend\u001c"}},
          "北京　two\tend|[\"北京\", \"two\", \"end\"]|[\"\u0085北京　two\", \"end\"]"},
+        {"{{ text|trim }}|{{ text.rstrip() }}|{{ (text|trim).strip('🌏 ') }}",
+         {{"text", "　🌏 é北 　"}},
+         "🌏 é北|　🌏 é北|é北"},
         {"{{ text.replace('', '-', 2) }}|{{ text.replace('京', 'x', 1) }}",
          {{"text", "北京🌏"}},
          "-北-京🌏|北x🌏"},
@@ -59,6 +67,30 @@ int language_semantics() {
          Json::object(), "[value]"},
         {"{{ number }}", {{"number", 1.23456789}}, "1.23456789"},
         {"{% filter upper %}{{ text }}{% endfilter %}", {{"text", "straße"}}, "STRASSE"},
+        // A loop builds its loop object only when its body names `loop`: in output, in literals,
+        // through a variable, in a macro defined in the body, after a filter test.
+        {"{% for x in 'ab' %}{{ loop.index }}{{ x }}{% endfor %}", Json::object(), "1a2b"},
+        {"{% for x in [1, 2] %}{% for y in [3] %}{{ y }}{% endfor %}{{ loop.index }}{% endfor %}",
+         Json::object(), "3132"},
+        {"{% for x in [1, 2] %}{% set outer = loop %}{% for y in [0] %}{{ outer.index }}{% endfor "
+         "%}{% endfor %}",
+         Json::object(), "12"},
+        {"{% for x in [1] %}{{ [loop.index] | tojson }}{% endfor %}", Json::object(), "[1]"},
+        {"{% for x in [1] %}{{ {'i': loop.index0} | tojson }}{% endfor %}", Json::object(),
+         "{\"i\": 0}"},
+        {"{% for x in [1, 2] %}{{ (loop.first, loop.last) | list }}{% endfor %}", Json::object(),
+         "[True, False][False, True]"},
+        {"{% for x in [5, 6] %}{% macro m() %}{{ loop.index }}{% endmacro %}{{ m() }}{% endfor %}",
+         Json::object(), "12"},
+        {"{% for x in [1, 2, 3] if x > 1 %}{{ loop.index }}:{{ x }}{{ ',' if not loop.last }}{% "
+         "endfor %}",
+         Json::object(), "1:2,2:3"},
+        // A repeated key keeps its first position and takes the last value.
+        {"{{ {'a': 1, 'b': 2, 'a': 3} | tojson }}", Json::object(), "{\"a\": 3, \"b\": 2}"},
+        {"{% set ns = namespace(a=1, b=2) %}{% set ns.a = 3 %}{{ ns.a }}{{ ns.b }}", Json::object(),
+         "32"},
+        {"{% for k, v in {'b': 1, 'a': 2} | dictsort %}{{ k }}{{ v }}{% endfor %}", Json::object(),
+         "a2b1"},
     };
     int failures = 0;
     for (const auto& item : cases) {
@@ -218,10 +250,53 @@ int literal_content() {
               "engine token variables and ordinary kwargs were not distinguished");
     return failures;
 }
+
+// Trimming deletes source bytes; the boundaries inside them fold onto the surviving content edge
+// so a cache marker placed there still resolves, while JSON encoding keeps no exact boundary.
+int trim_boundary_mappings() {
+    const std::vector<ninfer::text::TemplateInputRegion> regions{{"/text", 7}};
+    const auto clipped = JinjaTemplate("{{ ('　' ~ text ~ '　').strip() }}", "trim-origin")
+                             .render({{"text", "　<|image_pad|>　"}}, {.regions = regions});
+    int failures       = check(
+        clipped.text == "<|image_pad|>" && clipped.regions.size() == 1 &&
+            clipped.regions[0].tag == 7 && clipped.regions[0].source_offset == 3 &&
+            clipped.boundary_mappings.size() == 2 && clipped.boundary_mappings[0].tag == 7 &&
+            clipped.boundary_mappings[0].source_begin == 0 &&
+            clipped.boundary_mappings[0].source_end == 3 &&
+            clipped.boundary_mappings[0].offset == 0 && clipped.boundary_mappings[1].tag == 7 &&
+            clipped.boundary_mappings[1].source_begin == 16 &&
+            clipped.boundary_mappings[1].source_end == 19 &&
+            clipped.boundary_mappings[1].offset == 13,
+        "trim did not map deleted Unicode source boundaries to the surviving content edges");
+
+    const auto empty = JinjaTemplate("before{{ text|trim }}after", "empty-trim-origin")
+                           .render({{"text", " \t"}}, {.regions = regions});
+    failures += check(
+        empty.text == "beforeafter" && empty.regions.empty() &&
+            empty.boundary_mappings.size() == 1 && empty.boundary_mappings[0].tag == 7 &&
+            empty.boundary_mappings[0].source_begin == 0 &&
+            empty.boundary_mappings[0].source_end == 2 && empty.boundary_mappings[0].offset == 6,
+        "fully trimmed input lost its boundary");
+
+    const auto quoted = JinjaTemplate("{{ text|trim|tojson }}", "trim-json-origin")
+                            .render({{"text", " value\n"}}, {.regions = regions});
+    failures += check(
+        quoted.text == "\"value\"" && quoted.regions.size() == 1 && quoted.regions[0].tag == 7 &&
+            quoted.regions[0].begin == 0 && quoted.regions[0].end == quoted.text.size() &&
+            !quoted.regions[0].source_offset && quoted.boundary_mappings.empty(),
+        "JSON encoding of trimmed input lost its origin or retained exact boundaries");
+    return failures;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--render") {
+#ifdef _WIN32
+        // The protocol is UTF-8 JSON lines; text-mode streams would rewrite line endings inside
+        // rendered templates.
+        (void)_setmode(_fileno(stdin), _O_BINARY);
+        (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
         for (std::string line; std::getline(std::cin, line);) {
             Json result;
             try {
@@ -239,7 +314,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        return language_semantics() + origins_and_requests() + literal_content() == 0 ? 0 : 1;
+        return language_semantics() + origins_and_requests() + literal_content() +
+                           trim_boundary_mappings() ==
+                       0
+                   ? 0
+                   : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -1,15 +1,13 @@
 #include "core/weight.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_kernels.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ops/common/math.h"
 #include "ops/common/rowsplit_grouped_mma.cuh"
-#include "ops/common/rowsplit_tall_a8_mma.cuh"
-#include "ops/common/rowsplit_tall_mma.cuh"
 #include "ops/common/token_slices.h"
 
 #include <cstdint>
-#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -36,6 +34,22 @@ RowSplitGroupedMmaJob make_job(const Weight& weight, std::int32_t weight_row_off
         weight.qtype == QType::Q5_G64_FP16,
     };
 }
+
+// A block tile pads every column group to its full width, so the issued MMA work is set by
+// BN, not by the live token count. On sm_86 the 128-wide tile is issue-bound well before it
+// is bandwidth-bound, and a decode round never fills it: C8 with MTP3 is 32 columns. The
+// narrow tiles cut the padded work proportionally over the extents a decode round uses,
+// while the 128-wide tile stays the throughput anchor for prefill chunks.
+// C8 and C16 continue that logic below 32, which is where every decode extent actually lives: a
+// verification round is k+1 wide (6 at the recommended four draft tokens) and a C8 serving cohort
+// is 8. At BN=8 the tile is one warp wide in N -- WARPS_N = BN/WN = 1, so 4 warps and 128 threads
+// against C32's 16 warps and 512 -- which is the point: the padded MMA work falls with BN, and a
+// tile that is 32 wide to serve 8 live columns issues four times the work it needs.
+using GdnInputC8Schedule   = GemmCfg<64, 8, 64, 16, 8, 2, 2, false, true, true>;
+using GdnInputC16Schedule  = GemmCfg<64, 16, 64, 16, 8, 2, 2, false, true, true>;
+using GdnInputC32Schedule  = GemmCfg<64, 32, 64, 16, 8, 2, 2, false, true, true>;
+using GdnInputC64Schedule  = GemmCfg<64, 64, 64, 16, 16, 2, 2, false, true, true>;
+using GdnInputC128Schedule = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, true>;
 
 template <class Schedule>
 void launch_slice(bool full, const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
@@ -67,8 +81,8 @@ void launch_slice(bool full, const Tensor& x, const Weight& qk_weight, const Wei
 }
 
 template <class Schedule>
-void launch_grouped(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
-                    Tensor& qkv, Tensor& z, cudaStream_t stream) {
+void launch_route(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                  Tensor& qkv, Tensor& z, cudaStream_t stream) {
     constexpr std::int32_t kTileCols = Schedule::BN;
     const bool full                  = (x.ne[1] % kTileCols) == 0;
     for_each_token_slice(x.ne[1], kTileCols, [&](std::int32_t offset, std::int32_t count) {
@@ -80,63 +94,53 @@ void launch_grouped(const Tensor& x, const Weight& qk_weight, const Weight& valu
     });
 }
 
-// Q/K rows, then V into qkv after them, then Z; 128 row blocks in all.
-rowsplit_tall::GroupedProblem tall_problem(const Weight& qk_weight, const Weight& value_z_weight,
-                                           Tensor& qkv, Tensor& z) {
-    constexpr std::int32_t kValueRows = 6144;
-    auto* qkv_out                     = static_cast<__nv_bfloat16*>(qkv.data);
-    return rowsplit_tall::GroupedProblem{{
-        rowsplit_tall::grouped_job(qk_weight, 0, qk_weight.n, qkv_out, qkv.ne[0], 0),
-        rowsplit_tall::grouped_job(value_z_weight, 0, kValueRows, qkv_out, qkv.ne[0],
-                                   qk_weight.n),
-        rowsplit_tall::grouped_job(value_z_weight, kValueRows, kValueRows,
-                                   static_cast<__nv_bfloat16*>(z.data), z.ne[0], 0),
-        {},
-    }};
-}
-
-std::int32_t row_blocks(const rowsplit_tall::GroupedProblem& problem) {
-    return problem.jobs[0].blocks + problem.jobs[1].blocks + problem.jobs[2].blocks;
-}
-
-void launch_tall(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
-                 Tensor& qkv, Tensor& z, cudaStream_t stream) {
-    const auto problem = tall_problem(qk_weight, value_z_weight, qkv, z);
-    rowsplit_tall::launch<128>(problem, row_blocks(problem),
-                               static_cast<const __nv_bfloat16*>(x.data), x.ne[0], x.ne[1], stream);
-}
-
 } // namespace
 
-void q4_q5_gdn_input_a8_grouped_mma_launch(const A8G64Activation& x, const Weight& qk_weight,
+void q4_q5_gdn_input_grouped_mma_c8_launch(const Tensor& x, const Weight& qk_weight,
                                            const Weight& value_z_weight, Tensor& qkv, Tensor& z,
                                            cudaStream_t stream) {
-    const auto problem = tall_problem(qk_weight, value_z_weight, qkv, z);
-    rowsplit_tall_a8::launch<128>(problem, row_blocks(problem),
-                                  static_cast<const std::int8_t*>(x.q.data),
-                                  static_cast<const float*>(x.scale.data), x.q.ne[0], x.q.ne[1],
-                                  stream);
+    launch_route<GdnInputC8Schedule>(x, qk_weight, value_z_weight, qkv, z, stream);
+}
+
+void q4_q5_gdn_input_grouped_mma_c16_launch(const Tensor& x, const Weight& qk_weight,
+                                            const Weight& value_z_weight, Tensor& qkv, Tensor& z,
+                                            cudaStream_t stream) {
+    launch_route<GdnInputC16Schedule>(x, qk_weight, value_z_weight, qkv, z, stream);
+}
+
+void q4_q5_gdn_input_grouped_mma_c32_launch(const Tensor& x, const Weight& qk_weight,
+                                            const Weight& value_z_weight, Tensor& qkv, Tensor& z,
+                                            cudaStream_t stream) {
+    launch_route<GdnInputC32Schedule>(x, qk_weight, value_z_weight, qkv, z, stream);
+}
+
+void q4_q5_gdn_input_grouped_mma_c64_launch(const Tensor& x, const Weight& qk_weight,
+                                            const Weight& value_z_weight, Tensor& qkv, Tensor& z,
+                                            cudaStream_t stream) {
+    launch_route<GdnInputC64Schedule>(x, qk_weight, value_z_weight, qkv, z, stream);
+}
+
+// Upstream's 32-row tiles for the 13..32 and 33..64 column bands of a native sm_120 build.
+void q4_q5_gdn_input_grouped_mma_r32_c32_s2_launch(const Tensor& x, const Weight& qk_weight,
+                                                   const Weight& value_z_weight, Tensor& qkv,
+                                                   Tensor& z, cudaStream_t stream) {
+    launch_route<GemmCfg<32, 32, 64, 16, 16, 2, 1, false, true, true>>(x, qk_weight,
+                                                                        value_z_weight, qkv, z,
+                                                                        stream);
+}
+
+void q4_q5_gdn_input_grouped_mma_r32_c64_s4_launch(const Tensor& x, const Weight& qk_weight,
+                                                   const Weight& value_z_weight, Tensor& qkv,
+                                                   Tensor& z, cudaStream_t stream) {
+    launch_route<GemmCfg<32, 64, 64, 16, 16, 4, 1, false, true, true>>(x, qk_weight,
+                                                                        value_z_weight, qkv, z,
+                                                                        stream);
 }
 
 void q4_q5_gdn_input_grouped_mma_launch(const Tensor& x, const Weight& qk_weight,
                                         const Weight& value_z_weight, Tensor& qkv, Tensor& z,
-                                        Q4Q5GdnInputScheduleId schedule, cudaStream_t stream) {
-    switch (schedule) {
-    case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C32S2:
-        launch_grouped<GemmCfg<32, 32, 64, 16, 16, 2, 1, false, true, true>>(
-            x, qk_weight, value_z_weight, qkv, z, stream);
-        return;
-    case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C64S4:
-        launch_grouped<GemmCfg<32, 64, 64, 16, 16, 4, 1, false, true, true>>(
-            x, qk_weight, value_z_weight, qkv, z, stream);
-        return;
-    case Q4Q5GdnInputScheduleId::GroupedMixedPipelinedR128C128:
-        launch_tall(x, qk_weight, value_z_weight, qkv, z, stream);
-        return;
-    case Q4Q5GdnInputScheduleId::IndependentDirectFixed:
-        break;
-    }
-    throw std::logic_error("Q4/Q5 GDN input: grouped MMA schedule is unknown");
+                                        cudaStream_t stream) {
+    launch_route<GdnInputC128Schedule>(x, qk_weight, value_z_weight, qkv, z, stream);
 }
 
 } // namespace ninfer::ops::detail

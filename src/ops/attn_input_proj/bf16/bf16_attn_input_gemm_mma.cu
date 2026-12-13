@@ -1,7 +1,7 @@
 #include "core/weight.h"
 #include "ops/attn_input_proj/bf16/bf16_attn_input_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/math.h"
 #include "ops/linear/bf16/bf16_config.h"
 #include "ops/linear/bf16/bf16_gemm_mma.cuh"
@@ -55,16 +55,9 @@ void launch_variant(const Tensor& x, const Weight& weight, Tensor& q, Tensor& ga
         static_cast<__nv_bfloat16*>(v.data),
     };
 
-    if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attr = cudaFuncSetAttribute(
-            bf16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Bf16AttentionInputMmaOutput>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attr);
-    }
-    bf16_gemm_mma_kernel<Geometry, Schedule, FullTokens>
-        <<<blocks, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weight.qdata), output, x.ne[1]);
+    launch_bf16_gemm_mma<Geometry, Schedule, FullTokens>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.qdata),
+        output, static_cast<std::int32_t>(x.ne[1]), blocks, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,10 +1,15 @@
 #include "core/weight.h"
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.h"
 
+#include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 
@@ -27,30 +32,28 @@ struct RouteSpec {
     Bf16GdnGatingScheduleId schedule;
 };
 
-constexpr std::array<RouteSpec, 5> k27Routes{{
+constexpr std::array<RouteSpec, 6> k27Routes{{
     {{1, 1}, Bf16GdnGatingScheduleId::GemvPairedRows},
     {{2, 8}, Bf16GdnGatingScheduleId::SmallTSplit10},
-    // sm_89 has 128 SMs. The cuobjdump -res-usage figures on the sm_89 objects match the sm_86
-    // measurements exactly - split8 (256 threads, 65 regs) admits 2 CTAs/SM -> 256 device-wide;
-    // split4/2 (512 threads, 74 regs) admit 1 CTA/SM -> 128 - and sm_89 shares the sm_86
-    // register file, thread, and shared-memory limits per SM, so only the SM count changes.
-    // Grid is ceil(T/128)*3*SplitK, so split8 is legal to T<=1280 and split2 to T<=2688. Split4
-    // reaches the same 1280 ceiling as split8 while doing less work per launch, so it is
-    // unreachable on this target.
-    {{9, 1280}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
-    {{1281, 2688}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
-    {{2689, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
+    // sm_86 has 64 Ki registers and 100 KiB of shared memory per SM. Every MMA route runs
+    // 8 warps at 65 registers, so 8*32*72 = 18,432 registers admits three CTAs/SM while the 40 KiB
+    // of dynamic shared memory admits two. Shared memory binds: 2 CTAs/SM -> 164 device-wide.
+    // Grid is ceil(T/128)*3*SplitK, so the legal ends are 768 / 1664 / 3456.
+    {{9, 768}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
+    {{769, 1664}, Bf16GdnGatingScheduleId::MmaCooperativeSplit4},
+    {{1665, 3456}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
+    {{3457, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
 }};
 
 constexpr std::array<RouteSpec, 5> k35Routes{{
-    // Same progression. Grid is ceil(T/64)*2*SplitK; the sm_89 budgets (512 CTAs for split16,
-    // 384 for split8/4/2) make the upstream perf-chosen bounds of 1024 / 2048 / 4096 legal again
-    // on this target, so they are restored unchanged.
+    // Same progression, clamped to the sm_86 residency ceilings. Grid is ceil(T/64)*2*SplitK, so
+    // with 328 CTAs for split16 and 246 for split8/4/2 the legal ends are 640 / 960 / 1920 / 3904.
+    // The upstream bounds (1024 / 2048 / 4096) each land on 256 CTAs and exceed the 246 limit.
     {{1, 127}, Bf16GdnGatingScheduleId::MmaCooperativeSplit16},
-    {{128, 1024}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
-    {{1025, 2048}, Bf16GdnGatingScheduleId::MmaCooperativeSplit4},
-    {{2049, 4096}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
-    {{4097, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
+    {{128, 960}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
+    {{961, 1920}, Bf16GdnGatingScheduleId::MmaCooperativeSplit4},
+    {{1921, 3904}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
+    {{3905, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
 }};
 
 template <std::size_t N>
@@ -67,19 +70,56 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes,
 static_assert(catalog_is_closed(k27Routes, kAnyCols));
 static_assert(catalog_is_closed(k35Routes, kAnyCols));
 
-// Device-wide resident-CTA budgets for the sm_89 build: the per-SM occupancy measured on sm_86
-// carries over unchanged (identical register counts and per-SM limits), scaled from 82 to the
-// RTX 4090's 128 SMs. These are the single source of truth: both the runtime residency
-// predicates and the compile-time catalog guard below read them, so a retuned constant cannot
-// silently disagree with the route table it is meant to bound.
-constexpr std::int32_t resident_ctas_27(Bf16GdnGatingScheduleId schedule) noexcept {
-    return schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit8 ? 256 : 128;
+// Per-SM resident-CTA occupancy the route table was tuned at, measured on the sm_86 build with
+// cuobjdump -res-usage. The compile-time catalog guard below reads these; the runtime residency
+// predicates read the compiled kernels' occupancy on the actual device
+// (bf16_gdn_gating_proj_mma_resident_ctas_per_sm), which on sm_86 is these figures, and on a part
+// with less shared memory per SM (Turing's 64 KiB) is less, where the widest routes fall to the
+// next one that is resident.
+//
+// Occupancy is a property of the compiled kernel (registers, shared memory, block size) on a given
+// architecture. The device-wide budget is that figure times the SM count, which is NOT fixed across
+// sm_86: the RTX 3090 has 82 SMs and the RTX 3090 Ti has 84. Keep the two separate -- multiply by
+// the runtime SM count for the residency predicate, and by the minimum supported SM count for the
+// compile-time guard.
+constexpr std::int32_t tuned_ctas_per_sm_27(Bf16GdnGatingScheduleId) noexcept {
+    // Uniform across split8/4/2: all three are 8-warp, 65-register CTAs bounded by the same 40 KiB
+    // shared-memory allocation, so all three admit two CTAs per SM.
+    return 2;
 }
 
-constexpr std::int32_t resident_ctas_35(Bf16GdnGatingScheduleId schedule) noexcept {
-    if (schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit32) { return 256; }
-    if (schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit16) { return 512; }
-    return 384;
+constexpr std::int32_t tuned_ctas_per_sm_35(Bf16GdnGatingScheduleId schedule) noexcept {
+    if (schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit32) { return 2; }
+    if (schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit16) { return 4; }
+    return 3;
+}
+
+// Fewest SMs of any device this build supports. The RTX 3090 is the smallest sm_86 part the fork
+// targets, so the compile-time catalog guard is checked against it: a route that fits on 82 SMs
+// fits on every supported device. Overshooting the real budget is not merely slow -- the driver
+// rejects the launch with cudaErrorCooperativeLaunchTooLarge -- so this must stay a lower bound.
+inline constexpr std::int32_t kMinSupportedSmCount = 82;
+
+// SM count of the active device, cached per device index. cudaDeviceGetAttribute is cheap but this
+// sits on the per-request planning path. Per device rather than once per process, because a model
+// split over several GPUs plans each stage while that stage's device is current. Falling back to
+// the documented minimum keeps the predicate safe if the query ever fails.
+std::int32_t device_sm_count() noexcept {
+    constexpr int kCachedDevices = 64;
+    static std::array<std::atomic<std::int32_t>, kCachedDevices> cache{};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) { return kMinSupportedSmCount; }
+    if (device < 0 || device >= kCachedDevices) { return kMinSupportedSmCount; }
+    const std::int32_t known = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
+    if (known > 0) { return known; }
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        sms <= 0) {
+        return kMinSupportedSmCount;
+    }
+    cache[static_cast<std::size_t>(device)].store(static_cast<std::int32_t>(sms),
+                                                  std::memory_order_relaxed);
+    return static_cast<std::int32_t>(sms);
 }
 
 // Zero marks a schedule that is not launched cooperatively and therefore carries no residency
@@ -101,6 +141,16 @@ constexpr std::int32_t cooperative_split_k(Bf16GdnGatingScheduleId schedule) noe
     }
 }
 
+std::int32_t resident_ctas_27(Bf16GdnGatingScheduleId schedule, std::int32_t sm_count) noexcept {
+    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(false, cooperative_split_k(schedule)) *
+           sm_count;
+}
+
+std::int32_t resident_ctas_35(Bf16GdnGatingScheduleId schedule, std::int32_t sm_count) noexcept {
+    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(true, cooperative_split_k(schedule)) *
+           sm_count;
+}
+
 // A cooperative launch requires the entire grid to be simultaneously resident. A route whose upper
 // bound exceeds the budget is not merely slow: the driver rejects the launch outright with
 // cudaErrorCooperativeLaunchTooLarge on the first prefill wide enough to reach it. Checking the
@@ -118,18 +168,18 @@ constexpr bool catalog_is_resident(const std::array<RouteSpec, N>& routes, std::
     return true;
 }
 
-// NOTE (4080S, 2026-10-25): the 128 below is the RTX 4090 SM count. Substituting
-// kTargetSmCount makes the 80-SM build fail this assert, i.e. the 27B cooperative route
-// catalog is NOT resident-safe on 80 SMs at its upper bound. That is the root cause of the
-// 0xC0000409 abort at --prefill-chunk >= 1792 (the split budget assumes 2 resident CTAs per
-// SM, which the widest route does not actually get). The argument validation now caps
-// prefill_chunk at 1536 (kPrefillChunkMaximum); making the runtime budget use
-// cudaOccupancyMaxActiveBlocksPerMultiprocessor instead of the hardcoded per-SM figure is the
-// real fix and is still open.
-static_assert(catalog_is_resident(k27Routes, 128, 3, resident_ctas_27),
-              "a 27B cooperative route exceeds the sm_89 resident-CTA budget at its upper bound");
-static_assert(catalog_is_resident(k35Routes, 64, 2, resident_ctas_35),
-              "a 35B cooperative route exceeds the sm_89 resident-CTA budget at its upper bound");
+static_assert(catalog_is_resident(k27Routes, 128, 3,
+                                  [](Bf16GdnGatingScheduleId schedule) constexpr noexcept {
+                                      return tuned_ctas_per_sm_27(schedule) * kMinSupportedSmCount;
+                                  }),
+              "a 27B cooperative route exceeds the sm_86 resident-CTA budget at its upper bound "
+              "on the smallest supported device");
+static_assert(catalog_is_resident(k35Routes, 64, 2,
+                                  [](Bf16GdnGatingScheduleId schedule) constexpr noexcept {
+                                      return tuned_ctas_per_sm_35(schedule) * kMinSupportedSmCount;
+                                  }),
+              "a 35B cooperative route exceeds the sm_86 resident-CTA budget at its upper bound "
+              "on the smallest supported device");
 
 bool is_27(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 48 && problem.input_rows == 5120;
@@ -184,8 +234,37 @@ std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
     throw std::logic_error("BF16 GDN gating: unknown schedule");
 }
 
-bool candidate_is_legal(Bf16GdnGatingScheduleId schedule,
-                        const Bf16GdnGatingProblem& problem) noexcept {
+bool cooperative_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int32_t cols,
+                                  std::int32_t tile_cols, std::int32_t row_tiles,
+                                  std::int32_t resident_ctas) noexcept {
+    const std::int64_t column_tiles = (static_cast<std::int64_t>(cols) + tile_cols - 1) / tile_cols;
+    const std::int64_t grid_ctas =
+        column_tiles * row_tiles * static_cast<std::int64_t>(schedule_split_k(schedule));
+    return grid_ctas <= resident_ctas;
+}
+
+bool cooperative_27_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int32_t cols,
+                                     std::int32_t sm_count) noexcept {
+    // On sm_86 (65,536 regs/SM, 100 KiB smem/SM) BN128's 40 KiB of dynamic shared memory caps
+    // every specialization at two CTAs/SM by shared memory alone; split8 uses 65 registers with
+    // 256 threads, and split4/2 run at 8 warps to reach the same 2 CTAs/SM (tuned_ctas_per_sm_27).
+    // There are three 16-row tiles per token tile. The device-wide budget is the device's per-SM
+    // figure times the runtime SM count -- 82 on an RTX 3090, 84 on an RTX 3090 Ti.
+    return cooperative_grid_is_resident(schedule, cols, 128, 3, resident_ctas_27(schedule, sm_count));
+}
+
+bool cooperative_35_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int32_t cols,
+                                     std::int32_t sm_count) noexcept {
+    // BN64 uses 24 KiB of dynamic shared memory and two 16-row tiles, so an sm_86 SM's shared
+    // memory alone admits four CTAs. Measured on the sm_86 build (cuobjdump -res-usage): split32
+    // uses 122-126 registers with 256 threads and is register bound to 2 CTAs/SM; split16 uses 56
+    // registers and reaches the shared-memory bound of 4 CTAs/SM; split8/4/2 use 74 registers and
+    // are register bound to 3 CTAs/SM. Multiply the device's figure by the runtime SM count.
+    return cooperative_grid_is_resident(schedule, cols, 64, 2, resident_ctas_35(schedule, sm_count));
+}
+
+bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingProblem& problem,
+                        std::int32_t sm_count) noexcept {
     if (!bf16_gdn_gating_admits(problem)) { return false; }
     if (is_27(problem)) {
         switch (schedule) {
@@ -196,7 +275,7 @@ bool candidate_is_legal(Bf16GdnGatingScheduleId schedule,
         case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
         case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
         case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-            return true;
+            return cooperative_27_grid_is_resident(schedule, problem.cols, sm_count);
         case Bf16GdnGatingScheduleId::MmaUnsplit:
             return true;
         case Bf16GdnGatingScheduleId::SimtWarpRowC4:
@@ -219,7 +298,7 @@ bool candidate_is_legal(Bf16GdnGatingScheduleId schedule,
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-        return true;
+        return cooperative_35_grid_is_resident(schedule, problem.cols, sm_count);
     case Bf16GdnGatingScheduleId::GemvPairedRows:
     case Bf16GdnGatingScheduleId::SmallTSplit10:
         return false;
@@ -258,6 +337,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
                                                     A_log, dt_bias, g, beta, execution.stream);
         }
     };
+    // The route table's static_asserts already guarantee every schedule the default dispatch
+    // path picks fits within this device's minimum-supported residency budget, so this fallback
+    // is defense-in-depth for bf16_gdn_gating_execute_candidate's direct-schedule entry point
+    // rather than a route the default table can ever reach.
     const auto finish_cooperative = [&](bool launched) {
         if (!launched) { launch_unsplit(); }
     };
@@ -330,16 +413,16 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     throw std::logic_error("BF16 GDN gating: unknown schedule");
 }
 
-template <std::size_t N>
-std::size_t route_capacity(const std::array<RouteSpec, N>& routes, const Bf16GdnGatingProblem& base,
-                           std::int32_t min_cols, std::int32_t max_cols) {
+// The plan for each width is exact, and on a device with fewer SMs than the table was tuned on a
+// route can hand over to a less-split schedule partway through, so the largest workspace need not be
+// at a route's end. Take the maximum over every width in the interval.
+std::size_t plan_capacity(const Bf16GdnGatingProblem& base, std::int32_t min_cols,
+                          std::int32_t max_cols, std::int32_t sm_count) {
     std::size_t maximum = 0;
-    for (const RouteSpec& route : routes) {
-        if (route.cols.last < min_cols || route.cols.first > max_cols) { continue; }
-        const std::int32_t endpoint = std::min(route.cols.last, max_cols);
-        maximum                     = std::max(
-            maximum,
-            bf16_gdn_gating_resolve_plan({base.heads, base.input_rows, endpoint}).workspace_bytes);
+    for (std::int32_t cols = min_cols; cols <= max_cols; ++cols) {
+        maximum = std::max(maximum, bf16_gdn_gating_resolve_plan(
+                                        {base.heads, base.input_rows, cols}, sm_count)
+                                        .workspace_bytes);
     }
     return maximum;
 }
@@ -376,10 +459,10 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
     switch (schedule) {
     case Bf16GdnNormGatingScheduleId::FusedSimt27:
         return "gdn_norm_gating_proj.bf16.fused_simt_27";
+    case Bf16GdnNormGatingScheduleId::FusedSimt35:
+        return "gdn_norm_gating_proj.bf16.fused_simt_35";
     case Bf16GdnNormGatingScheduleId::Composed:
         return "gdn_norm_gating_proj.bf16.composed";
-    case Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32:
-        return "gdn_norm_gating_proj.bf16.mma.cooperative_split32";
     }
     return "gdn_norm_gating_proj.bf16.unknown";
 }
@@ -391,7 +474,13 @@ bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
                                                     const Bf16GdnGatingProblem& problem) {
-    if (!candidate_is_legal(schedule, problem)) {
+    return bf16_gdn_gating_resolve_candidate(schedule, problem, device_sm_count());
+}
+
+Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
+                                                    const Bf16GdnGatingProblem& problem,
+                                                    std::int32_t sm_count) {
+    if (!candidate_is_legal(schedule, problem, sm_count)) {
         throw std::invalid_argument("BF16 GDN gating: candidate is not legal for exact problem");
     }
     const bool mma                          = schedule_uses_mma(schedule);
@@ -405,25 +494,40 @@ Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId sche
     return {schedule, variant, workspace};
 }
 
+namespace {
+
+// The route table is tuned on 82 SMs. A cooperative launch needs its whole grid resident, so a route
+// whose grid exceeds what this device holds is not merely slow, the driver rejects it. On a device
+// with fewer SMs the covering route hands over to the first later route that is legal there: later
+// routes split K less, so they launch fewer CTAs, and the last is unsplit and needs no residency.
+template <std::size_t N>
+Bf16GdnGatingPlan resolve_from_routes(const std::array<RouteSpec, N>& routes,
+                                      const Bf16GdnGatingProblem& problem, std::int32_t sm_count) {
+    for (std::size_t index = 0; index < routes.size(); ++index) {
+        if (!routes[index].cols.contains(problem.cols)) { continue; }
+        for (std::size_t later = index; later < routes.size(); ++later) {
+            if (candidate_is_legal(routes[later].schedule, problem, sm_count)) {
+                return bf16_gdn_gating_resolve_candidate(routes[later].schedule, problem, sm_count);
+            }
+        }
+    }
+    throw std::logic_error("BF16 GDN gating: admitted problem has no legal covering route");
+}
+
+} // namespace
+
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& problem) {
+    return bf16_gdn_gating_resolve_plan(problem, device_sm_count());
+}
+
+Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
+                                               std::int32_t sm_count) {
     if (!bf16_gdn_gating_admits(problem)) {
         throw std::invalid_argument(
             "BF16 GDN gating: exact problem or column count is not admitted");
     }
-    if (is_27(problem)) {
-        for (const RouteSpec& route : k27Routes) {
-            if (route.cols.contains(problem.cols)) {
-                return bf16_gdn_gating_resolve_candidate(route.schedule, problem);
-            }
-        }
-    } else {
-        for (const RouteSpec& route : k35Routes) {
-            if (route.cols.contains(problem.cols)) {
-                return bf16_gdn_gating_resolve_candidate(route.schedule, problem);
-            }
-        }
-    }
-    throw std::logic_error("BF16 GDN gating: admitted problem has no covering route");
+    return is_27(problem) ? resolve_from_routes(k27Routes, problem, sm_count)
+                          : resolve_from_routes(k35Routes, problem, sm_count);
 }
 
 std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::int32_t input_rows,
@@ -432,47 +536,42 @@ std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::in
         throw std::invalid_argument("BF16 GDN gating: invalid column interval");
     }
     const Bf16GdnGatingProblem base{heads, input_rows, 1};
-    (void)bf16_gdn_gating_resolve_plan({heads, input_rows, min_cols});
-    (void)bf16_gdn_gating_resolve_plan({heads, input_rows, max_cols});
-    return is_27(base) ? route_capacity(k27Routes, base, min_cols, max_cols)
-                       : route_capacity(k35Routes, base, min_cols, max_cols);
+    return plan_capacity(base, min_cols, max_cols, device_sm_count());
 }
 
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem) {
-    Bf16GdnGatingPlan control            = bf16_gdn_gating_resolve_plan(problem);
-    Bf16GdnNormGatingScheduleId schedule = Bf16GdnNormGatingScheduleId::Composed;
-    std::int32_t norm_splits             = 0;
+    return bf16_gdn_norm_gating_resolve_plan(problem, device_sm_count());
+}
+
+Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
+                                                        std::int32_t sm_count) {
+    const Bf16GdnGatingPlan control = bf16_gdn_gating_resolve_plan(problem, sm_count);
     if (is_27(problem) && problem.cols <= 42)
         return {Bf16GdnNormGatingScheduleId::FusedSimt27, control, 0};
-    if (is_35(problem) && problem.cols <= 16) {
-        control  = bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId::MmaCooperativeSplit32,
-                                                     problem);
-        schedule = Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32;
-        norm_splits = 32;
-    }
-    const std::size_t norm_partial_bytes =
-        static_cast<std::size_t>(norm_splits) * problem.cols * sizeof(float);
-    return {schedule, control, control.workspace_bytes + norm_partial_bytes};
+    // The 35B's decode and verification columns: one CTA a head computes the norm and both
+    // controls in one launch with no split partials (decode RTX 5090 +3.0% NVFP4 and +2.0%
+    // group-wise, RTX A5000 +1.7% group-wise).
+    if (is_35(problem) && problem.cols <= kFusedSimt35Columns)
+        return {Bf16GdnNormGatingScheduleId::FusedSimt35, control, 0};
+    return {Bf16GdnNormGatingScheduleId::Composed, control, control.workspace_bytes};
 }
 
 std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
                                                           std::int32_t input_rows,
                                                           std::int32_t min_cols,
                                                           std::int32_t max_cols) {
-    std::size_t maximum =
-        bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
     if (heads == 48 && input_rows == 5120) {
         if (max_cols <= 42) return 0;
         return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, std::max(min_cols, 43),
                                                         max_cols);
     }
-    if (heads == 32 && input_rows == 2048 && min_cols <= 16) {
-        const std::int32_t fused_cols = std::min<std::int32_t>(max_cols, 16);
-        maximum                       = std::max(
-            maximum,
-            bf16_gdn_norm_gating_resolve_plan({heads, input_rows, fused_cols}).workspace_bytes);
+    if (heads == 32 && input_rows == 2048) {
+        // The fused SIMT columns use no workspace.
+        if (max_cols <= kFusedSimt35Columns) return 0;
+        return bf16_gdn_gating_capacity_workspace_bytes(
+            heads, input_rows, std::max(min_cols, kFusedSimt35Columns + 1), max_cols);
     }
-    return maximum;
+    return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
 }
 
 void bf16_gdn_gating_execute_plan(const Bf16GdnGatingPlan& plan, const Tensor& x,
@@ -509,33 +608,39 @@ void bf16_gdn_gating_dispatch(const Tensor& x, const Weight& a_weight, const Wei
 void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, float eps, Tensor& h,
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
-                                   Tensor& g, Tensor& beta, DeviceExecutionView execution) {
+                                   Tensor& g, Tensor& beta, DeviceExecutionView execution,
+                                   const Tensor* signs, void* vector_input, bool transposed) {
     const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
     if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27) {
         bf16_gdn_norm_gating_proj_27_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, execution.stream);
+                                            dt_bias, g, beta, signs, execution.stream,
+                                            vector_input, transposed);
         return;
     }
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::Composed) {
-        rmsnorm(x, norm_weight, eps, true, h, execution.stream);
-        execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
-                         execution);
+    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt35) {
+        bf16_gdn_norm_gating_proj_35_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
+                                            dt_bias, g, beta, signs, execution.stream,
+                                            vector_input, transposed);
         return;
     }
-
-    auto scratch_scope = ws.scope();
-    DeviceSpan scratch{};
-    if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
-    if (!bf16_gdn_norm_gating_proj_35_mma_split32_launch(
-            plan.control.token_variant, x, norm_weight, eps, h, a_weight, b_weight, A_log, dt_bias,
-            scratch.data, g, beta, execution.multiprocessor_count, execution.stream)) {
-        rmsnorm(x, norm_weight, eps, true, h, execution.stream);
-        const Bf16GdnGatingPlan fallback =
-            bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId::MmaUnsplit, problem);
-        execute_resolved(fallback, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
-                         execution);
-    }
+    // The other routes quantize the h they wrote, in its final basis.
+    const auto quantize = [&] {
+        if (vector_input != nullptr) {
+            gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h.data), h.ne[0],
+                                             h.ne[1], nullptr, vector_input, execution.stream,
+                                             transposed);
+        }
+    };
+    // The other routes finish the control projection from the primal h first.
+    const auto rotate = [&] {
+        if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
+    };
+    rmsnorm(x, norm_weight, eps, true, h, execution.stream);
+    execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
+                     execution);
+    rotate();
+    quantize();
 }
 
 } // namespace ninfer::ops::detail

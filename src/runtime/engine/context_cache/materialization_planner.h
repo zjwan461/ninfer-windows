@@ -1,21 +1,23 @@
 #pragma once
 
-#ifdef _WIN32
-#include <intrin.h>
-#endif
-
+#include "core/wide_math.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/context_portfolio_value.h"
 #include "runtime/engine/context_cache/materialization_budget.h"
 #include "runtime/engine/context_cache/resource_search.h"
+#include "runtime/engine/context_cache/seal_window_claim.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -28,9 +30,11 @@ struct MaterializationCheckpointPolicy {
     RetentionClass retention_class     = RetentionClass::RecentPrivate;
     std::uint64_t selected_hit_count   = 0;
     std::uint64_t last_hit_epoch       = 0;
-    std::uint32_t demand_mask          = 0;
+    std::uint64_t demand_mask          = 0;
     std::uint64_t rebuild_ns           = 0;
     std::uint64_t baseline_recovery_ns = 0;
+    // See ContextPortfolioCheckpointValue::unreachable.
+    bool unreachable = false;
 };
 
 struct MaterializationOwnerPolicy {
@@ -41,6 +45,35 @@ struct MaterializationOwnerPolicy {
     std::uint32_t private_retention_weight = 0;
     bool explicit_shared_credit            = false;
 };
+
+// The given pressure owners (the ResourceManager passes every private conversation prefix and
+// every shared prefix), most recently used first (`last_hit_epoch` descending, ties keep input
+// order). For an owner policy `last_hit_epoch` is the owner's recency epoch: the
+// later of its newest checkpoint hit and its last publication, so a continuation that has just
+// been published ranks as recent even though none of its checkpoints has been hit yet. The order
+// is the retention tier's recency ranking: the escape-hatch ladder sacrifices a suffix of it
+// (oldest first), and incremental eviction is licensed only inside the suffix the ladder had to
+// give up.
+template <class Policy>
+[[nodiscard]] inline std::vector<PlanningOwnerId>
+rank_owners_by_recency(std::span<const Policy> policies,
+                       std::span<const PlanningOwnerId> owner_ids) {
+    std::vector<std::pair<std::uint64_t, PlanningOwnerId>> ranked;
+    ranked.reserve(owner_ids.size());
+    for (const PlanningOwnerId owner : owner_ids) {
+        const auto policy =
+            std::find_if(policies.begin(), policies.end(),
+                         [owner](const Policy& candidate) { return candidate.owner == owner; });
+        const std::uint64_t last_hit_epoch = policy == policies.end() ? 0U : policy->last_hit_epoch;
+        ranked.push_back({last_hit_epoch, owner});
+    }
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const auto& left, const auto& right) { return left.first > right.first; });
+    std::vector<PlanningOwnerId> order;
+    order.reserve(ranked.size());
+    for (const auto& entry : ranked) { order.push_back(entry.second); }
+    return order;
+}
 
 template <class ModelContract, class SearchClock = std::chrono::steady_clock>
 class MaterializationPlanner {
@@ -62,17 +95,9 @@ public:
         bool current_session_binding = false;
     };
 
-    /**
-     * The most reuse any candidate offered to the planner. Candidates are built upstream,
-     * before planning, so this is what reuse was ON THE TABLE - independent of what the
-     * search then did with it.
-     *
-     * The first version of this hooked assess_target instead and always read 0: those
-     * targets are eviction alternatives, not reuse candidates, and targets_evaluated
-     * already starts at candidates.size() precisely because the candidates were scored
-     * elsewhere. A positive control caught it - a request that demonstrably reused 40,051
-     * tokens still reported 0.
-     */
+    // Candidates are built before planning, so this is the reuse that was on the table rather
+    // than what the search chose. Pressure targets are eviction alternatives, not reuse
+    // candidates, and must not feed this figure.
     [[nodiscard]] static std::uint32_t
     best_offered_reuse(std::span<const CandidateInput> candidates) noexcept {
         std::uint32_t best = 0;
@@ -94,6 +119,9 @@ public:
         std::span<const PlanningOwnerId> shared_owner_ids;
         std::span<const MaterializationOwnerPolicy> owner_policy;
         std::span<const MaterializationCheckpointPolicy> checkpoint_policy;
+        // Private and shared owners ranked by recency (latest hit or publication), most recent
+        // first.
+        std::span<const PlanningOwnerId> recency_owner_ids;
     };
 
     struct Result {
@@ -134,6 +162,17 @@ public:
                 throw std::invalid_argument("materialization candidate IDs are invalid");
             }
         }
+        // NINFER_MAT_DEBUG traces the value-gate inputs of every materialization on stderr, so a
+        // lost re-touch shows which candidate lost to which incumbent, and by how much.
+        const bool trace_gates = std::getenv("NINFER_MAT_DEBUG") != nullptr;
+        const auto trace       = [trace_gates](const char* format, ...) {
+            if (!trace_gates) { return; }
+            std::va_list arguments;
+            va_start(arguments, format);
+            std::vfprintf(stderr, format, arguments);
+            va_end(arguments);
+            std::fflush(stderr);
+        };
         queue_.clear();
         pending_.clear();
         const std::size_t frontier_capacity = candidates.size() + 1U + kTargetBudget;
@@ -155,6 +194,14 @@ public:
             planning_saturating_add(projection_work, identity.projection_work);
             const FoldedCost cost = fold_identity(input, identity, machine_cost);
             identity_costs_.push_back(cost);
+            trace("[mat-debug] IDENT cand=%zu phys=%d now=%llu total=%llu prefill_tok=%llu "
+                  "reused_tok=%u bytes=%llu\n",
+                  index, static_cast<int>(identity.physical_status),
+                  static_cast<unsigned long long>(cost.now_ns),
+                  static_cast<unsigned long long>(cost.total_ns),
+                  static_cast<unsigned long long>(cost.remaining_text_prefill),
+                  cost.reused_prompt_tokens,
+                  static_cast<unsigned long long>(cost.transferred_bytes));
             std::optional<LogicalGoal> goal;
             if (identity.physical_status == MaterializationPhysicalStatus::Feasible) {
                 goal = logical_goal(input.id, identity.source_mode,
@@ -188,10 +235,12 @@ public:
             const bool needs_optional_search =
                 std::any_of(roots.begin(), roots.end(),
                             [](const IdentityRoot& root) { return root.expandable; });
-            const bool no_allowance =
-                allowance.remaining(planning_now_ns<Clock>()) == 0 ||
-                identity_best->cost.total_ns / 20U / std::max(1U, allowance.affected_requests) == 0;
-            if (!needs_optional_search || no_allowance) {
+            // Two different reasons to skip optional search: no wall/control time left, or a
+            // request so cheap that the economic cap on search time rounds to zero.
+            const bool time_exhausted = allowance.remaining(planning_now_ns<Clock>()) == 0;
+            const bool no_economic_allowance =
+                identity_best->cost.total_ns / 20U / allowance.economic_sharing() == 0;
+            if (!needs_optional_search || time_exhausted || no_economic_allowance) {
                 const CandidateInput& selected = candidates[identity_best->candidate_index];
                 const auto price_split         = [&](std::span<const std::uint32_t> frontiers) {
                     const std::uint64_t baseline =
@@ -208,19 +257,30 @@ public:
                     *selected.candidate, prompt,
                     FinalScheduleIntent{.shared_capture_frontiers = shared_frontiers});
                 if (!sealed) { return std::nullopt; }
+                trace("[mat-debug] SELECT-FAST cand=%u now=%llu fut=%llu total=%llu "
+                      "prefill_tok=%llu reused_tok=%u stop=%s\n",
+                      identity_best->candidate_index,
+                      static_cast<unsigned long long>(identity_best->cost.now_ns),
+                      static_cast<unsigned long long>(identity_best->cost.future_loss_ns),
+                      static_cast<unsigned long long>(identity_best->cost.total_ns),
+                      static_cast<unsigned long long>(identity_best->cost.remaining_text_prefill),
+                      identity_best->cost.reused_prompt_tokens,
+                      materialization_stop_reason_name(
+                          needs_optional_search ? MaterializationStopReason::TimeBudget
+                                                : MaterializationStopReason::NoPressure));
                 MaterializationDiagnostics diagnostics = complete_diagnostics(
                     identity_best->cost, static_cast<std::uint32_t>(candidates.size()),
                     projection_work, planning_started,
-                    needs_optional_search ? MaterializationStopReason::TimeBudget
-                                          : MaterializationStopReason::NoPressure,
+                    !needs_optional_search ? MaterializationStopReason::NoPressure
+                    : time_exhausted       ? MaterializationStopReason::TimeBudget
+                                           : MaterializationStopReason::InsufficientExpectedGain,
                     false);
-                diagnostics.best_reuse_prompt_tokens = best_offered_reuse(candidates);
-                diagnostics.budget_exhausted  = needs_optional_search;
+                diagnostics.budget_exhausted  = needs_optional_search && time_exhausted;
                 diagnostics.search_stop_phase = needs_optional_search
                                                     ? MaterializationSearchPhase::Setup
                                                     : MaterializationSearchPhase::None;
-                diagnostics.search_boundary_limited =
-                    needs_optional_search && allowance.remaining(planning_now_ns<Clock>()) == 0;
+                diagnostics.search_boundary_limited = needs_optional_search && time_exhausted;
+                diagnostics.best_reuse_prompt_tokens = best_offered_reuse(candidates);
                 Result result;
                 result.plan             = std::move(*sealed);
                 result.candidate        = candidates[identity_best->candidate_index].id;
@@ -247,7 +307,7 @@ public:
         }
         auto session = program.begin_pressure_planning(
             candidate_handles, candidate_ids, pressure.private_owners, pressure.private_owner_ids,
-            pressure.shared_owners, pressure.shared_owner_ids);
+            pressure.shared_owners, pressure.shared_owner_ids, pressure.recency_owner_ids);
         const auto candidate_index_for = [&](PlanningCandidateId id) -> std::uint32_t {
             const auto found =
                 std::find_if(candidates.begin(), candidates.end(),
@@ -260,18 +320,140 @@ public:
 
         Incumbent incumbent;
         std::uint32_t targets_evaluated = static_cast<std::uint32_t>(candidates.size());
+        // Arena targets interned by the escape-hatch ladder (one per rung) that the
+        // optional-target budget must account for; zero when the identity target is feasible.
+        std::uint32_t ladder_targets = 0;
+        // Ranked owners the ladder had to sacrifice, oldest first; the incremental search may
+        // fully evict an owner only inside this LRU tail.
+        std::uint32_t eviction_licence = 0;
+        std::vector<std::uint32_t> eviction_spared;
+
+        // The escape-hatch ladder for one admission candidate. A rung sacrifices the oldest
+        // `sacrifice` ranked owners (private and shared share one recency order), keeps the rest,
+        // and demotes a kept owner to host wherever Host can take it. It counts only when it is
+        // adoptable: physical fit alone is not enough, because an admission that competes for a
+        // catalogued owner (publication-only pressure) needs one released even when the device
+        // tier fits. Sacrificing one more oldest owner can only free more capacity, so
+        // adoptability is monotonic non-decreasing in the count and the smallest adoptable count is
+        // found in O(log R) projections.
+        //
+        // The demote variant can be physically infeasible on its own -- a kept owner Host cannot
+        // take -- while the sacrifice alone already fits; before, that dropped straight to the
+        // clear-all target. So a physically short rung is retried with the kept owners left where
+        // they are. (A logically short rung is not: keeping owners in place cannot release a
+        // catalogued owner.) Both variants are monotonic, so their union is.
+        //
+        // The smallest adoptable count proves the oldest owners suffice, not that each is needed:
+        // with shared and private owners in one order, a catalog-slot shortage that only a released
+        // private owner can relieve would otherwise also destroy every older shared prefix in the
+        // tail. Each sacrificed owner is therefore tried as spared, most recent first, and stays
+        // spared (treated like any other kept owner) whenever the rung remains adoptable without
+        // it.
+        enum class RungFit : std::uint8_t { Adoptable, LogicallyShort, PhysicallyShort };
+
+        struct LadderRung {
+            std::uint32_t sacrifice = 0;
+            std::vector<std::uint32_t> spared;
+            bool demote_kept = true;
+        };
+
+        const auto rung_fit = [&](PlanningCandidateId id, std::uint32_t sacrifice,
+                                  std::span<const std::uint32_t> spared_ranks, bool demote_kept) {
+            const std::optional<AssessedPressureTarget> probe = session.assess(
+                session.recency_maximal_target(id, sacrifice, spared_ranks, demote_kept));
+            const PressureTargetAssessment& status = probe->assessment();
+            if (status.candidate != id) {
+                throw std::logic_error("maximal pressure target changed admission candidate");
+            }
+            if (status.physical_status != MaterializationPhysicalStatus::Feasible) {
+                return RungFit::PhysicallyShort;
+            }
+            return logical_goal(status.candidate, status.source_mode, status.owner_outcomes)
+                           .has_value()
+                       ? RungFit::Adoptable
+                       : RungFit::LogicallyShort;
+        };
+        const auto find_ladder_rung = [&](PlanningCandidateId id) -> std::optional<LadderRung> {
+            const std::uint32_t ranked = session.ranked_owner_count();
+            // Whether each probed rung's demote variant was itself adoptable, so the chosen
+            // rung's variant is known without assessing it again.
+            std::vector<std::int8_t> demote_adoptable(static_cast<std::size_t>(ranked) + 1U, -1);
+            const auto adoptable_any = [&](std::uint32_t sacrifice) {
+                const RungFit demoted       = rung_fit(id, sacrifice, {}, true);
+                demote_adoptable[sacrifice] = demoted == RungFit::Adoptable ? 1 : 0;
+                return demoted == RungFit::Adoptable ||
+                       (demoted == RungFit::PhysicallyShort &&
+                        rung_fit(id, sacrifice, {}, false) == RungFit::Adoptable);
+            };
+            std::uint32_t lo = 0, hi = ranked; // smallest feasible count in [lo, hi)
+            while (lo < hi) {
+                const std::uint32_t mid = lo + (hi - lo) / 2U;
+                if (adoptable_any(mid)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1U;
+                }
+            }
+            // The top rung (every ranked owner sacrificed) is still a rung: when the owner the
+            // admission needs released is the most recent one, it is the only adoptable count, and
+            // sparing then keeps every older owner the admission does not need. Only when even it
+            // cannot be adopted does the caller fall back to the clear-all backstop.
+            if (lo == ranked && (ranked == 0 || !adoptable_any(ranked))) { return std::nullopt; }
+            LadderRung rung;
+            rung.sacrifice   = lo;
+            rung.demote_kept = demote_adoptable[lo] >= 0
+                                   ? demote_adoptable[lo] == 1
+                                   : rung_fit(id, lo, {}, true) == RungFit::Adoptable;
+            for (std::uint32_t rank = ranked - lo; rank < ranked; ++rank) {
+                if (session.optional_targets_remaining() == 0) { break; }
+                rung.spared.push_back(rank);
+                const RungFit fit = rung_fit(id, lo, rung.spared, rung.demote_kept);
+                if (fit == RungFit::Adoptable) { continue; }
+                // Keeping one more owner can be what makes the demote variant physically short
+                // (Host cannot take them all) while leaving the kept owners in place still fits.
+                if (fit == RungFit::PhysicallyShort && rung.demote_kept &&
+                    session.optional_targets_remaining() != 0 &&
+                    rung_fit(id, lo, rung.spared, false) == RungFit::Adoptable) {
+                    rung.demote_kept = false;
+                    continue;
+                }
+                rung.spared.pop_back();
+            }
+            return rung;
+        };
+
         if (identity_best) {
             incumbent        = std::move(*identity_best);
             incumbent.target = session.identity_target(candidates[incumbent.candidate_index].id);
         } else {
-            PressureTargetHandle root_maximal =
-                session.root_maximal_target(candidates[root_candidate_index].id);
-            AssessedPressureTarget assessed            = session.assess(root_maximal);
-            const PressureTargetAssessment& assessment = assessed.assessment();
-            if (assessment.candidate != candidates[root_candidate_index].id) {
+            // Escape hatch: the smallest adoptable ladder rung for the root candidate; if even the
+            // top rung (sacrifice every ranked owner) cannot fit, the terminal clear-all target
+            // (evict everything) is the guaranteed liveness backstop.
+            const std::uint32_t ladder_remaining_before = session.optional_targets_remaining();
+            const PlanningCandidateId root_id           = candidates[root_candidate_index].id;
+            PressureTargetHandle escape;
+            std::optional<AssessedPressureTarget> assessed;
+            std::optional<LadderRung> rung = find_ladder_rung(root_id);
+            if (rung) {
+                // Smallest sacrifice that fits; the more recent prefixes and every spared one stay
+                // on host.
+                escape   = session.recency_maximal_target(root_id, rung->sacrifice, rung->spared,
+                                                          rung->demote_kept);
+                assessed = session.assess(escape);
+            } else {
+                escape   = session.root_maximal_target(candidates[root_candidate_index].id);
+                assessed = session.assess(escape);
+            }
+            if (assessed->assessment().candidate != candidates[root_candidate_index].id) {
                 throw std::logic_error("maximal pressure target changed admission candidate");
             }
+            const PressureTargetAssessment& assessment = assessed->assessment();
             ++targets_evaluated;
+            // Without a recency order the escape hatch is the root maximal target alone, which
+            // the arena reserves outside the optional capacity.
+            if (session.ranked_owner_count() != 0) {
+                ladder_targets = ladder_remaining_before - session.optional_targets_remaining();
+            }
             planning_saturating_add(projection_work, assessment.projection_work);
             std::optional<LogicalGoal> goal;
             if (assessment.physical_status == MaterializationPhysicalStatus::Feasible) {
@@ -282,10 +464,20 @@ public:
             const FoldedCost cost =
                 fold_assessment(candidates[root_candidate_index], assessment, pressure.owner_policy,
                                 pressure.checkpoint_policy, machine_cost);
-            incumbent = make_incumbent(root_maximal, root_candidate_index, assessment,
-                                       std::move(assessed), cost, *goal);
+            incumbent = make_incumbent(escape, root_candidate_index, assessment,
+                                       std::move(*assessed), cost, *goal);
             mark_target(assessment.stable_target_ordinal, kTargetDiscovered | kTargetAssessed);
+            if (rung) {
+                eviction_licence = rung->sacrifice;
+                eviction_spared  = std::move(rung->spared);
+            } else {
+                eviction_licence = session.ranked_owner_count();
+            }
         }
+        // Only the LRU tail this ladder proved it must give up, less the owners it spared, may be
+        // fully evicted incrementally; a feasible identity plan needs no eviction at all, so it
+        // licenses none.
+        session.set_eviction_licence(eviction_licence, eviction_spared);
 
         if (!identity_best) { search_started = Clock::now(); }
         const auto search_origin_ns = static_cast<std::uint64_t>(
@@ -301,7 +493,7 @@ public:
         std::uint64_t search_work       = 0;
         const auto work_limit           = static_cast<std::uint64_t>(kTargetBudget) *
                                 (16U + 16ULL * pressure.owner_policy.size());
-        std::uint32_t optional_targets        = 0;
+        std::uint32_t optional_targets        = ladder_targets;
         MaterializationStopReason stop_reason = MaterializationStopReason::QueueExhausted;
         bool budget_exhausted                 = false;
         auto search_phase                     = MaterializationSearchPhase::Setup;
@@ -317,6 +509,14 @@ public:
                                      complete, search_work, discovery_eligible)) {
                 stop_reason      = search_budget.stop_reason();
                 budget_exhausted = stop_reason == MaterializationStopReason::TimeBudget;
+                trace("[mat-debug] GATE DENY phase=%s op=%llu completion=%llu gain=%llu "
+                      "econ=%llu complete=%d stop=%s\n",
+                      materialization_search_phase_name(search_phase),
+                      static_cast<unsigned long long>(operation),
+                      static_cast<unsigned long long>(completion),
+                      static_cast<unsigned long long>(gain),
+                      static_cast<unsigned long long>(search_budget.economic(gain)),
+                      complete ? 1 : 0, materialization_stop_reason_name(stop_reason));
                 return false;
             }
             stop_reason      = MaterializationStopReason::QueueExhausted;
@@ -394,7 +594,18 @@ public:
                 mark_target(assessment.stable_target_ordinal, kTargetFeasible);
                 candidate_seeded[expected_candidate] = true;
             }
-            if (goal && cost.less(incumbent.cost)) {
+            const bool becomes_incumbent = goal && cost.less(incumbent.cost);
+            trace(
+                "[mat-debug] ASSESS cand=%u phys=%d now=%llu fut=%llu total=%llu "
+                "prefill_tok=%llu reused_tok=%u bytes=%llu incumbent_now=%llu ->inc=%d\n",
+                expected_candidate, static_cast<int>(assessment.physical_status),
+                static_cast<unsigned long long>(cost.now_ns),
+                static_cast<unsigned long long>(cost.future_loss_ns),
+                static_cast<unsigned long long>(cost.total_ns),
+                static_cast<unsigned long long>(cost.remaining_text_prefill),
+                cost.reused_prompt_tokens, static_cast<unsigned long long>(cost.transferred_bytes),
+                static_cast<unsigned long long>(incumbent.cost.now_ns), becomes_incumbent ? 1 : 0);
+            if (becomes_incumbent) {
                 if (cost.total_ns < initial_cost_ns && !first_improvement_ns) {
                     first_improvement_ns = elapsed_ns(search_started, Clock::now());
                 }
@@ -412,12 +623,29 @@ public:
         const auto expand_target = [&](const QueueEntry& parent) {
             if (target_marked(parent.stable_target_ordinal, kTargetExpanded)) { return true; }
             if (optional_targets >= kTargetBudget) { return false; }
-            auto prepared = session.prepare_expansion(parent.target, 8);
-            if (prepared.new_canonical_count() > kTargetBudget - optional_targets) {
-                session.discard_expansion(std::move(prepared));
-                return false;
+            // The session arena also holds targets this layer does not budget (identity
+            // targets, escape-hatch rungs beyond the counted ladder), so bound the commit by
+            // the arena's true remaining capacity; commit_expansion rejects a commit that
+            // overflows it.
+            const std::uint32_t commit_capacity =
+                std::min(kTargetBudget - optional_targets, session.optional_targets_remaining());
+            if (commit_capacity == 0) { return false; }
+            // Near the target budget a full eight-owner batch can overflow while a smaller one
+            // still fits; discarding leaves the parent's expansion cursor unchanged, so halve and
+            // retry before declaring the expansion capacity spent.
+            using Committed = decltype(
+                session.commit_expansion(session.prepare_expansion(parent.target, 1)));
+            std::optional<Committed> committed;
+            for (std::uint32_t owners = 8; !committed; owners /= 2) {
+                auto prepared = session.prepare_expansion(parent.target, owners);
+                if (prepared.new_canonical_count() <= commit_capacity) {
+                    committed.emplace(session.commit_expansion(std::move(prepared)));
+                } else {
+                    session.discard_expansion(std::move(prepared));
+                    if (owners == 1) { return false; }
+                }
             }
-            const auto children = session.commit_expansion(std::move(prepared));
+            const auto& children = *committed;
             optional_targets += children.new_canonical_count;
             if (children.complete) {
                 mark_target(parent.stable_target_ordinal, kTargetExpanded);
@@ -525,13 +753,24 @@ public:
                             incumbent.cost.total_ns - identity_costs_[candidate].lower_bound_ns;
                         search_phase = MaterializationSearchPhase::Assessment;
                         if (allow_work(assessment_step_ns, assessment_step_ns, gain, false)) {
-                            const auto rescue = session.maximal_target(candidates[candidate].id);
-                            const auto guide  = session.guidance(rescue);
+                            // The rescue probe is this candidate's own smallest adoptable ladder
+                            // rung, not a clear-all: a candidate with a different source may give
+                            // up a different owner than the root ladder did, but still only the
+                            // oldest ones it needs, and never a prefix it can do without. (A
+                            // clear-all rescue destroyed every prefix the current request cannot
+                            // reach, since those carry no portfolio value for it.)
+                            const PlanningCandidateId rescue_id = candidates[candidate].id;
+                            const std::uint32_t arena_before = session.optional_targets_remaining();
+                            const std::optional<LadderRung> rescue_rung =
+                                find_ladder_rung(rescue_id);
+                            const auto rescue =
+                                rescue_rung ? session.recency_maximal_target(
+                                                  rescue_id, rescue_rung->sacrifice,
+                                                  rescue_rung->spared, rescue_rung->demote_kept)
+                                            : session.maximal_target(rescue_id);
+                            optional_targets += arena_before - session.optional_targets_remaining();
+                            const auto guide = session.guidance(rescue);
                             if (!target_marked(guide.stable_target_ordinal, kTargetAssessed)) {
-                                if (!target_marked(guide.stable_target_ordinal,
-                                                   kTargetDiscovered)) {
-                                    ++optional_targets;
-                                }
                                 const auto started = Clock::now();
                                 (void)assess_target(rescue, candidate, guide.stable_target_ordinal);
                                 observe_step(assessment_step_ns, started);
@@ -627,11 +866,13 @@ public:
                                 ? incumbent.cost.total_ns - chosen.estimated_total_ns
                                 : 0;
                         search_phase = MaterializationSearchPhase::Assessment;
-                        if (!allow_work(assessment_step_ns, assessment_step_ns,
-                                        chosen.recovery_complete ? target_gain : gain,
-                                        chosen.recovery_complete &&
-                                            chosen.unsatisfied_constraints == 0,
-                                        !candidate_seeded[path.candidate_index])) {
+                        // A thorough search confirms an option it already generated even for a
+                        // seeded candidate, so a demote is not generated and left unassessed.
+                        if (!allow_work(
+                                assessment_step_ns, assessment_step_ns,
+                                chosen.recovery_complete ? target_gain : gain,
+                                chosen.recovery_complete && chosen.unsatisfied_constraints == 0,
+                                allowance.thorough || !candidate_seeded[path.candidate_index])) {
                             search_stopped = search_work >= work_limit ||
                                              allowance.remaining(planning_now_ns<Clock>()) == 0;
                             path.cursor.reset();
@@ -686,8 +927,9 @@ public:
                             assess_pending && pending_.front().guidance.recovery_complete &&
                                 pending_.front().guidance.unsatisfied_constraints == 0 &&
                                 pending_.front().guidance.logical_ready,
-                            !candidate_seeded[assess_pending ? pending_.front().candidate_index
-                                                             : queue_.front().candidate_index])) {
+                            assess_pending ? allowance.thorough ||
+                                                 !candidate_seeded[pending_.front().candidate_index]
+                                           : !candidate_seeded[queue_.front().candidate_index])) {
                 if (search_work >= work_limit ||
                     allowance.remaining(planning_now_ns<Clock>()) == 0) {
                     break;
@@ -722,13 +964,24 @@ public:
             ++search_work;
         }
 
+        // Claim the seal window so a concurrent demote cannot bump a victim's slot generation
+        // between the final assess and the seal (which would fail the seal's revalidate and
+        // force a re-prefill). Back off briefly on contention; if we cannot claim within the
+        // budget, fall through to the re-prefill fallback below (the concurrent materialization
+        // makes the room, and our next admission restores the checkpoint).
+        SealWindowClaim<decltype(session)> seal_claim(session);
+
         const std::uint64_t search_elapsed_ns = elapsed_ns(search_started, Clock::now());
         if (!incumbent.assessed) {
             AssessedPressureTarget assessed            = session.assess(incumbent.target);
             const PressureTargetAssessment& assessment = assessed.assessment();
             if (assessment.candidate != candidates[incumbent.candidate_index].id ||
                 assessment.physical_status != MaterializationPhysicalStatus::Feasible) {
-                throw std::logic_error("selected identity target lost exact feasibility");
+                // A concurrent transition took the target's room between search and seal. Like
+                // the seal fallback below, that is a transient resource race, not a broken
+                // invariant: this admission yields no choice now and is re-planned on a later
+                // scheduling pass instead of failing every request through the worker loop.
+                return std::nullopt;
             }
             incumbent.assessed.emplace(std::move(assessed));
         }
@@ -742,10 +995,38 @@ public:
         };
         std::vector<std::uint32_t> shared_frontiers =
             final_schedule(selected.id, selected.candidate->summary(), price_split);
-        std::optional<ResourcePlan> sealed =
-            session.seal(std::move(*incumbent.assessed), prompt,
-                         FinalScheduleIntent{.shared_capture_frontiers = shared_frontiers});
-        if (!sealed) { throw std::logic_error("selected pressure target could not be sealed"); }
+        std::optional<ResourcePlan> sealed;
+        if (seal_claim.claimed()) {
+            sealed =
+                session.seal(std::move(*incumbent.assessed), prompt,
+                             FinalScheduleIntent{.shared_capture_frontiers = shared_frontiers});
+        }
+        if (!sealed) {
+            // The selected preserving target lost its allocation to a concurrent demote
+            // between assess and seal (or the seal window was never claimed). Fall back to the
+            // root-maximal eviction target so the re-touch re-prefills instead of failing
+            // admission.
+            const PressureTargetHandle root =
+                session.root_maximal_target(candidates[incumbent.candidate_index].id);
+            AssessedPressureTarget root_assessed = session.assess(root);
+            if (root_assessed.assessment().physical_status ==
+                MaterializationPhysicalStatus::Feasible) {
+                sealed =
+                    session.seal(std::move(root_assessed), prompt,
+                                 FinalScheduleIntent{.shared_capture_frontiers = shared_frontiers});
+            }
+            // The clear-all target is not always sealable either: while another lane's pressure
+            // transition is still moving pages it can fail the same revalidation. That is a
+            // transient resource race, not a broken invariant, so this admission yields no choice
+            // now and is re-planned on a later scheduling pass, exactly like any other admission
+            // that does not fit yet. Throwing here escaped to the worker loop and failed every
+            // request (private-checkpoint-pressure scenario).
+            if (!sealed) { return std::nullopt; }
+            incumbent.root_maximal = true;
+        }
+        // The seal (and any fallback) is committed; release the claim so a concurrent
+        // materialization can seal immediately, before this one builds its result.
+        seal_claim.release();
 
         MaterializationDiagnostics diagnostics = make_diagnostics(
             incumbent.cost, targets_evaluated, projection_work, planning_started, search_elapsed_ns,
@@ -951,19 +1232,11 @@ private:
                            ? item.estimated_total_ns - parent.estimated_total_ns
                            : 0;
             };
-#ifdef _WIN32
-            // MSVC lacks __uint128_t: compare the two 64x64 products via their 128-bit
-            // (hi,lo) halves computed with _umul128.
-            std::uint64_t left_hi = 0, right_hi = 0;
-            const std::uint64_t left_lo  = _umul128(static_cast<std::uint64_t>(delta(cost)), b, &left_hi);
-            const std::uint64_t right_lo = _umul128(static_cast<std::uint64_t>(delta(prior)), a, &right_hi);
-            if (left_hi != right_hi) { return left_hi < right_hi; }
-            if (left_lo != right_lo) { return left_lo < right_lo; }
-#else
-            const __uint128_t left  = static_cast<__uint128_t>(delta(cost)) * b;
-            const __uint128_t right = static_cast<__uint128_t>(delta(prior)) * a;
-            if (left != right) { return left < right; }
-#endif
+            const auto left  = core::wide_multiply(delta(cost), b);
+            const auto right = core::wide_multiply(delta(prior), a);
+            if (core::wide_less(left, right) || core::wide_less(right, left)) {
+                return core::wide_less(left, right);
+            }
         }
         return cost.key() < prior.key();
     }
@@ -1207,6 +1480,7 @@ private:
                 .rebuild_ns           = policy.rebuild_ns,
                 .baseline_recovery_ns = policy.baseline_recovery_ns,
                 .target_recovery_ns   = target_recovery,
+                .unreachable          = policy.unreachable,
             });
             if (target_recovery > policy.baseline_recovery_ns) {
                 portfolio_degraded = true;

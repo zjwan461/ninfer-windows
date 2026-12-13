@@ -9,6 +9,17 @@
 #include <optional>
 #include <algorithm>
 
+#ifdef _WIN32
+#include <time.h>
+namespace {
+// localtime_r is a POSIX extension not provided by MSVC; emulate it with the
+// thread-safe localtime_s (note the reversed argument order).
+std::tm* localtime_r(const std::time_t* time, std::tm* result) {
+    return ::localtime_s(result, time) == 0 ? result : nullptr;
+}
+} // namespace
+#endif
+
 namespace jinja {
 
 // func_args method implementations
@@ -156,7 +167,16 @@ static value tojson(const func_args& args) {
         result->val_str.tag(args.get_pos(0)->origin, false);
     else if (is_val<value_string>(args.get_pos(0))) {
         const auto& parts = args.get_pos(0)->val_str.parts;
-        if (parts.size() == 1) result->val_str.tag(parts.front().origin, false);
+        const string_part* source = nullptr;
+        for (const auto& part : parts) {
+            if (part.collapsed_source_end) continue;
+            if (source) {
+                source = nullptr;
+                break;
+            }
+            source = &part;
+        }
+        if (source) result->val_str.tag(source->origin, false);
     }
     return result;
 }
@@ -273,6 +293,7 @@ const func_builtins& global_builtins() {
              std::string format = args.get_pos(0)->as_string().str();
              std::tm local{};
 #ifdef _WIN32
+             // MSVC has localtime_s, with the destination first and errno_t on failure.
              if (localtime_s(&local, &args.ctx.current_time) != 0) {
 #else
              if (!localtime_r(&args.ctx.current_time, &local)) {
@@ -1100,6 +1121,7 @@ const func_builtins& value_object_t::get_builtins() const {
                                                             : value_compare_op::lt);
                            }
                        });
+             result->reindex();
              return result;
          }},
         {"join", object_join_not_implemented},

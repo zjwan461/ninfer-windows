@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,22 +25,6 @@ struct CompletionUsage {
     int completion_tokens = 0;
     int cached_tokens     = 0;
     int reasoning_tokens  = 0;
-
-    // llama.cpp-compatible `timings` block data, emitted so proxies like llama-swap can derive
-    // per-request Prefill/Decode rates and draft stats. has_timings gates emission; seconds
-    // values are wall-clock phase times.
-    bool has_timings              = false;
-    double prefill_seconds        = 0.0;
-    double decode_seconds         = 0.0;
-    double ttft_seconds           = 0.0;
-    std::uint64_t draft_tokens    = 0;
-    std::uint64_t accepted_tokens = 0;
-
-    // Slot identity emitted next to `timings`: the lane that served the request (id_slot >= 0)
-    // and its retained session's digest, the handle for /slots save preconditions. Both are
-    // omitted from payloads when absent.
-    int id_slot = -1;
-    std::string session_digest;
 };
 
 struct CompletionTimings {
@@ -124,6 +110,24 @@ CompletionTimings observation_timings(std::uint32_t prompt_tokens, std::uint32_t
         static_cast<double>(observation.generation_elapsed_ns) * kNanosecondsToMilliseconds);
 }
 
+// Prompt-only live snapshot for prompt-progress chunks: no output token is committed yet, so the
+// predicted fields stay zero and the prompt rates span the processed suffix, not the full prompt.
+CompletionTimings progress_timings(std::uint32_t total_tokens, std::uint32_t cached_tokens,
+                                   std::uint32_t processed_tokens, std::uint64_t elapsed_ns) {
+    constexpr double kNanosecondsToMilliseconds = 1.0e-6;
+    CompletionTimings timings;
+    timings.cache_n        = std::min(cached_tokens, total_tokens);
+    timings.prompt_n       = total_tokens - timings.cache_n;
+    const double prompt_ms =
+        finite_nonnegative(static_cast<double>(elapsed_ns) * kNanosecondsToMilliseconds);
+    const std::uint32_t processed_suffix =
+        processed_tokens > timings.cache_n ? processed_tokens - timings.cache_n : 0;
+    timings.prompt_ms           = prompt_ms;
+    timings.prompt_per_token_ms = milliseconds_per_token(processed_suffix, prompt_ms);
+    timings.prompt_per_second   = tokens_per_second(processed_suffix, prompt_ms);
+    return timings;
+}
+
 Json prompt_progress_json(std::uint32_t total, std::uint32_t cached, std::uint32_t processed,
                           std::uint64_t elapsed_ns) {
     return Json{{"total", total},
@@ -132,7 +136,7 @@ Json prompt_progress_json(std::uint32_t total, std::uint32_t cached, std::uint32
                 {"time_ms", elapsed_ns / 1000000ULL}};
 }
 
-const char* finish_reason(ninfer::FinishReason reason) {
+const char* finish_reason(ninfer::FinishReason reason) noexcept {
     switch (reason) {
     case ninfer::FinishReason::OutputLimit:
     case ninfer::FinishReason::ContextCapacity:
@@ -187,23 +191,15 @@ CompletionUsage usage_from(const GenerationOutcome& outcome) {
         .completion_tokens = outcome.completion_tokens,
         .cached_tokens     = static_cast<int>(outcome.metrics.prefix_cache_hit_tokens),
         .reasoning_tokens  = outcome.reasoning_tokens,
-        .has_timings       = true,
-        .prefill_seconds   = outcome.metrics.prefill_seconds,
-        .decode_seconds    = outcome.metrics.decode_seconds,
-        .ttft_seconds      = outcome.metrics.ttft_seconds,
-        .draft_tokens      = outcome.metrics.speculative_draft_tokens,
-        .accepted_tokens   = outcome.metrics.speculative_accepted_tokens,
-        .id_slot           = outcome.id_slot,
-        .session_digest    = outcome.session_digest,
     };
 }
 
-// llama.cpp-compatible `timings` block: consumed by proxies (llama-swap) to populate per-request
-// Which lane served the request and, when that lane retained the finished session, its digest -
-// what a client needs to target /slots operations safely.
-void add_slot_identity(Json& payload, const CompletionUsage& usage) {
-    if (usage.id_slot >= 0) { payload["id_slot"] = usage.id_slot; }
-    if (!usage.session_digest.empty()) { payload["session_digest"] = usage.session_digest; }
+// A choice's logprobs object: null unless the request asked for logprobs.
+Json choice_logprobs(std::span<const ninfer::TokenLogprob> records,
+                     std::optional<int> top_logprobs) {
+    if (!top_logprobs) { return nullptr; }
+    return Json{{"content", openai_token_logprobs_json(records, *top_logprobs, true)},
+                {"refusal", nullptr}};
 }
 
 Json base_payload(const OpenAIChatResponseIdentity& identity, const char* object) {
@@ -213,31 +209,42 @@ Json base_payload(const OpenAIChatResponseIdentity& identity, const char* object
                 {"model", identity.model}};
 }
 
-Json stream_choice(Json delta, Json finish_reason = nullptr) {
+Json stream_choice(Json delta, Json finish_reason = nullptr, Json logprobs = nullptr) {
     return Json{{"index", 0},
                 {"delta", std::move(delta)},
-                {"logprobs", nullptr},
+                {"logprobs", std::move(logprobs)},
                 {"finish_reason", std::move(finish_reason)}};
 }
 
 std::string event(Json payload) { return "data: " + payload.dump() + "\n\n"; }
 
+// The catalog cell and session digest a retained session can be saved from, beside the final
+// usage and timings; absent when the session was not retained.
+void add_slot_identity(Json& payload, const GenerationOutcome* outcome) {
+    if (outcome == nullptr) { return; }
+    if (outcome->id_slot >= 0) { payload["id_slot"] = outcome->id_slot; }
+    if (!outcome->session_digest.empty()) { payload["session_digest"] = outcome->session_digest; }
+}
+
 std::string chunk(const OpenAIChatResponseIdentity& identity, Json delta, Json finish_reason,
-                  bool include_usage, Json timings = nullptr) {
+                  bool include_usage, Json timings = nullptr,
+                  const GenerationOutcome* slot_identity = nullptr, Json logprobs = nullptr) {
     Json payload       = base_payload(identity, "chat.completion.chunk");
-    payload["choices"] = Json::array({stream_choice(std::move(delta), std::move(finish_reason))});
+    payload["choices"] = Json::array(
+        {stream_choice(std::move(delta), std::move(finish_reason), std::move(logprobs))});
     if (include_usage) { payload["usage"] = nullptr; }
     if (!timings.is_null()) { payload["timings"] = std::move(timings); }
+    add_slot_identity(payload, slot_identity);
     return event(std::move(payload));
 }
 
 std::string usage_chunk(const OpenAIChatResponseIdentity& identity, const CompletionUsage& usage,
-                        Json timings) {
+                        Json timings, bool with_choice, const GenerationOutcome& outcome) {
     Json payload       = base_payload(identity, "chat.completion.chunk");
-    payload["choices"] = Json::array();
+    payload["choices"] = with_choice ? Json::array({stream_choice(Json::object())}) : Json::array();
     payload["usage"]   = usage_json(usage);
     payload["timings"] = std::move(timings);
-    add_slot_identity(payload, usage);
+    add_slot_identity(payload, &outcome);
     return event(std::move(payload));
 }
 
@@ -250,6 +257,26 @@ void require_prefix(std::string_view complete, std::string_view streamed, const 
 
 } // namespace
 
+Json completion_timings_json(const GenerationOutcome& outcome) {
+    return timings_json(outcome_timings(outcome));
+}
+
+Json completion_timings_json(std::uint32_t prompt_tokens, std::uint32_t cached_tokens,
+                             const ninfer::GenerationTimingObservation& observation) {
+    return timings_json(observation_timings(prompt_tokens, cached_tokens, observation));
+}
+
+Json completion_prompt_progress_json(const ninfer::PromptProgress& progress) {
+    return prompt_progress_json(progress.total_prompt_tokens, progress.reused_prompt_tokens,
+                                progress.processed_prompt_tokens, progress.elapsed_ns);
+}
+
+Json openai_usage_json(const GenerationOutcome& outcome) { return usage_json(usage_from(outcome)); }
+
+const char* openai_finish_reason(ninfer::FinishReason reason) noexcept {
+    return finish_reason(reason);
+}
+
 OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model) {
     return OpenAIChatResponseIdentity{
         .id      = new_openai_chat_completion_id(),
@@ -259,7 +286,8 @@ OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model)
 }
 
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
-                                          const GenerationOutcome& outcome) {
+                                          const GenerationOutcome& outcome,
+                                          std::optional<int> top_logprobs) {
     Json message = {{"role", "assistant"}, {"content", outcome.text}, {"refusal", nullptr}};
     const bool has_tool_calls = !outcome.tool_calls.empty();
     // vLLM/SGLang-compatible reasoning_content preserves the Engine's Reasoning/Content split.
@@ -274,20 +302,21 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
     payload["choices"] = Json::array(
         {Json{{"index", 0},
               {"message", std::move(message)},
-              {"logprobs", nullptr},
+              {"logprobs", choice_logprobs(outcome.content_logprobs, top_logprobs)},
               {"finish_reason",
                has_tool_calls ? Json("tool_calls") : Json(finish_reason(outcome.finish_reason))}}});
-    const CompletionUsage usage = usage_from(outcome);
-    payload["usage"]            = usage_json(usage);
-    payload["timings"]          = timings_json(outcome_timings(outcome));
-    add_slot_identity(payload, usage);
+    payload["usage"]   = usage_json(usage_from(outcome));
+    payload["timings"] = timings_json(outcome_timings(outcome));
+    add_slot_identity(payload, &outcome);
     return payload.dump();
 }
 
 OpenAIChatStream::OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
-                                   bool timings_per_token, bool return_progress)
-    : identity_(std::move(identity)), include_usage_(include_usage),
-      timings_per_token_(timings_per_token), return_progress_(return_progress) {}
+                                   bool timings_per_token, bool return_progress,
+                                   bool usage_chunk_choice, std::optional<int> top_logprobs)
+    : identity_(std::move(identity)), top_logprobs_(top_logprobs), include_usage_(include_usage),
+      timings_per_token_(timings_per_token), return_progress_(return_progress),
+      usage_chunk_choice_(usage_chunk_choice) {}
 
 std::string OpenAIChatStream::start() {
     if (started_ || finished_) { throw std::logic_error("OpenAI Chat stream already started"); }
@@ -317,6 +346,10 @@ std::string OpenAIChatStream::initial_prompt_progress() {
     if (include_usage_) { payload["usage"] = nullptr; }
     payload["prompt_progress"] =
         prompt_progress_json(prompt_tokens_, cached_tokens_, cached_tokens_, 0);
+    if (timings_per_token_) {
+        payload["timings"] =
+            timings_json(progress_timings(prompt_tokens_, cached_tokens_, cached_tokens_, 0));
+    }
     return event(std::move(payload));
 }
 
@@ -337,6 +370,11 @@ std::string OpenAIChatStream::prompt_progress(const ninfer::PromptProgress& prog
     payload["prompt_progress"] =
         prompt_progress_json(progress.total_prompt_tokens, progress.reused_prompt_tokens,
                              progress.processed_prompt_tokens, progress.elapsed_ns);
+    if (timings_per_token_) {
+        payload["timings"] = timings_json(progress_timings(
+            progress.total_prompt_tokens, progress.reused_prompt_tokens,
+            progress.processed_prompt_tokens, progress.elapsed_ns));
+    }
     return event(std::move(payload));
 }
 
@@ -361,8 +399,10 @@ Json OpenAIChatStream::live_timings_json() const {
     return timings_json(observation_timings(prompt_tokens_, cached_tokens_, *live_timing_));
 }
 
+// Reasoning may follow content: a template that opens the text block in the prompt leaves the model
+// free to reason after it (Inkling 2), and Chat carries the two fields independently in any order.
 std::string OpenAIChatStream::reasoning_delta(const std::string& text) {
-    if (!started_ || finished_ || content_started_) {
+    if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat reasoning delta state");
     }
     reasoning_ += text;
@@ -370,13 +410,14 @@ std::string OpenAIChatStream::reasoning_delta(const std::string& text) {
                  live_timings_json());
 }
 
-std::string OpenAIChatStream::content_delta(const std::string& text) {
+std::string OpenAIChatStream::content_delta(const std::string& text,
+                                            std::span<const ninfer::TokenLogprob> logprobs) {
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat content delta state");
     }
-    content_started_ = true;
     content_ += text;
-    return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json());
+    return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json(),
+                 nullptr, logprobs.empty() ? Json(nullptr) : choice_logprobs(logprobs, top_logprobs_));
 }
 
 std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outcome) {
@@ -392,9 +433,6 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     std::vector<std::string> events;
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) {
-        if (content_started_) {
-            throw std::logic_error("terminal reasoning appeared after streamed content");
-        }
         events.push_back(chunk(identity_, Json{{"reasoning_content", reasoning_suffix}}, nullptr,
                                include_usage_, output_timings));
     }
@@ -409,13 +447,16 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
         events.push_back(chunk(identity_, Json{{"tool_calls", tool_calls_json(calls, true)}},
                                nullptr, include_usage_, output_timings));
         events.push_back(chunk(identity_, Json::object(), "tool_calls", include_usage_,
-                               include_usage_ ? Json(nullptr) : final_timings));
+                               include_usage_ ? Json(nullptr) : final_timings,
+                               include_usage_ ? nullptr : &outcome));
     } else {
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),
-                               include_usage_, include_usage_ ? Json(nullptr) : final_timings));
+                               include_usage_, include_usage_ ? Json(nullptr) : final_timings,
+                               include_usage_ ? nullptr : &outcome));
     }
     if (include_usage_) {
-        events.push_back(usage_chunk(identity_, usage_from(outcome), final_timings));
+        events.push_back(usage_chunk(identity_, usage_from(outcome), final_timings,
+                                     usage_chunk_choice_, outcome));
     }
     events.emplace_back("data: [DONE]\n\n");
     return events;

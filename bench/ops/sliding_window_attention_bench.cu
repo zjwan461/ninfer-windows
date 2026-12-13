@@ -1,10 +1,11 @@
-// Public-Op benchmark for symmetric sliding-window Softmax Attention.
+// Public-Op benchmark for sliding-window Softmax Attention (symmetric or causal block).
 // Every measured eager launch and captured graph is produced by one public
 // sliding_window_attention() call.
 
 #include "ninfer/ops/sliding_window_attention.h"
+#include "core/device_buffer.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/cyclic_kv_cache.h"
 #include "ninfer_bench_common.h"
 #include "ops/softmax_attention/sliding_window/launch.h"
@@ -38,7 +39,7 @@ constexpr float kScale             = 0.08838834764831844055F;
 constexpr ops::AttentionHeadGeometry kGeometry{kHeadDim, kQueryHeads, kKvHeads};
 constexpr std::size_t kFlushBytes   = std::size_t{256} << 20;
 constexpr double kDenseBf16TcTflops = 209.5;
-constexpr double kRtx5090DramGBs    = 1792.0;
+const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
 
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
@@ -49,6 +50,7 @@ struct Options {
     std::vector<std::int32_t> contexts{0, 128, 2048, 4095, 4096, 8192, 262144};
     std::vector<std::int32_t> batches{1};
     std::int32_t window       = 4096;
+    ops::SlidingWindowMask mask = ops::SlidingWindowMask::Symmetric;
     std::int32_t envelope_max = -1;
     Execution execution       = Execution::Graph;
     CacheMode cache           = CacheMode::Cold;
@@ -83,7 +85,7 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_sliding_window_attention_bench "
-                 "[--window 2048|4096] [--tokens 1,...,16] [--batches 1,...,8] "
+                 "[--window 2048|4096|8192] [--causal] [--tokens 1,...,16] [--batches 1,...,8] "
                  "[--context 0,...,262144] [--envelope-max N] "
                  "[--execution eager|graph|both] [--cache cold|warm|both] "
                  "[--warmup N] [--repeat N] [--graph-calls N] [--profile] [--csv-out PATH]\n",
@@ -133,10 +135,12 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--batches") {
             options.batches = parse_list(next("--batches requires a value"), 1, 8, "--batches");
         } else if (argument == "--window") {
-            options.window = parse_i32(next("--window requires a value"), 2048, 4096, "--window");
-            if (options.window != 2048 && options.window != 4096) {
-                usage("--window expects 2048 or 4096");
+            options.window = parse_i32(next("--window requires a value"), 2048, 8192, "--window");
+            if (options.window != 2048 && options.window != 4096 && options.window != 8192) {
+                usage("--window expects 2048, 4096 or 8192");
             }
+        } else if (argument == "--causal") {
+            options.mask = ops::SlidingWindowMask::Causal;
         } else if (argument == "--context") {
             options.contexts =
                 parse_list(next("--context requires a value"), 0, 262144, "--context");
@@ -197,8 +201,8 @@ Options parse_options(int argc, char** argv) {
 CyclicKVCacheLayerView make_context_view(DeviceBuffer& k, DeviceBuffer& v, std::int32_t window,
                                          std::int32_t batch) {
     return {
-        .k               = Tensor(k.p, DType::BF16, {kHeadDim, window, kKvHeads, batch}),
-        .v               = Tensor(v.p, DType::FP16, {kHeadDim, window, kKvHeads, batch}),
+        .k               = Tensor(k.p, DType::BF16, {kHeadDim, window, kKvHeads, 1}),
+        .v               = Tensor(v.p, DType::BF16, {kHeadDim, window, kKvHeads, 1}),
         .capacity        = static_cast<std::uint32_t>(window),
         .padded_capacity = static_cast<std::uint32_t>(window),
         .num_kv_heads    = kKvHeads,
@@ -215,17 +219,22 @@ std::size_t workspace_capacity(std::int32_t window, std::int32_t tokens, std::in
         kGeometry, static_cast<std::uint32_t>(window), envelope, tokens, tokens, batch);
 }
 
-__global__ void fill_context_values(__half* values, std::size_t elements) {
+// A short repeating ramp is L2- and compression-friendly in a way real activations are not; hash
+// each element's index instead so no window of the buffer repeats (see bench::make_bf16).
+__global__ void fill_context_values(__half* values, std::size_t elements, std::uint32_t seed) {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < elements) {
-        const float value = 0.5f - static_cast<float>(index % 251) / 250.0f;
+        const std::uint32_t bits =
+            bench::detail::bench_fixture_hash32(static_cast<std::uint32_t>(index) ^ seed);
+        const float value = static_cast<float>(bits >> 8) * (1.0f / 16777216.0f) - 0.5f;
         values[index]     = __float2half_rn(__bfloat162float(__float2bfloat16_rn(value)));
     }
 }
 
 DeviceBuffer make_context_values(std::size_t elements) {
     DeviceBuffer result(elements * sizeof(__half));
-    fill_context_values<<<(elements + 255) / 256, 256>>>(static_cast<__half*>(result.p), elements);
+    fill_context_values<<<(elements + 255) / 256, 256>>>(static_cast<__half*>(result.p), elements,
+                                                         401U);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     return result;
@@ -233,9 +242,9 @@ DeviceBuffer make_context_values(std::size_t elements) {
 
 class Case {
 public:
-    Case(std::int32_t window, std::int32_t tokens, std::int32_t batch, std::int32_t context,
-         std::int32_t maximum)
-        : window_(window), tokens_(tokens), batch_(batch), context_(context),
+    Case(std::int32_t window, ops::SlidingWindowMask mask, std::int32_t tokens,
+         std::int32_t batch, std::int32_t context, std::int32_t maximum)
+        : window_(window), mask_(mask), tokens_(tokens), batch_(batch), context_(context),
           q_(bench::make_bf16(static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens * batch)),
           query_k_(
               bench::make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * tokens * batch)),
@@ -278,7 +287,8 @@ public:
     void launch(cudaStream_t stream) {
         ops::sliding_window_attention(q_tensor_, query_k_tensor_, query_v_tensor_,
                                       positions_tensor_, valid_tensor_, lane_tensor_, kGeometry,
-                                      static_cast<std::uint32_t>(window_), kScale, context_view_,
+                                      static_cast<std::uint32_t>(window_), mask_, kScale,
+                                      context_view_,
                                       envelope_, workspace_, output_tensor_, stream);
     }
 
@@ -286,6 +296,7 @@ public:
 
 private:
     std::int32_t window_;
+    ops::SlidingWindowMask mask_;
     std::int32_t tokens_;
     std::int32_t batch_;
     std::int32_t context_;
@@ -433,8 +444,8 @@ int main(int argc, char** argv) {
         DeviceBuffer flush(kFlushBytes);
 
         if (options.profile) {
-            Case data(options.window, options.tokens.front(), options.batches.front(),
-                      options.contexts.front(),
+            Case data(options.window, options.mask, options.tokens.front(),
+                      options.batches.front(), options.contexts.front(),
                       options.envelope_max < 0 ? options.contexts.front() : options.envelope_max);
             profile(data, options, flush, stream);
             CUDA_CHECK(cudaStreamDestroy(stream));
@@ -446,11 +457,12 @@ int main(int argc, char** argv) {
             for (const std::int32_t tokens : options.tokens) {
                 for (const std::int32_t batch : options.batches) {
                     const int maximum = options.envelope_max < 0 ? context : options.envelope_max;
-                    Case data(options.window, tokens, batch, context, maximum);
+                    Case data(options.window, options.mask, tokens, batch, context, maximum);
                     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
                         0, static_cast<std::uint32_t>(maximum)};
                     const auto plan = ops::detail::sliding_window_attention_resolve_plan(
-                        static_cast<std::uint32_t>(options.window), tokens, batch, envelope);
+                        kGeometry, static_cast<std::uint32_t>(options.window), options.mask, tokens,
+                        batch, envelope);
                     bench::TimedGraph graph;
                     if (options.execution != Execution::Eager) {
                         data.launch(stream);

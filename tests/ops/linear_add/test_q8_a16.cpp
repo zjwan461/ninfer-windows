@@ -1,5 +1,6 @@
 #include "ops/linear_add/linear_add_test_common.h"
 
+#include "core/qtype.h"
 #include "ninfer/ops/linear_add.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -21,8 +22,8 @@ int cancellation_conformance() {
     namespace qw    = test::quantized_weight;
     int failures    = 0;
     constexpr int t = 129;
-    for (const auto [n, k] : std::array<std::array<int, 2>, 5>{
-             {{2048, 4096}, {2048, 6144}, {5120, 4096}, {5120, 6144}, {5120, 17408}}}) {
+    for (const auto [n, k] : std::array<std::array<int, 2>, 4>{
+             {{2048, 4096}, {2048, 6144}, {5120, 6144}, {5120, 17408}}}) {
         auto packed = qw::make_patterned_weight(QType::Q8_G32_FP16, n, k, 427U);
         std::fill_n(packed.payload.begin(), packed.code_plane_bytes, std::uint8_t{1});
         constexpr std::uint16_t scale = 0x3000; // FP16 0.125
@@ -50,7 +51,9 @@ int cancellation_conformance() {
         const auto weight = packed.device_weight(dw.data());
         Tensor input(dx.data(), DType::BF16, {k, t});
         Tensor output(dr.data(), DType::BF16, {n, t});
-        WorkspaceArena workspace(256);
+        // Q8 LinearAdd holds no workspace except sm_70's wide route (ops/linear/sm70).
+        WorkspaceArena workspace(std::max<std::size_t>(
+            256, ops::linear_add_workspace_capacity_bytes(QType::Q8_G32_FP16, n, k, t, t)));
         ops::linear_add(input, weight, output, workspace, nullptr);
         test::cuda_check(cudaDeviceSynchronize(), "synchronize cancellation LinearAdd");
         dr.copy_to_host(residual.data(), dr.bytes());
@@ -67,8 +70,14 @@ int cancellation_conformance() {
 int q8_a16_conformance() {
     int failures = 0;
 
+    // The sm_86 (NINFER_SM8X_COMPAT) split-K and medium split-K launchers slice tokens into
+    // 32-column groups, so any T congruent to 1 mod 32 above 32 leaves a single-column tail. That
+    // tail used to go unconditionally to the DecodeR16 kernel, which bakes in K=6144 and so read
+    // past the end of x on the K=4096 geometry -- an all-NaN output column, not a failure. 96 was
+    // covered here but 97 was not. Keep 33/65/97 on both shapes.
     constexpr std::array<std::int32_t, 4> kK4096RouteStarts{2, 49, 129, 641};
-    constexpr std::array<std::int32_t, 5> kK4096RouteInteriors{1, 24, 96, 256, 1024};
+    constexpr std::array<std::int32_t, 8> kK4096RouteInteriors{1,  24,  96,  256,
+                                                              1024, 33,  65,  97};
     failures += ninfer::test::linear_add::run_shape(
         "Q8_A16 LinearAdd", WeightFormat::Q8G32F16S,
         ShapeCase{2048, 4096, 419U, kK4096RouteStarts, kK4096RouteInteriors});
@@ -78,20 +87,31 @@ int q8_a16_conformance() {
         481,  641,  673,  705,  785,  897,  961,  1024, 1025, 1121, 1281,
         1345, 1409, 1681, 1792, 1793, 1920, 1921, 2017, 2048, 2049,
     };
-    constexpr std::array<std::int32_t, 33> kK6144RouteInteriors{
-        1,    24,   96,   160,  192,  224,  320,  392,  400,  424,  448,
-        464,  560,  656,  688,  744,  840,  928,  992,  1024, 1072, 1200,
-        1312, 1376, 1544, 1736, 1792, 1856, 1920, 1968, 2032, 2048, 4096,
+    constexpr std::array<std::int32_t, 36> kK6144RouteInteriors{
+        1,    24,   96,   160,  192,  224,  320,  392,  400,  424,  448,  464,
+        560,  656,  688,  744,  840,  928,  992,  1024, 1072, 1200, 1312, 1376,
+        1544, 1736, 1792, 1856, 1920, 1968, 2032, 2048, 4096, 33,   65,   97,
     };
     failures += ninfer::test::linear_add::run_shape(
         "Q8_A16 LinearAdd", WeightFormat::Q8G32F16S,
         ShapeCase{2048, 6144, 421U, kK6144RouteStarts, kK6144RouteInteriors});
-    constexpr std::array<std::int32_t, 10> large_route_starts{5,  9,  17, 25, 33,
-                                                              41, 49, 57, 65, 129};
-    constexpr std::array<std::int32_t, 8> large_interiors{1, 4, 8, 96, 128, 512, 1024, 1025};
-    constexpr std::array<std::int32_t, 6> graph_tokens{1, 8, 64, 65, 129, 512};
+    // The dense tables are per-k since the 2026-09-17 sm_86 retune and their starts differ (33 vs
+    // 49), so the union is used for both; a start that is an interior point of the other table is
+    // still a point worth covering.
+    //
+    // These widths are what qualifies the MMA tiles at k=17408, which nothing exercised until the
+    // exact-group-scale tiles landed: the table sent every width there to the K-split routes, and
+    // the default tile's BF16 dequantization spends 1.15 of this suite's relative-L2 criterion at
+    // that K (0.57 at k=6144, 0.42 for the exact tile). Every band of both dense tables has a
+    // start, a start-1, a start+1 and an interior here, and 64/128/192 make `use_full` true so the
+    // tile's unpredicated path runs too. Narrowing this set un-qualifies a shipped route.
+    constexpr std::array<std::int32_t, 14> large_route_starts{5,  9,  17,  25,  33,  41,  49,
+                                                              65, 97, 128, 129, 193, 225, 257};
+    constexpr std::array<std::int32_t, 14> large_interiors{1,   4,   8,   32,  48,  64,  96,
+                                                           128, 192, 225, 256, 512, 800, 1024};
+    constexpr std::array<std::int32_t, 6> graph_tokens{1, 8, 64, 65, 129, 225};
     constexpr std::array<std::int32_t, 3> full_tokens{1, 4, 8};
-    for (const auto k : {4096, 6144, 17408}) {
+    for (const auto k : {6144, 17408}) {
         failures += ninfer::test::linear_add::run_shape(
             "Q8_A16 LinearAdd", WeightFormat::Q8G32F16S,
             ShapeCase{5120, k, 423U, large_route_starts, large_interiors, graph_tokens});

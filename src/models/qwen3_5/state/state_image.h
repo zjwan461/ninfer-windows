@@ -2,8 +2,10 @@
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
+#include "core/device.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
+#include "core/pinned_memory.h"
 #include "core/tensor.h"
 #include "core/transfer_work.h"
 
@@ -11,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::qwen3_5 {
@@ -42,8 +46,26 @@ struct StateImageHostLayout {
     std::size_t image_bytes              = 0;
 };
 
+// A run of consecutive Linear Attention layers whose state one rank holds. The host image keeps the
+// whole model's layers at their global offsets, so where a layer sits on a device is invisible to it.
+struct StateImageShard {
+    std::size_t rank          = 0;
+    std::uint32_t first_layer = 0;
+    std::uint32_t layers      = 0;
+    // Tensor parallelism: the shard holds part `part` of each of its layers' state, `value_heads`
+    // value heads and their `conv_channels` convolution channels (zero for each: the whole
+    // layer's). The parts of one run of layers follow each other in part order and together hold
+    // every head and channel. A host image keeps a layer's parts side by side, in part order.
+    std::uint32_t part          = 0;
+    std::int32_t value_heads    = 0;
+    std::int32_t conv_channels  = 0;
+};
+
 struct StateImageDeviceLayout {
-    LinearAttentionStatePoolLayout linear;
+    // One shard per rank that holds Linear Attention layers, in layer order, and each shard's pool.
+    // The continuation hidden and the DFlash local state stay on rank 0.
+    std::vector<StateImageShard> shards;
+    std::vector<LinearAttentionStatePoolLayout> linear;
     TensorRegion continuation_hidden;
     std::optional<CyclicKVCacheLayout> dflash_local;
     StateImageHostLayout host;
@@ -52,8 +74,14 @@ struct StateImageDeviceLayout {
 [[nodiscard]] TransferWork state_image_transfer_work(const StateImageHostLayout& layout);
 [[nodiscard]] TransferWork dflash_local_transfer_work(const StateImageHostLayout& layout);
 
+// Every Linear Attention layer in one shard on rank 0.
 [[nodiscard]] StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                                   const StateImageSpec& spec);
+// `shards` must cover spec.linear.layers exactly, in order, every run of layers in all of its parts;
+// each is laid out in its rank's builder.
+[[nodiscard]] StateImageDeviceLayout
+plan_state_image_device_pool(std::span<LayoutBuilder* const> builders,
+                             std::span<const StateImageShard> shards, const StateImageSpec& spec);
 
 struct HostStateImageView {
     std::byte* data                    = nullptr;
@@ -83,6 +111,8 @@ public:
 
     [[nodiscard]] std::optional<HostStateSlotHandle> allocate() noexcept;
     [[nodiscard]] bool release(HostStateSlotHandle handle) noexcept;
+    // Frees every occupied slot; outstanding handles become stale.
+    void release_all() noexcept;
 
     [[nodiscard]] HostStateImageView writable_view(HostStateSlotHandle handle);
     [[nodiscard]] HostStateImageConstView view(HostStateSlotHandle handle) const;
@@ -111,9 +141,22 @@ private:
 };
 
 struct StateImageDeviceSlotView {
-    LinearAttentionStateSlotView linear;
+    // One view per shard, in layer order.
+    std::vector<LinearAttentionStateSlotView> linear;
     Tensor continuation_hidden;
     std::optional<CyclicKVCacheSlotView> dflash_local;
+};
+
+// A part of one StateImage a consumer can take on its own: one linear-attention layer's conv and
+// recurrent state, or everything else (the continuation hidden and any DFlash local state).
+struct StateImagePart {
+    enum class Kind : std::uint8_t {
+        LinearLayer,
+        Rest,
+    };
+
+    Kind kind           = Kind::Rest;
+    std::uint32_t layer = 0;
 };
 
 /**
@@ -124,6 +167,9 @@ struct StateImageDeviceSlotView {
  */
 class StateImageDevicePool {
 public:
+    // `backings[r]` is rank r's persistent device memory.
+    StateImageDevicePool(std::span<const DeviceSpan> backings, const StateImageDeviceLayout& layout);
+    // Everything on rank 0.
     StateImageDevicePool(DeviceSpan backing, const StateImageDeviceLayout& layout);
 
     StateImageDevicePool(const StateImageDevicePool&)            = delete;
@@ -131,14 +177,23 @@ public:
     StateImageDevicePool(StateImageDevicePool&&)                 = delete;
     StateImageDevicePool& operator=(StateImageDevicePool&&)      = delete;
 
-    [[nodiscard]] std::int32_t slot_count() const noexcept { return linear_.slot_count(); }
+    [[nodiscard]] std::int32_t slot_count() const noexcept { return linear_.front()->slot_count(); }
 
     [[nodiscard]] StateImageDeviceSlotView slot_view(std::int32_t slot) const;
     [[nodiscard]] Tensor continuation_hidden_slot(std::int32_t slot) const;
 
-    [[nodiscard]] LinearAttentionStatePool& linear() noexcept { return linear_; }
-
-    [[nodiscard]] const LinearAttentionStatePool& linear() const noexcept { return linear_; }
+    // The Linear Attention state pools, one per shard. `linear()` is for the single-shard case and
+    // refuses a sharded pool rather than quietly answering for only its first layers.
+    [[nodiscard]] std::size_t shard_count() const noexcept { return linear_.size(); }
+    [[nodiscard]] const StateImageShard& shard(std::size_t index) const { return shards_.at(index); }
+    [[nodiscard]] LinearAttentionStatePool& linear(std::size_t shard_index) {
+        return *linear_.at(shard_index);
+    }
+    [[nodiscard]] const LinearAttentionStatePool& linear(std::size_t shard_index) const {
+        return *linear_.at(shard_index);
+    }
+    [[nodiscard]] LinearAttentionStatePool& linear() { return *single_shard(); }
+    [[nodiscard]] const LinearAttentionStatePool& linear() const { return *single_shard(); }
 
     [[nodiscard]] Tensor& continuation_hidden_store() noexcept { return continuation_hidden_; }
 
@@ -151,20 +206,49 @@ public:
 
     [[nodiscard]] const StateImageHostLayout& host_layout() const noexcept { return host_layout_; }
 
-    void zero_slot(std::int32_t slot, cudaStream_t stream = nullptr);
-    void zero_all(cudaStream_t stream = nullptr);
-    void copy_slot(std::int32_t source, std::int32_t destination, cudaStream_t stream = nullptr);
+    // Each shard's copies go on the stream of the rank that holds it; the continuation hidden and
+    // the DFlash local state are rank 0's.
+    void zero_slot(std::int32_t slot, RankStreams streams = {});
+    void zero_all(RankStreams streams = {});
+    void copy_slot(std::int32_t source, std::int32_t destination, RankStreams streams = {});
     void copy_dflash_local(std::int32_t source, std::int32_t destination,
-                           cudaStream_t stream = nullptr);
+                           RankStreams streams = {});
     void copy_to_host(std::int32_t source, HostStateImageView destination,
-                      cudaStream_t stream = nullptr) const;
+                      RankStreams streams = {}) const;
     void copy_from_host(HostStateImageConstView source, std::int32_t destination,
-                        cudaStream_t stream = nullptr);
+                        RankStreams streams = {});
+    // Segmented host images: the packed host image byte o lives at
+    // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
+    void copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
+                               std::size_t segment_bytes, RankStreams streams = {}) const;
+    void copy_from_host_segments(std::span<const std::byte* const> segments,
+                                 std::size_t segment_bytes, std::int32_t destination,
+                                 RankStreams streams = {});
+    // One part of the image, so a restore can land the state a forward pass reads first ahead of
+    // the rest.
+    void copy_from_host_segments(std::span<const std::byte* const> segments,
+                                 std::size_t segment_bytes, std::int32_t destination,
+                                 StateImagePart part, RankStreams streams);
 
 private:
     void validate_host_layout(const StateImageHostLayout* layout, const std::byte* data) const;
+    [[nodiscard]] LinearAttentionStatePool* single_shard() const;
+    // Visit Device components of one slot as (rank, device pointer, packed host offset, bytes):
+    // all of them, or those of one part.
+    template <class Visit>
+    void for_each_host_component(std::int32_t slot, Visit&& visit) const;
+    template <class Visit>
+    void for_each_host_component(std::int32_t slot, StateImagePart part, Visit&& visit) const;
 
-    LinearAttentionStatePool linear_;
+    std::vector<StateImageShard> shards_;
+    // Where each shard's part of a layer's state starts in the host image's layer: the bytes of the
+    // run's earlier parts.
+    std::vector<std::size_t> conv_part_offset_;
+    std::vector<std::size_t> recurrent_part_offset_;
+    // The device holding each rank's backing: a rank's copies and memsets run with that device
+    // current (HoldingDeviceBinding).
+    std::vector<int> rank_devices_;
+    std::vector<std::unique_ptr<LinearAttentionStatePool>> linear_;
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
     StateImageHostLayout host_layout_;

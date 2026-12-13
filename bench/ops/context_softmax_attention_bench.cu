@@ -6,8 +6,9 @@
 
 #include "ninfer/ops/softmax_attention.h"
 
-#include "core/device.h"
-#include "core/paged_kv_cache.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/paged_kv_view.h"
 #include "ninfer_bench_common.h"
 
 #include <cuda_profiler_api.h>
@@ -38,7 +39,7 @@ constexpr float kScale             = 0.08838834764831844055F;
 constexpr ops::AttentionHeadGeometry kGeometry{kHeadDim, kQueryHeads, kKvHeads};
 constexpr std::size_t kFlushBytes   = std::size_t{256} << 20;
 constexpr double kDenseBf16TcTflops = 209.5;
-constexpr double kRtx5090DramGBs    = 1792.0;
+const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
 
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
@@ -170,7 +171,7 @@ PagedKVBatchLayerView make_context_view(DeviceBuffer& k, DeviceBuffer& v,
     const std::int32_t pages = paged_context(context) / kPagedKVPageSize;
     return {
         .k_pages      = Tensor(k.p, DType::BF16, {kHeadDim, kPagedKVPageSize, pages, kKvHeads}),
-        .v_pages      = Tensor(v.p, DType::FP16, {kHeadDim, kPagedKVPageSize, pages, kKvHeads}),
+        .v_pages      = Tensor(v.p, DType::BF16, {kHeadDim, kPagedKVPageSize, pages, kKvHeads}),
         .block_tables = Tensor(block_tables.p, DType::I32, {pages, 1}),
         .head_dim     = kHeadDim,
         .num_kv_heads = kKvHeads,

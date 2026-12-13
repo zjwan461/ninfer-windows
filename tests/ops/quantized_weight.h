@@ -3,6 +3,7 @@
 // Test-owned packed-weight fixtures for every registered quantized Weight format. Physical
 // row-split and block-scale codecs remain format-specific beneath one logical fixture interface.
 
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "core/tensor.h"
 
@@ -159,13 +160,28 @@ inline QuantSpec quant_spec(QType qtype) {
         return {6, 64, 31, -32};
     case QType::Q8_G32_FP16:
         return {8, 32, 127, -127};
+    case QType::T2_G128_FP16:
+        return {2, 128, 1, -1};
     default:
         throw std::invalid_argument("row-split test packer: unsupported qtype");
     }
 }
 
+// T2 admits only the codes {00, 01, 11}; a random byte may carry the illegal field 0b10, which
+// the fixture rewrites to 0b11 (-1) so every generated group is a valid artifact word.
+inline std::uint8_t legalize_t2_byte(std::uint8_t value) {
+    std::uint8_t out = 0;
+    for (int field = 0; field < 4; ++field) {
+        std::uint8_t code = static_cast<std::uint8_t>((value >> (field * 2)) & 0x03u);
+        if (code == 0x02u) { code = 0x03u; }
+        out |= static_cast<std::uint8_t>(code << (field * 2));
+    }
+    return out;
+}
+
 inline int nibble_bytes_per_group(const QuantSpec& spec) {
-    return spec.bits == 8 ? spec.group_size : spec.group_size / 2;
+    if (spec.bits == 8) { return spec.group_size; }
+    return spec.bits == 2 ? spec.group_size / 4 : spec.group_size / 2;
 }
 
 inline int high_bytes_per_group(const QuantSpec& spec) {
@@ -182,6 +198,13 @@ inline void pack_lowbit_group(const std::int8_t* codes, const QuantSpec& spec,
     if (spec.bits == 8) {
         for (int i = 0; i < spec.group_size; ++i) {
             nibble_out[i] = static_cast<std::uint8_t>(codes[i]);
+        }
+        return;
+    }
+    if (spec.bits == 2) {
+        for (int i = 0; i < spec.group_size; ++i) {
+            const std::uint32_t u = static_cast<std::uint32_t>(codes[i]) & 0x03u;
+            nibble_out[i >> 2] |= static_cast<std::uint8_t>(u << ((i & 3) * 2));
         }
         return;
     }
@@ -209,6 +232,10 @@ inline void pack_lowbit_group(const std::int8_t* codes, const QuantSpec& spec,
 inline int unpack_lowbit_code(const std::uint8_t* nibble, const std::uint8_t* high,
                               const QuantSpec& spec, int index) {
     if (spec.bits == 8) { return static_cast<std::int8_t>(nibble[index]); }
+    if (spec.bits == 2) {
+        const std::uint32_t u = (nibble[index >> 2] >> ((index & 3) * 2)) & 0x03u;
+        return (u & 0x2u) ? static_cast<int>(u) - 4 : static_cast<int>(u);
+    }
     const std::uint8_t low_byte = nibble[index >> 1];
     const std::uint32_t low     = (index & 1) ? (low_byte >> 4) : (low_byte & 0x0fu);
     std::uint32_t hi            = 0;
@@ -247,10 +274,15 @@ struct PackedWeight {
                            ? nullptr
                            : static_cast<std::uint8_t*>(device_payload) + high_plane_offset;
             w.scales = static_cast<std::uint8_t*>(device_payload) + scale_plane_offset;
+            if (w.qtype == QType::NVFP4) {
+                w.weight_divisors =
+                    static_cast<std::uint8_t*>(device_payload) + weight_divisor_offset;
+            }
         } else {
-            w.qdata  = nullptr;
-            w.qhigh  = nullptr;
-            w.scales = nullptr;
+            w.qdata           = nullptr;
+            w.qhigh           = nullptr;
+            w.scales          = nullptr;
+            w.weight_divisors = nullptr;
         }
         return w;
     }
@@ -293,6 +325,8 @@ struct PackedWeight {
         w.n               = row_count;
         w.shape[0]        = row_count;
         w.padded_shape[0] = row_count;
+        // A view is one source's worth of rows, so its divisor covers all of them.
+        w.weight_divisor_rows = row_count;
         return w;
     }
 };
@@ -313,6 +347,11 @@ struct PatternedWeightOptions {
     RowSplitCodePattern row_split_codes  = RowSplitCodePattern::Coordinate;
     float weight_scale_divisor           = 0.0F;
     float input_scale_divisor            = 0.0F;
+    // NVFP4 only. The default fixture walks eight small scale bytes (0x00..0x1d), which is a
+    // convenient deterministic set but not the domain a production artifact uses: the real planes
+    // reach 0x7E. A test that only ever saw the small bytes could not arbitrate anything that
+    // depends on the scale's exponent, so this option walks every valid word instead.
+    bool wide_scale_range                = false;
 };
 
 // Builds a deterministic full-shape payload without allocating a source or dequantized matrix.
@@ -438,6 +477,11 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         };
         const std::int32_t groups_per_row = k / 16;
         const std::int32_t k_tiles        = k / 64;
+        // The wide domain walks every valid scale word, 0x00 through 0x7E: the subnormals and the
+        // normals. 0x7F is the NaN word the format refuses (tensor-formats.md, section 3.3);
+        // Blackwell's vendor decode and block-scaled MMA read it as NaN, the ue4m3 table as zero.
+        // The default set is the eight small bytes the fixture has always used.
+        const std::int32_t scale_table_size = options.wide_scale_range ? 127 : 8;
         for (std::int32_t row = 0; row < n; ++row) {
             const std::int32_t row_tile  = row / 128;
             const std::int32_t row_inner = row % 128;
@@ -451,9 +495,11 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
                     static_cast<std::size_t>(row_inner / 32) * 4U +
                     static_cast<std::size_t>(scale_lane);
                 const std::size_t pattern = (static_cast<std::uint32_t>(row) * 5U +
-                                             static_cast<std::uint32_t>(group) * 3U + seed) &
-                                            7U;
-                packed.payload[stored_offset] = kScaleWords[pattern];
+                                             static_cast<std::uint32_t>(group) * 3U + seed) %
+                                            static_cast<std::uint32_t>(scale_table_size);
+                packed.payload[stored_offset] = options.wide_scale_range
+                                                    ? static_cast<std::uint8_t>(pattern)
+                                                    : kScaleWords[pattern];
             }
         }
         detail::store_u32_le(packed.payload, packed.weight_divisor_offset,
@@ -483,6 +529,8 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         packed.weight.k                    = k;
         packed.weight.weight_scale_divisor = options.weight_scale_divisor;
         packed.weight.input_scale_divisor  = options.input_scale_divisor;
+        packed.weight.weight_divisors      = packed.payload.data() + packed.weight_divisor_offset;
+        packed.weight.weight_divisor_rows  = n;
         return packed;
     }
     if (options.weight_scale_divisor != 0.0F || options.input_scale_divisor != 0.0F) {
@@ -522,6 +570,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
                 std::uint8_t code = static_cast<std::uint8_t>(
                     (row_mix * 37u + group * 29u + byte * 17u + seed) & 0xffu);
                 if (qtype == QType::Q8_G32_FP16 && code == 0x80u) { code = 0x81u; }
+                if (qtype == QType::T2_G128_FP16) { code = detail::legalize_t2_byte(code); }
                 packed
                     .payload[static_cast<std::size_t>(group_index * code_bytes_per_group + byte)] =
                     code;
@@ -542,6 +591,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
                 state              = detail::mix64(state + byte);
                 std::uint8_t value = static_cast<std::uint8_t>(state >> 56);
                 if (qtype == QType::Q8_G32_FP16 && value == 0x80U) { value = 0x81U; }
+                if (qtype == QType::T2_G128_FP16) { value = detail::legalize_t2_byte(value); }
                 code_patterns[pattern][byte] = value;
             }
             for (std::size_t byte = 0; byte < high_bytes_per_group; ++byte) {
@@ -566,7 +616,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
     }
     const std::int32_t partial_group_lanes = k % spec.group_size;
     if (partial_group_lanes != 0) {
-        std::int8_t codes[64]{};
+        std::vector<std::int8_t> codes(static_cast<std::size_t>(spec.group_size), 0);
         const std::int32_t group = logical_groups - 1;
         for (std::int32_t row = 0; row < n; ++row) {
             const std::size_t group_index = static_cast<std::size_t>(row) * kg + group;
@@ -579,9 +629,9 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
                 codes[lane] =
                     static_cast<std::int8_t>(detail::unpack_lowbit_code(nibble, high, spec, lane));
             }
-            std::fill(codes + partial_group_lanes, codes + spec.group_size,
+            std::fill(codes.begin() + partial_group_lanes, codes.end(),
                       static_cast<std::int8_t>(0));
-            detail::pack_lowbit_group(codes, spec, nibble, high);
+            detail::pack_lowbit_group(codes.data(), spec, nibble, high);
         }
     }
     constexpr std::uint16_t kUnitScales[]  = {0x3800u, 0x3a00u, 0x3c00u, 0x3d00u};
@@ -607,9 +657,28 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
             options.row_split_codes == RowSplitCodePattern::Hashed
                 ? (detail::mix64(i ^ (static_cast<std::uint64_t>(seed) << 17)) >> 8) & 3U
                 : (row ^ (row >> 8) ^ group ^ seed) & 3U;
+        std::uint16_t scale = scales[scale_index];
+        // Store about half the groups as (-scale, -codes): the represented weights stay those of
+        // the positive pattern, so every calibrated criterion sees the same matrix statistics,
+        // while each route must apply the stored scale as a signed multiplier (tensor-formats
+        // section 6.1). -qmin is not a legal code, so a qmin lane stores qmax: one step off its
+        // positive-pattern value, and the oracle decodes the stored words either way.
+        if ((detail::mix64(i ^ 0x5bd1e995ULL) & 1U) != 0) {
+            std::uint8_t* nibble = packed.payload.data() + i * code_bytes_per_group;
+            std::uint8_t* high =
+                high_bytes_per_group == 0
+                    ? nullptr
+                    : packed.payload.data() + packed.high_plane_offset + i * high_bytes_per_group;
+            std::int8_t codes[128]{}; // T2 groups hold 128 codes
+            for (std::int32_t lane = 0; lane < spec.group_size; ++lane) {
+                const int code = detail::unpack_lowbit_code(nibble, high, spec, lane);
+                codes[lane]    = static_cast<std::int8_t>(code == spec.qmin ? spec.qmax : -code);
+            }
+            detail::pack_lowbit_group(codes, spec, nibble, high);
+            scale = static_cast<std::uint16_t>(scale | 0x8000u);
+        }
         detail::store_u16_le(packed.payload,
-                             static_cast<std::size_t>(packed.scale_plane_offset + i * 2),
-                             scales[scale_index]);
+                             static_cast<std::size_t>(packed.scale_plane_offset + i * 2), scale);
     }
 
     packed.weight.qtype            = qtype;

@@ -1,7 +1,9 @@
+#include "core/device_wait.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
-#include "core/device.h"
+#include "models/qwen3_5/program/planning/rebuild_work.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -38,9 +41,11 @@ PendingBatch ProgramImpl::wrap_pending(std::span<const std::uint32_t> lanes,
             ContractAccess::make_sequence(this, runtime::LaneId{lane}, lane_epochs[lane]);
     }
     pending_transaction_ = transaction;
+    // A decode round's faults; a Begin round has none (its fault throws before it is wrapped).
+    const std::array<bool, kMaximumConcurrency> faults = std::exchange(numerical_faults, {});
     return ContractAccess::make_pending(
         this, transaction.id, std::span<const SequenceHandle>(handles.data(), lanes.size()),
-        round.tokens, round.row_counts, round.row_stride, round.timing);
+        round.tokens, round.row_counts, round.logprobs, round.row_stride, round.timing, faults);
 }
 
 PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step) {
@@ -54,9 +59,11 @@ PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillSt
         const runtime::BatchedGeneratedRound round{
             .tokens     = step.round.tokens,
             .row_counts = {},
+            .logprobs   = step.round.logprobs,
             .row_stride = 1,
         };
         out.pending.emplace(wrap_pending(lanes, round));
+        out.branches.assign(step.round.branches.begin(), step.round.branches.end());
     } else if (requests[lane].prefill && requests[lane].prefill->pending_capture_offer != 0) {
         out.capture.emplace(
             ContractAccess::make_capture_offer(this, runtime::LaneId{lane}, lane_epochs[lane],
@@ -108,16 +115,65 @@ StartResult ProgramImpl::start_request(MaterializationTransaction& transaction) 
         }
 
         const detail::PhysicalResources active = details.demand.active_entitlement;
+        // Consuming or recycling the source (truncating it in place, releasing it after its COW)
+        // can leave pages it shared with another active sequence referenced by that sequence alone.
+        const ActiveExclusiveBaseline baseline = active_exclusive_baseline();
         active_continuations[lane]             = *continuation_index;
         SequenceState& sequence                = continuation_states[*continuation_index];
         sequence.lane                          = lane;
         transaction.root_continuation_index.reset();
         start_sequence(lane, sequence, transaction);
+        credit_active_ownership_transfers(baseline);
         detail::PhysicalResources actual         = owner_exclusive_resources(sequence);
         actual.device.active_lanes               = 1;
         const detail::PhysicalResources expected = active;
         if (actual != expected) {
-            throw std::logic_error("materialized sequence does not match its active entitlement");
+            const auto describe = [](const detail::PhysicalResources& r) {
+                return "lanes " + std::to_string(r.device.active_lanes) + " state_slots " +
+                       std::to_string(r.device.state_slots) + " main_kv_pages " +
+                       std::to_string(r.device.main_kv_pages) + " backend_kv_pages " +
+                       std::to_string(r.device.backend_kv_pages) + " host_state_slots " +
+                       std::to_string(r.host.state_slots) + " host_kv_bytes " +
+                       std::to_string(r.host.kv_bytes);
+            };
+            // Which StateImages the sequence owns, so a mismatch names the offender instead of
+            // only a count.
+            std::string states_dump;
+            const auto dump_state = [&](const char* role, StateImageHandle handle) {
+                if (!state_store->valid(handle)) {
+                    states_dump += std::string(" ") + role + "=stale";
+                    return;
+                }
+                const char* residency = "none";
+                switch (state_store->residency(handle)) {
+                case StateReplicaResidency::None:
+                    break;
+                case StateReplicaResidency::DeviceOnly:
+                    residency = "device";
+                    break;
+                case StateReplicaResidency::HostOnly:
+                    residency = "host";
+                    break;
+                case StateReplicaResidency::Both:
+                    residency = "both";
+                    break;
+                }
+                states_dump +=
+                    std::string(" ") + role + "{" + residency + ",checkpoint_refs=" +
+                    std::to_string(state_store->checkpoint_references(handle)) +
+                    ",exclusive=" + (state_exclusive_to_sequence(sequence, handle) ? "yes" : "no") +
+                    "}";
+            };
+            if (sequence.state.read.valid()) { dump_state("read", sequence.state.read); }
+            if (sequence.state.write.valid()) { dump_state("write", sequence.state.write); }
+            if (sequence.rewrite_state) { dump_state("rewrite", *sequence.rewrite_state); }
+            if (sequence.reserved_state) { dump_state("reserved", *sequence.reserved_state); }
+            for (const LongAnchorCheckpoint& anchor : sequence.long_anchors) {
+                dump_state("anchor", anchor.state);
+            }
+            throw std::logic_error(
+                "materialized sequence does not match its active entitlement (actual: " +
+                describe(actual) + "; expected: " + describe(expected) + ";" + states_dump + ")");
         }
         if (details.reuse != ReusePath::Root) {
             if (transaction.state_restored) {
@@ -138,6 +194,12 @@ StartResult ProgramImpl::start_request(MaterializationTransaction& transaction) 
         return StartResult{.sequence = handle};
     } catch (...) {
         if (destination && *destination < max_concurrency) {
+            // Startup may have queued work on any stage's stream before a later publication check
+            // failed. Complete it before returning its buffers, pages or execution row to the
+            // pools; a device that cannot synchronize is past saving and the rethrow reports it.
+            try {
+                device.synchronize();
+            } catch (...) {}
             const std::uint32_t lane = *destination;
             if (active_continuations[lane] < continuation_capacity) {
                 clear_lane_best_effort(active_sequence(lane), requests[lane]);
@@ -259,7 +321,11 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             static_cast<std::uint64_t>(sequence.execution_frontier) + row_stride > capacity) {
             throw std::logic_error("forced-token sequence frontier is invalid");
         }
-        validate_licensed_tokens(row_major_tokens.subspan(row * row_stride, row_stride));
+        for (const TokenId token : row_major_tokens.subspan(row * row_stride, row_stride)) {
+            if (token < 0 || token >= dimension(parameters.model.resources().public_token_count)) {
+                throw std::logic_error("forced token is outside the public token domain");
+            }
+        }
         if (prefix_execution_splits[row] &&
             (*prefix_execution_splits[row] == 0 || *prefix_execution_splits[row] > row_stride)) {
             throw std::logic_error("forced-token execution split is outside its row");
@@ -319,6 +385,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             }
 
             ensure_sequence_kv_mapped(sequence, end, backend_kv_cache() ? end : 0U);
+            // Forced tokens run through Prefill, which reads the shared step table-row scalars.
+            bind_sequence_kv(sequence);
 
             sequence.ledger.insert(sequence.ledger.end(), forced.begin(), forced.end());
             if (sequence.ledger.size() != static_cast<std::size_t>(end) + 1U) {
@@ -330,17 +398,6 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     (backend_kv_cache() && !sequence.kv->backend)) {
                     throw std::logic_error("DFlash forced continuation state is incomplete");
                 }
-                *dflash_host_ingress                            = {};
-                dflash_host_ingress->active_lanes[0]            = static_cast<std::int32_t>(lane);
-                const StateImageSelectors selectors             = state_selectors(sequence);
-                dflash_host_ingress->state_source_slots[0]      = selectors.source;
-                dflash_host_ingress->state_destination_slots[0] = selectors.destination;
-                dflash_host_ingress->dflash_kv_table_rows[0] =
-                    sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
-                                         : 0;
-                CUDA_CHECK(cudaMemcpyAsync(io.dflash_decode->ingress.data, dflash_host_ingress,
-                                           sizeof(qwen3_5::DFlashDecodeIngress),
-                                           cudaMemcpyHostToDevice, device.stream));
             }
 
             std::uint32_t cursor = base;
@@ -348,9 +405,10 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                 const std::uint32_t count           = std::min(prefill_chunk, end - cursor);
                 const StateImageSelectors selectors = state_selectors(sequence);
                 execution::PrefillContext schedule_state{
-                    {device, parameters, work, state_images->linear(),
+                    {device, parameters, work, state_images->linear(0),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-                     proposal_head},
+                     proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
+                     mtp_attention_window, experts.get(), steering.get()},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,
@@ -362,7 +420,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     selectors.source,
                     selectors.destination,
                     0,
-                    dflash_host_ingress};
+                    sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
+                                         : 0};
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);
@@ -399,6 +458,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             sequence.execution_frontier = end;
             sequence.ledger_frontier    = end + 1U;
             sequence.mtp_draft_count    = 0;
+            sequence.mtp_drafts_pending = false;
             sequence.tail_hidden_valid  = true;
             if (sequence.ledger.size() != sequence.ledger_frontier ||
                 sequence.prefix_identity.size() != sequence.ledger_frontier ||
@@ -462,6 +522,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
         std::array<std::uint8_t, kMaximumConcurrency> terminal{};
         std::array<std::uint8_t, kMaximumConcurrency> cancelled{};
         std::array<std::optional<std::uint32_t>, kMaximumConcurrency> prefix_execution_splits{};
+        std::array<std::optional<std::uint32_t>, kMaximumConcurrency> stop_holds{};
         for (std::size_t row = 0; row < row_count; ++row) {
             const std::uint32_t lane                = ContractAccess::lane(members[row]).value;
             lanes[row]                              = lane;
@@ -478,13 +539,20 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
                   (!decision.terminal && decision.accepted_tokens != candidate.produced))) ||
                 (decision.prefix_execution_split_after &&
                  (decision.cancelled || *decision.prefix_execution_split_after == 0 ||
-                  *decision.prefix_execution_split_after > decision.accepted_tokens))) {
+                  *decision.prefix_execution_split_after > decision.accepted_tokens)) ||
+                (decision.stop_hold_after &&
+                 (decision.cancelled || *decision.stop_hold_after >= decision.accepted_tokens)) ||
+                (decision.stop_cut && (decision.cancelled || !decision.terminal))) {
                 throw std::logic_error("pending transaction decision is invalid");
             }
             accepted[row]                = decision.accepted_tokens;
             terminal[row]                = decision.terminal ? 1U : 0U;
             cancelled[row]               = decision.cancelled ? 1U : 0U;
             prefix_execution_splits[row] = decision.prefix_execution_split_after;
+            stop_holds[row]              = decision.stop_hold_after;
+            if (hybrid_ && lane < max_concurrency) {
+                hybrid_lanes_[lane].stop_cut = decision.stop_cut;
+            }
             if (decision.cancelled) {
                 timings[row]     = requests[lane].timings;
                 speculative[row] = std::move(requests[lane].speculative_stats);
@@ -499,9 +567,21 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
                                 std::span<const std::uint8_t>(cancelled.data(), row_count),
                                 std::span<const std::optional<std::uint32_t>>(
                                     prefix_execution_splits.data(), row_count),
+                                std::span<const std::optional<std::uint32_t>>(stop_holds.data(),
+                                                                              row_count),
                                 failed_timing));
         timing.resume_post();
         pending_transaction_.reset();
+        // A catalog turn that a stop string ends in a later round than its match began returns
+        // to the state kept there; the hybrid cache publishes its checkpoint when the lane ends.
+        for (std::size_t row = 0; row < row_count; ++row) {
+            if (decisions[row].cancelled || !decisions[row].terminal) { continue; }
+            if (decisions[row].stop_cut) {
+                stop_hold_rewind(lanes[row]);
+            } else {
+                stop_hold_release(lanes[row]);
+            }
+        }
 
         CommitResult out;
         out.row_count          = row_count;
@@ -592,6 +672,17 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     SequenceState& state                   = active_sequence(lane);
     const std::uint32_t continuation_index = active_continuations[lane];
     if (request.lifecycle != Lifecycle::Finishable) { return out; }
+    if (hybrid_) {
+        // Hybrid mode retains context in the prefix index, never as a catalogued continuation.
+        out.timings     = request.timings;
+        out.speculative = std::move(request.speculative_stats);
+        if (!hybrid_finish_lane(state, request, lane, true)) { return out; }
+        out.disposition = runtime::FinishDisposition::Released;
+        invalidate_lane(lane);
+        advance_resource_revision();
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
     if (!request.publish_continuation) {
         if (!clear_lane_strict(state, request)) { return out; }
         out.disposition = runtime::FinishDisposition::Released;
@@ -607,9 +698,6 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     // discard if that publication invariant was not established.
     if (state.state.fork_pending && state.state.borrows_read()) { return out; }
     try {
-        out.summary.long_anchors.reserve(state.long_anchors.size());
-    } catch (...) { return out; }
-    try {
         if (state.state.fork_pending) {
             const StateImageHandle source      = state.state.read;
             const StateImageHandle destination = state.state.write;
@@ -620,12 +708,32 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
             // still prevent exclusive attribution and release.
             state.state = ActiveStateBinding{.read = source, .write = source};
         }
+    } catch (...) { return out; }
+    if (!publish_active_continuation(state, request, lane, continuation_index, out.summary)) {
+        return out;
+    }
+    out.continuation.emplace(ContractAccess::make_continuation(
+        this, continuation_index, continuation_slots[continuation_index].generation));
+    out.timings     = request.timings;
+    out.speculative = std::move(request.speculative_stats);
+    out.disposition = runtime::FinishDisposition::Catalogued;
+    out.status      = runtime::ConsumeStatus::Consumed;
+    return out;
+}
+
+bool ProgramImpl::publish_active_continuation(SequenceState& state, RequestControl& request,
+                                              std::uint32_t lane, std::uint32_t continuation_index,
+                                              qwen3_5::ContinuationSummary& summary) noexcept {
+    try {
+        summary.long_anchors.reserve(state.long_anchors.size());
+    } catch (...) { return false; }
+    try {
         if (state.reserved_state) {
-            if (!state_store->release(*state.reserved_state)) { return out; }
+            if (!state_store->release(*state.reserved_state)) { return false; }
             state.reserved_state.reset();
         }
         if (state.rewrite_state && *state.rewrite_state == state.state.read) {
-            if (state_store->checkpoint_references(*state.rewrite_state) == 0) { return out; }
+            if (state_store->checkpoint_references(*state.rewrite_state) == 0) { return false; }
             state_store->release_checkpoint_reference(*state.rewrite_state);
             state.rewrite_state.reset();
             state.rewrite_checkpoint = {};
@@ -633,7 +741,7 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         if (state_store->role(state.state.read) == StateImageRole::ActiveMutable) {
             state_store->freeze(state.state.read);
         } else if (state_store->role(state.state.read) != StateImageRole::CheckpointImmutable) {
-            return out;
+            return false;
         }
         state.endpoint_valid = true;
         refresh_state_views(state);
@@ -642,27 +750,235 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
             backend_kv_addresses->set_checkpoint_requirement(*state.kv->backend,
                                                              backend_kv_valid(state));
         }
-        populate_continuation_summary(state, out.summary);
-        out.summary.active_references = 0;
-    } catch (...) { return out; }
+        populate_continuation_summary(state, summary);
+        summary.active_references = 0;
+    } catch (...) { return false; }
     release_active_shared_references(state);
     release_sequence_growth_entitlement(state);
     unbind_sequence_kv(state);
+    request.active_resources                    = {};
+    request.optional_resources                  = {};
+    // A published lane is free: any staged prefill bookkeeping belongs to the
+    // finished request. The abort/salvage path publishes without going through
+    // the commit decision loop that clears it on normal completion, so the
+    // release itself must leave none behind.
+    request.prefill.reset();
+    request.lifecycle                           = Lifecycle::Empty;
+    request.pending                             = {};
+    continuation_slots[continuation_index].role = ContinuationSlotRole::Catalogued;
+    active_continuations[lane]                  = continuation_capacity;
+    invalidate_lane(lane);
+    advance_resource_revision();
+    return true;
+}
+
+bool ProgramImpl::salvage_continuation(SequenceState& state, RequestControl& request,
+                                       std::uint32_t lane, std::uint32_t continuation_index,
+                                       qwen3_5::AbortResult& out) noexcept {
+    // Salvage publishes the in-place active state as the continuation endpoint. A pending
+    // materialization Fork is skipped: its read source belongs to an external owner and the
+    // destination copy duplicates a checkpoint the catalog already holds.
+    if (!request.publish_continuation || state.state.fork_pending ||
+        state.state.read != state.state.write || !state.kv) {
+        return false;
+    }
+    const Lifecycle lifecycle = request.lifecycle;
+    std::uint32_t frontier    = 0;
+    if (lifecycle == Lifecycle::Prefilling) {
+        if (!request.prefill || request.prefill->pending_capture_offer != 0) { return false; }
+        frontier = request.prefill->cursor;
+        if (frontier < kSalvageMinFrontier || state.text_kv_valid != frontier ||
+            frontier > request.prefill->prompt_tokens) {
+            return false;
+        }
+        // A DFlash draft context that lags the salvaged frontier cannot be truncated to it on
+        // materialization, so only a caught-up backend can be published.
+        if (speculative_backend == SpeculativeBackend::DFlash &&
+            state.dflash_context_frontier < frontier) {
+            return false;
+        }
+        // The next request reuses this endpoint under MTP only with the tail hidden state and the
+        // MTP KV up to frontier - 1 (request_plan.cpp). A prefill cut before its last chunk has no
+        // tail hidden state, so the lane keeps only the checkpoints it captured
+        // (retain_prefill_progress).
+        if (speculative_backend == SpeculativeBackend::Mtp &&
+            (!state.tail_hidden_valid || state.mtp_kv_valid + 1 < frontier)) {
+            return false;
+        }
+        // Staged prefill keeps the committed frontier and rebuild work at the materialization
+        // base; bring both to the salvaged cursor before publishing.
+        try {
+            state.rebuild_work = rebuild_work_at_frontier(
+                request.prefill->prompt, frontier, prefill_chunk, request.prefill->capture_groups,
+                request.prefill->prompt.identity.rewrite_execution_frontiers);
+            std::uint32_t tail_begin = 0;
+            for (const CaptureGroup& group : request.prefill->capture_groups) {
+                runtime_support::include_rebuild_boundary(tail_begin, group.frontier, frontier);
+            }
+            for (const std::uint32_t boundary :
+                 request.prefill->prompt.identity.rewrite_execution_frontiers) {
+                runtime_support::include_rebuild_boundary(tail_begin, boundary, frontier);
+            }
+            state.rebuild_tail_begin = tail_begin;
+            state.execution_frontier = frontier;
+        } catch (...) { return false; }
+    } else if (lifecycle == Lifecycle::Active || lifecycle == Lifecycle::Finishable) {
+        frontier = state.execution_frontier;
+        if (frontier < kSalvageMinFrontier || state.text_kv_valid != frontier) { return false; }
+        if (speculative_backend == SpeculativeBackend::Mtp) {
+            if (state.mtp_kv_valid + 1 < frontier) { return false; }
+        } else if (speculative_backend == SpeculativeBackend::DFlash) {
+            if (state.dflash_context_frontier < frontier) { return false; }
+        }
+    } else {
+        return false;
+    }
+    if (!publish_active_continuation(state, request, lane, continuation_index, out.summary)) {
+        return false;
+    }
+    out.continuation.emplace(ContractAccess::make_continuation(
+        this, continuation_index, continuation_slots[continuation_index].generation));
+    out.timings     = request.timings;
+    out.speculative = std::move(request.speculative_stats);
+    out.salvaged    = true;
+    return true;
+}
+
+bool ProgramImpl::retain_prefill_progress(SequenceState& state, RequestControl& request,
+                                          std::uint32_t lane, std::uint32_t continuation_index,
+                                          qwen3_5::AbortResult& out) noexcept {
+    // Everything before the first mutation only inspects. A lane that still holds an open state
+    // fork (its first write after a capture or reuse has not run), an unanswered capture offer or
+    // a live endpoint has no settled exclusive writer to release, so the strict clear takes it.
+    if (request.lifecycle != Lifecycle::Prefilling || !request.publish_continuation ||
+        !request.prefill || request.prefill->pending_capture_offer != 0 || !state.kv ||
+        state.endpoint_valid || state.state.fork_pending || state.state.read != state.state.write ||
+        (state.long_anchors.empty() && !state.rewrite_checkpoint.valid)) {
+        return false;
+    }
+    qwen3_5::TargetKVRequirement retained;
+    try {
+        if (!state_store->valid(state.state.write) ||
+            state_store->role(state.state.write) != StateImageRole::ActiveMutable ||
+            state_store->checkpoint_references(state.state.write) != 0) {
+            return false;
+        }
+        out.summary.long_anchors.reserve(state.long_anchors.size());
+        populate_continuation_summary(state, out.summary);
+        const auto include = [&](const qwen3_5::CheckpointSummary& checkpoint) {
+            retained.main_frontier =
+                std::max(retained.main_frontier, checkpoint.required_kv.main_frontier);
+            retained.backend_frontier =
+                std::max(retained.backend_frontier, checkpoint.required_kv.backend_frontier);
+        };
+        if (out.summary.rewrite) { include(*out.summary.rewrite); }
+        for (const qwen3_5::CheckpointSummary& anchor : out.summary.long_anchors) {
+            include(anchor);
+        }
+        if (retained.main_frontier == 0 || retained.main_frontier > state.ledger.size() ||
+            retained.main_frontier > state.text_kv_valid ||
+            retained.backend_frontier > backend_kv_valid(state)) {
+            return false;
+        }
+        // The continuation's rebuild work ends where its deepest checkpoint does.
+        runtime::PrefillWork rebuild_work =
+            rebuild_work_at_frontier(request.prefill->prompt, retained.main_frontier, prefill_chunk,
+                                     request.prefill->capture_groups,
+                                     request.prefill->prompt.identity.rewrite_execution_frontiers);
+        std::uint32_t tail_begin = 0;
+        for (const CaptureGroup& group : request.prefill->capture_groups) {
+            runtime_support::include_rebuild_boundary(tail_begin, group.frontier,
+                                                      retained.main_frontier);
+        }
+        for (const std::uint32_t boundary :
+             request.prefill->prompt.identity.rewrite_execution_frontiers) {
+            runtime_support::include_rebuild_boundary(tail_begin, boundary, retained.main_frontier);
+        }
+        // Every release below must be known to succeed before the first one runs, so a lane that
+        // cannot be retained reaches the strict clear untouched.
+        const bool reserved_owned_elsewhere =
+            state.reserved_state &&
+            (*state.reserved_state == state.state.write ||
+             (state.rewrite_state && *state.reserved_state == *state.rewrite_state) ||
+             std::any_of(state.long_anchors.begin(), state.long_anchors.end(),
+                         [&](const LongAnchorCheckpoint& anchor) {
+                             return anchor.state == *state.reserved_state;
+                         }));
+        const bool release_reserved =
+            state.reserved_state && !reserved_owned_elsewhere &&
+            state_store->valid(*state.reserved_state) &&
+            state_store->checkpoint_references(*state.reserved_state) == 0;
+        if (!state_store->can_release(state.state.write) ||
+            (release_reserved && !state_store->can_release(*state.reserved_state)) ||
+            !text_kv_addresses->can_deactivate_and_truncate_prefix(state.kv->text,
+                                                                   retained.main_frontier) ||
+            (state.kv->backend && !backend_kv_addresses->can_deactivate_and_truncate_prefix(
+                                      *state.kv->backend, retained.backend_frontier))) {
+            return false;
+        }
+        // Everything fallible was checked above. The KV tail goes first, then the state images
+        // whose release is irreversible, so a failure in either leaves the lane's state handles
+        // valid for the strict clear.
+        text_kv_addresses->set_checkpoint_requirement(state.kv->text, retained.main_frontier);
+        if (state.kv->backend) {
+            backend_kv_addresses->set_checkpoint_requirement(*state.kv->backend,
+                                                             retained.backend_frontier);
+        }
+        release_sequence_growth_entitlement(state);
+        unbind_sequence_kv(state);
+        text_kv_addresses->truncate_inactive_prefix(state.kv->text, retained.main_frontier);
+        if (state.kv->backend) {
+            backend_kv_addresses->truncate_inactive_prefix(*state.kv->backend,
+                                                           retained.backend_frontier);
+        }
+        if (!state_store->release(state.state.write)) { return false; }
+        // can_release held, so this cannot fail short of a Host slot fault; the write image is
+        // already released, so there is nothing to fall back to.
+        if (release_reserved) { (void)state_store->release(*state.reserved_state); }
+        state.reserved_state.reset();
+        // The continuation's identity ends at its deepest checkpoint; the rest of the prompt has
+        // no state behind it.
+        state.ledger.resize(retained.main_frontier);
+        state.prefix_identity.truncate(retained.main_frontier);
+        state.prefix_digests.truncate(retained.main_frontier);
+        state.rebuild_work       = rebuild_work;
+        state.rebuild_tail_begin = tail_begin;
+    } catch (...) { return false; }
+
+    state.state              = {};
+    state.tail_hidden        = {};
+    state.tail_hidden_valid  = false;
+    state.execution_frontier = retained.main_frontier;
+    state.ledger_frontier    = retained.main_frontier;
+    state.text_kv_valid      = retained.main_frontier;
+    state.mtp_draft_count    = 0;
+    state.mtp_drafts_pending = false;
+    if (speculative_backend == SpeculativeBackend::Mtp) {
+        state.mtp_kv_valid = retained.backend_frontier;
+    } else if (is_masked_draft_backend(speculative_backend)) {
+        state.dflash_context_frontier = retained.main_frontier;
+    }
+    try {
+        refresh_state_views(state);
+    } catch (...) {}
+    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    release_active_shared_references(state);
+    request.prefill.reset();
     request.active_resources                    = {};
     request.optional_resources                  = {};
     request.lifecycle                           = Lifecycle::Empty;
     request.pending                             = {};
     continuation_slots[continuation_index].role = ContinuationSlotRole::Catalogued;
     active_continuations[lane]                  = continuation_capacity;
+    out.summary.active_references               = 0;
     invalidate_lane(lane);
     out.continuation.emplace(ContractAccess::make_continuation(
         this, continuation_index, continuation_slots[continuation_index].generation));
     out.timings     = request.timings;
     out.speculative = std::move(request.speculative_stats);
-    out.disposition = runtime::FinishDisposition::Catalogued;
+    out.salvaged    = true;
     advance_resource_revision();
-    out.status = runtime::ConsumeStatus::Consumed;
-    return out;
+    return true;
 }
 
 AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
@@ -676,6 +992,34 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
         return out;
     }
     SequenceState& state = active_sequence(lane);
+    const std::uint32_t continuation_index = active_continuations[lane];
+    // Cancellation can arrive after activation and before the first prefill unit has waited for
+    // its uploads and initialization, or with a chunk still running a step behind the host. Settle
+    // that work on every stage before any branch below releases, salvages or publishes the lane's
+    // pages; a device that cannot synchronize leaves the abort unconsumed for recovery.
+    try {
+        device.synchronize();
+    } catch (...) { return out; }
+    if (hybrid_) {
+        // The committed state is publishable as an endpoint when no model unit is in flight.
+        out.timings     = request.timings;
+        out.speculative = std::move(request.speculative_stats);
+        const bool consistent =
+            (request.lifecycle == Lifecycle::Active || request.lifecycle == Lifecycle::Finishable ||
+             (request.lifecycle == Lifecycle::Prefilling && request.prefill &&
+              state.text_kv_valid == request.prefill->cursor)) &&
+            !state.state.fork_pending;
+        if (!hybrid_finish_lane(state, request, lane, consistent)) { return out; }
+        invalidate_lane(lane);
+        advance_resource_revision();
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
+    if (salvage_continuation(state, request, lane, continuation_index, out) ||
+        retain_prefill_progress(state, request, lane, continuation_index, out)) {
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
     if (!clear_lane_strict(state, request)) { return out; }
     out.timings     = request.timings;
     out.speculative = std::move(request.speculative_stats);
@@ -709,7 +1053,8 @@ bool ProgramImpl::can_release_shared_prefix_state(std::uint32_t index,
         return false;
     }
     const SharedPrefixState& shared = shared_prefix_states[index];
-    if (shared.active_references != 0 || !shared.kv || !shared.identity ||
+    const bool needs_identity = expected_role != SharedPrefixSlotRole::Pinned;
+    if (shared.active_references != 0 || !shared.kv || (needs_identity && !shared.identity) ||
         !state_store->valid(shared.state) || !text_kv_addresses->can_release(shared.kv->text) ||
         (shared.kv->backend &&
          (!backend_kv_addresses || !backend_kv_addresses->can_release(*shared.kv->backend)))) {
@@ -729,6 +1074,7 @@ ProgramImpl::release_shared_prefix_state_strict(std::uint32_t index,
         SharedPrefixState& shared               = shared_prefix_states[index];
         SharedPrefixSlot& slot                  = shared_prefix_slots[index];
         const detail::PhysicalResources removed = owner_exclusive_resources(shared);
+        const ActiveExclusiveBaseline baseline  = active_exclusive_baseline();
         const bool last_state_reference = state_store->checkpoint_references(shared.state) == 1;
         if (shared.kv->backend && !backend_kv_addresses->release(*shared.kv->backend)) {
             std::terminate();
@@ -741,6 +1087,7 @@ ProgramImpl::release_shared_prefix_state_strict(std::uint32_t index,
         slot.role = SharedPrefixSlotRole::Free;
         if (++slot.generation == 0) { ++slot.generation; }
         if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+        credit_active_ownership_transfers(baseline);
         return removed;
     } catch (...) { std::terminate(); }
 }
@@ -755,31 +1102,32 @@ ReleaseResult ProgramImpl::release_shared_prefix(SharedPrefixHandle&& handle) no
         shared_prefix_slots[index].generation != generation) {
         return out;
     }
+    const SharedPrefixSlotRole actual_role = shared_prefix_slots[index].role;
     try {
-        if (!can_release_shared_prefix_state(index, SharedPrefixSlotRole::Catalogued)) {
+        if (!can_release_shared_prefix_state(index, actual_role)) {
             return out;
         }
     } catch (...) { return out; }
-    (void)release_shared_prefix_state_strict(index, SharedPrefixSlotRole::Catalogued);
+    (void)release_shared_prefix_state_strict(index, actual_role);
     ContractAccess::consume(handle);
     advance_resource_revision();
     out.status = runtime::ConsumeStatus::Consumed;
     return out;
 }
 
-void ProgramImpl::fail_all_cleanup() noexcept {
+std::optional<qwen3_5::PhysicalUsageSnapshot>
+ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
     pending_transaction_.reset();
     if (auto* transaction = std::get_if<ActiveCaptureTransaction>(&context_transaction_)) {
-        if (transaction->transfer_submitted && device.transfer_stream != nullptr) {
-            (void)cudaStreamSynchronize(device.transfer_stream);
-        }
+        if (transaction->transfer_submitted) { synchronize_transfer_streams(); }
         abort_active_capture(*transaction);
     }
     if (auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_)) {
-        if (transaction->transfer_submitted && device.transfer_stream != nullptr) {
-            (void)cudaStreamSynchronize(device.transfer_stream);
-        }
+        if (transaction->transfer_submitted) { synchronize_transfer_streams(); }
         release_materialization_staging(*transaction);
+    }
+    if (auto* transaction = std::get_if<HybridMaterializationTransaction>(&context_transaction_)) {
+        hybrid_abort_materialization(*transaction);
     }
     context_transaction_.emplace<std::monostate>();
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
@@ -788,18 +1136,133 @@ void ProgramImpl::fail_all_cleanup() noexcept {
         }
         invalidate_lane(lane);
     }
+    if (hybrid_) {
+        if (cleanup == ProgramCleanup::Shutdown) { save_hybrid_cache_for_shutdown(); }
+        if (device.transfer_stream != nullptr) {
+            (void)ninfer::wait_for_stream(device.transfer_stream);
+        }
+        hybrid_->clear();
+    }
+    // The orderly stop writes the catalogued continuations still resident to the disk tier before
+    // the release below drops their owners without writing them. A failure cleanup may leave state
+    // an invariant throw corrupted, and a CRC-valid page would keep it restorable, so only the
+    // orderly stop persists.
+    if (cleanup == ProgramCleanup::Shutdown) { flush_disk_tier(); }
     for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
         if (continuation_slots[index].role != ContinuationSlotRole::Free) {
             release_continuation_slot_best_effort(index);
         }
     }
     for (std::uint32_t index = 0; index < shared_prefix_capacity; ++index) {
-        if (shared_prefix_slots[index].role != SharedPrefixSlotRole::Catalogued) { continue; }
+        if (!is_live_shared_prefix_role(shared_prefix_slots[index].role)) { continue; }
         shared_prefix_states[index].active_references = 0;
         auto handle =
             ContractAccess::make_shared_prefix(this, index, shared_prefix_slots[index].generation);
         (void)release_shared_prefix(std::move(handle));
     }
+
+    // Every owner is gone now, so anything a store still holds is unreachable: a best-effort
+    // release declined an object whose state a thrown invariant left inconsistent. Left in place,
+    // it would keep an idle Engine from admitting the next request.
+    if (context_stores_idle()) { return std::nullopt; }
+    const qwen3_5::PhysicalUsageSnapshot leaked = physical_usage();
+    (void)rebuild_context_stores();
+    return leaked;
+}
+
+bool ProgramImpl::context_stores_idle() const noexcept {
+    const auto empty = [](const auto& store) { return store == nullptr || store->occupied() == 0; };
+    return physical_occupancy() == detail::PhysicalResources{} && empty(text_kv_pages) &&
+           empty(text_kv_addresses) && empty(backend_kv_pages) && empty(backend_kv_addresses) &&
+           empty(state_store);
+}
+
+// Replaces the context stores with empty ones of the same capacity. Destroying the old stores
+// returns their Device page leases and reservations, execution rows and Host KV allocations to the
+// pools through RAII; the Host StateImage pool, whose slots the store tracks by handle, is reset
+// explicitly. The page pools, execution tables, Vision loans and the Disk tier live outside the
+// stores and are untouched. Only valid once no owner, lane or context transaction remains.
+bool ProgramImpl::rebuild_context_stores() noexcept {
+    std::unique_ptr<LogicalKVPageStore> text_pages;
+    std::unique_ptr<KVAddressSpaceStore> text_addresses;
+    std::unique_ptr<LogicalKVPageStore> backend_pages;
+    std::unique_ptr<KVAddressSpaceStore> backend_addresses;
+    std::unique_ptr<HostKVExtentStore> extents;
+    std::unique_ptr<StateImageStore> states;
+    try {
+        text_pages     = std::make_unique<LogicalKVPageStore>(decoder->text_kv.page_pool(),
+                                                              text_kv_pages->capacity());
+        text_addresses = std::make_unique<KVAddressSpaceStore>(
+            *text_pages, decoder->text_kv.execution_tables(), text_kv_addresses->capacity(),
+            decoder->text_kv.execution_tables().logical_page_capacity());
+        if (qwen3_5::PagedKVCache* backend = backend_kv_cache()) {
+            backend_pages     = std::make_unique<LogicalKVPageStore>(backend->page_pool(),
+                                                                     backend_kv_pages->capacity());
+            backend_addresses = std::make_unique<KVAddressSpaceStore>(
+                *backend_pages, backend->execution_tables(), backend_kv_addresses->capacity(),
+                backend->execution_tables().logical_page_capacity());
+        }
+        if (host_kv_extents) {
+            extents = std::make_unique<HostKVExtentStore>(*host_kv_arena,
+                                                          host_kv_extents->descriptor_capacity());
+        }
+        states = std::make_unique<StateImageStore>(*state_images, host_state_images.get(),
+                                                   state_store->capacity(),
+                                                   state_store->device_capacity());
+        // A Disk tier write may still read a Host replica of an old store.
+        if (disk_kv) { disk_kv->wait_idle(); }
+    } catch (...) { return false; }
+
+    // Copies still in flight may target pages about to return to the pools.
+    for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
+        (void)ninfer::wait_for_stream(compute_streams[rank]);
+        (void)ninfer::wait_for_stream(transfer_streams[rank]);
+    }
+
+    // Handles into the old stores must not alias objects of the new ones.
+    for (SequenceState& sequence : continuation_states) {
+        sequence.kv.reset();
+        sequence.state = {};
+        sequence.rewrite_state.reset();
+        sequence.reserved_state.reset();
+        sequence.tail_hidden               = {};
+        sequence.rewrite_checkpoint_hidden = {};
+        sequence.long_anchors.clear();
+        sequence.shared_prefix_references.clear();
+    }
+    for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
+        if (continuation_slots[index].role != ContinuationSlotRole::Free) {
+            retire_continuation_slot(index);
+        }
+    }
+    for (std::uint32_t index = 0; index < shared_prefix_capacity; ++index) {
+        shared_prefix_states[index] = SharedPrefixState{};
+        SharedPrefixSlot& slot      = shared_prefix_slots[index];
+        if (slot.role != SharedPrefixSlotRole::Free) {
+            slot.role = SharedPrefixSlotRole::Free;
+            if (++slot.generation == 0) { ++slot.generation; }
+        }
+    }
+
+    // Addresses hold reservations against the page pools, so they go before the pages.
+    backend_kv_addresses = std::move(backend_addresses);
+    text_kv_addresses    = std::move(text_addresses);
+    host_kv_extents      = std::move(extents);
+    backend_kv_pages     = std::move(backend_pages);
+    text_kv_pages        = std::move(text_pages);
+    state_store          = std::move(states);
+    if (host_state_images) { host_state_images->release_all(); }
+    // The hybrid prefix cache binds the stores by pointer; fail_all_cleanup already released
+    // every reference it held, so it is recreated empty against the new stores.
+    hybrid_lanes_.fill(HybridLaneState{});
+    if (hybrid_) {
+        hybrid_.reset();
+        try {
+            create_hybrid_prefix_cache(StartupObserver{});
+        } catch (...) { return false; }
+    }
+    advance_resource_revision();
+    return true;
 }
 
 

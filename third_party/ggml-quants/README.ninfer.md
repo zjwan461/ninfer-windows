@@ -7,15 +7,15 @@ marked `NInfer:` in the source. Q4_0's DP4A matrix product (`mmq-vec-dot.cuh`, t
 without integer tensor cores such as Tesla V100) takes its -8 offset term from the quantized
 activation instead of the block's FP16 sum, which overflows once 32 activations sum past 65504.
 IQ1_M, which llama.cpp multiplies on its vector kernels only, has a matrix tile loader
-(`mmq-load-tiles.cuh`) and Ampere-config entries copied from IQ2_S's: each row of eight grid
-values g with its ±1/8 shift becomes the int8 values 8g ± 1, each 16 values' scale d(2s + 1)/8,
-as in NInfer's own vector kernel. NInfer runs it for routed experts only.
+(`mmq-load-tiles.cuh`) and Ampere and Pascal config entries copied from IQ2_S's: each row of eight
+grid values g with its ±1/8 shift becomes the int8 values 8g ± 1, each 16 values' scale
+d(2s + 1)/8, as in NInfer's own vector kernel. NInfer runs it for routed experts only.
 PrismML's PTQ1_0 (GGML type 143: 128 ternary values in 28 bytes, five base-3 digits a byte and one
 binary16 scale; [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672) and
 [#29676](https://github.com/ggml-org/llama.cpp/pull/29676), both open) has its block struct in
 `ggml-common.h`, a matrix tile loader (`mmq-load-tiles.cuh`) that expands the digits to int8 values
--1, 0 and 1 with the block's scale as Q2_0's loader does, and Ampere-config entries copied from
-Q2_0's. NInfer runs it for dense products only. Products of up to eight tokens use NInfer's own
+-1, 0 and 1 with the block's scale as Q2_0's loader does, and Ampere and Pascal config entries copied
+from Q2_0's. NInfer runs it for dense products only. Products of up to eight tokens use NInfer's own
 PTQ1_0 kernel (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`).
 
 NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq.cuh`) and its
@@ -30,6 +30,13 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 [`1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3`](https://github.com/ggml-org/llama.cpp/commit/1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3)
 (PR #30103). It synchronizes before reusing the shared combine tile when
 `nbatch_combine != DKQ/2`, including the Turing 512-wide 16/32-column configurations.
+Outside the sparse form, the kernel's `KV_max` argument holds a window per query tile,
+`{first key block, block count}` (`FlashAttentionArgs::windows`, derived from the mask by
+`flash_attention_windows`): the tile runs that many key blocks from the first one, past the last
+block from block 0 again, so a sliding window's staging ring skips the blocks no row of the tile
+sees even where the window wraps around the ring. `flash_attn_ext_f16_process_tile` maps its block
+counter through the shift and `flash_attn_ext_f16_iter` takes the next block's index for the
+multi-stage preload.
 
 The local MMQ writeback supports BF16 Store and Accumulate. Split stream-K tiles retain FP32
 partials and the existing summation order, adding the residual before one final BF16 rounding.

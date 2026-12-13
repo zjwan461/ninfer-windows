@@ -20,9 +20,6 @@ class Parameter:
     inputs: tuple[str, ...] = ()
     direct_format: str = "bf16"
     residency: str = "text"
-    # The checkpoint-facing name the builder bound this parameter to (``lm_head.weight`` for
-    # ``text/output_head``), so a recipe can ask a GGUF source what its tensor stores.
-    source_name: str | None = None
 
     @property
     def projection(self) -> bool:
@@ -37,9 +34,22 @@ class Model:
     packing_groups: list[tuple[str, ...]] = field(default_factory=list)
     token_count: int = 0
     special_token_ids: tuple[int, ...] = ()
+    # Flash-Next slices bind local text layer i to this layer in the source checkpoint.
+    source_layers: tuple[int, ...] | None = None
+    # What a recipe changed in a source resource, recorded in the artifact's provenance.
+    resource_edits: dict = field(default_factory=dict)
+    # A component overlay (a loop adapter's): the text config of the base model whose artifact
+    # the engine attaches it to. None for an artifact.
+    overlay_target: dict | None = None
+
+    @property
+    def overlay(self) -> bool:
+        return self.overlay_target is not None
 
     @property
     def config(self) -> dict:
+        if self.overlay_target is not None:
+            return self.overlay_target
         return self.components["text"]["config"]
 
     def add(self, parameter: Parameter) -> None:

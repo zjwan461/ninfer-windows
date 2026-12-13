@@ -4,6 +4,7 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
 #include "core/device.h"
+#include "runtime/contract/draft_sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::detail {
@@ -67,22 +69,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
         DecodeGraphProfile& profile = family.profiles[profile_index];
         if (topology.installed_profile != profile_index) {
-            if (topology.updatable) {
-                try {
-                    topology.executable.update(profile.definition);
-                } catch (const std::exception& error) {
-                    // Not every profile of a class captures the same kernel sequence: an attention
-                    // route can change inside the range, and a block format without an integer
-                    // kernel takes a different product at different widths. CUDA refuses to patch
-                    // one executable into the other, so this class stops sharing and instantiates
-                    // per profile - slower to build, identical at run time.
-                    (void)error;
-                    topology.updatable = false;
-                    topology.executable.instantiate(profile.definition);
-                }
-            } else {
-                topology.executable.instantiate(profile.definition);
-            }
+            topology.executable.update(profile.definition);
             topology.installed_profile = profile_index;
         }
         topology.executable.upload(device.stream);
@@ -97,8 +84,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
                     first_profile = i;
                     install_and_upload(topology, i);
 
-                    DecodeGraphProfile& profile = family.profiles[i];
-                    prepare(profile.min_execution_frontier, profile.batch_size);
+                    prepare(family.profiles[i]);
                     device.synchronize();
                     topology.executable.launch(device.stream);
                     device.synchronize();
@@ -121,11 +107,17 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    // Captures cover the rounds of at most kMaximumGraphRows rows; a speculative backend never runs
+    // more (kMaximumSpeculativeRows).
+    const std::uint32_t capture_rows = graph_rows(max_concurrency);
 
     std::array<StateImageHandle, kMaximumConcurrency> capture_states{};
-    for (std::uint32_t row = 0; row < max_concurrency; ++row) {
-        std::optional<StateImageHandle> state = state_store->reserve_reset(device.stream);
-        if (!state) { throw std::bad_alloc(); }
+    for (std::uint32_t row = 0; row < capture_rows; ++row) {
+        std::optional<StateImageHandle> state = state_store->reserve_reset(compute_streams);
+        if (!state) {
+            throw ninfer::ContextCacheExhausted(
+                "Device StateImage store cannot provide a CUDA Graph capture state");
+        }
         capture_states[row] = *state;
     }
     const auto capture_state_slot = [&](std::uint32_t row) {
@@ -141,24 +133,27 @@ void ProgramImpl::prepare_graphs() {
                                           const char* label) {
         DeviceKVPagePool& pool       = cache.page_pool();
         KVExecutionTablePool& tables = cache.execution_tables();
-        if (pool.capacity_pages() < max_concurrency) {
+        if (pool.capacity_pages() < capture_rows) {
             throw std::invalid_argument(std::string(label) +
                                         " cannot provide one Paged KV page per concurrent request");
         }
-        allocations.reserve(max_concurrency);
-        for (std::uint32_t row = 0; row < max_concurrency; ++row) {
+        allocations.reserve(capture_rows);
+        for (std::uint32_t row = 0; row < capture_rows; ++row) {
             std::optional<KVAddressSpaceHandle> allocation =
-                addresses.create_active(1, static_cast<std::int32_t>(row));
-            if (!allocation) { throw std::bad_alloc(); }
+                addresses.create_active(1, static_cast<std::int32_t>(row), compute_streams);
+            if (!allocation) {
+                throw ninfer::ContextCacheExhausted(
+                    "KV address space cannot provide a CUDA Graph capture entry");
+            }
             allocations.push_back(*allocation);
-            addresses.ensure_mapped_to_tokens(*allocation, 1, device.stream);
+            addresses.ensure_mapped_to_tokens(*allocation, 1, compute_streams);
 
             // Capture profiles exercise arbitrary context envelopes. Repeating each row's private
             // page across its temporary table keeps every dummy read/write address valid without
             // reserving C full contexts solely for graph construction.
             tables.publish_repeated(addresses.execution_row(*allocation).handle(),
                                     addresses.physical_page(*allocation, 0),
-                                    tables.logical_page_capacity(), device.stream);
+                                    tables.logical_page_capacity(), compute_streams);
         }
     };
     reserve_capture_rows(decoder->text_kv, *text_kv_addresses, text_capture_allocations,
@@ -198,10 +193,11 @@ void ProgramImpl::prepare_graphs() {
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 pages.push_back(addresses.physical_page(allocations[row], 0));
             }
-            cache.page_pool().zero_pages(pages, device.stream);
+            cache.page_pool().zero_pages(pages, compute_streams);
         };
-    const auto prepare_representative = [&](std::uint32_t frontier, std::uint32_t batch_size) {
-        if (batch_size == 0 || batch_size > max_concurrency) {
+    const auto prepare_representative = [&](std::uint32_t frontier, std::uint32_t batch_size,
+                                            std::uint32_t verify_window) {
+        if (batch_size == 0 || batch_size > capture_rows) {
             throw std::logic_error("CUDA Graph representative batch is invalid");
         }
         work.reset();
@@ -217,7 +213,7 @@ void ProgramImpl::prepare_graphs() {
                                batch_size);
         }
         for (std::uint32_t row = 0; row < batch_size; ++row) {
-            state_images->zero_slot(capture_state_slot(row), device.stream);
+            state_images->zero_slot(capture_state_slot(row), compute_streams);
             if (dflash) {
                 const Tensor pending =
                     dflash->pending_features.slice(2, static_cast<std::int32_t>(row), 1);
@@ -231,17 +227,34 @@ void ProgramImpl::prepare_graphs() {
                            checked_i32(frontier, "graph representative MTP position"));
         }
         if (io.dflash_decode) {
-            *dflash_host_ingress       = {};
-            *dflash_host_egress        = {};
-            const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
-            const std::uint32_t width  = draft_window + 1U;
+            *dflash_host_ingress         = {};
+            *dflash_host_egress          = {};
+            const std::uint32_t verified = verify_window != 0 ? verify_window : draft_window;
+            const std::uint32_t extent   = std::min(verified, capacity - frontier - 1U);
+            const std::uint32_t width    = verified + 1U;
+            // A copy family reads a one-hot copy payload for every row; the neural drafter still
+            // proposes at the draft window.
+            for (std::uint32_t row = 0; row < batch_size; ++row) {
+                dflash_host_ingress->copy_rows[row] = 1;
+                for (std::uint32_t step = 0; step < verified; ++step) {
+                    const auto base = row * verified * ops::kSparseSpeculativeCandidates +
+                                      step * ops::kSparseSpeculativeCandidates;
+                    dflash_host_ingress->ngram_q[base] = 1.0F;
+                    for (std::uint32_t slot = 0; slot < ops::kSparseSpeculativeCandidates; ++slot) {
+                        dflash_host_ingress->ngram_candidates[base + slot] =
+                            static_cast<TokenId>(slot);
+                    }
+                }
+            }
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 dflash_host_ingress->anchors[row] = 0;
                 dflash_host_ingress->execution_frontiers[row] =
                     checked_i32(frontier, "graph representative DFlash frontier");
                 dflash_host_ingress->context_frontiers[row] =
                     checked_i32(frontier, "graph representative DFlash context frontier");
-                dflash_host_ingress->proposal_valid_columns[row] = static_cast<std::int32_t>(width);
+                // A narrower neural width drafts only its own columns.
+                dflash_host_ingress->proposal_valid_columns[row] =
+                    static_cast<std::int32_t>(std::min(verified, draft_window) + 1U);
                 dflash_host_ingress->proposal_extents[row] = static_cast<std::int32_t>(extent);
                 dflash_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
@@ -259,12 +272,11 @@ void ProgramImpl::prepare_graphs() {
             }
         }
         if (io.mtp_decode) {
-            *mtp_host_ingress          = {};
-            *mtp_host_egress           = {};
-            // Representative rounds use the MTP-only width K+1 (the verify drafts are the
-            // proposal), packed with the same exact strides as decode_mtp_batch.
-            const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
-            const std::uint32_t width  = draft_window + 1U;
+            *mtp_host_ingress            = {};
+            *mtp_host_egress             = {};
+            const std::uint32_t verified = verify_window != 0 ? verify_window : draft_window;
+            const std::uint32_t extent   = std::min(verified, capacity - frontier - 1U);
+            const std::uint32_t width    = verified + 1U;
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 mtp_host_ingress->anchors[row] = 0;
                 mtp_host_ingress->base_frontiers[row] =
@@ -274,8 +286,8 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->current_extents[row] = static_cast<std::int32_t>(extent);
                 mtp_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
-                for (std::uint32_t step = 0; step < draft_window; ++step) {
-                    mtp_host_ingress->current_drafts[row * draft_window + step] = 0;
+                for (std::uint32_t step = 0; step < verified; ++step) {
+                    mtp_host_ingress->current_drafts[row * verified + step] = 0;
                 }
                 for (std::uint32_t column = 0; column < width; ++column) {
                     mtp_host_ingress->target_rope_positions[row * width + column] =
@@ -288,6 +300,8 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->state_destination_slots[row] = capture_state_slot(row);
                 mtp_host_ingress->rope_deltas[row]             = 0;
                 mtp_host_ingress->sampling[row]                = {};
+                mtp_host_ingress->draft_sampling[row] =
+                    runtime::draft_sampling(ops::SamplingConfig{});
             }
         }
         if (io.ordinary) {
@@ -297,6 +311,8 @@ void ProgramImpl::prepare_graphs() {
                 ordinary_host_ingress->tokens[row] = 0;
                 ordinary_host_ingress->cache_positions[row] =
                     checked_i32(frontier, "graph representative ordinary position");
+                ordinary_host_ingress->sample_positions[row] =
+                    checked_i32(frontier + 1U, "graph representative ordinary sample position");
                 ordinary_host_ingress->rope_positions[row] =
                     checked_i32(frontier, "graph representative ordinary RoPE position");
                 ordinary_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
@@ -310,24 +326,36 @@ void ProgramImpl::prepare_graphs() {
         return execution::ExecutionCore{device,
                                         parameters,
                                         work,
-                                        state_images->linear(),
+                                        state_images->linear(0),
                                         replay_records ? &*replay_records : nullptr,
                                         io,
                                         prefill_hidden,
                                         prefill_chunk,
-                                        proposal_head};
+                                        proposal_head,
+                                        stage_runtime.get(),
+                                        rope_yarn,
+                                        fast_prefill_kernel,
+                                        mtp_attention_window, experts.get(), steering.get(),
+                                        read_ahead.get(), weight_ahead.get()};
     };
 
+    const auto& text_attention = *parameters.model.config().text.attention;
+    const ops::AttentionHeadGeometry attention_geometry{
+        static_cast<std::int32_t>(text_attention.head_dim),
+        static_cast<std::int32_t>(text_attention.num_attention_heads),
+        static_cast<std::int32_t>(text_attention.num_key_value_heads)};
+
     if (speculative_backend == SpeculativeBackend::None) {
-        const auto ordinary_profiles = ordinary_graph_profiles(capacity);
+        const auto ordinary_profiles =
+            ordinary_graph_profiles(capacity, attention_geometry, kv_storage);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
-        const std::uint32_t ordinary_batch_limit = max_concurrency;
+        const std::uint32_t ordinary_batch_limit = capture_rows;
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
             *ordinary_host_egress, state_images->continuation_hidden_store()};
         const GraphExecutionProfile code_warm = ordinary_profiles.front();
-        prepare_representative(code_warm.min, 1);
+        prepare_representative(code_warm.min, 1, 0);
         device.synchronize();
         execution::ordinary_decode_batch(ordinary_state, 1, {code_warm.min + 1, code_warm.max + 1},
                                          nullptr);
@@ -353,135 +381,210 @@ void ProgramImpl::prepare_graphs() {
     }
 
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        const auto planned_profiles = mtp_graph_profiles(capacity, draft_window);
-        validate_graph_profiles(planned_profiles, capacity - 1, "MTP");
-        execution::MtpBatchContext mtp_state{execution_core(),
-                                             decoder->text_kv,
-                                             *decoder->mtp_cache(),
-                                             *io.mtp_decode,
-                                             *mtp_host_ingress,
-                                             *mtp_host_egress,
-                                             state_images->continuation_hidden_store()};
-        const GraphExecutionProfile code_warm = planned_profiles.front();
-        mtp_state.execution.replay_records = round_replay_records(draft_window + 1U);
-        prepare_representative(code_warm.min, 1);
-        device.synchronize();
-        execution::mtp_decode_batch(
-            mtp_state, 1, draft_window + 1U, draft_window,
-            mtp_causal_attention_envelopes(code_warm.max, draft_window, draft_window, capacity),
-            nullptr);
-        device.synchronize();
+        // Adaptive MTP selects among the widths from mtp_minimum_adaptive_window up, so each gets
+        // its own graphs; a width is its own topology, since its kernels have other shapes.
+        const std::uint32_t first_window = mtp_policy == MtpDraftPolicy::Adaptive
+                                               ? mtp_minimum_adaptive_window(draft_window)
+                                               : draft_window;
+        // A width's planned classes stay below this stride, so no two widths share a class.
+        constexpr std::uint32_t kMtpClassesPerWidth = 64;
+        for (std::uint32_t verify_window = first_window; verify_window <= draft_window;
+             ++verify_window) {
+            const auto planned_profiles = mtp_graph_profiles(capacity, verify_window, draft_window,
+                                                             attention_geometry, kv_storage);
+            validate_graph_profiles(planned_profiles, capacity - 1, "MTP");
+            for (const GraphExecutionProfile& planned : planned_profiles) {
+                if (planned.topology_class >= kMtpClassesPerWidth) {
+                    throw std::logic_error("MTP graph profiles exceed the classes of one width");
+                }
+            }
+            qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
+            execution::MtpBatchContext mtp_state{execution_core(),
+                                                 decoder->text_kv,
+                                                 *decoder->mtp_cache(),
+                                                 frame,
+                                                 *mtp_host_ingress,
+                                                 *mtp_host_egress,
+                                                 state_images->continuation_hidden_store()};
+            mtp_state.sampled_drafts              = gumbel_sampling;
+            const GraphExecutionProfile code_warm = planned_profiles.front();
+            prepare_representative(code_warm.min, 1, verify_window);
+            device.synchronize();
+            execution::mtp_decode_batch(mtp_state, 1, verify_window, draft_window,
+                                        mtp_causal_attention_envelopes(code_warm.max, verify_window,
+                                                                       draft_window, capacity),
+                                        nullptr);
+            device.synchronize();
 
-        // One family per round width: K+1 for MTP-only rounds and, with n-gram drafts, V+1. A
-        // separate family keeps each width's executable installed across alternating rounds.
-        const auto capture_family = [&](DecodeGraphFamily& family, std::uint32_t verify_drafts) {
-            mtp_state.execution.replay_records = round_replay_records(verify_drafts + 1U);
-            family.profiles.reserve(planned_profiles.size() * max_concurrency);
-            for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
-                const auto batch_profiles =
-                    verify_drafts == draft_window
-                        ? planned_profiles
-                        : mtp_wide_graph_profiles(capacity, draft_window, verify_drafts,
-                                                  batch_size, text_attention_geometry(parameters),
-                                                  kv_storage);
-                validate_graph_profiles(batch_profiles, capacity - 1, "MTP wide");
-                for (const GraphExecutionProfile planned : batch_profiles) {
+            mtp_graphs.profiles.reserve(mtp_graphs.profiles.size() +
+                                        planned_profiles.size() * capture_rows);
+            for (std::uint32_t batch_size = 1; batch_size <= capture_rows; ++batch_size) {
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    mtp_graphs.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = mtp_graphs.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.verify_window          = verify_window;
+                    profile.topology_class =
+                        (verify_window * kMtpClassesPerWidth + planned.topology_class) *
+                            capture_rows +
+                        (batch_size - 1U);
+                    execution::capture_mtp_decode_batch(
+                        mtp_state, static_cast<std::int32_t>(batch_size), verify_window,
+                        draft_window,
+                        mtp_causal_attention_envelopes(planned.max, verify_window, draft_window,
+                                                       capacity),
+                        profile.definition);
+                }
+            }
+        }
+        if (ngram_draft_window != 0) {
+            // Copy rounds verify at the ngram window and propose the draft window, on the same
+            // frame viewed at that width. Above 15 drafts only one request may be active.
+            const std::uint32_t verify_window = ngram_draft_window;
+            const std::uint32_t batch_limit   = verify_window > 15U ? 1U : capture_rows;
+            const auto planned_profiles = mtp_graph_profiles(capacity, verify_window, draft_window,
+                                                             attention_geometry, kv_storage);
+            validate_graph_profiles(planned_profiles, capacity - 1, "ngram MTP");
+            qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
+            execution::MtpBatchContext mtp_state{execution_core(),
+                                                 decoder->text_kv,
+                                                 *decoder->mtp_cache(),
+                                                 frame,
+                                                 *mtp_host_ingress,
+                                                 *mtp_host_egress,
+                                                 state_images->continuation_hidden_store()};
+            mtp_state.sampled_drafts              = gumbel_sampling;
+            const GraphExecutionProfile code_warm = planned_profiles.front();
+            prepare_representative(code_warm.min, 1, verify_window);
+            device.synchronize();
+            execution::mtp_decode_batch(mtp_state, 1, verify_window, draft_window,
+                                        mtp_causal_attention_envelopes(code_warm.max, verify_window,
+                                                                       draft_window, capacity),
+                                        nullptr);
+            device.synchronize();
+
+            ngram_graphs.profiles.reserve(planned_profiles.size() * batch_limit);
+            for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    ngram_graphs.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = ngram_graphs.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.verify_window          = verify_window;
+                    profile.topology_class =
+                        planned.topology_class * capture_rows + (batch_size - 1U);
+                    execution::capture_mtp_decode_batch(
+                        mtp_state, static_cast<std::int32_t>(batch_size), verify_window,
+                        draft_window,
+                        mtp_causal_attention_envelopes(planned.max, verify_window, draft_window,
+                                                       capacity),
+                        profile.definition);
+                }
+            }
+        }
+    }
+    if (is_masked_draft_backend(speculative_backend)) {
+        // Neural rounds verify at each width they may select (the draft window, and its half under
+        // --adaptive-mtp), copy rounds at the ngram window. A width is its own topology, since its
+        // kernels have other shapes.
+        std::vector<std::pair<bool, std::uint32_t>> windows;
+        for (const std::uint32_t window :
+             masked_neural_windows(draft_window, mtp_policy == MtpDraftPolicy::Adaptive)) {
+            windows.emplace_back(false, window);
+        }
+        if (ngram_draft_window != 0) { windows.emplace_back(true, ngram_draft_window); }
+        // A width's planned classes stay below this stride, so no two widths share a class.
+        constexpr std::uint32_t kMaskedClassesPerWidth = 64;
+        for (const auto& [copy, family_window] : windows) {
+            // Each family verifies at its own window, on the one frame viewed at that width. A
+            // batch>1 copy round also runs the drafter so rows without a copy keep their neural
+            // proposal.
+            DecodeGraphFamily& family         = copy ? ngram_graphs : dflash_graphs;
+            const std::uint32_t batch_limit   = copy && family_window > 15U ? 1U : capture_rows;
+            const auto batch_one_profiles =
+                dflash_graph_profiles(speculative_backend, capacity, family_window, 1);
+            validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
+            execution::DFlashBatchContext dflash_state{execution_core(),
+                                                       decoder->text_kv,
+                                                       *dflash,
+                                                       *io.dflash_decode,
+                                                       *dflash_host_ingress,
+                                                       *dflash_host_egress,
+                                                       state_images->continuation_hidden_store()};
+            dflash_state.ngram = copy;
+            // A neural round drafts at its own width; a copy round's drafter at the draft window.
+            dflash_state.neural_proposal_drafts   = copy ? draft_window : family_window;
+            const GraphExecutionProfile code_warm = batch_one_profiles.front();
+            const ops::CausalAttentionExecutionEnvelope code_warm_target{
+                1,
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    capacity, static_cast<std::uint64_t>(code_warm.max) + family_window + 1ULL))};
+            prepare_representative(code_warm.min, 1, family_window);
+            device.synchronize();
+            execution::dflash_decode_batch(dflash_state, 1, family_window,
+                                           dflash_envelopes(code_warm.min, code_warm.max),
+                                           code_warm_target, nullptr);
+            device.synchronize();
+
+            family.profiles.reserve(family.profiles.size() +
+                                    batch_one_profiles.size() * batch_limit);
+            for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
+                const auto planned_profiles =
+                    batch_size == 1 ? batch_one_profiles
+                                    : dflash_graph_profiles(speculative_backend, capacity,
+                                                            family_window, batch_size);
+                validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    if (planned.topology_class >= kMaskedClassesPerWidth) {
+                        throw std::logic_error(
+                            "DFlash graph profiles exceed the classes of one width");
+                    }
                     family.profiles.emplace_back();
                     DecodeGraphProfile& profile    = family.profiles.back();
                     profile.batch_size             = batch_size;
                     profile.min_execution_frontier = planned.min;
                     profile.max_execution_frontier = planned.max;
+                    profile.verify_window          = family_window;
                     profile.topology_class =
-                        planned.topology_class * max_concurrency + (batch_size - 1U);
-                    execution::capture_mtp_decode_batch(
-                        mtp_state, static_cast<std::int32_t>(batch_size), verify_drafts + 1U,
-                        draft_window,
-                        mtp_causal_attention_envelopes(planned.max, verify_drafts, draft_window,
-                                                       capacity),
+                        (family_window * kMaskedClassesPerWidth + planned.topology_class) *
+                            capture_rows +
+                        (batch_size - 1U);
+                    const ops::CausalAttentionExecutionEnvelope target_envelope{
+                        1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                               capacity,
+                               static_cast<std::uint64_t>(planned.max) + family_window + 1ULL))};
+
+                    execution::capture_dflash_decode_batch(
+                        dflash_state, static_cast<std::int32_t>(batch_size), family_window,
+                        dflash_envelopes(planned.min, planned.max), target_envelope,
                         profile.definition);
                 }
             }
-        };
-        capture_family(mtp_graphs, draft_window);
-        if (verify_window > draft_window) {
-            // Load the wide routes' modules before capturing them.
-            mtp_state.execution.replay_records = round_replay_records(verify_window + 1U);
-            prepare_representative(code_warm.min, 1);
-            device.synchronize();
-            execution::mtp_decode_batch(
-                mtp_state, 1, verify_window + 1U, draft_window,
-                mtp_causal_attention_envelopes(code_warm.max, verify_window, draft_window,
-                                               capacity),
-                nullptr);
-            device.synchronize();
-            capture_family(mtp_wide_graphs, verify_window);
-        }
-    }
-    if (is_masked_draft_backend(speculative_backend)) {
-        const auto batch_one_profiles =
-            dflash_graph_profiles(speculative_backend, capacity, draft_window, 1);
-        validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
-        execution::DFlashBatchContext dflash_state{execution_core(),
-                                                   decoder->text_kv,
-                                                   *dflash,
-                                                   *io.dflash_decode,
-                                                   *dflash_host_ingress,
-                                                   *dflash_host_egress,
-                                                   state_images->continuation_hidden_store()};
-        const GraphExecutionProfile code_warm = batch_one_profiles.front();
-        const ops::CausalAttentionExecutionEnvelope code_warm_target{
-            1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                   capacity, static_cast<std::uint64_t>(code_warm.max) + draft_window + 1ULL))};
-        prepare_representative(code_warm.min, 1);
-        device.synchronize();
-        execution::dflash_decode_batch(dflash_state, 1, draft_window,
-                                       dflash_envelopes(code_warm.min, code_warm.max, draft_window),
-                                       code_warm_target, nullptr);
-        device.synchronize();
-
-        dflash_graphs.profiles.reserve(batch_one_profiles.size() * max_concurrency);
-        for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
-            const auto planned_profiles = batch_size == 1
-                                              ? batch_one_profiles
-                                              : dflash_graph_profiles(speculative_backend, capacity,
-                                                                      draft_window, batch_size);
-            validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
-            for (const GraphExecutionProfile planned : planned_profiles) {
-                dflash_graphs.profiles.emplace_back();
-                DecodeGraphProfile& profile    = dflash_graphs.profiles.back();
-                profile.batch_size             = batch_size;
-                profile.min_execution_frontier = planned.min;
-                profile.max_execution_frontier = planned.max;
-                profile.topology_class =
-                    planned.topology_class * max_concurrency + (batch_size - 1U);
-                const ops::CausalAttentionExecutionEnvelope target_envelope{
-                    1,
-                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                        capacity, static_cast<std::uint64_t>(planned.max) + draft_window + 1ULL))};
-
-                execution::capture_dflash_decode_batch(
-                    dflash_state, static_cast<std::int32_t>(batch_size), draft_window,
-                    dflash_envelopes(planned.min, planned.max, draft_window), target_envelope,
-                    profile.definition);
-            }
         }
     }
 
+    const auto prepare_profile = [&](const DecodeGraphProfile& profile) {
+        prepare_representative(profile.min_execution_frontier, profile.batch_size,
+                               profile.verify_window);
+    };
     if (!ordinary_graphs.profiles.empty()) {
-        instantiate_graph_family(ordinary_graphs, "ordinary", device, prepare_representative);
+        instantiate_graph_family(ordinary_graphs, "ordinary", device, prepare_profile);
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        instantiate_graph_family(mtp_graphs, "MTP", device, prepare_representative);
-        if (!mtp_wide_graphs.profiles.empty()) {
-            instantiate_graph_family(mtp_wide_graphs, "MTP wide", device, prepare_representative);
-        }
+        instantiate_graph_family(mtp_graphs, "MTP", device, prepare_profile);
     }
     if (is_masked_draft_backend(speculative_backend)) {
-        instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_representative);
+        instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_profile);
+    }
+    if (!ngram_graphs.profiles.empty()) {
+        instantiate_graph_family(ngram_graphs, "ngram", device, prepare_profile);
     }
 
     clear_stable_controls();
-    state_images->zero_all(device.stream);
+    state_images->zero_all(compute_streams);
     if (dflash) {
         CUDA_CHECK(cudaMemsetAsync(dflash->prefill_features.data, 0,
                                    dflash->prefill_features.bytes(), device.stream));
@@ -492,7 +595,7 @@ void ProgramImpl::prepare_graphs() {
     }
     CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
     device.synchronize();
-    for (std::uint32_t row = 0; row < max_concurrency; ++row) {
+    for (std::uint32_t row = 0; row < capture_rows; ++row) {
         if (!state_store->release(capture_states[row])) {
             throw std::logic_error("CUDA Graph capture StateImage could not be released");
         }

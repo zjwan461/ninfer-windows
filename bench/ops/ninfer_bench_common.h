@@ -11,8 +11,8 @@
 // a same-topology payload control, and only the profiler evidence needed for the
 // concrete kernel question.
 
-#include "core/arena.h"
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 
 #include <cuda_runtime.h>
 
@@ -22,15 +22,91 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace ninfer::bench {
 
-constexpr double kRooflineGBs = 1792.0; // RTX 5090 GDDR7 bandwidth roofline.
+// ---- Device-derived hardware ceilings ---------------------------------------------------------
+//
+// This harness was written against upstream's RTX 5090 target and carried its ceilings as
+// literals: 1792 GB/s DRAM, 1674.5 GB/s sustained read, and the GB202 FP8 tensor peaks. On the
+// sm_86 fork target those overstate DRAM bandwidth by 1.91x, so every DRAM_%, READ_%, mem_% and
+// TC_% column printed by a bench binary is wrong by that factor on the hardware this fork exists
+// to serve. Derive the DRAM spec from the device itself and keep measured per-architecture
+// ceilings beside it.
+//
+// The sm_86 figures are measured on an RTX 3090 (82 SM, 1695 MHz boost, 384-bit GDDR6X):
+// sustained read from tools/hbm_bandwidth_probe.cu, tensor peaks from a register-resident MMA
+// issue-rate probe. Measured integer rates run about 18% above the GA102 whitepaper's dense
+// figures, which are quoted at a lower clock; the float rates match it.
+struct DeviceSpecs {
+    double dram_spec_gbs      = 0.0;
+    double sustained_read_gbs = 0.0;
+    double bf16_f32acc_tflops = 0.0; // BF16 MMA, f32 accumulate — what the A16 routes issue.
+    double int8_tops          = 0.0; // s8 MMA, s32 accumulate — what mma_s8 issues.
+    double fp8_f16acc_tflops  = 0.0; // NaN where the architecture has no FP8 tensor path.
+    double fp8_f32acc_tflops  = 0.0;
+    const char* reference     = "unknown";
+};
 
-inline std::uint16_t f32_to_bf16(float f) {
+inline const DeviceSpecs& device_specs() {
+    static const DeviceSpecs specs = [] {
+        DeviceSpecs out;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) { return out; }
+        // cudaDeviceProp lost its memory-clock fields in CUDA 13; the attribute queries survive
+        // both toolkits, so ask for them that way rather than through the struct.
+        int clock_khz = 0;
+        int bus_bits  = 0;
+        int major     = 0;
+        int minor     = 0;
+        if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device) !=
+                cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) !=
+                cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) !=
+                cudaSuccess) {
+            return out;
+        }
+        // The reported memory clock is the single-data-rate figure; GDDR transfers on both edges.
+        out.dram_spec_gbs =
+            2.0 * static_cast<double>(clock_khz) * 1.0e3 * (static_cast<double>(bus_bits) / 8.0) /
+            1.0e9;
+        const int arch = major * 10 + minor;
+        if (arch == 86) {
+            out.reference          = "RTX_3090";
+            out.sustained_read_gbs = 894.5;
+            out.bf16_f32acc_tflops = 70.7;
+            out.int8_tops          = 335.3;
+            out.fp8_f16acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+            out.fp8_f32acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+        } else if (arch >= 120) {
+            out.reference          = "RTX_5090";
+            out.sustained_read_gbs = 1674.5;
+            out.bf16_f32acc_tflops = std::numeric_limits<double>::quiet_NaN();
+            out.int8_tops          = std::numeric_limits<double>::quiet_NaN();
+            out.fp8_f16acc_tflops  = 838.0;
+            out.fp8_f32acc_tflops  = 419.0;
+        } else {
+            // Unmeasured architecture: the DRAM spec is still exact, the rest is not claimed.
+            // 0.93 is the sustained-read fraction both measured architectures land on.
+            out.reference          = "device-derived";
+            out.sustained_read_gbs = out.dram_spec_gbs * 0.93;
+            out.bf16_f32acc_tflops = std::numeric_limits<double>::quiet_NaN();
+            out.int8_tops          = std::numeric_limits<double>::quiet_NaN();
+            out.fp8_f16acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+            out.fp8_f32acc_tflops  = std::numeric_limits<double>::quiet_NaN();
+        }
+        return out;
+    }();
+    return specs;
+}
+
+__host__ __device__ inline std::uint16_t f32_to_bf16(float f) {
     std::uint32_t u;
     std::memcpy(&u, &f, 4);
     const std::uint32_t lsb = (u >> 16) & 1u;
@@ -38,13 +114,93 @@ inline std::uint16_t f32_to_bf16(float f) {
     return std::uint16_t(u >> 16);
 }
 
-// Device bf16 buffer filled with a small varied ramp (avoids all-zero special
-// paths; exact values are irrelevant to bandwidth). Returns an owning DeviceBuffer.
-inline DeviceBuffer make_bf16(std::size_t n) {
-    std::vector<std::uint16_t> h(n);
-    for (std::size_t i = 0; i < n; ++i) h[i] = f32_to_bf16(0.5f - float(i % 251) / 250.0f);
+namespace detail {
+
+__host__ __device__ inline std::uint32_t bench_fixture_hash32(std::uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+// A short repeating ramp is L2- and compression-friendly in a way real activations are not, which
+// can make a GEMM/attention schedule look faster on the bench than it is in the Engine. Every
+// element gets its own hash of (index, seed) instead, so no window of the buffer repeats.
+static __global__ void fill_bf16_uniform_kernel(std::uint16_t* values, std::size_t count,
+                                                std::uint32_t seed) {
+    const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        const std::uint32_t bits = bench_fixture_hash32(static_cast<std::uint32_t>(i) ^ seed);
+        const float u = static_cast<float>(bits >> 8) * (1.0f / 16777216.0f) - 0.5f;
+        values[i]     = f32_to_bf16(u);
+    }
+}
+
+static __global__ void fill_f32_uniform_kernel(float* values, std::size_t count, std::uint32_t seed,
+                                               float low, float high) {
+    const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        const std::uint32_t bits = bench_fixture_hash32(static_cast<std::uint32_t>(i) ^ seed);
+        values[i] = low + (high - low) * (static_cast<float>(bits >> 8) * (1.0f / 16777216.0f));
+    }
+}
+
+inline constexpr int kEvictionBlocks  = 1024;
+inline constexpr int kEvictionThreads = 256;
+
+// Reads every 16-byte vector of the eviction buffer. The store is guarded by a value the XOR of
+// arbitrary contents practically never reaches, so the loads cannot be elided and nothing is
+// written: the evicted lines leave L2 clean. The sink may alias the input.
+static __global__ void read_eviction_buffer_kernel(const uint4* input, std::size_t vectors,
+                                                   uint4* sink) {
+    uint4 value{};
+    for (auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < vectors;
+         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const uint4 loaded = input[i];
+        value.x ^= loaded.x;
+        value.y ^= loaded.y;
+        value.z ^= loaded.z;
+        value.w ^= loaded.w;
+    }
+    if (value.x == 0x9e3779b9u && value.y == 0x7f4a7c15u && value.z == 0x85ebca6bu &&
+        value.w == 0xc2b2ae35u) {
+        sink[blockIdx.x] = value;
+    }
+}
+
+} // namespace detail
+
+// Device FP32 buffer of pseudo-random values in [low, high), varied by element index and `seed`.
+inline DeviceBuffer make_f32(std::size_t n, std::uint32_t seed, float low = -0.5f,
+                             float high = 0.5f) {
+    DeviceBuffer d(n * sizeof(float));
+    if (n != 0) {
+        constexpr int block = 256;
+        const int grid = static_cast<int>(std::min<std::size_t>(4096, (n + block - 1) / block));
+        detail::fill_f32_uniform_kernel<<<grid, block>>>(static_cast<float*>(d.p), n, seed, low,
+                                                         high);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    return d;
+}
+
+// Device bf16 buffer filled with pseudo-random values in [-0.5, 0.5), varied by element index and
+// `seed` (avoids all-zero special paths; exact values are otherwise irrelevant to bandwidth or
+// timing). Returns an owning DeviceBuffer.
+inline DeviceBuffer make_bf16(std::size_t n, std::uint32_t seed = 0x9e3779b9u) {
     DeviceBuffer d(n * 2);
-    d.copy_from_host(h.data(), d.bytes);
+    if (n != 0) {
+        constexpr int block = 256;
+        const int grid = static_cast<int>(std::min<std::size_t>(4096, (n + block - 1) / block));
+        detail::fill_bf16_uniform_kernel<<<grid, block>>>(static_cast<std::uint16_t*>(d.p), n,
+                                                          seed);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     return d;
 }
 
@@ -54,10 +210,9 @@ inline DeviceBuffer make_zeros(std::size_t bytes) {
     return d;
 }
 
-// cudaDeviceProp memory-clock fields were removed in CUDA 13; the in-process
-// GB/s is informational anyway (ncu is the acceptance gate), so report against
-// the known RTX 5090 roofline constant.
-inline double device_peak_bw_gbs(int /*dev*/ = 0) { return kRooflineGBs; }
+// The in-process GB/s stays informational (ncu is the acceptance gate), but it now reports
+// against this device's own DRAM spec instead of a hardcoded RTX 5090 roofline.
+inline double device_peak_bw_gbs(int /*dev*/ = 0) { return device_specs().dram_spec_gbs; }
 
 struct ColdTiming {
     double median_us = 0.0;
@@ -180,8 +335,16 @@ inline ColdTiming measure_graph(const TimedGraph& graph, cudaStream_t stream, in
     return summarize_timings(std::move(samples));
 }
 
+// Evicts L2 before a cold sample by READING the caller's eviction buffer. Writing it (a memset)
+// left an L2-sized dirty working set whose write-back DRAM traffic was charged to the next
+// measured Op; reads leave only clean lines to drop. The buffer's contents are irrelevant.
 inline void flush_l2(DeviceBuffer& flush, cudaStream_t stream) {
-    CUDA_CHECK(cudaMemsetAsync(flush.p, 0xa5, flush.bytes, stream));
+    const std::size_t vectors = flush.bytes / sizeof(uint4);
+    if (vectors == 0) { return; }
+    detail::read_eviction_buffer_kernel<<<detail::kEvictionBlocks, detail::kEvictionThreads, 0,
+                                          stream>>>(static_cast<const uint4*>(flush.p), vectors,
+                                                    static_cast<uint4*>(flush.p));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class Launch>
@@ -400,7 +563,8 @@ inline void print_result(const char* tag, const Result& r) {
     std::printf(
         "%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s  (%.1f%% of %.0f GB/s "
         "roofline)\n",
-        tag, r.median_us, r.min_us, r.p95_us, r.gbs, r.gbs / kRooflineGBs * 100.0, kRooflineGBs);
+        tag, r.median_us, r.min_us, r.p95_us, r.gbs,
+        r.gbs / device_specs().dram_spec_gbs * 100.0, device_specs().dram_spec_gbs);
 }
 
 } // namespace ninfer::bench

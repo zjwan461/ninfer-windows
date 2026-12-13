@@ -79,7 +79,102 @@ struct PreprocessStats {
     [[nodiscard]] std::string summary() const;
 };
 
+// Gemma 4's media geometry (the release's processor_config.json): patches of `patch` pixels, an
+// average over pooling x pooling patches per soft token, and a soft-token budget per image and per
+// video frame out of kGemmaSoftTokenBudgets. A medium is resized, aspect kept, to the largest size
+// whose sides are multiples of pooling * patch within budget * pooling^2 patches.
+inline constexpr std::array<std::uint32_t, 5> kGemmaSoftTokenBudgets{70, 140, 280, 560, 1120};
+
+struct GemmaMediaOptions {
+    int patch                  = 16;
+    int pooling                = 3;
+    std::uint32_t image_tokens = 280;  // an image's budget at auto detail
+    std::uint32_t video_tokens = 70;   // a video frame's budget
+    std::uint32_t max_tokens   = 1120; // the server's bound on any budget (--vision-max-merged)
+    int frames                 = 32;   // video frames sampled, i * frames_in_video / 32
+};
+
+// The largest budget of kGemmaSoftTokenBudgets at most `bound`; throws when every one exceeds it.
+[[nodiscard]] std::uint32_t gemma_budget_at_most(std::uint64_t bound);
+
+// DeepSeek-V4.1's image preprocessing (the release's image_processor.py; processor_config.json
+// of the artifact's vision component): patches of `patch` pixels, `merge` x `merge` patches per
+// aligner row, an image upscaled to min_pixels before planning and shrunk until its span takes at
+// most max_tokens prompt positions (the release's budget, or --vision-max-merged below it); a
+// low-detail image takes at most a quarter of that. Images only.
+struct DeepSeekMediaOptions {
+    int patch                  = 14;
+    int merge                  = 3;
+    std::uint64_t min_pixels   = 295'936;
+    std::uint32_t max_tokens   = 1024;
+};
+
+// An image's plan: its pixel size after resizing (whole patches) and its aligner grid; the span
+// takes rows * (columns + 1) + 2 prompt positions.
+struct DeepSeekImagePlan {
+    int height = 0, width = 0, rows = 0, columns = 0;
+    [[nodiscard]] std::uint64_t span_tokens() const noexcept {
+        return std::uint64_t(rows) * (std::uint64_t(columns) + 1) + 2;
+    }
+};
+
+// plan_image_grid of an image of width x height pixels under a span budget of `budget` positions.
+[[nodiscard]] DeepSeekImagePlan deepseek_image_plan(int width, int height,
+                                                    const DeepSeekMediaOptions& options,
+                                                    std::uint32_t budget);
+
+// PIL's Image.resize with Resampling.BICUBIC of RGB bytes [height][width][3], exactly (its
+// fixed-point separable filter, 8-bit between the passes).
+[[nodiscard]] std::vector<std::uint8_t> pil_bicubic_resize(std::span<const std::uint8_t> rgb,
+                                                           int width, int height, int out_width,
+                                                           int out_height);
+
+// ImageOps.pad(image, (out_width, out_height), BICUBIC, color=(127, 127, 127)): the image resized
+// to fit with its aspect kept, centered on gray.
+[[nodiscard]] std::vector<std::uint8_t> deepseek_pad(std::span<const std::uint8_t> rgb, int width,
+                                                     int height, int out_width, int out_height);
+
+// Inkling 2's image preprocessing (the release's Inkling2ImageProcessor, llama.cpp's inkling2v;
+// processor_config.json of the artifact's vision component): patches of `patch` pixels, `merge` x
+// `merge` patches per prompt position, an image padded on its right and bottom to whole cells with
+// the raw value -1, values (x - 127.5) / 127.5. The release does not resize: an image of more than
+// max_tokens cells (the release's bound, or --vision-max-merged below it) is first resized, PIL
+// bicubic, to the aligned size llama.cpp bounds it to; a low-detail image takes at most a quarter
+// of that. Images only.
+struct InklingMediaOptions {
+    int patch                = 20;
+    int merge                = 2;
+    std::uint32_t max_tokens = 4096;
+};
+
+// An image's plan: its pixel size after any resize, and its patch grid (whole cells, the padding
+// past that size included).
+struct InklingImagePlan {
+    int width = 0, height = 0, grid_w = 0, grid_h = 0;
+    [[nodiscard]] std::uint64_t cells(int merge) const noexcept {
+        return std::uint64_t(grid_w / merge) * std::uint64_t(grid_h / merge);
+    }
+};
+
+// The plan of an image of width x height pixels under a budget of `budget` cells.
+[[nodiscard]] InklingImagePlan inkling_image_plan(int width, int height,
+                                                  const InklingMediaOptions& options,
+                                                  std::uint32_t budget);
+
+// The BF16 patches of RGB bytes [height][width][3] under `plan`: per patch of the row-major grid,
+// its channel, row and column values, the padding -1 before normalization.
+[[nodiscard]] std::vector<std::uint16_t> inkling_patches(std::span<const std::uint8_t> rgb,
+                                                         int width, int height,
+                                                         const InklingImagePlan& plan,
+                                                         const InklingMediaOptions& options);
+
 struct ProcessorOptions {
+    // Present for Gemma 4, whose media take its own geometry and placeholders.
+    std::optional<GemmaMediaOptions> gemma;
+    // Present for DeepSeek-V4.1, likewise.
+    std::optional<DeepSeekMediaOptions> deepseek;
+    // Present for Inkling 2, likewise.
+    std::optional<InklingMediaOptions> inkling;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
@@ -91,15 +186,26 @@ struct ProcessorOptions {
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
-    std::uint64_t max_raw_patches          = kMaximumPromptVisionRawPatches;
-    std::uint64_t max_vision_tokens        = kMaximumPromptVisionTokens;
+    // A prompt's media: at most the merged tokens and raw patches its context holds (the frontend
+    // sets them from max_context), and prepared patches of at most max_patch_bytes (the media
+    // live-byte capacity), since all of them stay referenced until the request's tower has run.
+    std::uint64_t max_raw_patches          = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t max_vision_tokens        = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t max_patch_bytes          = kDefaultMediaLiveBytes;
+    // Nonzero: Qwen4 video caps each two-frame group's spatial tokens, not the clip.
+    std::uint32_t video_group_tokens       = 0;
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;
 };
 
+// Clamps the smart-resize pixel ceilings so one image, or one two-frame video group, never
+// exceeds merged_tokens after resizing; oversized media downscales instead of being rejected.
+void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens);
+
 struct ProcessedInput {
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     std::vector<int> input_ids;
     std::vector<std::uint8_t> token_types;
     // Axis-major [3, input_ids.size()] in temporal, height, width order.
@@ -134,9 +240,22 @@ struct EncodedChat {
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
 };
 
+// The placeholder token an image and a video soft token is written as.
+struct MediaPads {
+    std::string_view image;
+    std::string_view video;
+};
+inline constexpr MediaPads kQwenMediaPads{"<|image_pad|>", "<|video_pad|>"};
+inline constexpr MediaPads kGemmaMediaPads{"<|image|>", "<|video|>"};
+// DeepSeek-V4.1 takes no video.
+inline constexpr MediaPads kDeepSeekMediaPads{"<｜deepseek_image｜>", "<｜deepseek_image｜>"};
+// Inkling 2 takes no video; its template writes the image token after <|content_image|>.
+inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_200054|>"};
+
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
-                     std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max());
+                     std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max(),
+                     MediaPads pads             = kQwenMediaPads);
 
 class Processor {
 public:

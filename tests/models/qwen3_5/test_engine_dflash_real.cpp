@@ -1,4 +1,6 @@
+#include "guarded_main.h"
 #include "ninfer/engine.h"
+#include "speculative_graft.h"
 #include "speculative_page_boundary.h"
 
 #include <algorithm>
@@ -19,7 +21,7 @@ ninfer::EngineOptions base_engine_options(const char* artifact) {
     options.kv_capacity    = ninfer::KvCapacityPolicy::explicit_capacity(128);
     options.prefill_chunk  = 128;
     options.kv_cache       = ninfer::KvCacheStorage::BFloat16;
-    options.use_cuda_graph = false;
+    options.cuda_graph_mode = ninfer::CudaGraphMode::Off;
     options.enable_vision  = false;
     return options;
 }
@@ -32,7 +34,7 @@ ninfer::EngineOptions dflash_engine_options(const char* artifact, ninfer::Propos
     options.speculative.backend       = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens  = 3;
     options.speculative.proposal_head = proposal;
-    options.use_cuda_graph            = true;
+    options.cuda_graph_mode           = ninfer::CudaGraphMode::On;
     options.context_cache.device_state_slots = 2;
     return options;
 }
@@ -373,7 +375,9 @@ int exercise_vision_dflash(const char* artifact, const std::vector<ninfer::Token
 
 } // namespace
 
-int main() {
+namespace {
+
+int run() {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
@@ -407,9 +411,13 @@ int main() {
         }
     }
 
-    ninfer::Engine engine(dflash_engine_options(artifact, ninfer::ProposalHead::Optimized, 4352));
+    ninfer::EngineOptions engine_options =
+        dflash_engine_options(artifact, ninfer::ProposalHead::Optimized, 4352);
+    ninfer::test::add_test_graft(engine_options);
+    ninfer::Engine engine(std::move(engine_options));
     if (const int result = verify_dflash_load(engine); result != 0) { return result; }
     ninfer::test::speculative_page_boundary(engine);
+    ninfer::test::speculative_graft(engine, ninfer::SpeculativeBackend::DFlash, 1);
     engine.reset_memory_peaks();
     const ninfer::GenerationResult dflash =
         engine.generate(engine.prepare_tokens(prompt), greedy_options(24, false));
@@ -439,3 +447,7 @@ int main() {
     std::cout << "ok\n";
     return 0;
 }
+
+} // namespace
+
+NINFER_GUARDED_TEST_MAIN(run)

@@ -10,40 +10,86 @@
 
 namespace ninfer::ops {
 
-__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
-
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-
-__device__ __forceinline__ float softplus(float x) { return (x > 20.0f) ? x : log1pf(expf(x)); }
-
 __device__ __forceinline__ float exp2_approx(float x) {
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
 
-// silu for a caller that rounds the result to bf16 immediately. Both halves of the accurate form
-// are expensive for a value about to lose 16 mantissa bits: expf compiles to a guarded slow path
-// and the divide to a Newton refinement.
-//
-// The exponential is folded onto the side that cannot overflow. 1 + exp(-x) exceeds 2^126 for x
-// below -87.34, and __fdividef returns zero past that, so the unfolded form loses the tail; written
-// this way the divisor stays in [1, 2], where __fdividef carries its documented 2 ulp.
-//
-// __expf rather than exp2_approx: the documented error bound belongs to the intrinsic, and folding
-// the log2(e) scale in by hand would put a rounding of its own in front of it.
-__device__ __forceinline__ float silu_approx(float x) {
-    const float e = __expf(-fabsf(x));
-    const float r = __fdividef(1.0f, 1.0f + e);
-    return (x >= 0.0f ? x : x * e) * r;
+__device__ __forceinline__ float log2_approx(float x) {
+    float y;
+    asm("lg2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+inline constexpr float kLog2e = 1.4426950408889634f;
+inline constexpr float kLn2   = 0.6931471805599453f;
+
+#if defined(NINFER_SFU_SIGMOID_SILU) && NINFER_SFU_SIGMOID_SILU
+// sigmoid and silu on the special function unit (the NINFER_SFU_SIGMOID_SILU build option):
+// ex2.approx and a correctly rounded reciprocal instead of expf and a divide. A large negative x
+// sends the exponential to +inf and the reciprocal to zero, the limits of both functions.
+__device__ __forceinline__ float sigmoid(float x) {
+    return __frcp_rn(1.0f + exp2_approx(-x * kLog2e));
+}
+
+__device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
+#else
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+#endif
+
+#if defined(NINFER_SFU_SOFTPLUS) && NINFER_SFU_SOFTPLUS
+// softplus on the special function unit (the NINFER_SFU_SOFTPLUS build option): ln 2 times
+// lg2(1 + 2^(x log2 e)). Where e^x is small, forming 1 + e^x in FP32 would round most of it away,
+// and those inputs are the slow decays of long-memory GDN heads, so that range takes the log1p
+// series instead.
+__device__ __forceinline__ float softplus(float x) {
+    if (x > 20.0f) { return x; }
+    const float t = exp2_approx(x * kLog2e);
+    if (t < 0.0625f) {
+        return t * (1.0f - t * (0.5f - t * (1.0f / 3.0f - t * (0.25f - t * 0.2f))));
+    }
+    return kLn2 * log2_approx(1.0f + t);
+}
+#else
+__device__ __forceinline__ float softplus(float x) { return (x > 20.0f) ? x : log1pf(expf(x)); }
+#endif
+
+// A linear projection's accumulator added onto the bf16 residual stream. The NINFER_BF16_RESIDUAL_ADD
+// build option rounds the accumulator to bf16 and adds in bf16, which saves the widening of the
+// residual at the cost of a second rounding.
+__device__ __forceinline__ __nv_bfloat16 residual_add_bf16(float accumulator,
+                                                           __nv_bfloat16 residual) {
+#if defined(NINFER_BF16_RESIDUAL_ADD) && NINFER_BF16_RESIDUAL_ADD
+    return __hadd(__float2bfloat16_rn(accumulator), residual);
+#else
+    return __float2bfloat16_rn(accumulator + __bfloat162float(residual));
+#endif
 }
 
 __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
     std::uint32_t out;
     const std::uint32_t lo_bits = __float_as_uint(lo);
     const std::uint32_t hi_bits = __float_as_uint(hi);
+#if defined(NINFER_PRE_SM80_DEVICE)
+    // cvt.rn.bf16x2.f32 is sm_80; the header's conversion rounds the same way in software.
+    (void)lo_bits;
+    (void)hi_bits;
+    const __nv_bfloat162 packed = __floats2bfloat162_rn(lo, hi);
+    out                         = load_vec<std::uint32_t>(&packed);
+#else
     asm volatile("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(hi_bits), "r"(lo_bits));
+#endif
     return out;
+}
+
+// Exact BF16 expansion for consumers that need FP32 operand bits, including TF32 MMA.
+__device__ __forceinline__ void unpack_bf16x2_to_fp32_bits(unsigned packed, unsigned& low,
+                                                           unsigned& high) {
+    low  = packed << 16;
+    high = packed & 0xffff0000U;
 }
 
 __device__ __forceinline__ std::uint32_t pack_f16x2(float lo, float hi) {

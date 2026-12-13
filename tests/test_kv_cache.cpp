@@ -1,17 +1,25 @@
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/host_kv_arena.h"
+#include "core/kv_loan.h"
 #include "core/paged_kv_cache.h"
+#include "core/pinned_memory.h"
+#include "cuda_availability.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,9 +43,7 @@ PlannedCache plan_cache(std::uint32_t physical_pages, std::uint32_t logical_page
     return out;
 }
 
-bool cuda_unavailable(cudaError_t err) {
-    return err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver;
-}
+using ninfer::test::cuda_unavailable;
 
 int expect(bool condition, const std::string& message) {
     if (condition) { return 0; }
@@ -158,6 +164,100 @@ bool page_payload_zero(ninfer::HostKVAllocationConstView view, std::uint32_t pag
     return true;
 }
 
+int exercise_page_lending(ninfer::DeviceContext& context) {
+    (void)context;
+    int failures = 0;
+    ninfer::KVPageGeometry geometry{
+        .planes = {{ninfer::DType::I8, 8, 2, 256}, {ninfer::DType::FP16, 1, 2, 256}},
+    };
+    PlannedCache plan = plan_cache(16, 16, 1, geometry);
+    ninfer::DeviceArena arena(plan.bytes);
+    ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, plan.pages);
+
+    failures += expect_size(pool.free_runs().size(), 1, "a fresh pool has one free run");
+    failures += expect_size(pool.free_runs()[0].count, 16, "the free run covers the pool");
+
+    const ninfer::KVPlaneByteRange range = pool.plane_page_range(0, 4, 2);
+    const std::size_t page_bytes         = static_cast<std::size_t>(pool.plane(0).nb[3]);
+    failures += expect(range.base == static_cast<const std::byte*>(pool.plane(0).data) +
+                                         4 * page_bytes,
+                       "plane_page_range starts at the first page of the run");
+    failures += expect_size(range.bytes, 2 * page_bytes, "plane_page_range covers both pages");
+
+    pool.lend_pages(8, 4);
+    failures += expect_size(pool.lent_pages(), 4, "lent pages are counted");
+    failures += expect_size(pool.capacity_pages(), 16, "the physical extent is unchanged");
+    failures += expect_size(pool.usable_pages(), 12, "usable pages exclude the loan");
+    failures += expect_size(pool.available_pages(), 12, "available pages exclude the loan");
+    failures += expect_size(pool.free_runs().size(), 2, "the loan splits the free run");
+
+    // Every page the pool hands out while the loan is open must avoid the lent range: the twelve
+    // usable pages are 0-7 and 12-15, which the allocator can only deliver as two runs.
+    std::vector<ninfer::DeviceKVPageLease> leases = materialize(pool, 12);
+    failures += expect(!pool.reserve(1).has_value(), "a lent page cannot be reserved");
+    failures += expect_size(pool.available_pages(), 0, "no page is left while the loan is open");
+    failures += expect(pool.contiguous_run_count(handles(leases)) == 2,
+                       "materialization crossed the lent range");
+
+    bool overlap_rejected = false;
+    try {
+        pool.lend_pages(0, 2);
+    } catch (const std::invalid_argument&) { overlap_rejected = true; }
+    failures += expect(overlap_rejected, "lending allocated pages is rejected");
+
+    leases.clear();
+    pool.return_pages(8, 4);
+    failures += expect_size(pool.lent_pages(), 0, "the loan is returned");
+    failures += expect_size(pool.usable_pages(), 16, "usable pages recover");
+    failures += expect_size(pool.free_runs().size(), 1, "the returned run coalesces");
+    failures += expect_size(pool.free_runs()[0].count, 16, "the free run covers the pool again");
+
+    bool outside_rejected = false;
+    try {
+        pool.lend_pages(14, 4);
+    } catch (const std::out_of_range&) { outside_rejected = true; }
+    failures += expect(outside_rejected, "a loan past the pool is rejected");
+    return failures;
+}
+
+// A KV host tier's pages are the pool's highest. Device pages fill first even where only host
+// pages offer a contiguous run, host pages serve what the device cannot, and a loan (which lends
+// device memory) never reaches them.
+int exercise_host_tier(ninfer::DeviceContext& context) {
+    (void)context;
+    int failures = 0;
+    ninfer::KVPageGeometry geometry{.planes = {{ninfer::DType::I8, 8, 2, 256}}};
+    PlannedCache plan = plan_cache(16, 16, 1, geometry);
+    ninfer::DeviceArena arena(plan.bytes);
+    ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, plan.pages);
+    failures += expect_size(pool.device_page_limit(), 16, "a pool without a tier is all device");
+    pool.set_host_tier(8);
+    failures += expect_size(pool.device_page_limit(), 8, "the tier starts at its first host page");
+
+    std::vector<ninfer::DeviceKVPageLease> first = materialize(pool, 8);
+    failures += expect(pool.free_runs().size() == 1 && pool.free_runs()[0].begin == 8,
+                       "the first eight pages were not the device pages");
+    // Free every other device page: the device keeps four single free pages, the tier one run.
+    for (std::size_t index = 1; index < first.size(); index += 2) { first[index].release(); }
+    failures += expect_size(ninfer::device_free_runs(pool).size(), 4,
+                            "a loan sees the four free device pages");
+    std::vector<ninfer::DeviceKVPageLease> second = materialize(pool, 4);
+    failures += expect(pool.free_runs().size() == 1 && pool.free_runs()[0].begin == 8 &&
+                           pool.free_runs()[0].count == 8,
+                       "a contiguous host run was taken while device pages were free");
+    failures += expect(ninfer::device_free_runs(pool).empty(), "a loan reached host pages");
+    std::vector<ninfer::DeviceKVPageLease> third = materialize(pool, 2);
+    failures += expect(pool.free_runs().size() == 1 && pool.free_runs()[0].begin == 10,
+                       "host pages did not serve what the device could not");
+
+    bool past_rejected = false;
+    try {
+        pool.set_host_tier(17);
+    } catch (const std::invalid_argument&) { past_rejected = true; }
+    failures += expect(past_rejected, "a host tier past the pool was accepted");
+    return failures;
+}
+
 int exercise_reservation_and_mapping(ninfer::DeviceContext& context) {
     int failures = 0;
     ninfer::KVPageGeometry geometry{
@@ -220,6 +320,64 @@ int exercise_reservation_and_mapping(ninfer::DeviceContext& context) {
     } catch (const std::bad_alloc&) { bundle_failed = true; }
     failures += expect(bundle_failed, "impossible multi-pool reservation succeeded");
     failures += expect_size(pool.reserved_pages(), before, "failed bundle changed the first pool");
+    return failures;
+}
+
+void CUDART_CB hold_stream(void* milliseconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(*static_cast<int*>(milliseconds)));
+}
+
+// A publication's copy reads the row's pinned shadow when the stream reaches it. Work queued
+// behind it must see that publication even when the row is released and republished by its next
+// owner before the stream gets there (an abort mid-prefill followed by the next admission).
+int exercise_republish_while_copy_queued(ninfer::DeviceContext& context) {
+    int failures = 0;
+    ninfer::KVPageGeometry geometry{
+        .planes = {{ninfer::DType::I8, 8, 2, 256}},
+    };
+    PlannedCache plan = plan_cache(4, 4, 1, geometry);
+    ninfer::DeviceArena arena(plan.bytes);
+    ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, plan.pages);
+    ninfer::KVExecutionTablePool tables({arena.base(), arena.capacity()}, plan.tables, pool);
+    const std::vector<ninfer::DeviceKVPageLease> pages = materialize(pool, 3);
+    const std::vector<ninfer::DeviceKVPageHandle> first{pages[0].handle(), pages[1].handle()};
+    const std::vector<ninfer::DeviceKVPageHandle> second{pages[2].handle(), pages[0].handle()};
+
+    ninfer::DeviceBuffer observed(2 * sizeof(std::int32_t));
+    ninfer::KVExecutionRowLease owner = tables.acquire(0);
+    const ninfer::Tensor device_row   = tables.row(owner.handle());
+    int hold_ms                       = 300;
+    CUDA_CHECK(cudaLaunchHostFunc(context.stream, hold_stream, &hold_ms));
+    tables.publish(owner.handle(), 0, first, context.stream);
+    // Stands for the owner's queued kernels, which read the table in stream order.
+    CUDA_CHECK(cudaMemcpyAsync(observed.p, device_row.data, 2 * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToDevice, context.stream));
+    owner.release();
+    ninfer::KVExecutionRowLease next = tables.acquire(0);
+    tables.publish(next.handle(), 0, second, context.stream);
+    context.synchronize();
+
+    std::vector<std::int32_t> seen(2);
+    observed.copy_to_host(seen.data(), seen.size() * sizeof(std::int32_t));
+    failures += expect(seen == std::vector<std::int32_t>({0, 1}),
+                       "queued work saw the next owner's mapping instead of its own");
+    failures += expect(read_mapping(tables.row(next.handle()), 2) ==
+                           std::vector<std::int32_t>({2, 0}),
+                       "the next owner's publication did not land");
+
+    // A disjoint extension of a row with a copy still queued does not wait for it.
+    CUDA_CHECK(cudaLaunchHostFunc(context.stream, hold_stream, &hold_ms));
+    tables.publish(next.handle(), 0, second, context.stream);
+    const auto started = std::chrono::steady_clock::now();
+    tables.publish(next.handle(), 2, std::span<const ninfer::DeviceKVPageHandle>(first.data(), 1),
+                   context.stream);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    context.synchronize();
+    failures += expect(waited < std::chrono::milliseconds(100),
+                       "a disjoint publication waited for an unrelated queued copy");
+    failures += expect(read_mapping(tables.row(next.handle()), 3) ==
+                           std::vector<std::int32_t>({2, 0, 0}),
+                       "disjoint extension did not land");
     return failures;
 }
 
@@ -321,6 +479,103 @@ int exercise_layout_and_transfer(ninfer::DeviceContext& context, ninfer::KVPageG
     context.synchronize();
     failures += expect(std::memcmp(roundtrip_view.data(), host_view.data(), expected.size()) == 0,
                        label + " Device -> Host -> Device roundtrip changed bytes");
+
+    // Record-addressed copies into caller-owned slabs (the hybrid prefix cache Host tier): records
+    // 3, 4, 5 advance by one constant pitch larger than a page record and coalesce into one
+    // strided run over consecutive physical pages; the rest are scattered and descending.
+    {
+        const std::size_t pitch = host_layout.page_stride + 4096;
+        ninfer::PinnedHostBuffer slabs(pitch * 10);
+        std::memset(slabs.data(), 0xa5, pitch * 10);
+        auto* base = static_cast<std::byte*>(slabs.data());
+        const std::array<std::size_t, 5> slab_of{3, 4, 5, 9, 0};
+        std::vector<std::byte*> records;
+        for (const std::size_t slab : slab_of) { records.push_back(base + slab * pitch); }
+        source.copy_to_host_records(source_handles, records, {}, host_layout, context.stream);
+        context.synchronize();
+        bool records_match = true;
+        for (std::size_t page = 0; page < records.size(); ++page) {
+            records_match =
+                records_match &&
+                std::memcmp(records[page], expected.data() + page * host_layout.page_stride,
+                            host_layout.page_stride) == 0;
+        }
+        failures += expect(records_match, label + " D2H page records differ from Device payload");
+        failures += expect(std::to_integer<unsigned>(*(base + 1 * pitch)) == 0xa5U,
+                           label + " D2H records wrote an unselected slab");
+
+        std::vector<ninfer::DeviceKVPageLease> from_records          = materialize(destination, 5);
+        const std::vector<ninfer::DeviceKVPageHandle> record_handles = handles(from_records);
+        destination.zero_pages(record_handles, context.stream);
+        std::vector<const std::byte*> const_records(records.begin(), records.end());
+        destination.copy_from_host_records(const_records, {}, record_handles, host_layout,
+                                           context.stream);
+        std::optional<ninfer::HostKVAllocation> record_roundtrip =
+            host_arena.allocate(host_layout, 5);
+        ninfer::HostKVAllocationView record_view = host_arena.writable_view(*record_roundtrip);
+        std::memset(record_view.data(), 0, host_layout.page_stride * 5);
+        destination.copy_to_host(record_handles, record_view, context.stream);
+        context.synchronize();
+        failures += expect(std::memcmp(record_view.data(), expected.data(), expected.size()) == 0,
+                           label + " Device -> records -> Device roundtrip changed bytes");
+
+        // Plane ranges: one plane at a time, last plane first, rebuilds the same pages (a hybrid
+        // restore lands each model layer's planes separately).
+        destination.zero_pages(record_handles, context.stream);
+        for (std::size_t plane = destination.plane_count(); plane-- > 0;) {
+            destination.copy_from_host_records(const_records, {}, record_handles, host_layout,
+                                               plane, plane + 1, context.stream);
+        }
+        std::memset(record_view.data(), 0, host_layout.page_stride * 5);
+        destination.copy_to_host(record_handles, record_view, context.stream);
+        context.synchronize();
+        failures += expect(std::memcmp(record_view.data(), expected.data(), expected.size()) == 0,
+                           label + " per-plane record copies differ from the whole-record copy");
+        bool range_rejected = false;
+        try {
+            destination.copy_from_host_records(const_records, {}, record_handles, host_layout, 0,
+                                               destination.plane_count() + 1, context.stream);
+        } catch (const std::invalid_argument&) { range_rejected = true; }
+        failures += expect(range_rejected, label + " out-of-range plane range accepted");
+        bool mismatched_rejected = false;
+        try {
+            destination.copy_from_host_records(
+                std::span<const std::byte* const>(const_records.data(), 2), {}, record_handles,
+                host_layout, context.stream);
+        } catch (const std::invalid_argument&) { mismatched_rejected = true; }
+        failures += expect(mismatched_rejected, label + " record count mismatch accepted");
+
+        // Records in two separate pinned allocations (the hybrid Host tier pins its slabs in
+        // chunks): consecutive pages whose records lie in different groups must not form one
+        // strided transfer across both allocations, whatever the distance between them.
+        ninfer::PinnedHostBuffer first_chunk(host_layout.page_stride * 3);
+        ninfer::PinnedHostBuffer second_chunk(host_layout.page_stride * 2);
+        auto* first_base  = static_cast<std::byte*>(first_chunk.data());
+        auto* second_base = static_cast<std::byte*>(second_chunk.data());
+        std::vector<std::byte*> split{first_base, first_base + host_layout.page_stride,
+                                      first_base + 2 * host_layout.page_stride, second_base,
+                                      second_base + host_layout.page_stride};
+        const std::array<std::uint32_t, 5> split_groups{0, 0, 0, 1, 1};
+        source.copy_to_host_records(source_handles, split, split_groups, host_layout,
+                                    context.stream);
+        destination.zero_pages(record_handles, context.stream);
+        const std::vector<const std::byte*> const_split(split.begin(), split.end());
+        destination.copy_from_host_records(const_split, split_groups, record_handles, host_layout,
+                                           context.stream);
+        std::memset(record_view.data(), 0, host_layout.page_stride * 5);
+        destination.copy_to_host(record_handles, record_view, context.stream);
+        context.synchronize();
+        failures += expect(std::memcmp(record_view.data(), expected.data(), expected.size()) == 0,
+                           label + " records split over two pinned allocations changed bytes");
+        bool groups_rejected = false;
+        try {
+            destination.copy_from_host_records(
+                const_split, std::span<const std::uint32_t>(split_groups.data(), 2), record_handles,
+                host_layout, context.stream);
+        } catch (const std::invalid_argument&) { groups_rejected = true; }
+        failures += expect(groups_rejected, label + " record group count mismatch accepted");
+        record_roundtrip->release();
+    }
 
     destination.copy_page(restored[0].handle(), restored[4].handle(), context.stream);
     const ninfer::DeviceKVPageHandle copied[] = {restored[0].handle(), restored[4].handle()};
@@ -434,6 +689,9 @@ int main() {
     try {
         ninfer::DeviceContext context(0);
         int failures = exercise_reservation_and_mapping(context);
+        failures += exercise_page_lending(context);
+        failures += exercise_host_tier(context);
+        failures += exercise_republish_while_copy_queued(context);
         failures += exercise_layout_and_transfer(
             context,
             ninfer::KVPageGeometry{

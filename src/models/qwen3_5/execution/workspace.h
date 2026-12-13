@@ -2,10 +2,9 @@
 
 // Phase allocations shared by actual execution and startup sizing.
 
-#include "core/arena.h"
 #include "core/layout.h"
+#include "core/tensor.h"
 #include "models/qwen3_5/execution/parameters.h"
-#include "ninfer/ops/dspine.h"
 
 #include <cstdint>
 
@@ -27,12 +26,15 @@ struct TextPrefillRoots {
     Tensor rope_positions;
     Tensor residual;
     Tensor scatter_indices;
+    // Overlay Vision residency only: the chunk's visual columns staged from the pinned item
+    // embeddings, plus the following column that a shifted MTP input may name.
+    Tensor visual_embeddings;
 };
 
 template <class Allocator>
 TextPrefillRoots text_prefill_roots(Allocator& allocator, const TextConfig& config,
                                     std::int32_t tokens, std::int32_t rope_axes,
-                                    std::int32_t scatter_tokens) {
+                                    std::int32_t scatter_tokens, bool overlay_staging = false) {
     TextPrefillRoots out;
     out.ids       = vector(allocator, DType::I32, tokens);
     out.positions = vector(allocator, DType::I32, tokens);
@@ -40,6 +42,10 @@ TextPrefillRoots text_prefill_roots(Allocator& allocator, const TextConfig& conf
     out.residual = matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
     if (scatter_tokens != 0) {
         out.scatter_indices = vector(allocator, DType::I32, scatter_tokens);
+        if (overlay_staging) {
+            out.visual_embeddings =
+                matrix(allocator, DType::BF16, dimension(config.hidden_size), scatter_tokens + 1);
+        }
     }
     return out;
 }
@@ -49,8 +55,10 @@ Tensor visual_scatter_indices(Allocator& allocator, std::int32_t tokens) {
     return vector(allocator, DType::I32, tokens);
 }
 
+// The normalized hidden state is not among the roots: the fused norm and projection never
+// stage it, so the unfused routes carve it after these, and startup sizing adds it as the
+// worst case.
 struct TextAttentionProjectionRoots {
-    Tensor hidden;
     Tensor query;
     Tensor gate;
     Tensor key;
@@ -61,7 +69,6 @@ template <class Allocator>
 TextAttentionProjectionRoots
 text_attention_projection(Allocator& allocator, const TextConfig& config, std::int32_t tokens) {
     return {
-        matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->query_width()), tokens),
         matrix(allocator, DType::BF16, dimension(config.attention->key_width()), tokens),
@@ -197,6 +204,24 @@ MtpAttentionResultRoots mtp_attention_results(Allocator& allocator, const TextCo
     };
 }
 
+// --mtp-attention-window: the windowed table rows, table-row indices and positions the MTP draft
+// attention reads instead of the cache's own.
+struct PagedKVWindowRoots {
+    Tensor tables;
+    Tensor rows;
+    Tensor positions;
+};
+
+template <class Allocator>
+PagedKVWindowRoots paged_kv_window(Allocator& allocator, std::int32_t pages, std::int32_t width,
+                                   std::int32_t batch) {
+    return {
+        matrix(allocator, DType::I32, pages, batch),
+        vector(allocator, DType::I32, batch),
+        matrix(allocator, DType::I32, width, batch),
+    };
+}
+
 struct MtpPostAttentionRoots {
     Tensor output;
     Tensor post_mixer_hidden;
@@ -309,85 +334,6 @@ DFlashMlpRoots dflash_mlp(Allocator& allocator, const TextConfig& target, const 
         matrix(allocator, DType::BF16, dimension(target.hidden_size), tokens),
         matrix(allocator, DType::BF16, dimension(config.intermediate_size), tokens),
     };
-}
-
-// DSpine draft-block attention. The layer input is the previous bridge write's normalized output,
-// so no separate hidden scratch is needed.
-struct DSpineAttentionRoots {
-    Tensor query;
-    Tensor key;
-    Tensor value;
-    Tensor attention;
-};
-
-template <class Allocator>
-DSpineAttentionRoots dspine_attention(Allocator& allocator, const TextConfig& target,
-                                      const DraftConfig& config, std::int32_t tokens) {
-    return {
-        matrix(allocator, DType::BF16, dimension(config.attention.query_width()), tokens),
-        matrix(allocator, DType::BF16, dimension(config.attention.key_width()), tokens),
-        matrix(allocator, DType::BF16, dimension(config.attention.key_width()), tokens),
-        matrix(allocator, DType::BF16, dimension(config.attention.query_width()), tokens),
-    };
-}
-
-// Everything the DSpine proposal phase allocates: two residual streams (the bridge write must keep
-// the pre-write raw stream), the per-layer bridge operands, and the refinement buffers.
-struct DSpineRoundRoots {
-    Tensor residual_a;
-    Tensor residual_b;
-    Tensor layer_input;
-    Tensor read_q;
-    Tensor projected;
-    Tensor codes;
-    Tensor rms;
-    Tensor packed;
-    Tensor message;
-    Tensor proposal_hidden;
-    Tensor candidate_scores;
-    ops::DSpineRefineBuffers refine;
-};
-
-template <class Allocator>
-DSpineRoundRoots dspine_round(Allocator& allocator, const TextConfig& target,
-                              const DraftConfig& config, std::int32_t width,
-                              std::int32_t batch) {
-    const auto& bridge = *config.dspine;
-    const std::int32_t columns  = width * batch;
-    const std::int32_t rows     = (width - 1) * batch;
-    const std::int32_t senders  = batch * (1 + (width - 2) * ops::kDSpineCandidates);
-    DSpineRoundRoots out;
-    // The bridge and refinement ops store a logical [rows,columns] matrix with the *column*
-    // contiguous (the DSpine kernels index `row*columns + column`), which is the Tensor
-    // {columns, rows}: the fastest extent is the column count.
-    const auto row_major = [&allocator](DType dtype, std::int32_t rows, std::int32_t columns) {
-        return allocator.alloc(dtype, {columns, rows});
-    };
-    out.residual_a = allocator.alloc(DType::BF16, {dimension(target.hidden_size), width, batch});
-    out.residual_b = allocator.alloc(DType::BF16, {dimension(target.hidden_size), width, batch});
-    out.layer_input = allocator.alloc(DType::BF16, {dimension(target.hidden_size), width, batch});
-    out.read_q     = matrix(allocator, DType::BF16, dimension(target.hidden_size), columns);
-    out.projected =
-        row_major(DType::FP32, dimension(bridge.bridge.code_size), columns);
-    out.codes = row_major(DType::BF16, dimension(bridge.bridge.code_size), columns);
-    out.rms   = vector(allocator, DType::FP32, columns);
-    out.packed = row_major(DType::BF16, dimension(3ULL * bridge.bridge.rank), columns);
-    out.message = row_major(DType::BF16, dimension(bridge.bridge.rank), columns);
-    out.proposal_hidden = matrix(allocator, DType::BF16, dimension(target.hidden_size), rows);
-    out.candidate_scores = matrix(allocator, DType::FP32, dimension(ops::kDSpineCandidates), rows);
-    out.refine.sender_codes = matrix(allocator, DType::BF16, dimension(bridge.bridge.code_size),
-                                     senders);
-    out.refine.sender_tsv   = matrix(allocator, DType::BF16, dimension(2ULL * bridge.bridge.rank),
-                                   senders);
-    out.refine.candidate_rows = matrix(
-        allocator, DType::BF16, dimension(target.hidden_size),
-        dimension(std::uint64_t(rows) * ops::kDSpineCandidates));
-    out.refine.candidate_tg = matrix(allocator, DType::BF16, dimension(bridge.bridge.rank),
-                                     dimension(std::uint64_t(rows) * ops::kDSpineCandidates));
-    out.refine.base  = matrix(allocator, DType::FP32, dimension(ops::kDSpineCandidates), rows);
-    out.refine.table = allocator.alloc(
-        DType::FP32, {dimension(ops::kDSpineCandidates * ops::kDSpineCandidates), rows});
-    return out;
 }
 
 } // namespace ninfer::models::qwen3_5::execution::workspace

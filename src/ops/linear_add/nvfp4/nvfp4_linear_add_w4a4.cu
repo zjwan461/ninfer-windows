@@ -1,7 +1,9 @@
 #include "core/weight.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/pdl.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_w4a4_tma_launch.h"
@@ -30,12 +32,16 @@ void launch_gemm(const Weight& weight, Tensor& residual, Nvfp4W4a4Workspace work
     const Nvfp4W4a4MaterializedActivation activation{workspace.codes, workspace.scales};
     auto* output      = static_cast<__nv_bfloat16*>(residual.data);
     const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
-    nvfp4_w4a4_mma_kernel<Geometry, Schedule><<<grid, Schedule::kThreads, 0, stream>>>(
+    constexpr auto kernel =
+        nvfp4_w4a4_mma_kernel<Geometry, Schedule, Nvfp4AddResidualEpilogue, Nvfp4ContiguousOutput>;
+    const std::size_t shared_bytes = nvfp4_w4a4_shared_bytes<Schedule, kernel>();
+    CUDA_CHECK(pdl::launch_consumer(
+        {grid, dim3(Schedule::kThreads), shared_bytes, stream}, kernel,
         activation, static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), tokens, alpha,
         Nvfp4AddResidualEpilogue{output, Geometry::kOutputRows},
-        Nvfp4ContiguousOutput{output, Geometry::kOutputRows});
-    CUDA_CHECK(cudaGetLastError());
+        Nvfp4ContiguousOutput{output, Geometry::kOutputRows}, Nvfp4W4a4IdentityRows{},
+        Nvfp4W4a4IdentityTokens{}, Nvfp4W4a4MmaRasterRowFast{}));
 }
 
 template <class Geometry>
@@ -60,6 +66,7 @@ void launch_problem(const Weight& weight, Tensor& residual, Nvfp4W4a4Workspace w
 
 void nvfp4_linear_add_w4a4_launch(const Tensor& x, const Weight& weight, Tensor& residual,
                                   Nvfp4W4a4Workspace workspace, cudaStream_t stream) {
+    require_nvfp4_a4_card();
     const std::int32_t tokens = x.ne[1];
     launch_nvfp4_w4a4_quantize(
         x, weight, workspace,

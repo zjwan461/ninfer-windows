@@ -1,23 +1,32 @@
 #pragma once
 
-#include "ninfer/types.h"
+#include "ninfer/base.h"
+#include "ninfer/observability/execution.h"
+#include "ninfer/observability/snapshot.h"
+#include "ninfer/request.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/materialization_planner.h"
+#include "runtime/engine/context_cache/shared_candidate_ranking.h"
 #include "runtime/engine/context_cache/shared_capture_planner.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -27,6 +36,14 @@
 namespace ninfer::runtime {
 
 inline constexpr std::uint32_t kInvalidCatalogSlot = std::numeric_limits<std::uint32_t>::max();
+// A branch anchor is captured only where it saves at least this much prefill over the matched
+// owner's deepest restorable checkpoint, since the capture itself costs a prefill split and a
+// StateImage.
+inline constexpr std::uint32_t kBranchAnchorMinimumGainTokens = 1024;
+// An endpoint anchor is kept only where the endpoint lies at least this far above the
+// conversation's deeper long anchors: a branch diverging nearer one of them re-prefills less than
+// that from it, and a turn after turn of short exchanges would otherwise pay a StateImage each.
+inline constexpr std::uint32_t kEndpointAnchorMinimumGainTokens = 1024;
 
 enum class LogicalLaneState : std::uint8_t {
     Free,
@@ -220,6 +237,7 @@ public:
         ContextTransactionStatus status = ContextTransactionStatus::Aborted;
         std::optional<PublishedActivation> activation;
         MaterializationDiagnostics diagnostics;
+        std::string failure;
     };
 
     enum class MaterializationReserveResult : std::uint8_t {
@@ -271,6 +289,81 @@ public:
         }
     }
 
+    // The depth at which a request should capture a branch anchor, or nothing: the deepest point
+    // its prompt matches a catalogued continuation or shared prefix to (tokens and identity), when
+    // the owner's restorable checkpoints all end at least kBranchAnchorMinimumGainTokens below it.
+    // A later request that diverges from the stored content at the same point then resumes there
+    // instead of re-prefilling the matched tail from an older checkpoint. Computed before the base
+    // plan, which captures the anchor through its own capture list.
+    [[nodiscard]] std::optional<std::uint32_t>
+    branch_anchor_frontier(const Program& program, const PreparedPrompt& prompt) const {
+        std::uint32_t best   = 0;
+        const auto consider = [&](std::uint32_t tokens, std::uint32_t restorable) {
+            if (tokens >= restorable + kBranchAnchorMinimumGainTokens && tokens > best) {
+                best = tokens;
+            }
+        };
+        const auto restorable_below = [](const ContinuationSummary& summary, std::uint32_t tokens) {
+            std::uint32_t restorable = 0;
+            const auto take          = [&](std::uint32_t frontier) {
+                if (frontier <= tokens) { restorable = std::max(restorable, frontier); }
+            };
+            if (summary.endpoint) { take(summary.endpoint->ref.frontier); }
+            if (summary.rewrite) { take(summary.rewrite->ref.frontier); }
+            for (const auto& anchor : summary.long_anchors) { take(anchor.ref.frontier); }
+            return restorable;
+        };
+        for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
+            const CatalogEntry& entry = catalog_[slot];
+            if (entry.state != CatalogState::Catalogued || !entry.handle) { continue; }
+            const std::uint32_t tokens = program.matched_prefix_tokens(*entry.handle, prompt);
+            consider(tokens, restorable_below(entry.summary, tokens));
+        }
+        for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+            const SharedCatalogEntry& entry = shared_catalog_[slot];
+            if (entry.state != SharedCatalogState::Catalogued || !entry.handle) { continue; }
+            const std::uint32_t tokens = program.matched_prefix_tokens(*entry.handle, prompt);
+            const std::uint32_t frontier = entry.summary.checkpoint.ref.frontier;
+            consider(tokens, frontier <= tokens ? frontier : 0U);
+        }
+        if (best == 0) { return std::nullopt; }
+        return best;
+    }
+
+    // The endpoint at which a request should capture an endpoint anchor, or nothing: the deepest
+    // endpoint of a catalogued continuation that the prompt matches token for token (and in
+    // identity), when it lies at least kEndpointAnchorMinimumGainTokens above that owner's long
+    // anchors. A request that resumes there moves the endpoint with the conversation, so the plan
+    // keeps it as a long anchor captured before the suffix is prefilled; a later request that
+    // diverges right after it (another reply to the same answer, an edited last message) resumes
+    // from the anchor instead of from root. The plan drops it when the prompt ends at the endpoint
+    // or the request resumes from deeper, and captures it in the prefill when it resumes from
+    // shallower.
+    [[nodiscard]] std::optional<std::uint32_t>
+    endpoint_anchor_frontier(const Program& program, const PreparedPrompt& prompt) const {
+        std::uint32_t best = 0;
+        for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
+            const CatalogEntry& entry = catalog_[slot];
+            if (entry.state != CatalogState::Catalogued || !entry.handle ||
+                !entry.summary.endpoint) {
+                continue;
+            }
+            const std::uint32_t endpoint = entry.summary.endpoint->ref.frontier;
+            if (endpoint <= best || program.matched_prefix_tokens(*entry.handle, prompt) < endpoint) {
+                continue;
+            }
+            std::uint32_t anchored = 0;
+            for (const auto& anchor : entry.summary.long_anchors) {
+                if (anchor.ref.frontier <= endpoint) {
+                    anchored = std::max(anchored, anchor.ref.frontier);
+                }
+            }
+            if (endpoint - anchored >= kEndpointAnchorMinimumGainTokens) { best = endpoint; }
+        }
+        if (best == 0) { return std::nullopt; }
+        return best;
+    }
+
     [[nodiscard]] Inspection inspect(Program& program, const PreparedPrompt& prompt,
                                      const RequestBasePlan& base, std::uint64_t publication_order,
                                      PlanningAllowance allowance = {}) {
@@ -294,6 +387,17 @@ public:
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
 
         const typename Planner::Clock::time_point planning_started = Planner::Clock::now();
+        // NINFER_MAT_DEBUG traces how each catalogued checkpoint was or was not turned into a
+        // private candidate, on stderr.
+        const bool cdbg     = std::getenv("NINFER_MAT_DEBUG") != nullptr;
+        const auto cdbg_log = [cdbg](const char* fmt, ...) {
+            if (!cdbg) { return; }
+            std::va_list ap;
+            va_start(ap, fmt);
+            std::vfprintf(stderr, fmt, ap);
+            va_end(ap);
+            std::fflush(stderr);
+        };
         rebuild_prefix_index();
         PrefixDemandRecord provisional_demand;
         provisional_demand.domain =
@@ -317,30 +421,168 @@ public:
         candidates.reserve(1U + prefix_index_.size());
         std::optional<AdmissionCandidate> root = program.inspect_admission(
             prompt, base, *destination, nullptr, nullptr, std::nullopt, false);
-        if (!root) { throw std::logic_error("Program rejected isolated root planning"); }
-        candidates.push_back(Candidate{.plan = std::move(*root)});
+        // Isolated feasibility does not imply that an active Program is at a materialization
+        // boundary: an unfinished StateImage fork must settle before admission can be planned.
+        if (!root) { return {.readiness = Readiness::TemporarilyBlocked}; }
+        Candidate root_candidate{.plan = std::move(*root)};
+        if (const auto graft_slot = root_candidate.plan->graft_shared_slot()) {
+            if (*graft_slot < shared_catalog_count_ &&
+                shared_catalog_[*graft_slot].state == SharedCatalogState::Catalogued &&
+                shared_catalog_[*graft_slot].handle) {
+                root_candidate.shared_source = shared_capability(*graft_slot);
+            }
+        }
+        candidates.push_back(std::move(root_candidate));
 
         if (cache_enabled_) {
+            const auto session_fingerprint = [](const std::string_view view) noexcept {
+                std::uint64_t hash = 0;
+                for (const char c : view) {
+                    hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+                }
+                return static_cast<unsigned long long>(hash);
+            };
+            if (cdbg) {
+                const auto probe1 = base.prefix_shortlist_key(1);
+                cdbg_log("[candgen] === episode prefix_index=%zu session=%016llx digests=%d "
+                         "base_tag=%u sl_size=%zu ===\n",
+                         prefix_index_.size(),
+                         base.context_cache().session_key
+                             ? session_fingerprint(base.context_cache().session_key->view())
+                             : 0ULL,
+                         probe1 ? 1 : 0, probe1 ? probe1->identity_tag : 0U,
+                         base.prefix_shortlist_size());
+                if (!current_session_cell) {
+                    cdbg_log("[candgen] OWN cell=NONE update_index=%d session=%d\n",
+                             base.context_cache().update_session_index ? 1 : 0,
+                             base.context_cache().session_key ? 1 : 0);
+                } else if (const auto& cell = session_index_[*current_session_cell];
+                           cell.slot < catalog_count_) {
+                    const CatalogEntry& own = catalog_[cell.slot];
+                    cdbg_log("[candgen] OWN slot=%u state=%d handle=%d id=%llu rev=%llu\n",
+                             cell.slot, static_cast<int>(own.state), own.handle ? 1 : 0,
+                             static_cast<unsigned long long>(own.id),
+                             static_cast<unsigned long long>(own.revision));
+                } else {
+                    cdbg_log("[candgen] OWN slot=ABSENT\n");
+                }
+            }
             for (const PrefixIndexEntry& index : prefix_index_) {
                 if (!valid_prefix_index_entry(index)) { continue; }
                 const std::optional<PrefixShortlistKey> incoming =
                     base.prefix_shortlist_key(index.key.frontier);
-                if (!incoming || *incoming != index.key) { continue; }
+                if (!incoming) {
+                    if (index.shared) {
+                        cdbg_log("[candgen] priv SKIP slot=%u NULLOPT idx_frontier=%u shared=1 "
+                                 "sl_size=%zu\n",
+                                 index.slot, index.key.frontier, base.prefix_shortlist_size());
+                    } else {
+                        const CatalogEntry& stored = catalog_[index.slot];
+                        const bool own = stored.session && base.context_cache().session_key &&
+                                         *stored.session == *base.context_cache().session_key;
+                        cdbg_log("[candgen] priv SKIP slot=%u NULLOPT idx_frontier=%u shared=0 "
+                                 "sl_size=%zu sess=%016llx %s\n",
+                                 index.slot, index.key.frontier, base.prefix_shortlist_size(),
+                                 stored.session ? session_fingerprint(stored.session->view())
+                                                : 0ULL,
+                                 own ? "OWN" : "XSESSION");
+                    }
+                    continue;
+                }
+                if (incoming->identity_tag != index.key.identity_tag) {
+                    cdbg_log("[candgen] priv SKIP slot=%u TAG-MISMATCH base=%u idx=%u f=%u\n",
+                             index.slot, incoming->identity_tag, index.key.identity_tag,
+                             index.key.frontier);
+                    continue;
+                }
+                if (*incoming != index.key) {
+                    if (!cdbg) { continue; }
+                    // Own-session guard: a re-touch probes every stored slot, so a
+                    // *different* session's response naturally mismatches a slot it does
+                    // not own. Label those XSESSION-MISMATCH so they are not mistaken for a
+                    // real key-match failure of the re-touch's own checkpoint. A shared
+                    // entry's slot numbers the shared catalogue, which keeps no session.
+                    const char* label = "SHARED-MISMATCH";
+                    if (!index.shared) {
+                        const CatalogEntry& probe_entry = catalog_[index.slot];
+                        label = probe_entry.session && base.context_cache().session_key &&
+                                        *probe_entry.session == *base.context_cache().session_key
+                                    ? "DIGEST-MISMATCH"
+                                    : "XSESSION-MISMATCH";
+                    }
+                    cdbg_log("[candgen] priv SKIP slot=%u %s frontier=%u "
+                             "in=(%llx,%llx) st=(%llx,%llx)\n",
+                             index.slot, label, index.key.frontier,
+                             static_cast<unsigned long long>(incoming->digests[0]),
+                             static_cast<unsigned long long>(incoming->digests[1]),
+                             static_cast<unsigned long long>(index.key.digests[0]),
+                             static_cast<unsigned long long>(index.key.digests[1]));
+                    continue;
+                }
 
                 if (!index.shared) {
                     const CatalogEntry& entry = catalog_[index.slot];
                     if (entry.state != CatalogState::Catalogued || !entry.handle ||
                         private_has_active_edge(index.slot)) {
+                        cdbg_log("[candgen] priv SKIP slot=%u state=%d handle=%d active_edge=%d "
+                                 "(key matched)\n",
+                                 index.slot, static_cast<int>(entry.state), entry.handle ? 1 : 0,
+                                 private_has_active_edge(index.slot) ? 1 : 0);
                         continue;
                     }
-                    const bool retain =
-                        entry.session && (!base.context_cache().session_key ||
-                                          *entry.session != *base.context_cache().session_key ||
-                                          !base.context_cache().update_session_index);
-                    std::optional<AdmissionCandidate> plan =
-                        program.inspect_admission(prompt, base, *destination, &*entry.handle,
-                                                  nullptr, index.checkpoint, retain);
-                    if (!plan) { continue; }
+                    // Two more requests must not consume their source. One that publishes
+                    // nothing would move the only copy into a lane that never gives one back.
+                    // One that declares an explicit boundary at this very frontier means that
+                    // prefix to stay published for other requests, and a Program captures
+                    // nothing at the frontier its prefill starts from.
+                    const bool declares_boundary_here = std::any_of(
+                        base.context_cache().opportunities.begin(),
+                        base.context_cache().opportunities.end(), [&](const auto& opportunity) {
+                            return opportunity.frontier == index.key.frontier &&
+                                   has_shared_candidate_evidence(
+                                       opportunity.evidence,
+                                       SharedCandidateEvidence::ExplicitBoundary);
+                        });
+                    bool retain =
+                        !base.summary().publish_continuation || declares_boundary_here ||
+                        (entry.session && (!base.context_cache().session_key ||
+                                           *entry.session != *base.context_cache().session_key ||
+                                           !base.context_cache().update_session_index));
+                    // A request that consumes its conversation at a long anchor rewrites it from
+                    // there, and the turns above the anchor go. Where the anchor forks into a new
+                    // branch as the cache stands -- its state and KV fit beside the conversation
+                    // and a catalog slot is free to publish the branch -- the request keeps the
+                    // conversation instead; only one the cache cannot hold beside it is rewritten.
+                    std::optional<AdmissionCandidate> plan;
+                    if (!retain && index.checkpoint.kind == CheckpointKind::LongAnchor &&
+                        std::any_of(catalog_.begin(),
+                                    catalog_.begin() + static_cast<std::ptrdiff_t>(catalog_count_),
+                                    [](const CatalogEntry& slot) {
+                                        return slot.state == CatalogState::Vacant;
+                                    })) {
+                        plan = program.inspect_admission(prompt, base, *destination,
+                                                         &*entry.handle, nullptr,
+                                                         index.checkpoint, true);
+                        if (plan && plan->identity_assessment().physical_status ==
+                                        MaterializationPhysicalStatus::Feasible) {
+                            retain = true;
+                        } else {
+                            plan.reset();
+                        }
+                    }
+                    if (!plan) {
+                        plan = program.inspect_admission(prompt, base, *destination,
+                                                         &*entry.handle, nullptr,
+                                                         index.checkpoint, retain);
+                    }
+                    if (!plan) {
+                        cdbg_log("[candgen] priv SKIP slot=%u inspect_admission=nullopt\n",
+                                 index.slot);
+                        continue;
+                    }
+                    cdbg_log("[candgen] priv BUILD slot=%u reuse_tok=%u retain=%d\n", index.slot,
+                             static_cast<unsigned>(plan->summary().reusable_prompt_tokens),
+                             retain ? 1 : 0);
                     if (plan->summary().reusable_prompt_tokens == 0 ||
                         (retain &&
                          plan->identity_assessment().source_mode != PrivateSourceMode::Retain)) {
@@ -432,8 +674,7 @@ public:
         }
         validate_choice(choice, resource_revision);
         MaterializationRecord record = take_materialization_record(choice);
-        // Fork-local, and order-critical: the observer reads the record's claim spans, so it
-        // must run before upstream moves the record into the open transaction.
+        // The observer reads the claims while every victim's physical state is still intact.
         observe_planned_evictions(record.private_claims);
         transaction_.template emplace<MaterializationRecord>(std::move(record));
         MaterializationRecord& open = std::get<MaterializationRecord>(transaction_);
@@ -523,12 +764,8 @@ public:
         std::optional<CheckpointRef> private_replacement;
         if (!private_baseline.private_replacement_candidates.empty()) {
             private_replacement =
-                *std::min_element(private_baseline.private_replacement_candidates.begin(),
-                                  private_baseline.private_replacement_candidates.end(),
-                                  [](CheckpointRef lhs, CheckpointRef rhs) {
-                                      return std::tuple{lhs.kind, lhs.frontier, lhs.ordinal} <
-                                             std::tuple{rhs.kind, rhs.frontier, rhs.ordinal};
-                                  });
+                select_long_anchor_replacement(private_baseline.private_replacement_candidates,
+                                               private_baseline.shortlist_key.frontier);
             private_baseline =
                 program.inspect_capture(offer, nullptr, nullptr, private_replacement, false);
         }
@@ -574,6 +811,10 @@ public:
             std::uint64_t replacement_id          = 0;
             std::uint64_t replacement_revision    = 0;
             std::uint32_t stable_ordinal          = 0;
+            // Plans the publication into a catalogued automatic entry's slot as if it were
+            // vacant. The entry is released only if this scenario is the one selected, after
+            // which the capture is planned again against the freed slot.
+            bool reclaims_slot = false;
         };
 
         struct SelectedCapture {
@@ -583,26 +824,93 @@ public:
 
         std::optional<SelectedCapture> selected;
         std::vector<PlanningOwnerRecord> capture_owner_records;
-        if (candidate.publishes_shared) {
-            const bool pressure_evidence =
+        // A private-only publication has no shared slot to displace, so it never reached the
+        // pressure planner and was skipped outright once the physical State pools filled.  The
+        // catalogs are deliberately oversubscribed against those pools, so every publication
+        // route needs a reclamation option or the first conversation owns the cache forever.
+        // A lane whose own admission had to degrade or evict owners is the exception: pressure
+        // has just decided which residents to keep, and an optional capture does not overturn it.
+        const bool private_only_pressure =
+            !candidate.publishes_shared && private_baseline.publishes_private &&
+            !private_baseline.physically_feasible && !active_[lane.value].admitted_under_pressure;
+        if (candidate.publishes_shared || private_only_pressure) {
+            // Declared credit means the client (ExplicitBoundary) or a system default
+            // (RequestedAutomatic) gave this candidate an explicit retention standing. Automatic
+            // (EngineObserved) candidates carry no such contract and are therefore reclaimable.
+            const bool declared_credit =
                 has_shared_candidate_evidence(candidate.shared_evidence,
                                               SharedCandidateEvidence::ExplicitBoundary) ||
                 has_shared_candidate_evidence(candidate.shared_evidence,
-                                              SharedCandidateEvidence::RequestedAutomatic) ||
-                matching_reuse_domains(candidate.shortlist_key) >= 2U;
+                                              SharedCandidateEvidence::RequestedAutomatic);
+            const bool pressure_evidence = private_only_pressure || declared_credit ||
+                                           matching_reuse_domains(candidate.shortlist_key) >= 2U;
+            // Automatic-evidence candidates can only claim a vacant slot. When the catalog is
+            // saturated, the least recently used eligible automatic entry is offered as a
+            // reclaimable slot so a full catalog cannot freeze them out permanently: without it,
+            // once every slot holds a resident entry, every later ordinary client loses
+            // shared-prefix reuse until an engine restart (issue #251). Gate on the *absence of
+            // declared credit*, not on pressure_evidence: a repeated automatic candidate's own
+            // committed demand record already pushes its window-only matching_reuse_domains count
+            // to >= 2 by capture time (the very gate that made it a shared-capture candidate), so a
+            // pressure_evidence gate would make this reclaim unreachable for exactly the traffic
+            // it exists to serve. The entry is not released here: only once a scenario that
+            // publishes into its slot has planned, so a capture that cannot proceed costs nothing.
+            std::optional<std::uint32_t> reclaim_slot;
+            if (candidate.publishes_shared && !declared_credit &&
+                std::none_of(shared_catalog_.begin(), shared_catalog_.end(),
+                             [](const SharedCatalogEntry& entry) {
+                                 return entry.state == SharedCatalogState::Vacant;
+                             })) {
+                reclaim_slot = least_recent_reclaimable_shared_slot(
+                    active_[lane.value].extended_resident_keys);
+            }
+
+            // A private-only candidate with no committed demand and no shared credit adds no public
+            // value, while every pressure target can only lower a resident's, so its search would
+            // spend the whole target budget on the engine thread and return no plan. Leave it to
+            // the stale-resident reclamation below, which is where that search ends anyway.
+            const bool private_candidate_valued =
+                committed_demand_mask_for(private_baseline.shortlist_key) != 0 ||
+                has_shared_candidate_evidence(private_baseline.shared_evidence,
+                                              SharedCandidateEvidence::ExplicitBoundary) ||
+                has_shared_candidate_evidence(private_baseline.shared_evidence,
+                                              SharedCandidateEvidence::RequestedAutomatic);
 
             std::vector<CaptureScenario> scenarios;
             scenarios.reserve(static_cast<std::size_t>(shared_catalog_count_) + 1U);
-            for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+            if (private_only_pressure && private_candidate_valued) {
+                scenarios.push_back(CaptureScenario{
+                    .assessment       = private_baseline,
+                    .publication_slot = kInvalidCatalogSlot,
+                    .stable_ordinal   = 0,
+                });
+            }
+            bool vacant_publication = false;
+            for (std::uint32_t slot = 0;
+                 candidate.publishes_shared && slot < shared_catalog_count_; ++slot) {
                 if (shared_catalog_[slot].state != SharedCatalogState::Vacant) { continue; }
                 scenarios.push_back(CaptureScenario{
                     .assessment       = candidate,
                     .publication_slot = slot,
                     .stable_ordinal   = 0,
                 });
+                vacant_publication = true;
                 break;
             }
-            if (pressure_evidence) {
+            if (reclaim_slot) {
+                scenarios.push_back(CaptureScenario{
+                    .assessment       = candidate,
+                    .publication_slot = *reclaim_slot,
+                    .stable_ordinal   = 0,
+                    .reclaims_slot    = true,
+                });
+            }
+            // Replacing a resident owner while a slot stands empty trades a frontier other requests
+            // can still match for one this request happens to value more. The portfolio fold prices
+            // the replacement higher because the victim's demand bits move to the newcomer, so the
+            // structural prefix a differing question needs loses to a full-prompt copy of the
+            // prompt in flight. Displacement has to wait until the catalog is actually full.
+            if (pressure_evidence && candidate.publishes_shared && !vacant_publication) {
                 for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
                     SharedCatalogEntry& entry = shared_catalog_[slot];
                     if (entry.state != SharedCatalogState::Catalogued || !entry.handle ||
@@ -664,6 +972,7 @@ public:
                 });
                 owner_policies.push_back(typename CapturePlanner::OwnerPolicy{
                     .owner                    = owner,
+                    .last_hit_epoch           = owner_recency_epoch(entry),
                     .private_retention_weight = private_retention_weight(entry.retention),
                 });
                 if (entry.summary.endpoint) {
@@ -696,6 +1005,7 @@ public:
                 });
                 owner_policies.push_back(typename CapturePlanner::OwnerPolicy{
                     .owner                    = owner,
+                    .last_hit_epoch           = shared_recency_epoch(entry),
                     .private_retention_weight = 0,
                     .explicit_shared_credit   = entry.explicit_credit,
                 });
@@ -734,7 +1044,7 @@ public:
                     }
                     return found->id;
                 };
-                if (pressure_evidence) {
+                if (pressure_evidence || !scenario.assessment.physically_feasible) {
                     private_owners.reserve(catalog_count_);
                     private_owner_ids.reserve(catalog_count_);
                     shared_owners.reserve(shared_catalog_count_);
@@ -753,13 +1063,21 @@ public:
                         const SharedCatalogEntry& entry = shared_catalog_[slot];
                         if (entry.state != SharedCatalogState::Catalogued || !entry.handle ||
                             entry.transaction_pins != 0 || shared_active_edge_count(slot) != 0 ||
-                            entry.id == scenario.replacement_id) {
+                            entry.id == scenario.replacement_id ||
+                            (scenario.reclaims_slot && slot == scenario.publication_slot)) {
                             continue;
                         }
                         shared_owners.push_back(&*entry.handle);
                         shared_owner_ids.push_back(
                             owner_id_for(LogicalOwnerKind::SharedPrefix, slot));
                     }
+                }
+                std::vector<PlanningOwnerId> recency_owner_ids;
+                if (recency_eviction_) {
+                    recency_owner_ids = rank_pressure_owners(
+                        std::span<const typename CapturePlanner::OwnerPolicy>(owner_policies),
+                        std::span<const PlanningOwnerId>(private_owner_ids),
+                        std::span<const PlanningOwnerId>(shared_owner_ids));
                 }
                 const typename CapturePlanner::Input input{
                     .capture             = &scenario.assessment,
@@ -769,13 +1087,15 @@ public:
                     .shared_owner_ids    = shared_owner_ids,
                     .owner_policies      = owner_policies,
                     .checkpoint_policies = checkpoint_policies,
+                    .recency_owner_ids   = recency_owner_ids,
                     .direct_shared_victim =
                         scenario.replacement == nullptr
                             ? std::nullopt
                             : std::optional<PlanningOwnerId>(owner_id_for(
                                   LogicalOwnerKind::SharedPrefix, scenario.publication_slot)),
                     .candidate_demand_mask =
-                        committed_demand_mask_for(scenario.assessment.shortlist_key),
+                        committed_demand_mask_for(scenario.assessment.shortlist_key) |
+                        rolling_inherited_demand(lane),
                     .candidate_rebuild_ns =
                         cost_model_.prefill_ns(scenario.assessment.protected_rebuild_work),
                     .private_baseline_immediate_ns = price_context_transfer_requirements(
@@ -802,7 +1122,42 @@ public:
             }
         }
 
+        if (selected && selected->scenario.reclaims_slot) {
+            // The reclaim scenario won: release the entry now and plan again, so the capture is
+            // sealed against the freed slot and the resources it released. The second pass finds
+            // a vacant slot and never reclaims again.
+            const std::uint32_t slot = selected->scenario.publication_slot;
+            selected.reset();
+            if (!reclaim_automatic_shared_prefix(program, slot)) {
+                program.skip_capture(std::move(offer));
+                return ActiveCaptureReserveResult::Skipped;
+            }
+            return reserve_active_capture(program, lane, std::move(offer),
+                                          blocked_runnable_requests, cancellation);
+        }
+
         if (!selected) {
+            // Portfolio arbitration cannot resolve a private-only publication whose shortlist key
+            // has no committed demand: the candidate's public value is zero while a resident's is
+            // not, so the transition can never clear a threshold that starts at the baseline it
+            // reduces.  A resident whose conversation continued would have been CONSUMED into the
+            // active lane rather than left contending, so one still catalogued here with no active
+            // edge belongs to a finished conversation.  Reclaim the oldest such resident, and only
+            // after normal arbitration has already declined to produce a plan.
+            if (private_only_pressure && private_baseline.publishes_private &&
+                !private_baseline.physically_feasible &&
+                reclaim_stale_private_resident(program, lane)) {
+                private_baseline =
+                    program.inspect_capture(offer, nullptr, nullptr, std::nullopt, false);
+                private_replacement.reset();
+                if (!private_baseline.private_replacement_candidates.empty()) {
+                    private_replacement = select_long_anchor_replacement(
+                        private_baseline.private_replacement_candidates,
+                        private_baseline.shortlist_key.frontier);
+                    private_baseline = program.inspect_capture(offer, nullptr, nullptr,
+                                                               private_replacement, false);
+                }
+            }
             if (!private_baseline.publishes_private || !private_baseline.physically_feasible) {
                 program.skip_capture(std::move(offer));
                 return ActiveCaptureReserveResult::Skipped;
@@ -820,10 +1175,15 @@ public:
             return ActiveCaptureReserveResult::Reserved;
         }
 
+        if (selected->scenario.publication_slot == kInvalidCatalogSlot &&
+            !selected->plan.pressure) {
+            program.skip_capture(std::move(offer));
+            return ActiveCaptureReserveResult::Skipped;
+        }
         ActiveCaptureRecord record{
             .lane                 = lane,
             .publishes_private    = selected->scenario.assessment.publishes_private,
-            .publishes_shared     = true,
+            .publishes_shared     = selected->scenario.publication_slot != kInvalidCatalogSlot,
             .publication_slot     = selected->scenario.publication_slot,
             .replacement_id       = selected->scenario.replacement_id,
             .replacement_revision = selected->scenario.replacement_revision,
@@ -888,28 +1248,29 @@ public:
                 });
             }
         }
-        if (!selected->plan.pressure) {
-            throw std::logic_error("selected shared capture has no pressure plan");
-        }
-        if (record.publication_slot >= shared_catalog_count_) {
-            throw std::logic_error("selected shared publication slot is invalid");
-        }
-        const SharedCatalogEntry& publication = shared_catalog_[record.publication_slot];
-        if (record.replacement_id == 0) {
-            if (publication.state != SharedCatalogState::Vacant || publication.id != 0 ||
-                publication.handle || publication.transaction_pins != 0 ||
-                shared_active_edge_count(record.publication_slot) != 0) {
-                throw std::logic_error("selected vacant shared publication slot changed");
+        if (record.publishes_shared) {
+            if (!selected->plan.pressure) {
+                throw std::logic_error("selected shared capture has no pressure plan");
             }
-        } else if (publication.state != SharedCatalogState::Catalogued || !publication.handle ||
-                   publication.id != record.replacement_id ||
-                   publication.revision != record.replacement_revision ||
-                   publication.transaction_pins != 0 ||
-                   shared_active_edge_count(record.publication_slot) != 0) {
-            throw std::logic_error("selected shared replacement changed before reservation");
+            if (record.publication_slot >= shared_catalog_count_) {
+                throw std::logic_error("selected shared publication slot is invalid");
+            }
+            const SharedCatalogEntry& publication = shared_catalog_[record.publication_slot];
+            if (record.replacement_id == 0) {
+                if (publication.state != SharedCatalogState::Vacant || publication.id != 0 ||
+                    publication.handle || publication.transaction_pins != 0 ||
+                    shared_active_edge_count(record.publication_slot) != 0) {
+                    throw std::logic_error("selected vacant shared publication slot changed");
+                }
+            } else if (publication.state != SharedCatalogState::Catalogued ||
+                       !publication.handle || publication.id != record.replacement_id ||
+                       publication.revision != record.replacement_revision ||
+                       publication.transaction_pins != 0 ||
+                       shared_active_edge_count(record.publication_slot) != 0) {
+                throw std::logic_error("selected shared replacement changed before reservation");
+            }
         }
 
-        // Fork-local, and order-critical: see the materialization path above.
         observe_planned_evictions(record.private_claims);
         transaction_.template emplace<ActiveCaptureRecord>(std::move(record));
         ActiveCaptureRecord& open = std::get<ActiveCaptureRecord>(transaction_);
@@ -917,7 +1278,7 @@ public:
         const ContextTransactionReserveStatus reserved =
             program.reserve_active_capture_with_pressure(
                 std::move(offer), nullptr, selected->scenario.replacement, private_replacement,
-                true, std::move(*selected->plan.pressure), cancellation);
+                open.publishes_shared, std::move(*selected->plan.pressure), cancellation);
         if (reserved == ContextTransactionReserveStatus::Aborted) {
             rollback_logical_active_capture(open);
             transaction_.template emplace<std::monostate>();
@@ -926,9 +1287,111 @@ public:
         return ActiveCaptureReserveResult::Reserved;
     }
 
+    // Gives Device KV back to an active sequence whose lease ran out of pool space, so a live
+    // answer is not cut short while retained cache holds the pool. Releases idle retained owners
+    // (catalogued, no active reuse edge, no open context transaction, no explicit client credit),
+    // least recently used first over one private-and-shared recency order, skipping owners that
+    // hold no Device pages of a pool still short. Stops once the requested pages are covered or
+    // no eligible owner remains. Returns the owners released.
+    std::uint32_t reclaim_device_kv_for_lease(Program& program, std::uint32_t main_pages,
+                                              std::uint32_t backend_pages) {
+        if (!std::holds_alternative<std::monostate>(transaction_)) { return 0; }
+        std::uint64_t freed_main    = 0;
+        std::uint64_t freed_backend = 0;
+        std::uint32_t released      = 0;
+        while (freed_main < main_pages || freed_backend < backend_pages) {
+            const bool need_main    = freed_main < main_pages;
+            const bool need_backend = freed_backend < backend_pages;
+
+            struct Victim {
+                bool shared           = false;
+                std::uint32_t slot    = 0;
+                std::uint32_t main    = 0;
+                std::uint32_t backend = 0;
+            };
+
+            std::optional<Victim> victim;
+            std::tuple<std::uint64_t, std::uint64_t> oldest{
+                std::numeric_limits<std::uint64_t>::max(),
+                std::numeric_limits<std::uint64_t>::max()};
+            const auto consider = [&](bool shared, std::uint32_t slot, std::uint64_t recency,
+                                      std::uint64_t id, auto pages) {
+                if (!((need_main && pages.main != 0) || (need_backend && pages.backend != 0))) {
+                    return;
+                }
+                const std::tuple<std::uint64_t, std::uint64_t> key{recency, id};
+                if (key < oldest) {
+                    oldest = key;
+                    victim = Victim{.shared  = shared,
+                                    .slot    = slot,
+                                    .main    = pages.main,
+                                    .backend = pages.backend};
+                }
+            };
+            for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
+                const CatalogEntry& entry = catalog_[slot];
+                if (entry.state != CatalogState::Catalogued || !entry.handle ||
+                    private_has_active_edge(slot)) {
+                    continue;
+                }
+                consider(false, slot, owner_recency_epoch(entry), entry.id,
+                         program.retained_device_kv_pages(*entry.handle));
+            }
+            for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+                const SharedCatalogEntry& entry = shared_catalog_[slot];
+                if (!shared_automatic_reclaimable(entry, slot)) { continue; }
+                consider(true, slot, shared_recency_epoch(entry), entry.id,
+                         program.retained_device_kv_pages(*entry.handle));
+            }
+            if (!victim) { break; }
+            const bool evicted = victim->shared
+                                     ? reclaim_automatic_shared_prefix(program, victim->slot)
+                                     : release_private_owner(program, victim->slot);
+            if (!evicted) { break; }
+            freed_main += victim->main;
+            freed_backend += victim->backend;
+            ++released;
+        }
+        return released;
+    }
+
     void mark_terminal_pending(LaneId lane) {
         require_lane(lane, LogicalLaneState::Active);
         lanes_[lane.value] = LogicalLaneState::TerminalPending;
+    }
+
+    // Publish a program-salvaged continuation: the same publication as a catalogued finish,
+    // except the interrupted partial response earns only Disposable retention.
+    void publish_salvaged_continuation(Program& program, LaneId lane, AbortResult& result) {
+        ActiveEntry& active       = active_[lane.value];
+        CatalogEntry& publication = catalog_.at(active.publication_slot);
+        if (!result.continuation || !valid_continuation_summary(result.summary) ||
+            publication.state != CatalogState::ReservedForActive ||
+            publication.id != active.continuation_id) {
+            if (result.continuation) {
+                (void)program.release_continuation(std::move(*result.continuation));
+                result.continuation.reset();
+            }
+            throw std::logic_error("Program salvaged an invalid terminal continuation");
+        }
+        release_active_references(lane);
+        publication.state = CatalogState::Catalogued;
+        assign_continuation_summary(publication.summary, result.summary);
+        publication.handle.emplace(std::move(*result.continuation));
+        result.continuation.reset();
+        publication.session           = active.session;
+        publication.retention         = RetentionClass::Disposable;
+        publication.publication_order = active.publication_order;
+        migrate_observations(publication, result.summary, publication.retention);
+        touch_catalog_entry(publication);
+        advance_revision(publication.revision);
+        if (publication.session && active.update_session_index) {
+            if (!publish_session(*publication.session, active.publication_slot, publication.id,
+                                 publication.revision, active.publication_order)) {
+                rank_superseded_publication(publication, *publication.session);
+                publication.session.reset();
+            }
+        }
     }
 
     [[nodiscard]] FinishResult finish(Program& program, LaneId lane, SequenceHandle sequence) {
@@ -944,6 +1407,19 @@ public:
             if (discarded.status != ConsumeStatus::Consumed) {
                 throw std::logic_error(
                     "Program could neither retain nor discard terminal sequence");
+            }
+            if (discarded.salvaged) {
+                publish_salvaged_continuation(program, lane, discarded);
+                reset_active_entry(active);
+                lanes_[lane.value] = LogicalLaneState::Free;
+
+                FinishResult salvaged;
+                salvaged.status      = ConsumeStatus::Consumed;
+                salvaged.disposition = FinishDisposition::Catalogued;
+                salvaged.salvaged    = true;
+                salvaged.timings     = discarded.timings;
+                salvaged.speculative = std::move(discarded.speculative);
+                return salvaged;
             }
             release_active_references(lane);
             clear_catalog_entry(catalog_.at(active.publication_slot));
@@ -984,13 +1460,16 @@ public:
         assign_continuation_summary(publication.summary, result.summary);
         publication.handle.emplace(std::move(*result.continuation));
         result.continuation.reset();
-        publication.session   = active.session;
-        publication.retention = active.retention;
+        publication.session           = active.session;
+        publication.retention         = active.retention;
+        publication.publication_order = active.publication_order;
         migrate_observations(publication, result.summary, active.retention);
+        touch_catalog_entry(publication);
         advance_revision(publication.revision);
         if (publication.session && active.update_session_index) {
             if (!publish_session(*publication.session, active.publication_slot, publication.id,
                                  publication.revision, active.publication_order)) {
+                rank_superseded_publication(publication, *publication.session);
                 publication.session.reset();
                 publication.retention = RetentionClass::RecentPrivate;
             }
@@ -1013,8 +1492,12 @@ public:
         if (result.status != ConsumeStatus::Consumed) {
             throw std::logic_error("Program did not consume aborted sequence");
         }
-        release_active_references(lane);
-        clear_catalog_entry(catalog_.at(active_[lane.value].publication_slot));
+        if (result.salvaged) {
+            publish_salvaged_continuation(program, lane, result);
+        } else {
+            release_active_references(lane);
+            clear_catalog_entry(catalog_.at(active_[lane.value].publication_slot));
+        }
         reset_active_entry(active_[lane.value]);
         lanes_[lane.value] = LogicalLaneState::Free;
         return result;
@@ -1093,6 +1576,7 @@ public:
         out.pressure_spill_pages               = context_stats_.pressure_spill_pages;
         out.partial_tail_cow_pages             = context_stats_.partial_tail_cow_pages;
         out.pressure_private_owners_degraded   = context_stats_.pressure_private_owners_degraded;
+        out.pressure_private_owners_demoted    = context_stats_.pressure_private_owners_demoted;
         out.pressure_private_owners_evicted    = context_stats_.pressure_private_owners_evicted;
         out.pressure_shared_owners_degraded    = context_stats_.pressure_shared_owners_degraded;
         out.pressure_shared_owners_evicted     = context_stats_.pressure_shared_owners_evicted;
@@ -1109,6 +1593,8 @@ public:
         out.host_state_occupied_slots        = usage.host_state_slots;
         out.device_main_kv_occupied_pages    = usage.device_main_kv_pages;
         out.device_backend_kv_occupied_pages = usage.device_backend_kv_pages;
+        out.device_main_kv_lease_pages       = usage.device_main_kv_lease_pages;
+        out.device_backend_kv_lease_pages    = usage.device_backend_kv_lease_pages;
         out.host_kv_occupied_bytes           = usage.host_kv_bytes;
         std::uint64_t shared_references      = 0;
         for (std::uint32_t lane = 0; lane < lane_count_; ++lane) {
@@ -1121,6 +1607,14 @@ public:
                                            : static_cast<std::uint32_t>(shared_references);
     }
 
+    // See ContextCacheOptions::rolling_retention.
+    void enable_rolling_retention() noexcept { rolling_retention_ = true; }
+
+    // See ContextCacheOptions::release_diverged_checkpoints.
+    void enable_diverged_checkpoint_release() noexcept { release_diverged_checkpoints_ = true; }
+
+    void enable_recency_eviction() noexcept { recency_eviction_ = true; }
+
     [[nodiscard]] CatalogState catalog_state(std::uint32_t slot) const noexcept {
         return slot < catalog_count_ ? catalog_[slot].state : CatalogState::Vacant;
     }
@@ -1129,16 +1623,15 @@ public:
         return lane.value < lane_count_ ? lanes_[lane.value] : LogicalLaneState::Free;
     }
 
-    // Fork-local session persistence (disk slots): the Engine addresses retained sessions by
-    // private catalog index. These entry points expose read-only slot state, adopt a restored
-    // continuation into a vacant cell, surrender a catalogued one for release, and observe
-    // evictions so a bound session can be spilled to disk before its state is destroyed.
-
+    // Session persistence addresses retained sessions by private catalog cell. These entry points
+    // expose read-only cell state, surrender an idle catalogued continuation, adopt a restored one
+    // into a vacant cell, and observe the loss of a cell's session so a slot file bound to it can
+    // be written before the state is destroyed.
     struct CatalogSlotView {
-        CatalogState state              = CatalogState::Vacant;
-        std::uint64_t id                = 0;
-        std::uint64_t revision          = 0;
-        std::uint32_t active_references = 0;
+        CatalogState state               = CatalogState::Vacant;
+        std::uint64_t id                 = 0;
+        std::uint64_t revision           = 0;
+        bool active_edge                 = false;
         const ContinuationHandle* handle = nullptr;
     };
 
@@ -1148,22 +1641,54 @@ public:
         if (slot >= catalog_count_) { return {}; }
         const CatalogEntry& entry = catalog_[slot];
         return CatalogSlotView{
-            .state             = entry.state,
-            .id                = entry.id,
-            .revision          = entry.revision,
-            .active_references = entry.summary.active_references,
-            .handle            = entry.handle ? &*entry.handle : nullptr,
+            .state       = entry.state,
+            .id          = entry.id,
+            .revision    = entry.revision,
+            .active_edge = entry.summary.active_references != 0 || private_has_active_edge(slot),
+            .handle      = entry.handle ? &*entry.handle : nullptr,
         };
     }
 
+    // The private catalog cell an active lane will publish into, if it publishes at all.
     [[nodiscard]] std::optional<std::uint32_t> lane_publication_slot(LaneId lane) const noexcept {
-        if (lane.value >= lane_count_ || !active_[lane.value].occupied) { return std::nullopt; }
+        if (lane.value >= lane_count_ || !active_[lane.value].occupied ||
+            active_[lane.value].publication_slot >= catalog_count_) {
+            return std::nullopt;
+        }
         return active_[lane.value].publication_slot;
     }
 
-    // Adopts a Program-restored continuation into a vacant catalog cell. Throws (leaving the
-    // handle with the caller) when the cell or summary is unusable; never throws after taking
-    // ownership of the handle.
+    // The private catalog cell an active lane reads as a retained source (PrivateSourceMode::Retain),
+    // if any: the lane continues that conversation while the source stays catalogued.
+    [[nodiscard]] std::optional<std::uint32_t>
+    lane_retained_private_source_slot(LaneId lane) const noexcept {
+        if (lane.value >= lane_count_ || !active_[lane.value].occupied ||
+            !active_[lane.value].retained_private_source ||
+            active_[lane.value].retained_private_source->slot >= catalog_count_) {
+            return std::nullopt;
+        }
+        return active_[lane.value].retained_private_source->slot;
+    }
+
+    // Surrenders one idle catalogued continuation: the caller releases the returned handle at the
+    // Program and the cell becomes vacant.
+    [[nodiscard]] ContinuationHandle take_catalogued(std::uint32_t slot) {
+        if (slot >= catalog_count_) { throw std::invalid_argument("catalog slot is out of range"); }
+        CatalogEntry& entry = catalog_[slot];
+        if (!std::holds_alternative<std::monostate>(transaction_) ||
+            entry.state != CatalogState::Catalogued || !entry.handle ||
+            entry.summary.active_references != 0 || private_has_active_edge(slot)) {
+            throw std::logic_error("catalog slot is not releasable");
+        }
+        ContinuationHandle handle = std::move(*entry.handle);
+        erase_session_if_owner(entry.id);
+        clear_catalog_entry(entry);
+        return handle;
+    }
+
+    // Adopts a Program-restored continuation into a vacant cell as an anonymous RecentPrivate
+    // owner, reachable by prefix match. Throws, leaving the handle with the caller, when the cell
+    // or summary is unusable; never throws after taking the handle.
     void adopt_restored(std::uint32_t slot, ContinuationHandle&& handle,
                         const ContinuationSummary& summary) {
         if (slot >= catalog_count_) {
@@ -1186,32 +1711,13 @@ public:
         entry.handle.emplace(std::move(handle));
     }
 
-    // Surrenders one idle catalogued continuation: the caller releases the returned handle at
-    // the Program and the cell becomes vacant.
-    [[nodiscard]] ContinuationHandle take_catalogued(std::uint32_t slot) {
-        if (slot >= catalog_count_) {
-            throw std::invalid_argument("catalog slot is out of range");
-        }
-        CatalogEntry& entry = catalog_[slot];
-        if (!std::holds_alternative<std::monostate>(transaction_) ||
-            entry.state != CatalogState::Catalogued || !entry.handle ||
-            entry.summary.active_references != 0) {
-            throw std::logic_error("catalog slot is not releasable");
-        }
-        ContinuationHandle handle = std::move(*entry.handle);
-        erase_session_if_owner(entry.id);
-        clear_catalog_entry(entry);
-        return handle;
-    }
-
-    // Called with each catalogued continuation a reserved transaction plans to EVICT, before
-    // any physical state is destroyed. An aborted transaction leaves the session alive, so a
-    // spurious observation costs one redundant (still valid) spill file.
+    // Called with each catalogued continuation a reserved transaction plans to evict, before any
+    // physical state is destroyed. An aborted transaction leaves the session alive, so a spurious
+    // observation costs one redundant but valid slot file.
     using EvictionObserver = std::function<void(std::uint32_t, const ContinuationHandle&)>;
-    // Fork-local: fires whenever a catalog cell stops holding the session it held, by any
-    // route - eviction, consumption, release, abort, cancel or cleanup. Session state the
-    // Engine keys by cell (the slot file binding) must die here, or it outlives its session
-    // and gets applied to whichever session lands in the cell next.
+    // Called whenever a cell stops holding the session it held, by any route: eviction,
+    // consumption, release, abort or cleanup. Engine state keyed by cell (the slot file binding)
+    // must end here, or it would apply to whichever session lands in the cell next.
     using SlotReleaseObserver = std::function<void(std::uint32_t)>;
 
     void set_eviction_observer(EvictionObserver observer) {
@@ -1241,6 +1747,29 @@ public:
         demand_epoch_ = 0;
     }
 
+    std::uint32_t register_external_shared_prefix(SharedPrefixHandle handle,
+                                                   SharedPrefixSummary summary) {
+        for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+            if (shared_catalog_[slot].state == SharedCatalogState::Vacant) {
+                SharedCatalogEntry& entry = shared_catalog_[slot];
+                entry.state               = SharedCatalogState::Catalogued;
+                entry.id                  = next_shared_prefix_id_++;
+                if (entry.id == 0) { entry.id = next_shared_prefix_id_++; }
+                entry.summary         = summary;
+                entry.handle.emplace(std::move(handle));
+                entry.observation     = RetentionObservation{.retention_class = RetentionClass::SharedStable};
+                // A graft is pinned for the Engine's life: the permanent transaction pin keeps every
+                // eviction, demotion and LRU path off it, and its credit never ages out.
+                entry.transaction_pins    = 1;
+                entry.explicit_credit     = true;
+                entry.credit_expiry_epoch = std::numeric_limits<std::uint64_t>::max();
+                advance_revision(entry.revision);
+                return slot;
+            }
+        }
+        throw std::runtime_error("no vacant shared catalog slot for graft registration");
+    }
+
 private:
     struct Candidate {
         std::optional<AdmissionCandidate> plan;
@@ -1260,6 +1789,16 @@ private:
         std::optional<CacheSessionKey> session;
         std::vector<CheckpointObservation> observations;
         RetentionClass retention = RetentionClass::RecentPrivate;
+        // The publication order of the request that catalogued this entry.  Ordering domain for
+        // stale reclamation: last_hit_epoch cannot serve, because a reused checkpoint is consumed
+        // into the active lane and the surviving resident is always its freshly published
+        // successor, whose hit history is empty by construction.
+        std::uint64_t publication_order = 0;
+        // Retention epoch at which this owner was last published. Checkpoint observations only
+        // advance on a hit, and a publication starts them at zero (the normal ConsumeToActive
+        // continuation even clears the consumed source's history), so without this stamp every
+        // conversation that is being continued normally would rank as the oldest owner.
+        std::uint64_t last_touch_epoch = 0;
     };
 
     struct SharedCatalogEntry {
@@ -1272,6 +1811,8 @@ private:
         std::uint32_t transaction_pins    = 0;
         bool explicit_credit              = false;
         std::uint64_t credit_expiry_epoch = 0;
+        // Retention epoch at which this prefix was published; see CatalogEntry::last_touch_epoch.
+        std::uint64_t last_touch_epoch = 0;
     };
 
     enum class SessionIndexState : std::uint8_t {
@@ -1307,8 +1848,13 @@ private:
         RetentionClass retention        = RetentionClass::RecentPrivate;
         bool update_session_index       = true;
         std::uint64_t publication_order = 0;
+        // Admission degraded or evicted another owner to place this lane.
+        bool admitted_under_pressure = false;
         std::optional<ActiveOwnerEdge> retained_private_source;
         std::vector<ActiveOwnerEdge> shared_sources;
+        // Resident keys the request matched exactly at their frontiers: each is a prefix of its
+        // prompt, and so of anything the request captures.
+        std::vector<PrefixShortlistKey> extended_resident_keys;
     };
 
     struct MaterializationRecord {
@@ -1401,6 +1947,8 @@ private:
         active.publication_order    = 0;
         active.retained_private_source.reset();
         active.shared_sources.clear();
+        active.extended_resident_keys.clear();
+        active.admitted_under_pressure = false;
     }
 
     [[nodiscard]] static std::size_t checked_prefix_index_capacity(std::uint32_t private_capacity,
@@ -1423,7 +1971,11 @@ private:
         if (value != std::numeric_limits<std::uint64_t>::max()) { ++value; }
     }
 
-    static constexpr std::size_t kDemandWindowCapacity = 32U;
+    // The window has to outlast the distance between two requests that share a prefix. At 32 it does
+    // not: upstream #236 replays 39 distinct prefixes twice, so the first pass's demand record is
+    // evicted before the second pass asks for the same key, every candidate reads as a single reuse
+    // domain, and a shared publication can never be worth making. 64 covers that replay distance.
+    static constexpr std::size_t kDemandWindowCapacity = 64U;
 
     static void append_unique(std::vector<PrefixShortlistKey>& destination,
                               const PrefixShortlistKey& key) {
@@ -1461,24 +2013,60 @@ private:
         return ReuseDomainId{.low = low, .high = high};
     }
 
-    [[nodiscard]] std::uint32_t
+    [[nodiscard]] std::uint64_t
     demand_mask_for(const PrefixShortlistKey& key,
                     const PrefixDemandRecord& provisional) const noexcept {
-        std::uint32_t mask      = 0;
+        std::uint64_t mask      = 0;
         std::uint32_t bit       = 0;
         const std::size_t begin = demand_window_.size() == kDemandWindowCapacity ? 1U : 0U;
         for (std::size_t index = begin; index < demand_window_.size(); ++index, ++bit) {
-            if (demand_matches(demand_window_[index], key)) { mask |= 1U << bit; }
+            if (demand_matches(demand_window_[index], key)) { mask |= 1ULL << bit; }
         }
-        if (bit < kDemandWindowCapacity && demand_matches(provisional, key)) { mask |= 1U << bit; }
+        if (bit < kDemandWindowCapacity && demand_matches(provisional, key)) { mask |= 1ULL << bit; }
         return mask;
     }
 
-    [[nodiscard]] std::uint32_t
+    // Rolling retention: the demand a capture inherits from the residents its request extends. A
+    // committed demand record lists every resident key the request matched exactly at that
+    // resident's frontier, so the capture at the prompt's end is a strict extension of each; in a
+    // conversation whose prompt only grows, every request that wanted an ancestor wants the
+    // descendant next. A capture that matched nothing inherits nothing.
+    [[nodiscard]] std::uint64_t rolling_inherited_demand(LaneId lane) const noexcept {
+        if (!rolling_retention_ || lane.value >= active_.size()) { return 0; }
+        const ActiveEntry& active  = active_[lane.value];
+        const ReuseDomainId domain = reuse_domain(active.session, active.publication_order);
+        std::uint64_t mask         = 0;
+        for (const PrefixDemandRecord& demand : demand_window_) {
+            if (demand.domain != domain) { continue; }
+            for (const PrefixShortlistKey& key : demand.exact_resident_keys) {
+                mask |= committed_demand_mask_for(key);
+            }
+        }
+        return mask;
+    }
+
+    // A private checkpoint is provably dead only for its own lineage: when the incoming request
+    // continues the same session and its prompt differs from the checkpoint's prefix at that
+    // frontier, no later prompt of that conversation can reuse it. A checkpoint that merely
+    // cannot serve this request -- another conversation's, a shared prefix, or one this prompt
+    // does not reach -- keeps its full portfolio value: its demand comes from other requests.
+    [[nodiscard]] bool lineage_diverged(const RequestBasePlan& base,
+                                        const std::optional<CacheSessionKey>& owner_session,
+                                        const PrefixShortlistKey& key) const {
+        if (!release_diverged_checkpoints_) { return false; }
+        const std::optional<CacheSessionKey>& incoming_session = base.context_cache().session_key;
+        if (!owner_session || !incoming_session || *owner_session != *incoming_session) {
+            return false;
+        }
+        const std::optional<PrefixShortlistKey> incoming = base.prefix_shortlist_key(key.frontier);
+        return incoming && *incoming != key;
+    }
+
+    [[nodiscard]] std::uint64_t
     committed_demand_mask_for(const PrefixShortlistKey& key) const noexcept {
-        std::uint32_t mask = 0;
+        std::uint64_t mask = 0;
         for (std::uint32_t bit = 0; bit < demand_window_.size(); ++bit) {
-            if (demand_matches(demand_window_[bit], key)) { mask |= 1U << bit; }
+            if (demand_matches(demand_window_[bit], key)) { mask |= 1ULL << bit; }
         }
         return mask;
     }
@@ -1624,6 +2212,21 @@ private:
         return found == observations.end() ? nullptr : &found->observation;
     }
 
+    // A singleton checkpoint (endpoint, turn closure, replay: ordinal 0) keeps its identity across
+    // republication although its frontier advances every turn, so an exact-ref match fails on
+    // every republish and the owner's hit history restarts at zero. Long anchors carry a real
+    // ordinal and are matched exactly.
+    static const RetentionObservation*
+    find_singleton_observation(const std::vector<CheckpointObservation>& observations,
+                               CheckpointRef checkpoint) noexcept {
+        if (checkpoint.ordinal != 0) { return nullptr; }
+        const auto found = std::find_if(
+            observations.begin(), observations.end(), [&](const CheckpointObservation& value) {
+                return value.checkpoint.kind == checkpoint.kind && value.checkpoint.ordinal == 0;
+            });
+        return found == observations.end() ? nullptr : &found->observation;
+    }
+
     void migrate_observations(CatalogEntry& entry, const ContinuationSummary& summary,
                               RetentionClass retention) noexcept {
         observation_scratch_.clear();
@@ -1632,8 +2235,11 @@ private:
                 std::terminate();
             }
             RetentionObservation observation{.retention_class = retention};
-            if (const RetentionObservation* old =
-                    find_observation(entry.observations, checkpoint.ref)) {
+            const RetentionObservation* old = find_observation(entry.observations, checkpoint.ref);
+            if (old == nullptr) {
+                old = find_singleton_observation(entry.observations, checkpoint.ref);
+            }
+            if (old != nullptr) {
                 observation                 = *old;
                 observation.retention_class = retention;
             }
@@ -1660,19 +2266,10 @@ private:
         entry.handle.reset();
         entry.session.reset();
         entry.observations.clear();
-        entry.retention = RetentionClass::RecentPrivate;
+        entry.retention         = RetentionClass::RecentPrivate;
+        entry.publication_order = 0;
+        entry.last_touch_epoch  = 0;
         advance_revision(entry.revision);
-    }
-
-    // catalog_ is contiguous, so the entry reference recovers its own cell index. Called
-    // before the entry is reset so an observer can still read it.
-    void notify_slot_released(const CatalogEntry& entry) const noexcept {
-        if (!slot_release_observer_ || catalog_.empty()) { return; }
-        const std::ptrdiff_t index = &entry - catalog_.data();
-        if (index < 0 || static_cast<std::size_t>(index) >= catalog_.size()) { return; }
-        try {
-            slot_release_observer_(static_cast<std::uint32_t>(index));
-        } catch (...) {}
     }
 
     void clear_shared_entry(SharedCatalogEntry& entry) noexcept {
@@ -1684,7 +2281,95 @@ private:
         entry.transaction_pins    = 0;
         entry.explicit_credit     = false;
         entry.credit_expiry_epoch = 0;
+        entry.last_touch_epoch    = 0;
         advance_revision(entry.revision);
+    }
+
+    // LRU eligibility for automatic-evidence reclamation: catalogued, holding no explicit client
+    // credit (client-declared credit ages out through credit_expiry_epoch instead), unpinned by
+    // an open transaction, and with no active reuse edges.
+    [[nodiscard]] bool shared_automatic_reclaimable(const SharedCatalogEntry& entry,
+                                                    std::uint32_t slot) const {
+        return entry.state == SharedCatalogState::Catalogued && entry.handle &&
+               entry.transaction_pins == 0 && shared_active_edge_count(slot) == 0 &&
+               !entry.explicit_credit;
+    }
+
+    // A shared prefix the capturing request extends serves every request that capture could and
+    // more, so it is never reclaimed for that capture: the slot would narrow to one conversation.
+    [[nodiscard]] bool shared_reclaimable_for(const SharedCatalogEntry& entry, std::uint32_t slot,
+                                              std::span<const PrefixShortlistKey> extended) const {
+        return shared_automatic_reclaimable(entry, slot) &&
+               std::find(extended.begin(), extended.end(),
+                         entry.summary.checkpoint.shortlist_key) == extended.end();
+    }
+
+    [[nodiscard]] std::uint32_t
+    shared_reclaimable_slot_count(std::span<const PrefixShortlistKey> extended) const {
+        std::uint32_t count = 0;
+        for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+            if (shared_reclaimable_for(shared_catalog_[slot], slot, extended)) { ++count; }
+        }
+        return count;
+    }
+
+    // The eligible automatic shared catalog entry least recently used: oldest latest hit or
+    // publication (`shared_recency_epoch`), ties broken by publication order. Automatic-evidence
+    // candidates (ordinary clients) have no pressure standing -- the portfolio model prices
+    // uncredited owners at zero, so pressure planning can never approve their replacement -- and
+    // without reclamation a saturated shared catalog freezes them out for the rest of the
+    // engine's life (issue #251). Choosing by use rather than by publication order keeps a
+    // prefix every new conversation still hits from being dropped for a newcomer.
+    [[nodiscard]] std::optional<std::uint32_t>
+    least_recent_reclaimable_shared_slot(std::span<const PrefixShortlistKey> extended) const {
+        std::optional<std::uint32_t> victim;
+        std::tuple<std::uint64_t, std::uint64_t> oldest{std::numeric_limits<std::uint64_t>::max(),
+                                                        std::numeric_limits<std::uint64_t>::max()};
+        for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
+            const SharedCatalogEntry& entry = shared_catalog_[slot];
+            if (!shared_reclaimable_for(entry, slot, extended)) { continue; }
+            const std::tuple<std::uint64_t, std::uint64_t> key{shared_recency_epoch(entry),
+                                                               entry.id};
+            if (key < oldest) {
+                victim = slot;
+                oldest = key;
+            }
+        }
+        return victim;
+    }
+
+    // Releases the automatic shared catalog entry in `slot` through the Program. Returns true
+    // when the slot became vacant.
+    bool reclaim_automatic_shared_prefix(Program& program, std::uint32_t slot) {
+        if (slot >= shared_catalog_count_ ||
+            !shared_automatic_reclaimable(shared_catalog_[slot], slot)) {
+            return false;
+        }
+        SharedCatalogEntry& entry = shared_catalog_[slot];
+        const auto released       = program.release_shared_prefix(std::move(*entry.handle));
+        if (released.status != ConsumeStatus::Consumed) { return false; }
+        clear_shared_entry(entry);
+        rebuild_prefix_index();
+        saturating_increment(context_stats_.pressure_shared_owners_evicted);
+        return true;
+    }
+
+    // Releases the idle private continuation in `slot` through the Program and forgets it.
+    bool release_private_owner(Program& program, std::uint32_t slot) {
+        CatalogEntry& entry = catalog_[slot];
+        if (entry.state != CatalogState::Catalogued || !entry.handle ||
+            private_has_active_edge(slot)) {
+            return false;
+        }
+        const std::uint32_t checkpoints = continuation_checkpoint_count(entry.summary);
+        const auto released             = program.release_continuation(std::move(*entry.handle));
+        if (released.status != ConsumeStatus::Consumed) { return false; }
+        erase_session_if_owner(entry.id);
+        clear_catalog_entry(entry);
+        rebuild_prefix_index();
+        saturating_increment(context_stats_.pressure_private_owners_evicted);
+        record_checkpoint_drops(context_stats_, checkpoints);
+        return true;
     }
 
     void rebuild_prefix_index() {
@@ -1740,12 +2425,84 @@ private:
                entry.id == index.owner_id && entry.revision == index.revision;
     }
 
+    // Releases the oldest catalogued private continuation that no live request can reach, by
+    // publication_order, or under --recency-eviction by the owner recency the pressure path ranks
+    // with, so a resident a later request reused outlives a newer one nobody did. Ties break by
+    // slot for determinism.
+    [[nodiscard]] bool reclaim_stale_private_resident(Program& program, LaneId lane) {
+        const ActiveEntry& active = active_[lane.value];
+        std::uint32_t victim      = kInvalidCatalogSlot;
+        std::uint64_t oldest      = std::numeric_limits<std::uint64_t>::max();
+        for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
+            const CatalogEntry& entry = catalog_[slot];
+            if (entry.state != CatalogState::Catalogued || !entry.handle ||
+                private_has_active_edge(slot)) {
+                continue;
+            }
+            // Never the source this request materialized from.  A Retain source already holds an
+            // active edge; this states the intent for both source modes rather than relying on it.
+            if (active.retained_private_source && active.retained_private_source->slot == slot) {
+                continue;
+            }
+            const std::uint64_t age =
+                recency_eviction_ ? owner_recency_epoch(entry) : entry.publication_order;
+            if (age < oldest) {
+                oldest = age;
+                victim = slot;
+            }
+        }
+        if (victim == kInvalidCatalogSlot) { return false; }
+        CatalogEntry& entry             = catalog_[victim];
+        const std::uint32_t checkpoints = continuation_checkpoint_count(entry.summary);
+        if (program.release_continuation(std::move(*entry.handle)).status !=
+            ConsumeStatus::Consumed) {
+            return false;
+        }
+        erase_session_if_owner(entry.id);
+        clear_catalog_entry(entry);
+        rebuild_prefix_index();
+        saturating_increment(context_stats_.pressure_private_owners_evicted);
+        record_checkpoint_drops(context_stats_, checkpoints);
+        return true;
+    }
+
     [[nodiscard]] std::uint64_t newest_hit_epoch(const CatalogEntry& entry) const noexcept {
         std::uint64_t epoch = 0;
         for (const CheckpointObservation& observation : entry.observations) {
             epoch = std::max(epoch, observation.observation.last_hit_epoch);
         }
         return epoch;
+    }
+
+    // Owner recency for the retention tier: the later of its newest checkpoint hit and its last
+    // publication. Both are drawn from `retention_epoch_`, so they order against each other.
+    [[nodiscard]] std::uint64_t owner_recency_epoch(const CatalogEntry& entry) const noexcept {
+        return std::max(newest_hit_epoch(entry), entry.last_touch_epoch);
+    }
+
+    void touch_catalog_entry(CatalogEntry& entry) noexcept {
+        entry.last_touch_epoch = ++retention_epoch_;
+    }
+
+    [[nodiscard]] static std::uint64_t
+    shared_recency_epoch(const SharedCatalogEntry& entry) noexcept {
+        return std::max(entry.observation.last_hit_epoch, entry.last_touch_epoch);
+    }
+
+    // One recency order over every pressure owner, private and shared alike. Shared prefixes used
+    // to sit outside it and every escape-hatch rung evicted all of them; ranking them with the
+    // private owners lets a recently hit shared prefix outlive an idle conversation and be
+    // demoted to Host like one.
+    template <class Policy>
+    [[nodiscard]] static std::vector<PlanningOwnerId>
+    rank_pressure_owners(std::span<const Policy> policies,
+                         std::span<const PlanningOwnerId> private_owner_ids,
+                         std::span<const PlanningOwnerId> shared_owner_ids) {
+        std::vector<PlanningOwnerId> owners;
+        owners.reserve(private_owner_ids.size() + shared_owner_ids.size());
+        owners.insert(owners.end(), private_owner_ids.begin(), private_owner_ids.end());
+        owners.insert(owners.end(), shared_owner_ids.begin(), shared_owner_ids.end());
+        return rank_owners_by_recency(policies, std::span<const PlanningOwnerId>(owners));
     }
 
     template <class SplitCostFn>
@@ -1757,7 +2514,8 @@ private:
             PrefixShortlistKey key;
             SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
             std::uint32_t frontier           = 0;
-            std::uint32_t demand_mask        = 0;
+            std::uint64_t demand_mask        = 0;
+            std::uint32_t reuse_domains      = 0;
             std::uint64_t rebuild_ns         = 0;
             bool pressure_capable            = false;
         };
@@ -1768,6 +2526,13 @@ private:
             std::count_if(shared_catalog_.begin(), shared_catalog_.end(), [](const auto& entry) {
                 return entry.state == SharedCatalogState::Vacant;
             }));
+        // Automatic-evidence candidates can also reclaim the oldest eligible automatic entry at
+        // capture time; count that slack so selection stays consistent with what the capture
+        // transaction can actually fulfil instead of silently dropping every automatic candidate
+        // once the catalog saturates (issue #251).
+        const std::uint32_t shared_publication_slack =
+            vacant_shared_slots +
+            shared_reclaimable_slot_count(provisional_demand.exact_resident_keys);
         for (const auto& opportunity : base.context_cache().opportunities) {
             if (opportunity.kind != PromptCacheMarkerKind::SharedStablePrefix ||
                 opportunity.frontier < selected_summary.reusable_prompt_tokens) {
@@ -1794,13 +2559,30 @@ private:
                                               SharedCandidateEvidence::ExplicitBoundary) ||
                 has_shared_candidate_evidence(opportunity.evidence,
                                               SharedCandidateEvidence::RequestedAutomatic);
-            const bool repeated = matching_reuse_domains(*key, provisional_demand) >= 2U;
+            const std::size_t reuse_domains = matching_reuse_domains(*key, provisional_demand);
+            const bool repeated             = reuse_domains >= 2U;
+            // EngineStructural marks a frontier the prompt's own shape exposes - after the
+            // leading instructions, after the tools - so a differing request can plausibly
+            // land on it, and spending a spare slot speculatively is a reasonable bet.
+            //
+            // DefaultAutomatic is not that. A protocol places it where its own policy says,
+            // which for both OpenAI and Anthropic is the end of the request's own prompt, and
+            // every request's copy sits at a frontier no differing request can match. Letting
+            // it take a spare slot filled the shared catalog with single-use checkpoints and
+            // starved the structural candidate, which then had to wait for the catalog to run
+            // out of vacancies before pressure could promote it. Measured with eight distinct
+            // preambles round-robined: a sixteen-slot catalog reached full reuse only in the
+            // fourth round (32.8% overall) and was beaten by an eight-slot one, while the same
+            // stream with the automatic marker suppressed was fully warm in the second round
+            // (98.3%) at both sizes.
+            //
+            // The marker still earns a slot the moment it is genuinely shared: `repeated` sees
+            // two distinct reuse domains asking for the same key, which is exactly the case
+            // where a conversational endpoint has become a common prefix.
             const bool surplus_candidate =
-                vacant_shared_slots != 0 &&
-                (has_shared_candidate_evidence(opportunity.evidence,
-                                               SharedCandidateEvidence::DefaultAutomatic) ||
-                 has_shared_candidate_evidence(opportunity.evidence,
-                                               SharedCandidateEvidence::EngineStructural));
+                shared_publication_slack != 0 &&
+                has_shared_candidate_evidence(opportunity.evidence,
+                                              SharedCandidateEvidence::EngineStructural);
             if (!declared && !repeated && !surplus_candidate) { continue; }
             const std::optional<PrefillWork> rebuild =
                 base.shared_candidate_rebuild_work(opportunity.frontier);
@@ -1812,6 +2594,7 @@ private:
                 .evidence         = opportunity.evidence,
                 .frontier         = opportunity.frontier,
                 .demand_mask      = demand_mask_for(*key, provisional_demand),
+                .reuse_domains    = static_cast<std::uint32_t>(reuse_domains),
                 .rebuild_ns       = cost_model_.prefill_ns(*rebuild),
                 .pressure_capable = declared || repeated,
             });
@@ -1823,7 +2606,8 @@ private:
         projected_owners.reserve(catalog_count_ + shared_catalog_count_ + shared_candidates.size());
         projected_checkpoints.reserve(prefix_index_.size() + shared_candidates.size());
         const auto append_existing = [&](PlanningOwnerId owner, const auto& handle,
-                                         const auto& checkpoint) {
+                                         const auto& checkpoint,
+                                         const std::optional<CacheSessionKey>& owner_session) {
             const std::uint64_t rebuild  = cost_model_.prefill_ns(checkpoint.rebuild_work);
             const std::uint64_t recovery = price_checkpoint_recovery_work(
                 cost_model_, program.checkpoint_recovery_work(handle, checkpoint.ref));
@@ -1833,6 +2617,7 @@ private:
                 .rebuild_ns  = rebuild,
                 .baseline_recovery_ns = recovery,
                 .target_recovery_ns   = recovery,
+                .unreachable = lineage_diverged(base, owner_session, checkpoint.shortlist_key),
             });
         };
         for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
@@ -1849,13 +2634,13 @@ private:
                 .private_retention_weight = private_retention_weight(entry.retention),
             });
             if (entry.summary.endpoint) {
-                append_existing(owner, *entry.handle, *entry.summary.endpoint);
+                append_existing(owner, *entry.handle, *entry.summary.endpoint, entry.session);
             }
             if (entry.summary.rewrite) {
-                append_existing(owner, *entry.handle, *entry.summary.rewrite);
+                append_existing(owner, *entry.handle, *entry.summary.rewrite, entry.session);
             }
             for (const auto& checkpoint : entry.summary.long_anchors) {
-                append_existing(owner, *entry.handle, checkpoint);
+                append_existing(owner, *entry.handle, checkpoint, entry.session);
             }
         }
         for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
@@ -1866,14 +2651,34 @@ private:
                 .owner                  = owner,
                 .explicit_shared_credit = entry.explicit_credit,
             });
-            append_existing(owner, *entry.handle, entry.summary.checkpoint);
+            // A shared prefix serves many lineages, so one request diverging from it proves
+            // nothing about its future demand.
+            append_existing(owner, *entry.handle, entry.summary.checkpoint, std::nullopt);
         }
 
         std::vector<std::uint32_t> selected_frontiers;
         std::uint64_t selected_gain = 0;
         ContextPortfolioValue projected_value;
-        if (shared_candidates.size() > 7U) {
-            throw std::logic_error("prepared shared candidates exceeded the fixed subset bound");
+        // The subset search below is exhaustive, so it bounds the candidates it can weigh. How
+        // many a request offers is not bounded by it: the prefix grid alone proposes
+        // kPrefixGridCandidates, the structural boundaries and the client's own come on top, and a
+        // long prompt that a second reuse domain has also asked for passes every filter above.
+        // Narrow to the strongest instead of failing the request's admission.
+        constexpr std::size_t kSubsetSearchLimit = 7U;
+        if (shared_candidates.size() > kSubsetSearchLimit) {
+            std::vector<SharedCandidateRank> ranks;
+            ranks.reserve(shared_candidates.size());
+            for (const ProjectedSharedCandidate& candidate : shared_candidates) {
+                ranks.push_back(SharedCandidateRank{.pressure_capable = candidate.pressure_capable,
+                                                    .reuse_domains    = candidate.reuse_domains,
+                                                    .rebuild_ns       = candidate.rebuild_ns});
+            }
+            std::vector<ProjectedSharedCandidate> strongest;
+            strongest.reserve(kSubsetSearchLimit);
+            for (const std::size_t index : strongest_shared_candidates(ranks, kSubsetSearchLimit)) {
+                strongest.push_back(std::move(shared_candidates[index]));
+            }
+            shared_candidates = std::move(strongest);
         }
         const std::uint32_t subset_count = 1U << shared_candidates.size();
         for (std::uint32_t mask = 1; mask < subset_count; ++mask) {
@@ -1908,7 +2713,7 @@ private:
                     .target_recovery_ns   = 0,
                 });
             }
-            if (surplus_only_count > vacant_shared_slots) { continue; }
+            if (surplus_only_count > shared_publication_slack) { continue; }
             std::sort(frontiers.begin(), frontiers.end());
             const ContextPortfolioValueResult value = projected_value.fold(owners, checkpoints);
             const std::uint64_t schedule_cost       = split_cost(frontiers);
@@ -1952,6 +2757,7 @@ private:
         std::vector<PlanningOwnerRecord> owner_records;
         std::vector<MaterializationOwnerPolicy> owner_policies;
         std::vector<MaterializationCheckpointPolicy> checkpoint_policies;
+        std::vector<PlanningOwnerId> recency_owner_ids;
         candidate_inputs.reserve(candidates.size());
 
         for (std::size_t index = 0; index < candidates.size(); ++index) {
@@ -2023,6 +2829,8 @@ private:
                         .baseline_recovery_ns = price_checkpoint_recovery_work(
                             cost_model_,
                             program.checkpoint_recovery_work(*entry.handle, checkpoint.ref)),
+                        .unreachable =
+                            lineage_diverged(base, entry.session, checkpoint.shortlist_key),
                     });
                 };
                 if (entry.summary.endpoint) { append_checkpoint(*entry.summary.endpoint); }
@@ -2034,7 +2842,7 @@ private:
                     .owner                    = owner,
                     .retention_class          = entry.retention,
                     .selected_hit_count       = selected_hits,
-                    .last_hit_epoch           = newest_hit_epoch(entry),
+                    .last_hit_epoch           = owner_recency_epoch(entry),
                     .private_retention_weight = private_retention_weight(entry.retention),
                 });
             }
@@ -2065,7 +2873,7 @@ private:
                     .owner                    = owner,
                     .retention_class          = RetentionClass::SharedStable,
                     .selected_hit_count       = entry.observation.selected_hit_count,
-                    .last_hit_epoch           = entry.observation.last_hit_epoch,
+                    .last_hit_epoch           = shared_recency_epoch(entry),
                     .private_retention_weight = 0,
                     .explicit_shared_credit   = entry.explicit_credit,
                 });
@@ -2084,6 +2892,12 @@ private:
                 });
             }
 
+            if (recency_eviction_) {
+                recency_owner_ids = rank_pressure_owners(
+                    std::span<const MaterializationOwnerPolicy>(owner_policies),
+                    std::span<const PlanningOwnerId>(private_owner_ids),
+                    std::span<const PlanningOwnerId>(shared_owner_ids));
+            }
             return typename Planner::PressureInputs{
                 .private_owners    = private_owners,
                 .private_owner_ids = private_owner_ids,
@@ -2091,6 +2905,7 @@ private:
                 .shared_owner_ids  = shared_owner_ids,
                 .owner_policy      = owner_policies,
                 .checkpoint_policy = checkpoint_policies,
+                .recency_owner_ids = recency_owner_ids,
             };
         };
 
@@ -2366,12 +3181,17 @@ private:
         };
     }
 
-    // Fork-local: report each private owner a reserved transaction plans to evict while its
-    // physical state is still intact, so the Engine can spill a slot-bound session to disk.
-    // Upstream replaced the parallel claim-slot/disposition arrays with a vector of OwnerClaim
-    // carrying VictimDisposition, so this walks the claims and takes the slot from the
-    // capability. Same contract as before: observe planned evictions while the physical state
-    // is still intact.
+    // catalog_ is contiguous, so the entry recovers its own cell index. Runs before the entry is
+    // reset so an observer can still read it.
+    void notify_slot_released(const CatalogEntry& entry) const noexcept {
+        if (!slot_release_observer_ || catalog_.empty()) { return; }
+        const std::ptrdiff_t index = &entry - catalog_.data();
+        if (index < 0 || static_cast<std::size_t>(index) >= catalog_.size()) { return; }
+        try {
+            slot_release_observer_(static_cast<std::uint32_t>(index));
+        } catch (...) {}
+    }
+
     void observe_planned_evictions(const std::vector<OwnerClaim>& claims) noexcept {
         if (!eviction_observer_) { return; }
         for (const OwnerClaim& claim : claims) {
@@ -2432,7 +3252,9 @@ private:
         for (const OwnerClaim& claim : record.shared_claims) {
             shared_catalog_[claim.capability.slot].state = SharedCatalogState::Claimed;
         }
-        shared_catalog_[record.publication_slot].state = SharedCatalogState::ReservedCapture;
+        if (record.publishes_shared) {
+            shared_catalog_[record.publication_slot].state = SharedCatalogState::ReservedCapture;
+        }
     }
 
     void rollback_logical_active_capture(const ActiveCaptureRecord& record) noexcept {
@@ -2442,9 +3264,11 @@ private:
         for (const OwnerClaim& claim : record.shared_claims) {
             shared_catalog_[claim.capability.slot].state = SharedCatalogState::Catalogued;
         }
-        shared_catalog_[record.publication_slot].state = record.replacement_id == 0
-                                                             ? SharedCatalogState::Vacant
-                                                             : SharedCatalogState::Catalogued;
+        if (record.publishes_shared) {
+            shared_catalog_[record.publication_slot].state = record.replacement_id == 0
+                                                                 ? SharedCatalogState::Vacant
+                                                                 : SharedCatalogState::Catalogued;
+        }
     }
 
     void observe_selected_hit(const MaterializationRecord& record) noexcept {
@@ -2520,6 +3344,52 @@ private:
         if (summary.rewrite && summary.rewrite->ref == checkpoint) { return true; }
         return std::any_of(summary.long_anchors.begin(), summary.long_anchors.end(),
                            [&](const auto& anchor) { return anchor.ref == checkpoint; });
+    }
+
+    // The long anchor to give up when a full anchor set must make room for a new capture at
+    // `new_frontier`. A request diverging between an anchor and the next retained frontier above
+    // it resumes from that anchor; without it, from the next one below. Removing anchor a
+    // therefore costs about (a - below) extra prefill for each divergence in [a, above), so the
+    // anchor minimising (a - below) * (above - a) loses the least coverage. Always replacing the
+    // deepest anchor dropped exactly the deep history anchors exist for and let the set drift
+    // towards the endpoint. Ties keep the deeper anchor.
+    [[nodiscard]] static CheckpointRef
+    select_long_anchor_replacement(std::span<const CheckpointRef> candidates,
+                                   std::uint32_t new_frontier) {
+        std::vector<std::uint32_t> frontiers;
+        frontiers.reserve(candidates.size() + 1U);
+        for (const CheckpointRef candidate : candidates) {
+            frontiers.push_back(candidate.frontier);
+        }
+        frontiers.push_back(new_frontier);
+        std::sort(frontiers.begin(), frontiers.end());
+
+        std::optional<CheckpointRef> selected;
+        std::uint64_t selected_loss = std::numeric_limits<std::uint64_t>::max();
+        for (const CheckpointRef candidate : candidates) {
+            const auto first =
+                std::lower_bound(frontiers.begin(), frontiers.end(), candidate.frontier);
+            const auto last    = std::upper_bound(first, frontiers.end(), candidate.frontier);
+            std::uint64_t loss = 0;
+            // A frontier held twice (an anchor duplicating another, or the new capture itself)
+            // loses nothing when one copy goes.
+            if (last - first == 1) {
+                const std::uint64_t below     = first == frontiers.begin() ? 0U : *(first - 1);
+                const std::uint64_t gap_below = candidate.frontier - below;
+                const std::uint64_t gap_above =
+                    last == frontiers.end() ? gap_below : *last - candidate.frontier;
+                loss = gap_below * gap_above;
+            }
+            const bool better =
+                !selected || loss < selected_loss ||
+                (loss == selected_loss && std::tuple{candidate.frontier, candidate.ordinal} >
+                                              std::tuple{selected->frontier, selected->ordinal});
+            if (better) {
+                selected      = candidate;
+                selected_loss = loss;
+            }
+        }
+        return *selected;
     }
 
     [[nodiscard]] static std::uint32_t
@@ -2742,6 +3612,12 @@ private:
         advance_revision(entry.revision);
         refresh_session_owner_revision(claim.capability.owner.id, slot, entry.revision);
         saturating_increment(context_stats_.pressure_private_owners_degraded);
+        // A retained owner whose endpoint state now lives on Host was demoted there, and stays
+        // restorable, rather than degraded in place.
+        if (result.final_summary->endpoint &&
+            result.final_summary->endpoint->state_residency != ReplicaResidency::DeviceOnly) {
+            saturating_increment(context_stats_.pressure_private_owners_demoted);
+        }
         record_checkpoint_drops(context_stats_, dropped);
         entry.state = CatalogState::Catalogued;
     }
@@ -2964,11 +3840,20 @@ private:
         }
 
         if (published) { observe_selected_hit(*record); }
+        bool admitted_under_pressure = false;
         for (const OwnerClaim& claim : record->private_claims) {
-            apply_private_action(claim, published, private_result_for(claim));
+            const auto& victim = private_result_for(claim);
+            admitted_under_pressure =
+                admitted_under_pressure ||
+                (claim.capability.slot != record->publication_slot &&
+                 (victim.pressure_committed || victim.disposition == VictimDisposition::Evicted));
+            apply_private_action(claim, published, victim);
         }
         for (const OwnerClaim& claim : record->shared_claims) {
-            apply_shared_action(claim, published, shared_result_for(claim));
+            const auto& victim      = shared_result_for(claim);
+            admitted_under_pressure = admitted_under_pressure || victim.pressure_committed ||
+                                      victim.disposition == VictimDisposition::Evicted;
+            apply_shared_action(claim, published, victim);
         }
 
         bool retained_private_source = false;
@@ -2991,7 +3876,11 @@ private:
                 source.summary.endpoint.reset();
                 source.summary.rewrite.reset();
                 source.summary.long_anchors.clear();
-                source.observations.clear();
+                // The consumed owner republishes into this same cell at finish, and its
+                // observations (stamped by the selected hit above) are the only record that it
+                // was ever reused. Clearing them made every republished owner look never-used to
+                // the eviction planner, so retention depth collapsed to one request.
+                if (record->publication_slot != capability.slot) { source.observations.clear(); }
                 source.session.reset();
             }
         }
@@ -3017,7 +3906,7 @@ private:
             lanes_[record->destination.value] = LogicalLaneState::Free;
             transaction_.template emplace<std::monostate>();
             program.finalize_context_transaction();
-            return {.status = ContextTransactionStatus::Aborted};
+            return {.status = ContextTransactionStatus::Aborted, .failure = result.failure};
         }
 
         CatalogEntry& publication = catalog_[record->publication_slot];
@@ -3044,7 +3933,9 @@ private:
             active.shared_sources.push_back(
                 active_edge(shared_capability(record->shared_source->slot)));
         }
-        StartResult start = std::move(*result.published);
+        active.admitted_under_pressure = admitted_under_pressure;
+        active.extended_resident_keys  = record->demand.exact_resident_keys;
+        StartResult start              = std::move(*result.published);
         result.published.reset();
         commit_demand(std::move(record->demand));
         return MaterializationOutcome{
@@ -3223,6 +4114,7 @@ private:
             publication.handle.emplace(std::move(result.shared->handle));
             publication.observation =
                 RetentionObservation{.retention_class = RetentionClass::SharedStable};
+            publication.last_touch_epoch = ++retention_epoch_;
             publication.transaction_pins = 0;
             publication.explicit_credit =
                 has_shared_candidate_evidence(record->shared_evidence,
@@ -3386,6 +4278,23 @@ private:
         return true;
     }
 
+    // A turn that finishes after a later-submitted turn of its session already holds the session
+    // binding is a stale branch: publishing last does not make it the conversation's future. It
+    // ranks just below the binding that superseded it, so pressure takes it first
+    // instead of the session's current continuation.
+    void rank_superseded_publication(CatalogEntry& publication,
+                                     const CacheSessionKey& key) noexcept {
+        const std::optional<std::size_t> cell = find_session_cell(key);
+        if (!cell) { return; }
+        const SessionIndexEntry& binding = session_index_[*cell];
+        if (binding.slot >= catalog_count_) { return; }
+        const CatalogEntry& bound = catalog_[binding.slot];
+        if (bound.state != CatalogState::Catalogued || bound.id != binding.owner_id) { return; }
+        const std::uint64_t superseding = owner_recency_epoch(bound);
+        publication.last_touch_epoch =
+            std::min(publication.last_touch_epoch, superseding == 0 ? 0 : superseding - 1U);
+    }
+
     void demote_replaced_session(const SessionIndexEntry& previous, std::uint32_t replacement_slot,
                                  std::uint64_t replacement_id) noexcept {
         if (previous.slot >= catalog_count_ ||
@@ -3407,7 +4316,9 @@ private:
     void observe_transfer(const ContextTransferObservation& observation) noexcept {
         const double seconds = static_cast<double>(observation.elapsed_ns) * 1.0e-9;
         context_stats_.actual_context_transfer_seconds += seconds;
-        const std::uint64_t bytes = observation.units;
+        // State units count images, whereas KV units count bytes. Telemetry uses the physical
+        // payload for both resources, independent of cost units.
+        const std::uint64_t bytes = observation.work.payload_bytes;
         switch (observation.resource) {
         case ContextResourceClass::State:
             switch (observation.direction) {
@@ -3494,6 +4405,10 @@ private:
     std::uint32_t catalog_count_        = 0;
     std::uint32_t shared_catalog_count_ = 0;
     bool cache_enabled_                 = true;
+    bool rolling_retention_             = false;
+    bool release_diverged_checkpoints_  = false;
+    // An empty recency order keeps the planners on the economic search alone.
+    bool recency_eviction_ = false;
     std::array<LogicalLaneState, kMaximumConcurrency> lanes_{};
     std::vector<CatalogEntry> catalog_;
     std::vector<SharedCatalogEntry> shared_catalog_;

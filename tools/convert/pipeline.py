@@ -12,7 +12,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+from tools.artifact.writer import ArtifactWriter
 
 from .model import Model
 from .recipe import Recipe, WeightJob
@@ -33,7 +33,7 @@ def convert(
     provenance: dict | None = None,
     device: str = "cuda",
     rows_per_chunk: int = 512,
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_bytes: int | None = None,
     progress: Callable[[int, int, WeightJob], None] | None = None,
 ) -> dict:
     path = Path(output)
@@ -44,11 +44,18 @@ def convert(
         )
     chosen_device = torch.device(device)
     if chosen_device.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA conversion requested but CUDA is unavailable")
+        raise ValueError(
+            "CUDA conversion requested but CUDA is unavailable; "
+            "convert on the CPU with --device cpu"
+        )
     start = time.perf_counter()
     prepared = recipe.prepare(device=str(chosen_device), rows_per_chunk=rows_per_chunk)
     preparation_seconds = time.perf_counter() - start
     metadata = {} if name is None else {"name": name}
+    if model.overlay:
+        if max_file_bytes is not None:
+            raise ValueError("a component overlay is one file")
+        metadata["overlay"] = True
     provenance = {} if provenance is None else provenance
     resources = [
         ResourceSpec(key, len(value)) for key, value in model.resources.items()

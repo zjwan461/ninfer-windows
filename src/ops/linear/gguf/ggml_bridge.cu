@@ -4,10 +4,12 @@
 #include "ggml_bridge.h"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
+#include "matrix_activation.cuh"
 #include "q8_1_value.cuh"
 
 #include "../../common/device_tier.h"
 #include "../../common/fixed_point.cuh"
+#include "../../common/bf16_lt.h"
 
 #include "ggml-cuda/dequantize.cuh"
 
@@ -54,9 +56,12 @@ const DeviceFacts& device_facts() {
     std::call_once(once[device], [&] {
         cudaDeviceProp properties{};
         check(cudaGetDeviceProperties(&properties, device), "device properties");
-        facts[device].cc                     = 100 * properties.major + 10 * properties.minor;
-        facts[device].sm_count               = properties.multiProcessorCount;
-        facts[device].shared_per_block_optin = properties.sharedMemPerBlockOptin;
+        facts[device].cc       = 100 * properties.major + 10 * properties.minor;
+        facts[device].sm_count = properties.multiProcessorCount;
+        // On Pascal (sm_60, sm_61), sharedMemPerBlockOptin is 0; the usable limit is
+        // sharedMemPerBlock (48 KiB).
+        facts[device].shared_per_block_optin =
+            std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin);
     });
     return facts[device];
 }
@@ -100,7 +105,7 @@ __launch_bounds__(kQuantizeThreads) __global__
             xi = x[std::int64_t(from) * k + i];
             if (scale != nullptr) { xi = __fmul_rn(xi, scale[i]); }
         }
-        quantize_q8_1_value(xi, i, column, qs, ds, k, transposed);
+        quantize_q8_1_value<false>(xi, i, column, qs, ds, k, transposed);
     }
 }
 
@@ -353,56 +358,19 @@ VecArgs vector_args(const void* weight, std::int64_t row_bytes, int rows, int k,
 
 constexpr int kMatrixQuantizeThreads = 128;
 
+static_assert(sizeof(block_q8_1_mmq) == sizeof(matrix_detail::Block));
+static_assert(int(MMQ_Q8_1_DS_LAYOUT_D4) == matrix_detail::kD4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_DS4) == matrix_detail::kDS4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_D2S6) == matrix_detail::kD2S6);
+
 // Values i0 .. i0 + 3 of column `column` into the matrix kernel's activation; every lane of the
 // warp takes part.
 template <mmq_q8_1_ds_layout ds_layout>
 __device__ __forceinline__ void quantize_matrix_values(float4 xi, std::int64_t i0, int column,
                                                        block_q8_1_mmq* __restrict__ y,
                                                        int columns) {
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
-
-    const std::int64_t k_block = i0 / QK8_1_MMQ;
-    const std::int64_t iqs     = i0 % QK8_1_MMQ;
-
-    float amax = fabsf(xi.x);
-    amax       = fmaxf(amax, fabsf(xi.y));
-    amax       = fmaxf(amax, fabsf(xi.z));
-    amax       = fmaxf(amax, fabsf(xi.w));
-#pragma unroll
-    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    }
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-    const float d_inv = 127.0f / amax;
-    char4 q;
-    q.x           = roundf(xi.x * d_inv);
-    q.y           = roundf(xi.y * d_inv);
-    q.z           = roundf(xi.z * d_inv);
-    q.w           = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
-
-    const std::int64_t ib = k_block * columns + column;
-    reinterpret_cast<char4*>(y[ib].qs)[iqs / 4] = q;
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = sum;
-            if (iqs % 64 == 0) { y[ib].d2s6[iqs / 64] = d; }
-        }
-    } else if (iqs % 32 == 0) {
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = make_half2(d, sum);
-        } else {
-            y[ib].d4[iqs / 32] = d;
-        }
-    }
+    matrix_detail::quantize_values<int(ds_layout)>(
+        xi, i0, column, reinterpret_cast<matrix_detail::Block*>(y), columns);
 }
 
 // Output column c reads x column column_map[c] / column_group (c without a map), its values
@@ -476,6 +444,28 @@ __global__ void gather_columns_kernel(const __nv_bfloat16* __restrict__ x, int k
     const int column = blockIdx.y;
     if (i >= k) { return; }
     out[std::int64_t(column) * k + i] = x[std::int64_t(column) * k + input_columns[i]];
+}
+
+cublasHandle_t blas_handle() {
+    static std::array<cublasHandle_t, 16> handles{};
+    static std::array<std::once_flag, 16> once;
+    int device = 0;
+    check(cudaGetDevice(&device), "device");
+    if (device < 0 || device >= int(handles.size())) {
+        throw std::invalid_argument("gguf: device ordinal out of range");
+    }
+    // The first use can be inside a CUDA graph capture (a verify graph wide enough for the cuBLAS
+    // route); relaxed capture mode lets cublasCreate allocate without invalidating it.
+    std::call_once(once[device], [&] {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        check(cudaThreadExchangeStreamCaptureMode(&mode), "capture mode");
+        const cublasStatus_t created = cublasCreate(&handles[device]);
+        check(cudaThreadExchangeStreamCaptureMode(&mode), "capture mode");
+        if (created != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("gguf: cublasCreate failed");
+        }
+    });
+    return handles[device];
 }
 
 // Types whose blocks are narrower than the 256-value super-block one kernel block decodes: their
@@ -902,6 +892,15 @@ __global__ void keep_experts_kernel(const std::int32_t* __restrict__ ids, int pa
     out[p]      = e >= begin && e < end ? e - shift : -1;
 }
 
+__global__ void keep_held_kernel(const std::int32_t* __restrict__ ids, int pairs,
+                                 const std::int32_t* __restrict__ held,
+                                 std::int32_t* __restrict__ out) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pairs) { return; }
+    const int e = ids[p];
+    out[p]      = held[e] != 0 ? e : -1;
+}
+
 // Block x takes token x; each thread a run of its values over every pair of the token.
 __global__ void weighted_rows_kernel(const float* __restrict__ rows,
                                      const std::int32_t* __restrict__ ids,
@@ -931,12 +930,12 @@ __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, Fi
 
 } // namespace
 
-void moe_keep_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
-                      cudaStream_t stream) {
-    if (pairs <= 0 || begin < 0 || end < begin) {
-        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or range");
+void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* held,
+                      std::int32_t* out, cudaStream_t stream) {
+    if (pairs <= 0 || held == nullptr) {
+        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or flags");
     }
-    keep_experts_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, begin, end, 0, out);
+    keep_held_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, held, out);
     detail::check(cudaGetLastError(), "moe_keep_experts launch");
 }
 
@@ -999,6 +998,7 @@ detail::MoeVecArgs moe_args(const MoeTable& first, const MoeTable* second,
     args.active_count = routing.active_count;
     args.column_group = column_group;
     args.per_token    = per_token;
+    args.pairs        = columns * column_group;
     args.qs           = reinterpret_cast<const std::int8_t*>(base);
     args.ds = reinterpret_cast<const half2*>(base + detail::vec_scales_offset(first.k, columns));
     return args;
@@ -1036,7 +1036,8 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 }
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream) {
-    if (args.m == nullptr || args.gate == nullptr || args.up == nullptr || args.middle == nullptr) {
+    if ((args.m == nullptr && args.qs == nullptr) || args.gate == nullptr || args.up == nullptr ||
+        args.middle == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid up arguments");
     }
     detail::decode_launcher<detail::DecodeLaunch<MoeDecodeUpArgs>, detail::PickUp>(type)(args, chunk,
@@ -1054,7 +1055,8 @@ void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cu
 }
 
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream) {
-    if (args.m == nullptr || args.ids == nullptr || args.ds == nullptr || args.qsum == nullptr) {
+    if (args.m == nullptr || (args.slots > 0 && args.ids == nullptr) || args.ds == nullptr ||
+        args.qsum == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid preparation arguments");
     }
     detail::decode_launcher<void (*)(const MoeDecodePrepArgs&, cudaStream_t), detail::PickPrep>(
@@ -1064,6 +1066,79 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
 bool moe_decode_transposed(GgmlType type) {
     // Decoder<type>::kTransposed of ggml_bridge_vec.cuh.
     return type == GgmlType::Q2_0;
+}
+
+namespace {
+
+int grouped_chunk(int tokens) { return tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8; }
+
+// A call's records, then the up kernel's counts.
+MoeDecodeRecord* grouped_records(const MoeGroupedCall& call) {
+    return static_cast<MoeDecodeRecord*>(call.state);
+}
+
+} // namespace
+
+bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
+                           int tokens, int per_token, GateActivation gate_activation) {
+    if (tokens < 2 || tokens > kMaxVectorColumns) { return false; }
+    // The down kernel holds up to 10 pairs a token.
+    if (per_token > 10 || moe_decode_transposed(gate_up_type) || moe_decode_transposed(down_type)) {
+        return false;
+    }
+    // kDecodeHidden, kDecodeWidth and kDecodeActivation of ggml_bridge_vec.cuh.
+    if (k == 2048 && width == 512) { return gate_activation == GateActivation::Silu; }
+    return k == 2816 && width == 704 && gate_activation == GateActivation::GeluTanh &&
+           gate_up_type == GgmlType::Q4_0 && down_type == GgmlType::Q4_0;
+}
+
+std::size_t moe_grouped_state_bytes(int per_token, int width) {
+    return std::size_t(kMaxVectorColumns) * per_token *
+           (sizeof(MoeDecodeRecord) + std::size_t(width / QK8_1) * sizeof(unsigned int));
+}
+
+void moe_grouped_up(const MoeGroupedCall& call, bool quantize, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, k = call.gate.k, width = call.gate.rows;
+    MoeDecodeUpArgs up;
+    up.k         = k;
+    up.rows      = width;
+    up.slots     = pairs;
+    up.per_token = call.per_token;
+    up.gate      = reinterpret_cast<const std::uint8_t* const*>(call.gate.experts);
+    up.up        = reinterpret_cast<const std::uint8_t* const*>(call.up.experts);
+    up.row_bytes = call.gate.row_bytes;
+    up.middle    = call.middle;
+    up.qs        = static_cast<const std::int8_t*>(call.activation);
+    up.ds        = reinterpret_cast<const half2*>(up.qs + vector_activation_scales_offset(k, call.tokens));
+    up.routed    = call.routing;
+    if (quantize) {
+        up.middle_qs  = static_cast<std::int8_t*>(call.middle_activation);
+        up.middle_ds  = reinterpret_cast<half2*>(up.middle_qs + vector_activation_scales_offset(width, pairs));
+        up.group_done = reinterpret_cast<unsigned int*>(grouped_records(call) +
+                                                        kMaxVectorColumns * call.per_token);
+    }
+    up.write_records = grouped_records(call);
+    up.record_source = 0;
+    moe_decode_up(call.gate_up_type, up, grouped_chunk(call.tokens), stream);
+}
+
+void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, width = call.down.k;
+    MoeDecodeDownArgs down;
+    down.rows      = call.down.rows;
+    down.k         = width;
+    down.slots     = pairs;
+    down.per_token = call.per_token;
+    down.table_a   = reinterpret_cast<const std::uint8_t* const*>(call.down.experts);
+    down.row_bytes = call.down.row_bytes;
+    down.middle    = call.middle;
+    down.weights   = call.weights;
+    down.fixed     = call.fixed;
+    down.tokens    = call.tokens;
+    down.records   = grouped_records(call);
+    down.qs        = static_cast<const std::int8_t*>(call.middle_activation);
+    down.ds        = reinterpret_cast<const half2*>(down.qs + vector_activation_scales_offset(width, pairs));
+    moe_decode_down(call.down_type, down, grouped_chunk(call.tokens), stream);
 }
 
 
@@ -1087,7 +1162,7 @@ std::size_t matrix_activation_bytes(int k, int columns) {
 namespace {
 
 // k_padded is a whole number of 128-value blocks, so every warp of the grid is wholly in or out.
-void quantize_matrix(GgmlType type, const __nv_bfloat16* x, int k, int k_padded, int columns,
+void quantize_matrix(int layout, const __nv_bfloat16* x, int k, int k_padded, int columns,
                      const std::int32_t* input_columns, const std::int32_t* column_map,
                      int column_group, void* out, cudaStream_t stream) {
     const dim3 blocks(columns,
@@ -1095,7 +1170,7 @@ void quantize_matrix(GgmlType type, const __nv_bfloat16* x, int k, int k_padded,
                           (4 * detail::kMatrixQuantizeThreads),
                       1);
     auto* y = static_cast<block_q8_1_mmq*>(out);
-    switch (mmq_get_q8_1_ds_layout(detail::to_ggml(type))) {
+    switch (static_cast<mmq_q8_1_ds_layout>(layout)) {
     case MMQ_Q8_1_DS_LAYOUT_D4:
         detail::quantize_matrix_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
@@ -1122,7 +1197,8 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
     if (k <= 0 || k % (4 * detail::kMatrixQuantizeThreads) != 0 || columns <= 0) {
         throw std::invalid_argument("gguf matrix activation: K must be whole 512-value groups");
     }
-    quantize_matrix(type, x, k, k, columns, input_columns, nullptr, 1, out, stream);
+    quantize_matrix(matrix_activation_layout(type), x, k, k, columns, input_columns, nullptr, 1,
+                    out, stream);
 }
 
 namespace {
@@ -1134,7 +1210,7 @@ int moe_padded_k(int k) { return (k + kMatrixStep - 1) / kMatrixStep * kMatrixSt
 
 // Whether the MoE matrix product takes Volta's FP16 route (ggml_bridge_sm70.cuh) on the current
 // device: wherever the device runs sm_70 code.
-bool moe_matrix_sm70() { return false; }
+bool moe_matrix_sm70() { return current_device_volta(); }
 
 // Volta's activation: an FP16 plane [pairs][k_padded], zero past k, then one FP32 factor per
 // column. Column c holds x column sorted[c] / column_group times 2^-e and factor 2^e, e the least
@@ -1219,9 +1295,39 @@ __global__ void __launch_bounds__(kSm70ActivationThreads)
 
 } // namespace
 
+namespace {
+
+// The FP4 form's K: whole steps of the FP4 tile loop.
+int fp4_padded_k(int k) {
+    constexpr int step = matrix_detail::kFp4Step;
+    return (k + step - 1) / step * step;
+}
+
+} // namespace
+
+bool moe_matrix_fp4(GgmlType type, bool a4) {
+    return a4 && type == GgmlType::NVFP4 && current_device_blackwell();
+}
+
+MoeMatrixActivation moe_matrix_activation(GgmlType type, int k, bool a4) {
+    if (k <= 0 || k % 32 != 0) {
+        throw std::invalid_argument("gguf moe matrix activation: K must be whole 32-value blocks");
+    }
+    const bool sm70 = moe_matrix_sm70();
+    const bool fp4  = !sm70 && moe_matrix_fp4(type, a4);
+    return MoeMatrixActivation{.layout   = matrix_activation_layout(type),
+                               .k        = k,
+                               .k_padded = fp4 ? fp4_padded_k(k) : moe_padded_k(k),
+                               .sm70     = sm70,
+                               .fp4      = fp4};
+}
+
 std::size_t moe_matrix_activation_bytes(int k, int pairs) {
     if (moe_matrix_sm70()) { return moe_sm70_activation_bytes(moe_padded_k(k), pairs); }
-    return matrix_activation_bytes(moe_padded_k(k), pairs);
+    // Whichever form the call takes: q8_1, or NVFP4 with a factor per column.
+    return std::max(matrix_activation_bytes(moe_padded_k(k), pairs),
+                    matrix_detail::fp4_blocks_bytes(fp4_padded_k(k), pairs) +
+                        std::size_t(pairs) * sizeof(float) + detail::kMatrixActivationSlack);
 }
 
 int matrix_padded_k(int k) { return moe_padded_k(k); }
@@ -1232,37 +1338,94 @@ void quantize_matrix_activation_padded(GgmlType type, const __nv_bfloat16* x, in
     if (k <= 0 || k % 32 != 0 || columns <= 0) {
         throw std::invalid_argument("gguf padded matrix activation: K must be whole 32-value blocks");
     }
-    quantize_matrix(type, x, k, moe_padded_k(k), columns, input_columns, nullptr, 1, out, stream);
+    quantize_matrix(matrix_activation_layout(type), x, k, moe_padded_k(k), columns, input_columns,
+                    nullptr, 1, out, stream);
 }
 
-void quantize_moe_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k,
+namespace {
+
+// The FP4 form's columns (matrix_activation.cuh): column c of a BF16 x, x column
+// sorted[c] / column_group.
+struct Bf16ColumnLoad {
+    const __nv_bfloat16* x;
+    const std::int32_t* sorted;
+    int column_group, k;
+
+    __device__ __forceinline__ float4 operator()(int c, int i0) const {
+        const uint2 words =
+            *reinterpret_cast<const uint2*>(x + std::int64_t(sorted[c] / column_group) * k + i0);
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words.x));
+        const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words.y));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+};
+
+// Column c of FP32 columns: x column source[sorted[c]] (zeros for a negative entry), each value
+// multiplied by scale[i] first when given.
+struct F32ColumnLoad {
+    const float* x;
+    const std::int32_t* sorted;
+    const std::int32_t* source;
+    const float* scale;
+    int k;
+
+    __device__ __forceinline__ float4 operator()(int c, int i0) const {
+        const int pair = sorted[c];
+        const int from = source != nullptr ? source[pair] : pair;
+        if (from < 0) { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+        float4 v = *reinterpret_cast<const float4*>(x + std::int64_t(from) * k + i0);
+        if (scale != nullptr) {
+            v = make_float4(__fmul_rn(v.x, scale[i0 + 0]), __fmul_rn(v.y, scale[i0 + 1]),
+                            __fmul_rn(v.z, scale[i0 + 2]), __fmul_rn(v.w, scale[i0 + 3]));
+        }
+        return v;
+    }
+};
+
+void require_plan(const MoeMatrixActivation& plan, const MoeRouting& routing, int pairs) {
+    const bool sm70 = moe_matrix_sm70();
+    if (routing.sorted == nullptr || pairs <= 0 || plan.k <= 0 || plan.k % 32 != 0 ||
+        plan.sm70 != sm70 || (plan.fp4 && sm70) ||
+        plan.k_padded != (plan.fp4 ? fp4_padded_k(plan.k) : moe_padded_k(plan.k))) {
+        throw std::invalid_argument("gguf moe matrix activation: invalid routing or plan");
+    }
+}
+
+} // namespace
+
+void quantize_moe_matrix_activation(const MoeMatrixActivation& plan, const __nv_bfloat16* x,
                                     const MoeRouting& routing, int pairs, int column_group,
                                     void* out, cudaStream_t stream) {
-    if (routing.sorted == nullptr || column_group <= 0 || k <= 0 || k % 32 != 0 || pairs <= 0) {
-        throw std::invalid_argument("gguf moe matrix activation: invalid routing or K");
+    require_plan(plan, routing, pairs);
+    if (column_group <= 0) {
+        throw std::invalid_argument("gguf moe matrix activation: invalid column group");
     }
-    if (moe_matrix_sm70()) {
-        const int k_padded = moe_padded_k(k);
-        auto* plane        = static_cast<__half*>(out);
+    const int k = plan.k, k_padded = plan.k_padded;
+    if (plan.sm70) {
+        auto* plane = static_cast<__half*>(out);
         moe_sm70_activation_kernel<<<pairs, kSm70ActivationThreads, 0, stream>>>(
             x, k, k_padded, routing.sorted, column_group, plane,
             reinterpret_cast<float*>(plane + std::size_t(pairs) * k_padded));
         detail::check(cudaGetLastError(), "moe matrix activation (sm_70) launch");
         return;
     }
-    quantize_matrix(type, x, k, moe_padded_k(k), pairs, nullptr, routing.sorted, column_group, out,
+    if (plan.fp4) {
+        matrix_detail::launch_fp4(Bf16ColumnLoad{x, routing.sorted, column_group, k}, k, k_padded,
+                                  pairs, out, stream);
+        detail::check(cudaGetLastError(), "moe matrix activation (fp4) launch");
+        return;
+    }
+    quantize_matrix(plan.layout, x, k, k_padded, pairs, nullptr, routing.sorted, column_group, out,
                     stream);
 }
 
-void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
+void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const float* x,
                                         const MoeRouting& routing, int pairs,
                                         const std::int32_t* source, const float* scale, void* out,
                                         cudaStream_t stream) {
-    if (routing.sorted == nullptr || k <= 0 || k % 32 != 0 || pairs <= 0) {
-        throw std::invalid_argument("gguf moe matrix activation: invalid routing or K");
-    }
-    const int k_padded = moe_padded_k(k);
-    if (moe_matrix_sm70()) {
+    require_plan(plan, routing, pairs);
+    const int k = plan.k, k_padded = plan.k_padded;
+    if (plan.sm70) {
         auto* plane = static_cast<__half*>(out);
         moe_sm70_activation_f32_kernel<<<pairs, kSm70ActivationThreads, 0, stream>>>(
             x, k, k_padded, routing.sorted, source, scale, plane,
@@ -1270,12 +1433,18 @@ void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
         detail::check(cudaGetLastError(), "moe matrix activation (sm_70) launch");
         return;
     }
+    if (plan.fp4) {
+        matrix_detail::launch_fp4(F32ColumnLoad{x, routing.sorted, source, scale, k}, k, k_padded,
+                                  pairs, out, stream);
+        detail::check(cudaGetLastError(), "moe matrix activation (fp4) launch");
+        return;
+    }
     const dim3 blocks(pairs,
                       (k_padded + 4 * detail::kMatrixQuantizeThreads - 1) /
                           (4 * detail::kMatrixQuantizeThreads),
                       1);
     auto* y = static_cast<block_q8_1_mmq*>(out);
-    switch (mmq_get_q8_1_ds_layout(detail::to_ggml(type))) {
+    switch (static_cast<mmq_q8_1_ds_layout>(plan.layout)) {
     case MMQ_Q8_1_DS_LAYOUT_D4:
         detail::quantize_matrix_f32_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
@@ -1295,30 +1464,35 @@ void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
     detail::check(cudaGetLastError(), "moe matrix activation launch");
 }
 
-std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns) {
+std::size_t matrix_fixup_capacity_bytes() {
+    // When the grid needs a fixup each SM owns at most one 128 x 128 FP32 tile.
+    return std::size_t(multiprocessor_count()) * 128 * 128 * sizeof(float);
+}
+
+std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
     switch (type) {
-    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns);
+    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns, k);
     case GgmlType::Q4_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns, k);
     case GgmlType::Q5_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns, k);
     case GgmlType::Q2_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns);
-    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns);
-    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns);
-    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns);
-    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns);
-    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns);
-    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns);
-    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns);
-    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns);
-    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns);
-    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns);
-    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns);
-    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns);
-    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns);
-    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns);
-    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns, k);
+    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns, k);
+    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns, k);
+    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns, k);
+    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns, k);
+    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns, k);
+    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns, k);
+    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns, k);
+    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns, k);
+    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns, k);
+    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns, k);
+    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns, k);
+    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns, k);
+    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns, k);
+    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns, k);
+    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns, k);
     case GgmlType::IQ1_M:
     case GgmlType::MXFP4: break;
     }
@@ -1406,8 +1580,11 @@ void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_byt
     throw std::invalid_argument("gguf matrix product: no integer kernel for this block type");
 }
 
-bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail) {
+bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
     if (type == GgmlType::PTQ1_0) { return false; } // dense products only
+    if (!moe_matrix_sm70() && moe_matrix_fp4(type, a4)) {
+        return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
+    }
     if (moe_matrix_sm70()) {
         return has_matrix_kernel(type) && rows > 0 && rows % 32 == 0 && k > 0 &&
                k % block_shape(type).elements == 0;
@@ -1667,6 +1844,12 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
 #undef NINFER_GGUF_MOE_SM70_CASE
         throw std::invalid_argument("gguf moe matrix product: no matrix kernel for this block type");
     }
+    if (moe_matrix_fp4(type, table.a4)) {
+        detail::moe_matrix_product_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(
+            table.experts, table.row_bytes, table.rows, table.k, routing, max_active, pairs, tail,
+            table.aligned16, activation, out, stream);
+        return;
+    }
 #define NINFER_GGUF_MOE_MATRIX_CASE(NAME)                                                          \
     case GgmlType::NAME:                                                                           \
         detail::moe_matrix_product_impl<GGML_TYPE_##NAME>(table.experts, table.row_bytes,          \
@@ -1730,47 +1913,33 @@ int dequantized_rows_per_pass(int k, std::size_t scratch_bytes) {
     return static_cast<int>(std::min<std::size_t>(scratch_bytes / row, 1U << 20) / 128 * 128);
 }
 
-// Falls back for a block format without an integer matrix kernel (dense IQ1_M, MXFP4): dequantize
-// a slab of weight rows to BF16 in scratch, then multiply with a plain SIMT kernel. Upstream
-// llama.cpp calls cuBLAS here; carrying no cuBLAS, this engine multiplies the slab itself. It is
-// slower than a tensor-core kernel, and it is the only way such a tensor runs a wide product.
-__global__ void dequantized_gemm_kernel(const __nv_bfloat16* __restrict__ w, int rows,
-                                        const __nv_bfloat16* __restrict__ x, int k, int columns,
-                                        float* __restrict__ out, std::int64_t out_stride) {
-    const int column = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row    = blockIdx.y * blockDim.y + threadIdx.y;
-    if (column >= columns || row >= rows) { return; }
-    const __nv_bfloat16* weight_row = w + static_cast<std::size_t>(row) * k;
-    // x is [K, columns] column-major: element (i, column) lives at i + column * k.
-    const __nv_bfloat16* input = x + static_cast<std::size_t>(column) * k;
-    float accumulator          = 0.0F;
-    for (int i = 0; i < k; ++i) {
-        accumulator += __bfloat162float(weight_row[i]) * __bfloat162float(input[i]);
-    }
-    // The destination plane is column-major like the activation: (row, column) at column*stride+row.
-    out[static_cast<std::size_t>(column) * out_stride + row] = accumulator;
-}
-
 void dequantized_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                          const __nv_bfloat16* x, int columns, float* out,
                          std::int64_t out_column_stride, void* scratch, std::size_t scratch_bytes,
                          cudaStream_t stream) {
-    if (rows <= 0 || k <= 0 || columns <= 0 || scratch == nullptr) {
-        throw std::invalid_argument("gguf dequantized product: invalid geometry");
-    }
-    auto* slab      = static_cast<__nv_bfloat16*>(scratch);
-    const int pass  = dequantized_rows_per_pass(k, scratch_bytes);
+    const int pass = dequantized_rows_per_pass(k, scratch_bytes);
     if (pass <= 0) { throw std::invalid_argument("gguf dequantized product: scratch too small"); }
-    const auto* base = static_cast<const char*>(weight);
+    cublasHandle_t blas = detail::blas_handle();
+    if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("gguf: cublasSetStream failed");
+    }
+    auto* rows_bf16    = static_cast<__nv_bfloat16*>(scratch);
+    const float alpha  = 1.0f;
+    const float beta   = 0.0f;
     for (int first = 0; first < rows; first += pass) {
         const int count = std::min(pass, rows - first);
-        dequantize_rows(type, base + std::int64_t(first) * row_bytes, row_bytes, k, nullptr, count,
-                        slab, k, stream);
-        const dim3 block(32, 4, 1);
-        const dim3 grid((columns + block.x - 1) / block.x, (count + block.y - 1) / block.y, 1);
-        dequantized_gemm_kernel<<<grid, block, 0, stream>>>(
-            slab, count, x, k, columns, out + first, out_column_stride);
-        detail::check(cudaGetLastError(), "dequantized product launch");
+        dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes, row_bytes, k,
+                        nullptr, count, rows_bf16, k, stream);
+        if (ninfer::ops::detail::bf16_lt::try_projection(
+                x, rows_bf16, out + first, columns, count, k,
+                static_cast<int>(out_column_stride), CUDA_R_32F, stream)) { continue; }
+        const cublasStatus_t status = cublasGemmEx(
+            blas, CUBLAS_OP_T, CUBLAS_OP_N, count, columns, k, &alpha, rows_bf16, CUDA_R_16BF, k,
+            x, CUDA_R_16BF, k, &beta, out + first, CUDA_R_32F,
+            static_cast<int>(out_column_stride), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("gguf dequantized product: cublasGemmEx failed");
+        }
     }
 }
 

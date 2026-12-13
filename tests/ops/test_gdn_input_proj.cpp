@@ -1,9 +1,10 @@
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight.h"
-#include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/gdn_input_proj.h"
 
-#include "ops/a8_g64_reference.h"
 #include "ops/input_projection_test_common.h"
 
 #include <cuda_runtime.h>
@@ -18,26 +19,34 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::input_projection;
 
+// The A8 workspace contracts describe the parts that run FP8 A8 (its TMA split-K partials are
+// sized there); an sm_8x build never admits A8 and does not carry those schedules.
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8)
+constexpr bool kA8Executable = false;
+#else
+constexpr bool kA8Executable = true;
+#endif
+
 namespace {
 
 // This criterion belongs to the complete A16 GDN-input-projection Op.
-constexpr ReductionCriterion kGdnInputProjA16Tolerance{3.0e-3, 4.0e-3, 3.5e-3};
+constexpr ReductionCriterion kGdnInputProjA16Tolerance{3.0e-3, 4.0e-3, kBf16GrossRelativeFloor};
 constexpr ReductionCriterion kFp8GdnInputProjA16Tolerance{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 constexpr ReductionCriterion kFp8GdnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06};
 constexpr ReductionCriterion kGdnInputProjA4Tolerance{0.16, 4.0e-3, 0.16};
 constexpr std::int32_t kA8SampleRows = 31;
 
-template <class Value>
 int verify_output_range(std::string_view label, const GuardedBf16Tensor& output,
                         std::int32_t full_rows, std::int32_t output_row_offset,
                         std::int32_t output_rows, const quantized_weight::PackedWeight& weight,
-                        std::int32_t weight_row_offset, const std::vector<Value>& activation,
-                        std::int32_t hidden, std::int32_t tokens) {
+                        std::int32_t weight_row_offset, const std::vector<float>& activation,
+                        std::int32_t hidden, std::int32_t tokens,
+                        const ReductionCriterion& criterion = kGdnInputProjA16Tolerance) {
     const std::vector<double> actual =
         gather_rows(output.values(), full_rows, output_row_offset, output_rows, tokens);
     const std::vector<double> expected =
         projection_oracle(weight, weight_row_offset, output_rows, activation, hidden, tokens);
-    return compare(label, actual, expected, kGdnInputProjA16Tolerance);
+    return compare(label, actual, expected, criterion);
 }
 
 int run_q4_q5_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weight,
@@ -152,73 +161,6 @@ int run_q4_q5_graph_case(DevicePackedWeight& query_key, DevicePackedWeight& valu
     return failures;
 }
 
-// AllowA8 on the paired parents: A16 below kA8G64MinTokens, the documented A8 quantization
-// from it on, which the oracle applies, so the A16 criterion still holds.
-int run_q4_q5_a8_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weight,
-                      std::int32_t tokens, bool replay) {
-    constexpr std::int32_t kHidden    = 5120;
-    constexpr std::int32_t kQkRows    = 4096;
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kRows      = kQkRows + kValueRows;
-    constexpr auto kPolicy            = ops::LinearPolicy::AllowA8;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 431U + tokens);
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    const std::vector<double> oracle_input =
-        tokens >= kA8G64MinTokens ? a8_g64_dequantized(activation_bits, kHidden, tokens)
-                                  : std::vector<double>(activation.begin(), activation.end());
-    DeviceBuffer device_activation = to_device(activation_bits);
-    GuardedBf16Tensor qkv(kRows, tokens);
-    GuardedBf16Tensor z(kZRows, tokens);
-    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
-    Tensor output   = qkv.tensor();
-    Tensor z_output = z.tensor();
-    const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
-        QType::Q4_G64_FP16, QType::Q5_G64_FP16, kHidden, kPolicy, tokens, tokens);
-    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
-    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
-    DeviceContext device;
-    const auto launch = [&] {
-        ops::gdn_input_proj(x, query_key.view(), value_z_weight.view(), output, z_output, kPolicy,
-                            workspace, device.stream);
-    };
-    DecodeGraphDefinition definition;
-    DecodeGraphExecutable graph;
-    cuda_synchronize();
-    if (replay) {
-        definition.capture(device.stream, launch);
-        graph.instantiate(definition);
-    }
-    qkv.repaint(device.stream);
-    z.repaint(device.stream);
-    if (replay) {
-        graph.launch(device.stream);
-    } else {
-        launch();
-    }
-    cuda_synchronize(device.stream);
-
-    const std::string suffix =
-        std::string(" Q4/Q5 allow-a8") + (replay ? " graph" : "") + " T=" + std::to_string(tokens);
-    int failures = qkv.verify_guards("gdn qkv" + suffix);
-    failures += z.verify_guards("gdn z" + suffix);
-    failures += qkv.verify_fully_written("gdn qkv" + suffix);
-    failures += z.verify_fully_written("gdn z" + suffix);
-    failures += verify_output_range("gdn qk" + suffix, qkv, kRows, 0, kQkRows, query_key.host, 0,
-                                    oracle_input, kHidden, tokens);
-    failures += verify_output_range("gdn value" + suffix, qkv, kRows, kQkRows, kValueRows,
-                                    value_z_weight.host, 0, oracle_input, kHidden, tokens);
-    failures += verify_output_range("gdn z" + suffix, z, kZRows, 0, kZRows, value_z_weight.host,
-                                    kValueRows, oracle_input, kHidden, tokens);
-    failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
-    failures += scratch.verify_guards(suffix);
-    if (workspace.used() != 0 || workspace.peak_used() != capacity) {
-        std::cerr << "gdn" << suffix << ": exact workspace query/execution mismatch\n";
-        ++failures;
-    }
-    return failures;
-}
-
 int run_q4_q5() {
     constexpr std::int32_t kHidden = 5120;
     DevicePackedWeight query_key(
@@ -226,22 +168,84 @@ int run_q4_q5() {
     DevicePackedWeight value_z_weight(
         quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, 12288, kHidden, 419U));
     int failures = 0;
-    // Every route boundary and both of its neighbours: the Q4/Q5 column catalog hands 1..16 to the
-    // per-side small-column kernels (the K-split Q4 parent with the row-block Q5 side at 7/8 and
-    // the K-split MMA Q5 side at 9..16), 17..32 to the 32x32 tile, 33..64 to the 32x64 tile, and 65
+    // Every route boundary and its neighbours in both route tables: on sm_8x the small-T MMA takes
+    // 1..32 and the 64- and 128-wide grouped tiles the rest; a native sm_120 build hands 1..12 to
+    // the per-side small-column kernels, 13..32 to the 32x32 tile, 33..64 to the 32x64 tile and 65
     // upward to the 64x128 tile that also supplies the 128-column tail slices.
-    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 32, 33, 64, 65, 127, 128, 129, 193}) {
+    for (const std::int32_t tokens : {1,  2,  3,  4,  5,  6,  7,   8,   9,   10,  11, 12,
+                                      13, 15, 16, 17, 32, 33, 64, 65, 127, 128, 129, 193}) {
         failures += run_q4_q5_case(query_key, value_z_weight, tokens);
     }
     // One captured replay per route, including a 128-column tail slice (129 = 128 + 1).
-    for (const std::int32_t tokens : {7, 8, 9, 12, 13, 16, 17, 33, 65, 129}) {
+    for (const std::int32_t tokens : {7, 8, 9, 12, 13, 33, 65, 129}) {
         failures += run_q4_q5_graph_case(query_key, value_z_weight, tokens);
     }
-    for (const std::int32_t tokens : {1, 16, 128, 129, 130, 256, 300}) {
-        failures += run_q4_q5_a8_case(query_key, value_z_weight, tokens, false);
+    return failures;
+}
+
+// The ternary parents through the policy form: the integer routes (the small-T kernel up to 192
+// tokens, the padded prefill GEMM above) write q/k and value straight into qkv and z into its plane
+// from one quantisation.
+int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weight,
+                std::int32_t tokens) {
+    constexpr std::int32_t kHidden      = 5120;
+    constexpr std::int32_t kQkRows      = 4096;
+    constexpr std::int32_t kValueRows   = 6144;
+    constexpr std::int32_t kZRows       = 6144;
+    constexpr std::int32_t kRows        = kQkRows + kValueRows;
+    constexpr ops::LinearPolicy kPolicy = ops::LinearPolicy::AllowA8Int;
+    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 431U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation                   = to_device(activation_bits);
+    GuardedBf16Tensor qkv(kRows, tokens);
+    GuardedBf16Tensor z(kZRows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+    Tensor output              = qkv.tensor();
+    Tensor z_output            = z.tensor();
+    const std::size_t capacity = ops::gdn_input_proj_split_workspace_capacity_bytes(
+        QType::T2_G128_FP16, kQkRows, QType::T2_G128_FP16, kValueRows + kZRows, kHidden, kPolicy,
+        tokens, tokens);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+    scratch.fill(0x5a);
+    ops::gdn_input_proj(x, query_key.view(), value_z_weight.view(), output, z_output, kPolicy,
+                        workspace, nullptr);
+    cuda_synchronize();
+
+    const std::string suffix = " T2 allow-a8-int T=" + std::to_string(tokens);
+    int failures             = qkv.verify_guards("gdn qkv" + suffix);
+    failures += z.verify_guards("gdn z" + suffix);
+    failures += qkv.verify_fully_written("gdn qkv" + suffix);
+    failures += z.verify_fully_written("gdn z" + suffix);
+    failures += verify_output_range("gdn qk" + suffix, qkv, kRows, 0, kQkRows, query_key.host, 0,
+                                    activation, kHidden, tokens, kFp8GdnInputProjA8Tolerance);
+    failures += verify_output_range("gdn value" + suffix, qkv, kRows, kQkRows, kValueRows,
+                                    value_z_weight.host, 0, activation, kHidden, tokens,
+                                    kFp8GdnInputProjA8Tolerance);
+    failures +=
+        verify_output_range("gdn z" + suffix, z, kZRows, 0, kZRows, value_z_weight.host, kValueRows,
+                            activation, kHidden, tokens, kFp8GdnInputProjA8Tolerance);
+    failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
+    failures += scratch.verify_guards("gdn workspace" + suffix);
+    if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+        std::cerr << "T2 GDN projection workspace exceeds query or leaks a scope\n";
+        ++failures;
     }
-    for (const std::int32_t tokens : {128, 129, 300}) {
-        failures += run_q4_q5_a8_case(query_key, value_z_weight, tokens, true);
+    failures += query_key.verify_preserved("gdn T2 query/key weight" + suffix);
+    failures += value_z_weight.verify_preserved("gdn T2 value/z weight" + suffix);
+    return failures;
+}
+
+int run_t2() {
+    constexpr std::int32_t kHidden = 5120;
+    DevicePackedWeight query_key(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 4096, kHidden, 433U));
+    DevicePackedWeight value_z_weight(
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 12288, kHidden, 439U));
+    int failures = 0;
+    for (const std::int32_t tokens :
+         {1, 2, 4, 8, 9, 16, 17, 33, 65, 128, 129, 192, 193, 300, 600, 1007, 1024}) {
+        failures += run_t2_case(query_key, value_z_weight, tokens);
     }
     return failures;
 }
@@ -320,7 +324,8 @@ int verify_output_range_sampled(std::string_view label, const GuardedBf16Tensor&
     return compare(label, actual, expected, criterion);
 }
 
-int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy) {
+int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
+                   const char* fixture = "") {
     constexpr std::int32_t kHidden      = 5120;
     constexpr std::int32_t kQkvRows     = 10240;
     constexpr std::int32_t kZRows       = 6144;
@@ -342,7 +347,7 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
     const bool a4                       = policy == ops::LinearPolicy::AllowA4;
     const ReductionCriterion& criterion = a4 ? kGdnInputProjA4Tolerance : kGdnInputProjA16Tolerance;
     const std::string suffix =
-        std::string(" NVFP4 ") + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
+        std::string(" NVFP4 ") + fixture + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
     int failures = qkv.verify_guards("gdn qkv" + suffix);
     failures += z.verify_guards("gdn z" + suffix);
     failures += qkv.verify_fully_written("gdn qkv" + suffix);
@@ -376,32 +381,41 @@ int run_nvfp4() {
         quantized_weight::make_patterned_weight(QType::NVFP4, kRows, kHidden, 607U, options));
     int failures = 0;
     failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::A16Only);
-    failures += run_nvfp4_case(parent, 4, ops::LinearPolicy::A16Only);
-#ifndef NINFER_SM86
     failures += run_nvfp4_case(parent, 4, ops::LinearPolicy::AllowA8);
-    failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_case(parent, 2, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_case(parent, 17, ops::LinearPolicy::AllowA4);
     // 1023, 1024 and 1025 straddle this route's floor. 1024 was the narrowest width it
     // took before; 1025 is the first ragged one it takes now, and its last M tile holds a
     // single real token, which is the emptiest grid this route ever runs.
-    failures += run_nvfp4_case(parent, 1023, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_case(parent, 1024, ops::LinearPolicy::AllowA4);
-    failures += run_nvfp4_case(parent, 1025, ops::LinearPolicy::AllowA4);
-#endif
+    for (const std::int32_t tokens : {1, 2, 17, 1023, 1024, 1025}) {
+        failures += run_case_allowing_arch_skip(
+            "gdn_input_proj NVFP4 A4 T=" + std::to_string(tokens),
+            [&] { return run_nvfp4_case(parent, tokens, ops::LinearPolicy::AllowA4); });
+    }
+
+    // Every valid scale word, 0x00 through 0x7E, under a divisor that is not a power of two: the
+    // route tables' A16 kernels differ in their K splits, and each table answers to the oracle on
+    // the scales a production artifact uses.
+    options.weight_scale_divisor = 0.1F;
+    options.wide_scale_range     = true;
+    DevicePackedWeight valid_scale_words(
+        quantized_weight::make_patterned_weight(QType::NVFP4, kRows, kHidden, 609U, options));
+    for (const std::int32_t tokens :
+         {1, 2, 3, 4, 7, 8, 16, 17, 32, 33, 64, 65, 128, 129, 512, 1024}) {
+        failures += run_nvfp4_case(valid_scale_words, tokens, ops::LinearPolicy::A16Only,
+                                   "valid scale words ");
+    }
     return failures;
 }
 
 int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
-                 bool convenience = false) {
+                 bool convenience = false, bool replay = false) {
     constexpr std::int32_t kHidden  = 5120;
     constexpr std::int32_t kQkvRows = 10240;
     constexpr std::int32_t kZRows   = 6144;
     constexpr std::int32_t kRows    = kQkvRows + kZRows;
-    const std::vector<float> activation =
+    std::vector<float> activation =
         make_bf16_activation(kHidden, tokens, 617U + static_cast<std::uint32_t>(tokens));
-    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
-    DeviceBuffer device_activation                   = to_device(activation_bits);
+    std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation             = to_device(activation_bits);
     GuardedBf16Tensor qkv(kQkvRows, tokens);
     GuardedBf16Tensor z(kZRows, tokens);
     Tensor x                   = Tensor(device_activation.p, DType::BF16, {kHidden, tokens});
@@ -409,44 +423,73 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
     Tensor z_output            = z.tensor();
     const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, policy, tokens, tokens);
-    WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
-    if (convenience) {
-        ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, nullptr);
-    } else {
-        ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace, nullptr);
-    }
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 256));
+    WorkspaceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 256)});
+    DeviceContext context;
+    const auto launch = [&] {
+        if (convenience)
+            ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, context.stream);
+        else
+            ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace,
+                                context.stream);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
     cuda_synchronize();
-
-    const bool a8 =
-        (policy == ops::LinearPolicy::AllowA8 || policy == ops::LinearPolicy::AllowA4) &&
-        tokens >= 8;
-    const ReductionCriterion& criterion =
-        a8 ? kFp8GdnInputProjA8Tolerance : kFp8GdnInputProjA16Tolerance;
-    const std::int32_t sample_count = a8 ? kA8SampleRows : 7;
-    const std::string suffix =
-        std::string(" FP8 ") + (a8 ? "A8" : "A16") + " T=" + std::to_string(tokens);
-    int failures = qkv.verify_guards("gdn qkv" + suffix);
-    failures += z.verify_guards("gdn z" + suffix);
-    failures += qkv.verify_fully_written("gdn qkv" + suffix);
-    failures += z.verify_fully_written("gdn z" + suffix);
-    failures +=
-        verify_output_range_sampled("gdn query" + suffix, qkv, kQkvRows, 0, 2048, parent.host, 0,
-                                    activation, kHidden, tokens, criterion, sample_count);
-    failures +=
-        verify_output_range_sampled("gdn key" + suffix, qkv, kQkvRows, 2048, 2048, parent.host,
-                                    2048, activation, kHidden, tokens, criterion, sample_count);
-    failures +=
-        verify_output_range_sampled("gdn value" + suffix, qkv, kQkvRows, 4096, 6144, parent.host,
-                                    4096, activation, kHidden, tokens, criterion, sample_count);
-    failures +=
-        verify_output_range_sampled("gdn z" + suffix, z, kZRows, 0, kZRows, parent.host, kQkvRows,
-                                    activation, kHidden, tokens, criterion, sample_count);
-    if (workspace.peak_used() != capacity) {
-        std::cerr << "gdn workspace" << suffix << ": query/execution high-water mismatch\n";
-        ++failures;
+    if (replay) {
+        definition.capture(context.stream, launch);
+        graph.instantiate(definition);
     }
-    failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
-    failures += parent.verify_preserved("gdn parent weight" + suffix);
+    int failures = 0;
+    for (int phase = 0; phase < (replay ? 2 : 1); ++phase) {
+        if (phase) {
+            for (auto& value : activation) value = -value;
+            activation_bits = bf16_bits(activation);
+            device_activation.copy_from_host(activation_bits.data(), activation_bits.size() * 2);
+        }
+        scratch.fill(phase ? 0xa5 : 0x5a);
+        cuda_synchronize();
+        CUDA_CHECK(cudaMemsetAsync(qkv_output.data, 0xff, std::size_t(kQkvRows) * tokens * 2,
+                                   context.stream));
+        CUDA_CHECK(
+            cudaMemsetAsync(z_output.data, 0xff, std::size_t(kZRows) * tokens * 2, context.stream));
+        if (replay)
+            graph.launch(context.stream);
+        else
+            launch();
+        cuda_synchronize(context.stream);
+        const bool a8 =
+            (policy == ops::LinearPolicy::AllowA8 || policy == ops::LinearPolicy::AllowA4) &&
+            tokens >= 17;
+        const ReductionCriterion& criterion =
+            a8 ? kFp8GdnInputProjA8Tolerance : kFp8GdnInputProjA16Tolerance;
+        const std::int32_t sample_count = a8 ? kA8SampleRows : 7;
+        const std::string suffix =
+            std::string(" FP8 ") + (a8 ? "A8" : "A16") + " T=" + std::to_string(tokens);
+        failures += qkv.verify_guards("gdn qkv" + suffix);
+        failures += z.verify_guards("gdn z" + suffix);
+        failures += qkv.verify_fully_written("gdn qkv" + suffix);
+        failures += z.verify_fully_written("gdn z" + suffix);
+        failures +=
+            verify_output_range_sampled("gdn query" + suffix, qkv, kQkvRows, 0, 2048, parent.host,
+                                        0, activation, kHidden, tokens, criterion, sample_count);
+        failures +=
+            verify_output_range_sampled("gdn key" + suffix, qkv, kQkvRows, 2048, 2048, parent.host,
+                                        2048, activation, kHidden, tokens, criterion, sample_count);
+        failures += verify_output_range_sampled("gdn value" + suffix, qkv, kQkvRows, 4096, 6144,
+                                                parent.host, 4096, activation, kHidden, tokens,
+                                                criterion, sample_count);
+        failures += verify_output_range_sampled("gdn z" + suffix, z, kZRows, 0, kZRows, parent.host,
+                                                kQkvRows, activation, kHidden, tokens, criterion,
+                                                sample_count);
+        if (workspace.peak_used() != capacity) {
+            std::cerr << "gdn workspace" << suffix << ": query/execution high-water mismatch\n";
+            ++failures;
+        }
+        failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
+        failures += parent.verify_preserved("gdn parent weight" + suffix);
+        failures += scratch.verify_guards(suffix);
+    }
     return failures;
 }
 
@@ -462,10 +505,10 @@ int run_fp8() {
     }
     const std::size_t one = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 1, 1);
-    const std::size_t seven = ops::gdn_input_proj_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 7, 7);
-    const std::size_t eight = ops::gdn_input_proj_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 8, 8);
+    const std::size_t sixteen = ops::gdn_input_proj_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 16, 16);
+    const std::size_t seventeen = ops::gdn_input_proj_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 17, 17);
     const std::size_t forty_eight = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 48, 48);
     const std::size_t hot_interval = ops::gdn_input_proj_workspace_capacity_bytes(
@@ -474,18 +517,32 @@ int run_fp8() {
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::AllowA8, 1024, 1024);
     const std::size_t a16 = ops::gdn_input_proj_workspace_capacity_bytes(
         QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, ops::LinearPolicy::A16Only, 1, 2048);
-    if (one != 0 || seven != 0 || eight == 0 || forty_eight <= eight ||
-        hot_interval != forty_eight || exact_1024 <= forty_eight || a16 != 0) {
-        std::cerr << "FP8 gdn input workspace interval contract mismatch\n";
+    if (kA8Executable &&
+        (one != 0 || sixteen != 0 || seventeen == 0 || forty_eight <= seventeen ||
+         hot_interval != forty_eight || exact_1024 <= forty_eight || a16 != 0)) {
+        std::cerr << "FP8 gdn input workspace interval contract mismatch: 1=" << one
+                  << " 16=" << sixteen << " 17=" << seventeen << " 48=" << forty_eight
+                  << " 1..48=" << hot_interval << " 1024=" << exact_1024 << " a16=" << a16
+                  << '\n';
         ++failures;
     }
 
     failures += run_fp8_case(parent, 1, ops::LinearPolicy::A16Only, true);
     failures += run_fp8_case(parent, 2, ops::LinearPolicy::A16Only);
-    for (const std::int32_t tokens : {1, 2, 7, 8, 48, 65, 1024}) {
-        failures += run_fp8_case(
-            parent, tokens, tokens == 8 ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::AllowA8);
+    for (const std::int32_t tokens :
+         {1,   2,   4,   7,   8,   16,  17,  18,  32,  33,  48,  64,  65,  127,  128, 129,
+          191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1024, 1025}) {
+        failures += run_case_allowing_arch_skip(
+            "gdn_input_proj FP8 A8 T=" + std::to_string(tokens), [&] {
+                return run_fp8_case(parent, tokens,
+                                    tokens == 8 ? ops::LinearPolicy::AllowA4
+                                                : ops::LinearPolicy::AllowA8);
+            });
     }
+    for (int tokens : {4, 17, 128, 385, 512, 1025})
+        failures += run_case_allowing_arch_skip(
+            "gdn_input_proj FP8 A8 replay T=" + std::to_string(tokens),
+            [&] { return run_fp8_case(parent, tokens, ops::LinearPolicy::AllowA8, false, true); });
     return failures;
 }
 
@@ -499,6 +556,7 @@ int main() {
 
     int failures = 0;
     failures += run_q4_q5();
+    failures += run_t2();
     failures += run_q8();
     failures += run_nvfp4();
     failures += run_fp8();

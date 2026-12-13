@@ -11,11 +11,12 @@ The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
-| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32` | rank `0..16` | 256 bytes |
-| `row_split_k128_v1` | tensor layout | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | rank 2 `[N,K]` | 256 bytes |
+| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32`, `fp16`, `uint16` | rank `0..16` | 256 bytes |
+| `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `t2_g128_fp16`, `mxfp8` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
-| `gguf_blocks_v1` | tensor layout | the `gguf_*` block formats | rank 2 `[N,K]`, `K % block elements == 0` | 256 bytes |
+| `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
+| `gguf_blocks_v1` | tensor layout | the nineteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -63,6 +64,8 @@ Words are serialized least-significant byte first:
 | `bf16` | 2 | the exact 16-bit bfloat16 logical word, little-endian |
 | `fp32` | 4 | the exact 32-bit IEEE-754 binary32 logical word, little-endian |
 | `int32` | 4 | the exact 32-bit two's-complement logical word, little-endian |
+| `fp16` | 2 | the exact 16-bit IEEE-754 binary16 logical word, little-endian |
+| `uint16` | 2 | the exact 16-bit unsigned logical word, little-endian |
 
 Signed zero, subnormal, infinity, NaN payload, and integer-word behavior are determined by the
 numeric-format contract. The layout only preserves the word bits.
@@ -86,10 +89,13 @@ group size `G`:
 
 | Format | `b` | `G` | Base bytes per group `B` | High bytes per group `H` |
 |---|---:|---:|---:|---:|
+| `q2_g64_fp16` | 2 | 64 | 16 | 0 |
 | `q4_g64_fp16` | 4 | 64 | 32 | 0 |
 | `q5_g64_fp16` | 5 | 64 | 32 | 8 |
 | `q6_g64_fp16` | 6 | 64 | 32 | 16 |
 | `q8_g32_fp16` | 8 | 32 | 32 | 0 |
+| `t2_g128_fp16` | 2 | 128 | 32 | 0 |
+| `mxfp8` | 8 | 32 | 32 | 0 |
 
 The layout extends the last axis to a multiple of 128:
 
@@ -100,8 +106,8 @@ logical_groups     = ceil_div(K, G)
 physical_group_cnt = N * groups_per_row
 ```
 
-`K_pad` is physical geometry and is not added to the JSON `shape`. Because both registered group
-sizes divide 128, `groups_per_row` is integral.
+`K_pad` is physical geometry and is not added to the JSON `shape`. Because every registered group
+size divides 128, `groups_per_row` is integral.
 
 For the final partially logical group, lanes whose column is at least `K` have signed code zero. Its
 scale remains the scale of the logical group defined by the numeric-format contract. Any complete
@@ -120,8 +126,10 @@ zero padding to a 256-byte boundary
 binary16 scale plane
 ```
 
-Q4 and Q8 have no high-bit bytes. They still place the scale plane at the first 256-byte boundary
-after the base-code plane. There is no padding after the scale plane inside the object.
+Q2, Q4, Q8 and T2 have no high-bit bytes. They still place the scale plane at the first 256-byte boundary
+after the base-code plane. There is no padding after the scale plane inside the object. `mxfp8`
+has no high-bit bytes either; its base plane holds the E4M3FN code bytes and its scale plane one
+E8M0 byte per group instead of a binary16 word (a padding group's byte is 127, its codes zero).
 
 Within every plane, traversal order is:
 
@@ -151,6 +159,19 @@ occupies 32 base bytes.
 For Q8, each lane occupies one byte containing its exact 8-bit two's-complement word. Lane `i`
 occupies byte `i`, so every G32 group occupies 32 base bytes. The numeric-format restriction that
 excludes code `-128` remains in force.
+
+For T2, four consecutive lanes share one byte, lowest lane in the lowest bits:
+
+```text
+base[j] = u[4*j] | (u[4*j + 1] << 2) | (u[4*j + 2] << 4) | (u[4*j + 3] << 6)
+```
+
+with `u[i] = q[i] modulo 4`, so every G128 group occupies 32 base bytes and T2 has no high-bit
+plane.
+
+Q2 uses the same quartet bit order as T2, with `u[i] = q[i] + 1` instead of two's complement.
+Each G64 group occupies 16 bytes. Logical padding has integer code zero, hence stored word
+`0b01` and a full padding byte `0x55`; wholly physical groups also have positive-zero scales.
 
 The complete base plane is the concatenation of these per-group byte sequences in plane traversal
 order.
@@ -267,11 +288,16 @@ code_plane_bytes      = N * K / 2
 scale_plane_offset    = align_up(code_plane_bytes, 256)
 scale_plane_bytes     = N * K / 16
 weight_divisor_offset = scale_plane_offset + scale_plane_bytes
-payload_bytes         = weight_divisor_offset + 4
+payload_bytes         = weight_divisor_offset + 4 * divisors
 ```
 
+`divisors` is the tensor object's member of that name, one for a plane quantized as a single
+matrix. A plane stacked from several separately quantized source matrices holds one divisor per
+source, in the order the sources are stacked; each covers `N / divisors` consecutive rows, and that
+share is a whole number of 128-row scale tiles.
+
 The payload is a row-major E2M1 packed-code plane, zero padding to `scale_plane_offset`, a
-swizzled E4M3FN scale plane, and the little-endian FP32 weight-divisor word. Within each packed code
+swizzled E4M3FN scale plane, and `divisors` little-endian FP32 weight-divisor words. Within each packed code
 byte, the low nibble is the smaller K coordinate and the high nibble is the next coordinate.
 
 For logical row `n`, scale-group coordinate `g=floor(k/16)`, and `K_tiles=K/64`, define:
@@ -293,7 +319,7 @@ The scale word's byte offset within the scale plane is:
 ```
 
 Layout decoding must recover the original packed E2M1 words, natural `[N,K/16]` E4M3FN scale-word
-matrix, and exact divisor word. It never decodes and re-encodes either floating-point format.
+matrix, and exact divisor words. It never decodes and re-encodes either floating-point format.
 
 ## 5. `row_scale_v1`
 
@@ -322,25 +348,29 @@ encoded by concatenating the selected code rows, recomputing the scale-plane ali
 row count, and appending the selected scale words in the same row order. It does not decode or
 requantize either plane.
 
+### 5.1 `row_interleaved_v1`
+
+This layout stores only `fp8_e4m3fn_row_fp16` matrices `[N,K]`. Each row contains its `K`
+E4M3FN bytes followed immediately by its two little-endian binary16 scale bytes. Thus
+`row_bytes = K + 2`, `payload_bytes = N * (K + 2)`, and row `n` starts at `n * row_bytes`.
+There is no padding between rows. Object alignment remains 256 bytes; an artifact part boundary
+may split a row. A row slice or gather copies complete row records without requantization.
+For the Flash-Next table `K=160`, each record is 162 bytes; for Qwen4-35B-A3B's `K=128`, 130.
+
 ## 6. `gguf_blocks_v1`
 
-A row of a GGUF-stored matrix is its `K / block elements` ggml blocks packed back to back:
+The payload is the matrix's rows in order, each row its `K / block_values` blocks in order, every
+block the bytes a GGUF file stores for it:
 
 ```text
-blocks_per_row     = ceil_div(K, block elements)
-code_bytes_per_row = blocks_per_row * block_bytes
-row_bytes          = code_bytes_per_row
-offset(row, block) = row * code_bytes_per_row + block * block_bytes
+row_bytes     = (K / block_values) * block_bytes
+payload_bytes = N * row_bytes
 ```
 
-There is no padding, no plane split, no added scale plane and no per-group alignment: the object
-payload is the source tensor's data byte for byte, which is what lets the converter copy a
-mixed-format GGUF without requantizing it. A row slice of such a parent keeps the geometry (the view
-starts at `row_begin * code_bytes_per_row`), so a part projection needs no repacking.
-
-`K % block elements` must be zero; a tensor that would need a padded row is rejected at conversion,
-not at load. Block bit layouts are ggml's and are documented in
-[GGUF block formats](gguf-blocks.md).
+There is no padding, plane split or reordering, so a row, a consecutive slice or a row gather is a
+copy of whole `row_bytes` spans, and an imported tensor's payload equals the GGUF tensor data
+(after any row permutation the recipe records, such as llama.cpp's tiled GDN value heads).
+Blocks carry their own scales; the layout adds none.
 
 ## 7. `raw_bytes_v1`
 
@@ -365,9 +395,11 @@ Layout decoding yields only persistent logical words:
 - `row_split_k128_v1` yields the grouped signed codes and binary16 scales for logical columns
   `0..K-1`, discarding physical columns `K..K_pad-1`;
 - `block_scale_k16_m128x4_v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
-  matrix-level FP32 weight divisor;
+  FP32 weight divisor of each stacked source matrix;
 - `row_scale_v1` yields the natural row-major E4M3FN code words and one BF16 multiplier per logical
   row;
+- `row_interleaved_v1` yields each row's E4M3FN codes and binary16 multiplier;
+- `gguf_blocks_v1` yields the ggml blocks of each row, unchanged;
 - `raw_bytes_v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

@@ -14,7 +14,6 @@ from tools.artifact.formats import (
     Fp8RowFormat,
     GgufFormat,
     Nvfp4Format,
-    TernaryFormat,
     get_format,
 )
 from tools.artifact.schema import ACTIVATION_POLICIES, TensorSpec
@@ -26,6 +25,7 @@ from .methods import (
     METHODS,
     cast_direct,
     grouped_absmax,
+    grouped_search,
     fp8_row_maxabs,
     import_encoded,
 )
@@ -67,11 +67,9 @@ def default_layout(format: str) -> str:
     if isinstance(kind, DirectFormat):
         return "contiguous_le_v1"
     if isinstance(kind, Fp8RowFormat):
-        return "row_scale_v1"
+        return "row_interleaved_v1" if kind.scale_dtype == "fp16" else "row_scale_v1"
     if isinstance(kind, Nvfp4Format):
         return "block_scale_k16_m128x4_v1"
-    if isinstance(kind, TernaryFormat):
-        return "ternary_row_k128_v1"
     if isinstance(kind, GgufFormat):
         return "gguf_blocks_v1"
     return "row_split_k128_v1"
@@ -314,6 +312,35 @@ class Recipe:
                 "grouped inputs need compatible rows or an explicit parent shape"
             )
 
+        def parent_divisors(sources, selection) -> int:
+            """How many NVFP4 divisors this parent stores: one per source, or one for all.
+
+            A parent whose sources were quantised apart has to keep each source's divisor, and the
+            stored plane addresses them by an equal share of its rows. That is a partition only if
+            the sources have equal row counts, so a parent that needs several divisors and cannot be
+            divided equally is refused here, where its shape is chosen, rather than part way through
+            writing it.
+            """
+            if selection.format != "nvfp4" or len(sources) < 2:
+                return 1
+            words = [
+                source.weight_divisor() if source.weight_divisor else None
+                for source in sources
+            ]
+            # A stack is only chosen when the sources are known to disagree. A divisor no source
+            # states at plan time is unknown, not different, and answering the source count there
+            # would mark a plane a stack that no dense route can execute.
+            if None in words or len(set(words)) == 1:
+                return 1
+            if any(len(source.shape) != 2 for source in sources) or (
+                len({source.shape[0] for source in sources}) != 1
+            ):
+                raise ValueError(
+                    "NVFP4 sources quantised against different divisors must be complete "
+                    "matrices with equal row counts"
+                )
+            return len(sources)
+
         def emit(items, chosen=None):
             if len({self.model.parameters[name].residency for name, _ in items}) > 1:
                 raise ValueError(
@@ -326,9 +353,10 @@ class Recipe:
             dims, sources = parent_shape(items, chosen)
             selection = items[0][1]
             layout = selection.layout or default_layout(selection.format)
-            encoded_size(layout, selection.format, dims)
+            divisors = parent_divisors(sources, selection)
+            encoded_size(layout, selection.format, dims, divisors)
             spec = TensorSpec(
-                f"weight/{len(weights):06d}", dims, selection.format, layout
+                f"weight/{len(weights):06d}", dims, selection.format, layout, divisors
             )
             inputs = tuple(
                 MethodInput(
@@ -390,7 +418,13 @@ class Recipe:
                 )
             emit([(name, self.selections[name][0]) for name in names], chosen)
             used.update(names)
-        standard = (cast_direct, grouped_absmax, fp8_row_maxabs, import_encoded)
+        standard = (
+            cast_direct,
+            grouped_absmax,
+            grouped_search,
+            fp8_row_maxabs,
+            import_encoded,
+        )
         for names in self.model.packing_groups:
             if any(
                 name in used or name in self.aliases or name in self.separate_parameters
@@ -454,14 +488,39 @@ class Recipe:
                 target = self.aliases[target]
             bindings[name] = deepcopy(bindings[target])
 
+        def resolve(name: str) -> str:
+            while name in self.aliases:
+                name = self.aliases[name]
+            return name
+
+        # An input gather describes the stored columns, so a parameter sharing them reads its
+        # input through the same gather.
+        for name in self.aliases:
+            target = resolve(name)
+            gathers = {
+                value
+                for (parameter, _, role), value in auxiliary_values.items()
+                if parameter == target and role == "input_columns"
+            }
+            if len(gathers) > 1:
+                raise ValueError(f"{target}: its Uses disagree on the input gather")
+            for gather in gathers:
+                for input_name in self.model.parameters[name].inputs:
+                    key = (name, input_name, "input_columns")
+                    if auxiliary_values.setdefault(key, gather) != gather:
+                        raise ValueError(
+                            f"{name}@{input_name}: input gather differs from its shared rows'"
+                        )
+
         uses = []
         auxiliary_outputs = []
+        # Identical values other than activation divisors (such as one Hadamard sign vector
+        # named by every Use of its width) share one object.
+        shared_auxiliaries: dict[tuple, str] = {}
         for (name, input_name), policy in self.policies.items():
             # Explicitly shared weights retain independent Use and calibration records.
             key = (name, input_name, "activation_input_divisor")
-            target = name
-            while target in self.aliases:
-                target = self.aliases[target]
+            target = resolve(name)
             if (
                 name in self.aliases
                 and policy == "AllowA4"
@@ -480,9 +539,29 @@ class Recipe:
                             f"{name}: activation divisor must be an FP32 scalar"
                         )
                     AuxiliaryValue.activation_divisor(value.data)
+                if role == "input_columns":
+                    # Only the GGUF linears read their input through a gather; every other
+                    # format stores its columns in the logical order.
+                    formats = sorted({s.format for s in self.selections[target]})
+                    if not all(isinstance(get_format(f), GgufFormat) for f in formats):
+                        raise ValueError(
+                            f"{name}@{input_name}: an input gather (input_columns) needs GGUF "
+                            f"block rows, not {', '.join(formats)}"
+                        )
+                    if value.format != "int32" or value.shape != (
+                        self.model.parameters[name].shape[-1],
+                    ):
+                        raise ValueError(f"{name}@{input_name}: an input gather is INT32 [K]")
                 layout = default_layout(value.format)
                 if len(value.data) != encoded_size(layout, value.format, value.shape):
                     raise ValueError(f"{name}/{role}: auxiliary data length is invalid")
+                identity = (role, value.format, value.shape, value.data)
+                if (
+                    role != "activation_input_divisor"
+                    and identity in shared_auxiliaries
+                ):
+                    referenced[role] = {"object": shared_auxiliaries[identity]}
+                    continue
                 spec = TensorSpec(
                     f"auxiliary/{len(auxiliary_outputs):06d}",
                     value.shape,
@@ -490,6 +569,7 @@ class Recipe:
                     layout,
                 )
                 auxiliary_outputs.append((spec, value.data))
+                shared_auxiliaries[identity] = spec.id
                 referenced[role] = {"object": spec.id}
             if referenced:
                 use["auxiliaries"] = referenced

@@ -1,8 +1,11 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/program/graft_injection.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/execution/stage_runtime.h"
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
@@ -33,8 +36,22 @@ std::size_t SequencePlan::device_reservation_bytes() const noexcept {
     return impl_ != nullptr ? impl_->device_reservation_bytes : 0;
 }
 
+std::span<const std::size_t> SequencePlan::extra_rank_reservation_bytes() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return {impl_->extra_rank_reservation_bytes.data(), impl_->extra_rank_reservation_bytes.size()};
+}
+
 std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
     return impl_ != nullptr ? impl_->workspace.capacity : 0;
+}
+
+std::uint32_t SequencePlan::kv_host_pages() const noexcept {
+    return impl_ != nullptr ? impl_->kv_host_pages : 0;
+}
+
+const ContextCacheOptions& SequencePlan::context_cache_options() const noexcept {
+    static const ContextCacheOptions empty;
+    return impl_ != nullptr ? impl_->context_cache : empty;
 }
 
 SequencePlanner::SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl> impl) noexcept
@@ -51,9 +68,35 @@ const runtime::SequenceCapacityCurve& SequencePlanner::capacity_curve() const no
     return impl_ != nullptr ? impl_->curve : empty;
 }
 
-SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups) && {
+SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups,
+                                      std::uint32_t kv_host_pages) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
-    return SequencePlan(detail::finalize_sequence_plan_impl(std::move(impl_), main_page_groups));
+    return SequencePlan(
+        detail::finalize_sequence_plan_impl(std::move(impl_), main_page_groups, kv_host_pages));
+}
+
+SequencePlanner::HostTierShape SequencePlanner::host_tier_shape() const {
+    if (impl_ == nullptr || impl_->minimum == nullptr) {
+        throw std::logic_error("sequence planner is empty");
+    }
+    const detail::SequencePlanImpl& plan = *impl_->minimum;
+    if (!plan.extra_rank_reservation_bytes.empty() ||
+        (plan.persistent.dflash && plan.persistent.dflash->full)) {
+        return {};
+    }
+    HostTierShape out;
+    const auto add = [&](const qwen3_5::PagedKVCacheLayout& cache) {
+        if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) { return; }
+        for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {
+            const auto& shape = plane.storage.shape;
+            out.page_bytes += static_cast<std::size_t>(shape[0]) * static_cast<std::size_t>(shape[1]) *
+                              static_cast<std::size_t>(shape[2]) * dtype_size(plane.storage.dtype);
+            ++out.planes;
+        }
+    };
+    add(plan.persistent.decoder.text_kv);
+    if (plan.persistent.decoder.mtp_kv) { add(*plan.persistent.decoder.mtp_kv); }
+    return out;
 }
 
 RequestBasePlan::RequestBasePlan(std::unique_ptr<detail::RequestBasePlanImpl> impl) noexcept
@@ -85,6 +128,10 @@ RequestBasePlan::prefix_shortlist_key(std::uint32_t frontier) const noexcept {
         .frontier     = frontier,
         .identity_tag = impl_->prefix_identity_tag,
     };
+}
+
+std::size_t RequestBasePlan::prefix_shortlist_size() const noexcept {
+    return impl_ != nullptr ? impl_->prefix_digests.size() : 0;
 }
 
 std::optional<runtime::PrefillWork>
@@ -133,6 +180,27 @@ PressurePlanningSession::root_maximal_target(runtime::PlanningCandidateId root_c
 PressureTargetHandle
 PressurePlanningSession::maximal_target(runtime::PlanningCandidateId candidate) {
     return impl_->maximal_target(candidate);
+}
+
+PressureTargetHandle PressurePlanningSession::recency_maximal_target(
+    runtime::PlanningCandidateId candidate, std::uint32_t sacrifice_oldest,
+    std::span<const std::uint32_t> spared_ranks, bool demote_kept) {
+    if (impl_ == nullptr) { throw std::logic_error("pressure planning session is empty"); }
+    return impl_->recency_maximal_target(candidate, sacrifice_oldest, spared_ranks, demote_kept);
+}
+
+std::uint32_t PressurePlanningSession::ranked_owner_count() const {
+    if (impl_ == nullptr) { return 0; }
+    return impl_->ranked_owner_count();
+}
+
+void PressurePlanningSession::set_eviction_licence(std::uint32_t oldest_licensed,
+                                                   std::span<const std::uint32_t> spared_ranks) {
+    if (impl_ != nullptr) { impl_->set_eviction_licence(oldest_licensed, spared_ranks); }
+}
+
+std::uint32_t PressurePlanningSession::optional_targets_remaining() const noexcept {
+    return impl_ != nullptr ? impl_->optional_targets_remaining() : 0;
 }
 
 PressureConstructionCursor PressurePlanningSession::begin_construction(PressureTargetHandle target,
@@ -200,6 +268,14 @@ std::optional<ResourcePlan> PressurePlanningSession::seal(AssessedPressureTarget
     return ResourcePlan(std::move(*sealed), impl_->resource_revision, needs_transfer);
 }
 
+bool PressurePlanningSession::try_claim_seal_window() noexcept {
+    return impl_ != nullptr && impl_->program->try_claim_seal_window();
+}
+
+void PressurePlanningSession::release_seal_window() noexcept {
+    if (impl_ != nullptr) { impl_->program->release_seal_window(); }
+}
+
 std::optional<CapturePressurePlan>
 PressurePlanningSession::seal_capture(AssessedPressureTarget&& assessed) {
     if (impl_ == nullptr) { throw std::logic_error("pressure planning session is empty"); }
@@ -222,6 +298,10 @@ AssessedPressureTarget CapturePressurePlanningSession::assess(PressureTargetHand
     return session_.assess(target);
 }
 
+std::uint32_t CapturePressurePlanningSession::optional_targets_remaining() const noexcept {
+    return session_.optional_targets_remaining();
+}
+
 PreparedPressureExpansion
 CapturePressurePlanningSession::prepare_expansion(PressureTargetHandle parent) {
     return session_.prepare_expansion(parent);
@@ -242,17 +322,39 @@ CapturePressurePlanningSession::seal(AssessedPressureTarget&& assessed) {
     return session_.seal_capture(std::move(assessed));
 }
 
+bool CapturePressurePlanningSession::try_claim_seal_window() noexcept {
+    return session_.try_claim_seal_window();
+}
+
+void CapturePressurePlanningSession::release_seal_window() noexcept {
+    session_.release_seal_window();
+}
+
 Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std::move(impl)) {}
 
 Program::~Program() noexcept = default;
 
+std::uint32_t Program::matched_prefix_tokens(const ContinuationHandle& owner,
+                                             const PreparedPrompt& prompt) const {
+    return impl_->matched_prefix_tokens(owner, PreparedPromptAccess::view(prompt));
+}
+
+std::uint32_t Program::matched_prefix_tokens(const SharedPrefixHandle& owner,
+                                             const PreparedPrompt& prompt) const {
+    return impl_->matched_prefix_tokens(owner, PreparedPromptAccess::view(prompt));
+}
+
 RequestBasePlan Program::plan_request(const PreparedPrompt& prompt,
-                                      const runtime::ResolvedExecutionOptions& options) {
-    return impl_->plan_request(PreparedPromptAccess::view(prompt), options);
+                                      const runtime::ResolvedExecutionOptions& options,
+                                      std::span<const std::uint32_t> engine_anchors) {
+    return impl_->plan_request(PreparedPromptAccess::view(prompt), options, engine_anchors);
 }
 
 std::vector<float> Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_target) {
-    return impl_->causal_score(PreparedPromptAccess::take(std::move(prompt)), first_target);
+    if (impl_->experts) { impl_->experts->check(); }
+    auto result = impl_->causal_score(PreparedPromptAccess::take(std::move(prompt)), first_target);
+    if (impl_->experts) { impl_->experts->check(); }
+    return result;
 }
 
 std::optional<AdmissionCandidate> Program::inspect_admission(
@@ -285,7 +387,8 @@ Program::begin_pressure_planning(std::span<const AdmissionCandidate* const> cand
                                  std::span<const ContinuationHandle* const> private_owners,
                                  std::span<const runtime::PlanningOwnerId> private_owner_ids,
                                  std::span<const SharedPrefixHandle* const> shared_owners,
-                                 std::span<const runtime::PlanningOwnerId> shared_owner_ids) {
+                                 std::span<const runtime::PlanningOwnerId> shared_owner_ids,
+                                 std::span<const runtime::PlanningOwnerId> recency_order) {
     using SessionImpl = detail::PressurePlanningSessionImpl;
     std::vector<SessionImpl::PhysicalCandidateBinding> physical_candidates;
     physical_candidates.reserve(candidates.size());
@@ -300,7 +403,7 @@ Program::begin_pressure_planning(std::span<const AdmissionCandidate* const> cand
     }
     return PressurePlanningSession(std::make_unique<detail::PressurePlanningSessionImpl>(
         *impl_, physical_candidates, candidate_ids, private_owners, private_owner_ids,
-        shared_owners, shared_owner_ids));
+        shared_owners, shared_owner_ids, recency_order));
 }
 
 runtime::PrefillWork
@@ -343,9 +446,79 @@ void Program::finalize_context_transaction() noexcept { impl_->finalize_context_
 
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
+bool Program::device_state_suspendable() const noexcept { return impl_->suspendable.enabled; }
+
+std::uint64_t Program::device_state_backing_bytes() const noexcept {
+    return impl_->device_state_backing_bytes();
+}
+
+bool Program::shutdown_persists() const noexcept { return impl_->shutdown_persists(); }
+
+std::uint64_t Program::persistent_capacity_bytes() const noexcept {
+    std::uint64_t bytes = impl_->persistent.capacity();
+    for (const DeviceArena& arena : impl_->persistent_by_rank) { bytes += arena.capacity(); }
+    return bytes;
+}
+
+DeviceSnapshot::Stats Program::suspend_device_state(DeviceSnapshot& snapshot) {
+    return impl_->suspend_device_state(snapshot);
+}
+
+DeviceSnapshot::Stats Program::resume_device_state(DeviceSnapshot& snapshot) {
+    return impl_->resume_device_state(snapshot);
+}
+
+bool Program::vision_pending(SequenceHandle sequence) const noexcept {
+    return impl_->vision_pending(sequence);
+}
+
+void Program::update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling) {
+    impl_->update_sampling(sequence, sampling);
+}
+
+StructuredReadiness Program::structured_readiness(SequenceHandle sequence) {
+    return impl_->structured_readiness(sequence);
+}
+
+bool Program::wait_context_transfer() noexcept { return impl_->wait_context_transfer(); }
+
 PrefillProgress Program::advance_prefill(SequenceHandle sequence,
-                                         runtime::ExecutionTiming* failed_timing) {
-    return impl_->advance_prefill(sequence, failed_timing);
+                                         runtime::ExecutionTiming* failed_timing,
+                                         std::uint32_t max_tokens) {
+    if (impl_->experts) { impl_->experts->check(); }
+    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens);
+    if (impl_->experts) { impl_->experts->check(); }
+    return result;
+}
+
+std::optional<PrefillBatchUnit>
+Program::prefill_batch_unit(SequenceHandle sequence) const noexcept {
+    return impl_->prefill_batch_unit(sequence);
+}
+
+std::uint32_t Program::prefill_chunk() const noexcept { return impl_->prefill_chunk; }
+
+std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
+
+std::uint32_t Program::prefill_batch_segments() const noexcept {
+    return static_cast<std::uint32_t>(execution::kMaximumPrefillSegments);
+}
+
+bool Program::runs_branched_reads() const noexcept {
+    return !impl_->stage_runtime && impl_->prefill_hidden.data != nullptr &&
+           impl_->round_host.has_value();
+}
+
+std::uint32_t Program::pending_branch_tokens(SequenceHandle sequence) const noexcept {
+    return impl_->pending_branch_tokens(sequence);
+}
+
+runtime::ExecutionTiming Program::prefill_batch(std::span<const SequenceHandle> sequences,
+                                                runtime::ExecutionTiming* failed_timing) {
+    if (impl_->experts) { impl_->experts->check(); }
+    auto result = impl_->prefill_batch(sequences, failed_timing);
+    if (impl_->experts) { impl_->experts->check(); }
+    return result;
 }
 
 CaptureAssessment
@@ -367,7 +540,8 @@ CapturePressurePlanningSession Program::begin_capture_pressure_planning(
     const CaptureAssessment& assessment, std::span<const ContinuationHandle* const> private_owners,
     std::span<const runtime::PlanningOwnerId> private_owner_ids,
     std::span<const SharedPrefixHandle* const> shared_owners,
-    std::span<const runtime::PlanningOwnerId> shared_owner_ids) {
+    std::span<const runtime::PlanningOwnerId> shared_owner_ids,
+    std::span<const runtime::PlanningOwnerId> recency_order) {
     CapturePressureCandidate candidate(impl_->make_capture_physical_candidate(assessment));
     using SessionImpl = detail::PressurePlanningSessionImpl;
     const std::array physical_candidates{SessionImpl::PhysicalCandidateBinding{
@@ -377,7 +551,7 @@ CapturePressurePlanningSession Program::begin_capture_pressure_planning(
     const std::array candidate_ids{CapturePressurePlanningSession::candidate_id()};
     PressurePlanningSession session(std::make_unique<detail::PressurePlanningSessionImpl>(
         *impl_, physical_candidates, candidate_ids, private_owners, private_owner_ids,
-        shared_owners, shared_owner_ids));
+        shared_owners, shared_owner_ids, recency_order));
     return CapturePressurePlanningSession(std::move(candidate), std::move(session));
 }
 
@@ -421,7 +595,10 @@ runtime::ContextTransactionReserveStatus Program::reserve_active_capture_with_pr
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
                              std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming* failed_timing) {
-    return impl_->decode(sequences, budgets, failed_timing);
+    if (impl_->experts) { impl_->experts->check(); }
+    auto result = impl_->decode(sequences, budgets, failed_timing);
+    if (impl_->experts) { impl_->experts->check(); }
+    return result;
 }
 
 runtime::ExecutionTiming
@@ -429,15 +606,21 @@ Program::append_forced_tokens(std::span<const SequenceHandle> sequences,
                               std::span<const TokenId> row_major_tokens, std::uint32_t row_stride,
                               std::span<const std::optional<std::uint32_t>> prefix_execution_splits,
                               runtime::ExecutionTiming* failed_timing) {
-    return impl_->append_forced_tokens(sequences, row_major_tokens, row_stride,
-                                       prefix_execution_splits, failed_timing);
+    if (impl_->experts) { impl_->experts->check(); }
+    auto result = impl_->append_forced_tokens(sequences, row_major_tokens, row_stride,
+                                               prefix_execution_splits, failed_timing);
+    if (impl_->experts) { impl_->experts->check(); }
+    return result;
 }
 
 CommitResult Program::commit(PendingBatch&& pending,
                              std::span<const runtime::CommitDecision> decisions,
                              runtime::CommitObservation observation,
                              runtime::ExecutionTiming* failed_timing) {
-    return impl_->commit(std::move(pending), decisions, observation, failed_timing);
+    CommitResult result = impl_->commit(std::move(pending), decisions, observation, failed_timing);
+    // A finished request's pages may have come free: the expert cache can take them.
+    impl_->lend_kv_to_experts();
+    return result;
 }
 
 DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
@@ -448,18 +631,42 @@ FinishResult Program::finish(SequenceHandle sequence) noexcept { return impl_->f
 
 AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
 
+std::optional<std::uint32_t>
+Program::device_kv_lease_settlement_tokens(SequenceHandle sequence,
+                                           std::uint32_t forced_span_tokens) const noexcept {
+    return impl_->device_kv_lease_settlement_tokens(sequence, forced_span_tokens);
+}
+
+std::optional<DeviceKVLeaseShortfall>
+Program::device_kv_lease_shortfall(SequenceHandle sequence) const noexcept {
+    return impl_->device_kv_lease_shortfall(sequence);
+}
+
+bool Program::resume_device_kv_lease(SequenceHandle sequence) noexcept {
+    return impl_->resume_device_kv_lease(sequence);
+}
+
+DeviceKVPages
+Program::retained_device_kv_pages(const ContinuationHandle& continuation) const noexcept {
+    return impl_->retained_device_kv_pages(continuation);
+}
+
+DeviceKVPages Program::retained_device_kv_pages(const SharedPrefixHandle& shared) const noexcept {
+    return impl_->retained_device_kv_pages(shared);
+}
+
 ReleaseResult Program::release_continuation(ContinuationHandle&& continuation) noexcept {
     return impl_->release_continuation(std::move(continuation));
 }
 
-ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&& shared) noexcept {
-    return impl_->release_shared_prefix(std::move(shared));
+SessionSnapshot Program::save_continuation(const ContinuationHandle& continuation,
+                                           std::string_view model_binding) {
+    return impl_->save_continuation(continuation, model_binding);
 }
 
-void Program::fail_all_cleanup() noexcept { impl_->fail_all_cleanup(); }
-
-bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexcept {
-    return impl_->isolated_request_feasible(base);
+ContinuationHandle Program::restore_continuation(std::span<const std::uint8_t> snapshot,
+                                                 std::string_view model_binding) {
+    return impl_->restore_continuation(snapshot, model_binding);
 }
 
 std::uint32_t Program::continuation_depth(const ContinuationHandle& continuation) const noexcept {
@@ -475,22 +682,85 @@ Program::continuation_checkpoints(const ContinuationHandle& continuation) const 
     return impl_->continuation_checkpoints(continuation);
 }
 
-RetainedSessionSnapshot Program::save_continuation(const ContinuationHandle& continuation,
-                                                   std::string_view model_binding) {
-    return impl_->save_continuation(continuation, model_binding);
-}
-
-ContinuationHandle Program::restore_continuation(std::span<const std::uint8_t> snapshot,
-                                                 std::string_view model_binding) {
-    return impl_->restore_continuation(snapshot, model_binding);
-}
-
 ContinuationSummary Program::continuation_summary(const ContinuationHandle& continuation) const {
     return impl_->continuation_summary(continuation);
 }
 
-SessionSnapshotTraffic Program::session_snapshot_traffic() const noexcept {
-    return impl_->session_snapshot_traffic();
+ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&& shared) noexcept {
+    return impl_->release_shared_prefix(std::move(shared));
+}
+
+std::optional<PhysicalUsageSnapshot> Program::fail_all_cleanup() noexcept {
+    return impl_->fail_all_cleanup(detail::ProgramCleanup::Failure);
+}
+
+std::optional<PhysicalUsageSnapshot> Program::shutdown_cleanup() noexcept {
+    return impl_->fail_all_cleanup(detail::ProgramCleanup::Shutdown);
+}
+
+bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexcept {
+    return impl_->isolated_request_feasible(base);
+}
+
+bool Program::hybrid_prefix_cache() const noexcept { return impl_->hybrid_prefix_cache(); }
+
+HybridAdmissionQuote Program::hybrid_quote(const PreparedPrompt& prompt,
+                                           const RequestBasePlan& base,
+                                           runtime::LaneId destination) {
+    return impl_->hybrid_quote(PreparedPromptAccess::view(prompt), base, destination);
+}
+
+runtime::ContextTransactionReserveStatus
+Program::hybrid_reserve_materialization(HybridAdmissionQuote&& quote, PreparedPrompt&& prompt,
+                                        runtime::CancellationFlagView cancellation) {
+    // The prompt is taken only once the reservation will succeed: a rejected quote leaves the
+    // waiting request intact for a later admission attempt.
+    if (!impl_->hybrid_reservable(quote, cancellation)) {
+        return runtime::ContextTransactionReserveStatus::Aborted;
+    }
+    return impl_->hybrid_reserve_materialization(
+        std::move(quote), PreparedPromptAccess::view(prompt),
+        [&prompt]() { return PreparedPromptAccess::take(std::move(prompt)); }, cancellation);
+}
+
+std::uint32_t Program::hybrid_reclaim_device_kv(std::uint32_t main_pages,
+                                                std::uint32_t backend_pages) {
+    return impl_->hybrid_reclaim_device_kv(main_pages, backend_pages);
+}
+
+std::optional<std::uint32_t> Program::hybrid_prefetch(const PreparedPrompt& prompt,
+                                                      const RequestBasePlan& base) {
+    return impl_->hybrid_prefetch(PreparedPromptAccess::view(prompt), base);
+}
+
+std::uint32_t Program::hybrid_prefetch_room() const noexcept {
+    return impl_->hybrid_prefetch_room();
+}
+
+HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
+
+std::string Program::tensor_parallel_routes() const {
+    const auto& stages = impl_->stage_runtime;
+    return stages && stages->tensor_parallel ? stages->tensor_parallel->exchange->describe()
+                                             : std::string();
+}
+
+void Program::set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost) {
+    impl_->set_hybrid_cost(cost);
+}
+
+void Program::set_hybrid_coalesce_wait_limit(double seconds) {
+    impl_->set_hybrid_coalesce_wait_limit(seconds);
+}
+
+HybridCachePersistence Program::attach_hybrid_cache_file(const std::filesystem::path& path,
+                                                         std::string fingerprint,
+                                                         const StartupObserver& observer) {
+    return impl_->attach_hybrid_cache_file(path, std::move(fingerprint), observer);
+}
+
+std::optional<HybridCachePersistence> Program::hybrid_shutdown_save() const {
+    return impl_->hybrid_shutdown_save();
 }
 
 runtime::ProgramResourceRevision Program::resource_revision() const noexcept {
@@ -501,24 +771,120 @@ PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->p
 
 MemorySummary Program::memory_summary() const noexcept { return impl_->memory_summary(); }
 
+ExpertResidencyStats Program::expert_residency_stats() const {
+    ExpertResidencyStats out;
+    if (!impl_->experts) { return out; }
+    const auto stats = impl_->experts->stats() - impl_->expert_startup_stats;
+    out.routes = stats.pairs;
+    out.hits = stats.pair_hits;
+    out.cpu_routes = stats.cpu_pairs;
+    out.admitted = stats.admissions + stats.lent_admissions;
+    out.transferred_bytes = stats.copied_bytes;
+    for (std::size_t rank = 0; rank < impl_->device.size(); ++rank) {
+        const auto memory = impl_->experts->memory(rank);
+        out.slots += memory.cache_slots + memory.lent_slots;
+    }
+    return out;
+}
+
+std::uint32_t Program::concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept {
+    return impl_->concurrent_output_budget(prompt_tokens);
+}
+
 void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
-                                      DeviceContext& device, const EngineOptions& options) {
-    return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));
+                                      DeviceContext& device, const EngineOptions& options,
+                                      std::uint32_t resident_main_pages) {
+    return SequencePlanner(
+        detail::make_sequence_planner_impl(parameters, device, options, resident_main_pages));
+}
+
+std::size_t prepare_vision_overlay(const execution::Parameters& parameters, DeviceContext& device,
+                                   const EngineOptions& options) {
+    const models::LoadOptions features = models::load_options(options);
+    if (!features.overlay_vision()) { return 0; }
+    if (parameters.model.options() != features) {
+        throw std::invalid_argument("loaded components do not match the requested execution options");
+    }
+    EvictableWeightPool* const pool = parameters.model.weight_pool();
+    const auto& layout              = parameters.model.vision_overlay();
+    if (pool == nullptr || !layout || !parameters.vision) {
+        throw std::logic_error("overlay Vision model has no pinned tower or weight pool");
+    }
+    const detail::VisionWorkspacePlan window_plan = execution::plan_vision_window_workspace(
+        parameters, detail::vision_item_token_bound(options.max_context, features));
+    const std::size_t window = execution::vision_window_bytes(*layout, window_plan);
+    constexpr std::size_t chunk = EvictableWeightPool::kChunkBytes;
+    const std::size_t aligned   = (window + chunk - 1) / chunk * chunk;
+    if (aligned > pool->evictable_tail_bytes()) {
+        const auto mib = [](std::size_t bytes) {
+            return std::to_string(bytes / (1024ULL * 1024ULL)) + " MiB";
+        };
+        // The exclusive fallback borrows the encode window from the evict-ranked weights, which
+        // the load-time storage trades shrink; name the knobs that trade against each other.
+        throw std::invalid_argument(
+            "--vision-residency overlay needs " + mib(aligned) +
+            " of evict-ranked weights for one encode window, but the loaded output head, "
+            "embedding, proposal head and MTP or drafter weights provide " +
+            mib(pool->evictable_tail_bytes()) +
+            "; lower --vision-max-merged, use --vision-residency resident, or drop a flag that "
+            "shrinks or moves those weights (--embedding-q4/q6, --embedding-residency host, "
+            "--lm-head-q4/q6)");
+    }
+    pool->capture_window_mirror(window, device.transfer_stream);
+    return pool->window_capacity_bytes();
 }
 
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer) {
+    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr);
+}
+
+std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
+                                        SequencePlan&& plan, DeviceContext& device,
+                                        const StartupObserver& startup_observer,
+                                        std::unique_ptr<execution::NativeExpertRuntime> experts,
+                                        const Steering* steering) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
     if (plan.impl_->parameters != &parameters) {
         throw std::invalid_argument("sequence plan belongs to another model instance");
     }
-    auto impl =
-        std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device, startup_observer);
+    if (!experts && !parameters.model.expert_sources().layers.empty()) {
+        std::vector<std::uint64_t> reserved{plan.impl_->device_reservation_bytes};
+        reserved.insert(reserved.end(), plan.impl_->extra_rank_reservation_bytes.begin(),
+                         plan.impl_->extra_rank_reservation_bytes.end());
+        experts = std::make_unique<execution::NativeExpertRuntime>(
+            parameters.model, device, reserved, plan.impl_->expert_cache_bytes);
+    }
+    auto impl = std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device,
+                                                      startup_observer, std::move(experts),
+                                                      steering);
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));
+}
+
+void Program::inject_graft(const PromptGraft& graft) {
+    if (impl_->experts) { impl_->experts->check(); }
+    inject_direct_graft(*impl_, graft);
+    if (impl_->experts) { impl_->experts->check(); }
+}
+
+std::vector<Program::GraftCatalogEntry> Program::graft_catalog_entries() {
+    std::vector<GraftCatalogEntry> result;
+    for (const auto& [name, entry] : impl_->graft_prefix_slots) {
+        auto handle = detail::RuntimeContractAccess::make_shared_prefix(
+            impl_.get(), entry.slot_index, entry.generation);
+        const auto& shared = impl_->shared_prefix_states[entry.slot_index];
+        auto summary = impl_->shared_prefix_summary(shared);
+        result.push_back({name, std::move(handle), summary});
+    }
+    return result;
+}
+
+void Program::set_graft_rm_slot(const std::string& name, std::uint32_t rm_slot) {
+    impl_->graft_rm_catalog_slots[name] = rm_slot;
 }
 
 } // namespace ninfer::models::qwen3_5
@@ -534,12 +900,7 @@ AdmissionCandidate::AdmissionCandidate(
 
 AdmissionCandidate::AdmissionCandidate(AdmissionCandidate&&) noexcept = default;
 
-// Spelled out rather than defaulted: MSVC rejects the defaulted noexcept move-assignment of a
-// class whose only member is a unique_ptr to an incomplete type at this point.
-AdmissionCandidate& AdmissionCandidate::operator=(AdmissionCandidate&& other) noexcept {
-    impl_ = std::move(other.impl_);
-    return *this;
-}
+AdmissionCandidate& AdmissionCandidate::operator=(AdmissionCandidate&&) noexcept = default;
 
 AdmissionCandidate::~AdmissionCandidate() = default;
 
@@ -550,10 +911,7 @@ CapturePressureCandidate::CapturePressureCandidate(
 CapturePressureCandidate::CapturePressureCandidate(CapturePressureCandidate&&) noexcept = default;
 
 CapturePressureCandidate&
-CapturePressureCandidate::operator=(CapturePressureCandidate&& other) noexcept {
-    impl_ = std::move(other.impl_);
-    return *this;
-}
+CapturePressureCandidate::operator=(CapturePressureCandidate&&) noexcept = default;
 
 CapturePressureCandidate::~CapturePressureCandidate() = default;
 
@@ -566,6 +924,10 @@ const runtime::IdentityMaterializationAssessment&
 AdmissionCandidate::identity_assessment() const noexcept {
     static const runtime::IdentityMaterializationAssessment empty;
     return impl_ != nullptr ? impl_->identity_assessment : empty;
+}
+
+std::optional<std::uint32_t> AdmissionCandidate::graft_shared_slot() const noexcept {
+    return impl_ != nullptr ? impl_->graft_shared_slot_index : std::nullopt;
 }
 
 } // namespace ninfer::models::qwen3_5

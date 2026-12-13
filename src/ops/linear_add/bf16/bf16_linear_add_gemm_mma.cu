@@ -1,7 +1,8 @@
 #include "core/weight.h"
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "ops/common/math.cuh"
 #include "ops/common/math.h"
 #include "ops/linear/bf16/bf16_config.h"
 #include "ops/linear/bf16/bf16_gemm_mma.cuh"
@@ -21,8 +22,7 @@ struct Bf16LinearAddMmaOutputTile {
                                           float accumulator) const {
         __nv_bfloat16* destination =
             residual + static_cast<std::int64_t>(token) * leading_dim + row;
-        const float residual_value = __bfloat162float(*destination);
-        *destination               = __float2bfloat16_rn(accumulator + residual_value);
+        *destination = residual_add_bf16(accumulator, *destination);
     }
 };
 
@@ -47,16 +47,9 @@ void launch_variant(const Tensor& x, const Weight& weight, Tensor& residual, cud
     const Bf16LinearAddMmaOutput output{static_cast<__nv_bfloat16*>(residual.data),
                                         Geometry::kOutputRows};
 
-    if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attr = cudaFuncSetAttribute(
-            bf16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Bf16LinearAddMmaOutput>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attr);
-    }
-    bf16_gemm_mma_kernel<Geometry, Schedule, FullTokens>
-        <<<blocks, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weight.qdata), output, x.ne[1]);
+    launch_bf16_gemm_mma<Geometry, Schedule, FullTokens>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.qdata),
+        output, static_cast<std::int32_t>(x.ne[1]), blocks, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 

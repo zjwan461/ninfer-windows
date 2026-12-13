@@ -3,7 +3,9 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear_swiglu.h"
 
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 
@@ -34,7 +36,6 @@ struct Options {
     int repeat   = 30;
     bool profile = false;
     bool graph   = false;
-    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     std::string csv_out;
 };
 
@@ -93,13 +94,6 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--execution must be eager or graph");
             }
             options.graph = mode == "graph";
-        } else if (argument == "--policy") {
-            const std::string_view policy = next("--policy value");
-            if (policy != "a16" && policy != "a8") {
-                throw std::invalid_argument("--policy must be a16 or a8");
-            }
-            options.policy =
-                policy == "a8" ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
         } else if (argument == "--csv-out") {
             options.csv_out = std::string(next("--csv-out value"));
         } else if (argument == "--profile") {
@@ -107,8 +101,7 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--help" || argument == "-h") {
             std::printf(
                 "Usage: %s [--t-sweep 1,2,...] [--warmup N] [--repeat N] [--execution eager|graph]\n"
-                "          [--policy a16|a8] [--csv-out PATH] [--profile]\n"
-                "  --policy a8 grants the weight an AllowA8 permission (the A8 prefill route).\n"
+                "          [--csv-out PATH] [--profile]\n"
                 "  --execution graph captures ONE complete public ops::linear_swiglu call per\n"
                 "  graph; the reported graph_nodes is the captured count, not an assumption.\n"
                 "  --profile runs a single eager or single graph launch for external profilers.\n",
@@ -166,16 +159,16 @@ int main(int argc, char** argv) {
         DeviceBuffer flush(kFlushBytes);
         DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_t);
         DeviceBuffer output(static_cast<std::size_t>(kOutputRows) * max_t * sizeof(std::uint16_t));
-        bench::PackedQuantizedWeight packed = bench::make_row_split_weight(
-            QType::Q4_G64_FP16, kGateUpRows, kHidden, kHidden, {0x31, 0xa5, 0x3c00});
+        bench::PackedQuantizedWeight packed =
+            bench::make_row_split_weight(QType::Q4_G64_FP16, kGateUpRows, kHidden, kHidden);
         const std::size_t workspace_capacity = ops::linear_swiglu_workspace_capacity_bytes(
-            QType::Q4_G64_FP16, kGateUpRows, kHidden, options.policy, min_t, max_t);
+            QType::Q4_G64_FP16, kGateUpRows, kHidden, min_t, max_t);
         WorkspaceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
 
         const auto launch = [&](std::int32_t tokens, cudaStream_t launch_stream) {
             Tensor x(input.p, DType::BF16, {kHidden, tokens});
             Tensor out(output.p, DType::BF16, {kOutputRows, tokens});
-            ops::linear_swiglu(x, packed.weight, out, options.policy, workspace, launch_stream);
+            ops::linear_swiglu(x, packed.weight, out, workspace, launch_stream);
         };
 
         if (options.profile) {
@@ -221,7 +214,7 @@ int main(int argc, char** argv) {
             const double bytes   = static_cast<double>(packed.model_weight_bytes()) +
                                  2.0 * static_cast<double>(kHidden + kOutputRows) * tokens;
             const std::size_t workspace_exact = ops::linear_swiglu_workspace_capacity_bytes(
-                QType::Q4_G64_FP16, kGateUpRows, kHidden, options.policy, tokens, tokens);
+                QType::Q4_G64_FP16, kGateUpRows, kHidden, tokens, tokens);
             std::printf("T=%-4d median=%9.3f us min=%9.3f p95=%9.3f %7.1f GB/s %7.2f TFLOP/s "
                         "workspace_sweep=%zu workspace_exact=%zu nodes=%zu\n",
                         tokens, timing.median_us, timing.min_us, timing.p95_us, bytes / seconds / 1.0e9,

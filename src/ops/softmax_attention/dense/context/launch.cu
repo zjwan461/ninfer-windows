@@ -1,9 +1,10 @@
 #include "ops/softmax_attention/dense/context/launch.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/softmax_attention/dense/context/kernel.cuh"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
@@ -121,7 +122,7 @@ void context_attention_launch(const Tensor& q, const Tensor& query_k, const Tens
                     static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int32_t*>(table_rows.data),
                     static_cast<const __nv_bfloat16*>(context.k_pages.data),
-                    static_cast<const __half*>(context.v_pages.data),
+                    static_cast<const __nv_bfloat16*>(context.v_pages.data),
                     static_cast<const std::int32_t*>(context.block_tables.data),
                     context.k_pages.ne[2], context.block_tables.ne[0],
                     context.block_tables.ne[0] * kPagedKVPageSize, 1, scale,
@@ -149,7 +150,7 @@ void context_attention_launch(const Tensor& q, const Tensor& query_k, const Tens
                     static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int32_t*>(table_rows.data),
                     static_cast<const __nv_bfloat16*>(context.k_pages.data),
-                    static_cast<const __half*>(context.v_pages.data),
+                    static_cast<const __nv_bfloat16*>(context.v_pages.data),
                     static_cast<const std::int32_t*>(context.block_tables.data),
                     context.k_pages.ne[2], context.block_tables.ne[0],
                     context.block_tables.ne[0] * kPagedKVPageSize, plan.split_capacity, scale,

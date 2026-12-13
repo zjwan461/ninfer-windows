@@ -1,7 +1,8 @@
 #include "core/weight.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_w4a4_tma_launch.h"
@@ -58,10 +59,6 @@ using M64N128           = Nvfp4W4a4MmaSchedule<64, 128, 256, 4, 2, 2, 1>;
 using M128N128Pipelined = Nvfp4W4a4MmaSchedule<128, 128, 256, 4, 2, 2, 1>;
 using M128N128Resident  = Nvfp4W4a4MmaSchedule<128, 128, 256, 4, 2, 1, 2>;
 
-// This projection selects its own route, so the layout the quantizer writes below must be derived
-// from the same predicate; the two are read together at the call site for that reason.
-constexpr bool w4a4_tma_route(std::int32_t tokens) { return tokens >= 1024; }
-
 template <class Schedule>
 void launch_gemm(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                  Nvfp4W4a4Workspace workspace, std::int32_t tokens, cudaStream_t stream) {
@@ -75,30 +72,22 @@ void launch_gemm(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k, Tenso
         static_cast<__nv_bfloat16*>(v.data),
     };
     const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
-    nvfp4_w4a4_mma_kernel<Geometry, Schedule><<<grid, Schedule::kThreads, 0, stream>>>(
+    constexpr auto kernel = nvfp4_w4a4_mma_kernel<Geometry, Schedule, Nvfp4IdentityEpilogue,
+                                                  Nvfp4W4a4AttentionOutput>;
+    const std::size_t shared_bytes = nvfp4_w4a4_shared_bytes<Schedule, kernel>();
+    kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
         activation, static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), tokens, alpha, Nvfp4IdentityEpilogue{},
-        output);
+        output, Nvfp4W4a4IdentityRows{}, Nvfp4W4a4IdentityTokens{}, Nvfp4W4a4MmaRasterRowFast{});
     CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
 
-void nvfp4_attn_input_w4a4_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
-                                  Tensor& k, Tensor& v, Nvfp4W4a4Workspace workspace,
+void launch_nvfp4_w4a4_mma_banded(const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
+                                  Tensor& v, Nvfp4W4a4Workspace workspace, std::int32_t tokens,
                                   cudaStream_t stream) {
-    const std::int32_t tokens = x.ne[1];
-    launch_nvfp4_w4a4_quantize(
-        x, weight, workspace,
-        w4a4_tma_route(tokens) ? Nvfp4ScaleLayout::Tiled : Nvfp4ScaleLayout::RowMajor, stream);
-    if (w4a4_tma_route(tokens)) {
-        const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
-        launch_nvfp4_w4a4_tma_attention(
-            workspace.codes, workspace.scales, static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(q.data),
-            static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(k.data),
-            static_cast<__nv_bfloat16*>(v.data), tokens, alpha, stream);
-    } else if (tokens <= 64) {
+    if (tokens <= 64) {
         launch_gemm<M32N64>(weight, q, gate, k, v, workspace, tokens, stream);
     } else if (tokens <= 96) {
         launch_gemm<M32N128>(weight, q, gate, k, v, workspace, tokens, stream);
@@ -112,6 +101,27 @@ void nvfp4_attn_input_w4a4_launch(const Tensor& x, const Weight& weight, Tensor&
         launch_gemm<M128N128Pipelined>(weight, q, gate, k, v, workspace, tokens, stream);
     } else {
         launch_gemm<M128N128Resident>(weight, q, gate, k, v, workspace, tokens, stream);
+    }
+}
+
+void nvfp4_attn_input_w4a4_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
+                                  Tensor& k, Tensor& v, Nvfp4W4a4Workspace workspace,
+                                  cudaStream_t stream) {
+    require_nvfp4_a4_card();
+    const std::int32_t tokens = x.ne[1];
+    launch_nvfp4_w4a4_quantize(x, weight, workspace,
+                               nvfp4_attn_input_tma_route(tokens) ? Nvfp4ScaleLayout::Tiled
+                                                                  : Nvfp4ScaleLayout::RowMajor,
+                               stream);
+    if (nvfp4_attn_input_tma_route(tokens)) {
+        const float alpha = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
+        launch_nvfp4_w4a4_tma_attention(
+            workspace.codes, workspace.scales, static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(q.data),
+            static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(v.data), tokens, alpha, stream);
+    } else {
+        launch_nvfp4_w4a4_mma_banded(weight, q, gate, k, v, workspace, tokens, stream);
     }
 }
 

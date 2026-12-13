@@ -1,3 +1,5 @@
+#include "core/device_buffer.h"
+#include "guarded_main.h"
 #include "ops/op_tester.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
 
@@ -9,7 +11,7 @@
 using namespace ninfer;
 using namespace ninfer::test;
 
-int main() {
+int run_visual_scatter_checks() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
@@ -66,3 +68,5 @@ int main() {
     std::cout << (failures ? "FAIL" : "OK") << " shifted visual composition\n";
     return failures ? 1 : 0;
 }
+
+NINFER_GUARDED_TEST_MAIN(run_visual_scatter_checks)

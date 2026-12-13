@@ -1,11 +1,14 @@
 #include "model_context_fixture.h"
+#include "core/wide_math.h"
 
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/host_kv_arena.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/pinned_memory.h"
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -397,13 +400,17 @@ std::vector<TextCase> text_cases(std::uint32_t chunk) {
 }
 
 std::uint64_t attention_pairs(std::uint32_t prefix, std::uint32_t suffix) {
-    // Each term fits uint64 for 32-bit operands; only their sum can overflow.
-    const std::uint64_t cross  = static_cast<std::uint64_t>(prefix) * suffix;
-    const std::uint64_t causal = static_cast<std::uint64_t>(suffix) * (suffix + 1ULL) / 2U;
-    if (causal > std::numeric_limits<std::uint64_t>::max() - cross) {
+    // Both inputs are 32-bit, so the triangular term stays below 2^63 and needs no wide
+    // intermediate; only the sum with prefix*suffix can leave uint64.
+    const std::uint64_t triangular = static_cast<std::uint64_t>(suffix) * (suffix + 1ULL) / 2ULL;
+    bool overflowed                = false;
+    const ninfer::core::Uint128 pairs =
+        ninfer::core::wide_add(ninfer::core::wide_multiply(prefix, suffix),
+                               ninfer::core::Uint128{triangular, 0}, overflowed);
+    if (overflowed || !ninfer::core::wide_fits_uint64(pairs)) {
         throw std::overflow_error("prefill attention-pair count exceeds uint64");
     }
-    return cross + causal;
+    return pairs.low;
 }
 
 std::vector<std::uint8_t> block_ppm(int width, int height, std::uint8_t value) {
@@ -493,7 +500,7 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
     engine_options.kv_cache              = KvCacheStorage::BFloat16;
     engine_options.speculative.backend   = SpeculativeBackend::None;
     engine_options.enable_vision         = true;
-    engine_options.use_cuda_graph        = true;
+    engine_options.cuda_graph_mode       = ninfer::CudaGraphMode::On;
     engine_options.context_cache.enabled = false;
     engine_options.context_cache.host_state_slots       = 0;
     engine_options.context_cache.host_kv_capacity_bytes = 0;

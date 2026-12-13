@@ -1,17 +1,16 @@
 #include "core/weight.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_kernels.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/pdl.cuh"
 #include "ops/common/math.h"
+#include "ops/linear/common/route_table.h"
 #include "ops/linear/q4/q4_ksplit_mma.cuh"
 #include "ops/linear/q4/q4_ksplit_strided_store.cuh"
 #include "ops/linear/q4/q4_rowsplit_gemm_simt.cuh"
 #include "ops/linear/q4/q4_rowsplit_gemv.cuh"
-#include "ops/linear/q5/q5_ksplit_mma.cuh"
 #include "ops/linear/q5/q5_rowsplit_gemm_simt.cuh"
 #include "ops/linear/q5/q5_rowsplit_gemv.cuh"
-#include "ops/linear/q5/q5_rowsplit_rowblock_small_t.cuh"
 
 #include <cuda_bf16.h>
 
@@ -111,20 +110,8 @@ void launch_q4_ksplit_band(const Tensor& x, const Weight& weight, Tensor& out,
     case 12:
         launch_q4_ksplit_exact<12>(x, weight, out, stream);
         return;
-    case 13:
-        launch_q4_ksplit_exact<13>(x, weight, out, stream);
-        return;
-    case 14:
-        launch_q4_ksplit_exact<14>(x, weight, out, stream);
-        return;
-    case 15:
-        launch_q4_ksplit_exact<15>(x, weight, out, stream);
-        return;
-    case 16:
-        launch_q4_ksplit_exact<16>(x, weight, out, stream);
-        return;
     default:
-        throw std::invalid_argument("Q4/Q5 GDN K-split band covers T in [7,16]");
+        throw std::invalid_argument("Q4/Q5 GDN K-split band covers T in [7,12]");
     }
 }
 
@@ -144,48 +131,35 @@ void launch_q4(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t 
     case 10:
     case 11:
     case 12:
-    case 13:
-    case 14:
-    case 15:
-    case 16:
         // The K-split MMA arms all 8 warps of a CTA onto K instead of waiting out the weight stream
         // of a row. Complete-op measurement (both parents, one graph, one probe run per column count)
         // at T=9..12: the split form with this parent is 101.6-105.7 us against 120.1 us for the
-        // grouped kernel. At T=13 the grouped kernel won (120.1 against 126.2) while the Q5 side
-        // still ran a SIMT tile; with the Q5 K-split MMA side the band covers the DFlash2
-        // verification widths through 16.
+        // grouped kernel R6 chose, while at T=13 the grouped kernel wins again (120.1 against 126.2),
+        // so the band ends at 12.
         launch_q4_ksplit_band(x, weight, out, stream);
         return;
-    case 5:
-    case 6:
-        launch_q4_simt_route<Q4GdnSimtR8C8Schedule>(x, weight, out, stream);
-        return;
     default:
-        throw std::invalid_argument("Q4/Q5 GDN independent launch requires T in [1,16]");
+        if (x.ne[1] <= 15) {
+            launch_q4_simt_route<Q4GdnSimtR8C8Schedule>(x, weight, out, stream);
+            return;
+        }
+        throw std::invalid_argument("Q4/Q5 GDN independent launch requires T in [1,15]");
     }
 }
 
-void launch_q5_rowblock(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
-                        cudaStream_t stream) {
-    constexpr int kColsPerTile  = 8;
-    constexpr int kRowsPerBlock = 8;
-    constexpr int kStages       = 2;
-    constexpr int kThreads      = kRowsPerBlock * 32;
-    const std::int32_t cols     = x.ne[1];
-    const std::int32_t out_ld   = static_cast<std::int32_t>(value.nb[1] / sizeof(__nv_bfloat16));
-    const dim3 grid(static_cast<unsigned>(div_up(kValueZRows, kRowsPerBlock)),
-                    static_cast<unsigned>(div_up(cols, kColsPerTile)), 1u);
-    q5_rowsplit_rowblock_small_t_kernel<Q5RowSplitSimtSchedule, kColsPerTile, kRowsPerBlock,
-                                        kStages, true, kValueRows>
-        <<<grid, kThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const std::uint8_t*>(weight.qhigh),
-            static_cast<const std::uint8_t*>(weight.scales),
-            static_cast<__nv_bfloat16*>(value.data), static_cast<__nv_bfloat16*>(z.data),
-            kValueZRows, out_ld, kHidden, cols, weight.padded_shape[1], kHidden / 1024);
-    CUDA_CHECK(cudaGetLastError());
-}
+// Where the Q5 half hands over from the split4 route to the narrow SIMT tiles.
+#if defined(NINFER_SM8X_COMPAT)
+// 8, measured on sm_86. split4 beats the grouped c8 tile that used to be routed at these widths by
+// 5.9% at width 7 and 13.2% at width 8, with the two spreads disjoint at both, and collapses at 9 on
+// a register cliff. The route table now sends {1,8} to IndependentDirectFixed and the c8 band is
+// gone. Numbers and method are in q4_q5_gdn_input_plan.cpp; the reason 9 collapses is on
+// launch_q5_split4_exact below.
+constexpr std::int32_t kQ5Split4LastCols = 8;
+#else
+// 10, measured on sm_120 as complete-Op medians: split4 wins at 10 in every organisation that
+// exposes 10 aggregate columns and loses to the c4 tile at 11 and 12.
+constexpr std::int32_t kQ5Split4LastCols = 10;
+#endif
 
 void launch_q5_gemv(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
                     cudaStream_t stream) {
@@ -206,6 +180,19 @@ void launch_q5_split4(const Tensor& x, const Weight& weight, Tensor& value, Tens
                       cudaStream_t stream) {
     constexpr int kThreads    = 4 * 32;
     const std::int32_t out_ld = static_cast<std::int32_t>(value.nb[1] / sizeof(__nv_bfloat16));
+    if constexpr (Cols >= kQ5SplitRowsFromCols) {
+        const dim3 grid(static_cast<unsigned>(div_up(kValueZRows, 2)), 1u, 1u);
+        q5_rowsplit_gemm_simt_split4_rows_kernel<Q5RowSplitSimtSchedule, 2, Cols, 5, kHidden, true,
+                                                 kValueRows><<<grid, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.qhigh),
+            static_cast<const std::uint8_t*>(weight.scales),
+            static_cast<__nv_bfloat16*>(value.data), static_cast<__nv_bfloat16*>(z.data),
+            kValueZRows, out_ld, weight.padded_shape[1]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(kValueZRows), 1u, 1u);
     q5_rowsplit_gemm_simt_split4_kernel<Q5RowSplitSimtSchedule, Cols, 5, kHidden, true, kValueRows>
         <<<grid, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data),
@@ -218,6 +205,25 @@ void launch_q5_split4(const Tensor& x, const Weight& weight, Tensor& value, Tens
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Instantiated to 16, not 6, and the extra ten are the point.
+//
+// This kernel is the highest-parallelism thing in the Op by an order of magnitude: one block per
+// output row with four warps splitting K and reducing through s_part, so 12,288 blocks and 49,152
+// warps -- 12.5 machine-fulls, against the grouped MMA tile's 0.26. TODO section 2c establishes
+// that the narrow-extent kernels here are parallelism-starved rather than bandwidth-bound, and this
+// is the one route that is not.
+//
+// It used to throw above T=6, which is why `launch_q5` fell back to the 3.12-machine-full
+// `simt_r8_c8` at exactly width 7 -- and that is where the schedule bench's `independent` column
+// jumps 188.4 -> 330.8 us for one extra column, with nothing else changing at that boundary (the q4
+// half moved to R8C8 back at T=4). When this cycle measured "extend the direct route to {{1, 15}}"
+// and recorded -3.6% at width 7, it was measuring `simt_r8_c8`; split4 was never tested above 6.
+//
+// Widening it is instantiation, not new code: the kernel is already generic in its column count
+// (`acc[kTt]`, `s_part[4][kTt]`, and a `tt` loop over `x + tt * kStride`). Watch the register
+// budget rather than the shared arena -- it carries `__launch_bounds__(128, 10)`, so 51 registers
+// per thread, and `acc[kTt]` costs one register per column; past roughly T=10 expect spills, which
+// will look like a loss for a reason that is not the geometry.
 void launch_q5_split4_exact(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
                             cudaStream_t stream) {
     switch (x.ne[1]) {
@@ -236,25 +242,40 @@ void launch_q5_split4_exact(const Tensor& x, const Weight& weight, Tensor& value
     case 6:
         launch_q5_split4<6>(x, weight, value, z, stream);
         return;
+    case 7:
+        launch_q5_split4<7>(x, weight, value, z, stream);
+        return;
+    case 8:
+        launch_q5_split4<8>(x, weight, value, z, stream);
+        return;
+    case 9:
+        launch_q5_split4<9>(x, weight, value, z, stream);
+        return;
+    case 10:
+        launch_q5_split4<10>(x, weight, value, z, stream);
+        return;
     default:
-        throw std::invalid_argument("GDN Q5 split4 requires T in [2,6]");
+        throw std::invalid_argument("GDN Q5 split4 requires T in [2,10]");
     }
 }
 
-// T=9..16: 16 rows per CTA, eight warps splitting K, Q5 codes and high bits decoded for BF16
-// MMAs; value rows land in the qkv slice and z rows in z, each with its own column stride.
-void launch_q5_ksplit(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
-                      cudaStream_t stream) {
-    const Q5KSplitOutput out{static_cast<__nv_bfloat16*>(value.data), kValueRows,
-                             static_cast<int>(value.nb[1] / sizeof(__nv_bfloat16)),
-                             static_cast<__nv_bfloat16*>(z.data),
-                             static_cast<int>(z.nb[1] / sizeof(__nv_bfloat16))};
-    q5_ksplit_mma_kernel<kHidden, 16, false>
-        <<<kValueZRows / Q5KSplitMmaSchedule::kRowsPerCta, Q5KSplitMmaSchedule::kThreads, 0,
-           stream>>>(static_cast<const __nv_bfloat16*>(x.data),
-                     static_cast<const std::uint8_t*>(weight.qdata),
-                     static_cast<const std::uint8_t*>(weight.qhigh),
-                     static_cast<const std::uint8_t*>(weight.scales), out, x.ne[1]);
+template <int kColsPerTile>
+void launch_q5_simt_cols(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
+                         cudaStream_t stream) {
+    constexpr int kRowsPerBlock = 8;
+    constexpr int kStages       = 2;
+    constexpr int kThreads      = kRowsPerBlock * 32;
+    const std::int32_t cols     = x.ne[1];
+    const std::int32_t out_ld   = static_cast<std::int32_t>(value.nb[1] / sizeof(__nv_bfloat16));
+    const dim3 grid(static_cast<unsigned>(div_up(kValueZRows, kRowsPerBlock)),
+                    static_cast<unsigned>(div_up(cols, kColsPerTile)), 1u);
+    q5_rowsplit_gemm_simt_kernel<Q5RowSplitSimtSchedule, kColsPerTile, kRowsPerBlock, kStages, true,
+                                 kValueRows><<<grid, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const std::uint8_t*>(weight.qhigh),
+        static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(value.data),
+        static_cast<__nv_bfloat16*>(z.data), kValueZRows, out_ld, kHidden, cols,
+        weight.padded_shape[1], 5);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -264,26 +285,25 @@ void launch_q5(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
         launch_q5_gemv(x, weight, value, z, stream);
         return;
     }
-    if (x.ne[1] <= 6) {
+    if (x.ne[1] <= kQ5Split4LastCols) {
         launch_q5_split4_exact(x, weight, value, z, stream);
         return;
     }
-    if (x.ne[1] <= 8) {
-        // T=7/8: the row-block kernel stages one 1024-value activation slab per block in shared
-        // memory and lets all kRowsPerBlock warps read it, so the activation traffic drops by
-        // kRowsPerBlock. At T=8 that moved this side from 93.4 us (row-split SIMT, activation bound
-        // by repeated activation traffic) to 62.7 us.
-        launch_q5_rowblock(x, weight, value, z, stream);
+    if (x.ne[1] <= 12) {
+        // T=9..12: this side stays on the narrow-column SIMT tile while the Q4 parent moves to the
+        // K-split, which is what makes the split form faster than the grouped kernel here. Measured
+        // as a complete op at T=9..12, a 4-column tile gives 101.6-105.7 us against 163.1-165.1 us for
+        // an 8-column tile and 109.8-126.7 us for the row-block shape. The 4-column tile is the
+        // fastest of the three that were measured; the measurement does not single out one cause for
+        // the difference between them.
+        launch_q5_simt_cols<4>(x, weight, value, z, stream);
         return;
     }
-    if (x.ne[1] <= 16) {
-        // T=9..12 previously ran a 4-column SIMT tile (101.6-105.7 us for the complete op, the
-        // fastest of the SIMT shapes measured) and T=13..15 an 8-column one; the K-split MMA side
-        // replaces both.
-        launch_q5_ksplit(x, weight, value, z, stream);
+    if (x.ne[1] <= 15) {
+        launch_q5_simt_cols<8>(x, weight, value, z, stream);
         return;
     }
-    throw std::invalid_argument("Q4/Q5 GDN independent launch requires T in [1,16]");
+    throw std::invalid_argument("Q4/Q5 GDN independent launch requires T in [1,15]");
 }
 
 void launch_t4_pdl(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
@@ -322,6 +342,11 @@ void launch_t4_pdl(const Tensor& x, const Weight& qk_weight, const Weight& value
 void q4_q5_gdn_input_independent_launch(const Tensor& x, const Weight& qk_weight,
                                         const Weight& value_z_weight, Tensor& qk, Tensor& value,
                                         Tensor& z, cudaStream_t stream) {
+    if (fused_route_table("unified/q4_q5_gdn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        q4_q5_gdn_input_independent_unified_launch(x, qk_weight, value_z_weight, qk, value, z,
+                                                   stream);
+        return;
+    }
     if (x.ne[1] == 4) {
         launch_t4_pdl(x, qk_weight, value_z_weight, qk, value, z, stream);
         return;

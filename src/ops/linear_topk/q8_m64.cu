@@ -1,7 +1,10 @@
 #include "core/weight.h"
 #include "ops/linear_topk/linear_topk_launch.h"
 
-#include "core/device.h"
+#include "ops/linear_topk/linear_topk_launch_unified.h"
+#include "ops/linear/common/route_table.h"
+#include "core/device_launch.h"
+#include "ops/common/device_limits.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/score_id_order.cuh"
@@ -68,7 +71,9 @@ __device__ __forceinline__ int swizzle_128(int row, int column) {
 template <int TileColumns, int kBlockK = 128, int kRowsPerProducer = 128>
 __global__
 __launch_bounds__(M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
-                  2) void q8_m64_linear_topk_kernel(const __nv_bfloat16* __restrict__ hidden,
+                  resident_ctas_bound(
+                      M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
+                      2)) void q8_m64_linear_topk_kernel(const __nv_bfloat16* __restrict__ hidden,
                                                     const std::uint8_t* __restrict__ weight_codes,
                                                     const std::uint8_t* __restrict__ weight_scales,
                                                     std::int32_t valid_rows,
@@ -348,6 +353,13 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
 
 void linear_topk_q8_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_topk", hidden.ne[1]) == LinearRouteTable::Unified) {
+        unified::linear_topk_q8_m64_launch(hidden, head, valid_rows, workspace, stream);
+        return;
+    }
+    if (workspace.tile_columns == 96 && workspace.block_k == 64) {
+        return launch_tile<96, 64, 64>(hidden, head, valid_rows, workspace, stream);
+    }
     switch (workspace.tile_columns) {
     case 32:
         return launch_tile<32, 128, 128>(hidden, head, valid_rows, workspace, stream);

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,10 +32,16 @@ struct OpenAIResponsesFunctionIdentity {
 struct OpenAIResponsesPromptRequest {
     std::string model;
     GenerationRequest generation;
+    nlohmann::json text_format = {{"type", "text"}};
     std::vector<ChatTurn> input_turns;
     std::vector<nlohmann::json> input_items;
     std::optional<std::string> instructions;
     std::optional<std::string> previous_response_id;
+    // Client-supplied cache bucketing hint (OpenAI's prompt_cache_key). Independent of `store`:
+    // it identifies a client-managed conversation lineage for cache retention purposes even when
+    // the caller never wants a retrievable Response object.
+    std::optional<std::string> prompt_cache_key;
+    std::optional<std::string> reasoning_summary;
 };
 
 struct OpenAIResponsesCreateRequest {
@@ -47,9 +54,10 @@ struct OpenAIResponsesCreateRequest {
     std::unordered_map<std::string, OpenAIResponsesFunctionIdentity> tool_identities;
     std::optional<int> requested_max_output_tokens;
     std::optional<int> max_tool_calls;
-    bool parallel_tool_calls = true;
-    bool store               = true;
-    bool stream              = false;
+    bool parallel_tool_calls                 = true;
+    bool store                               = true;
+    bool stream                              = false;
+    bool include_reasoning_encrypted_content = false;
 };
 
 struct OpenAIResponsesResolvedPrompt {
@@ -109,7 +117,9 @@ public:
 
     std::vector<std::string> start();
     std::vector<std::string> reasoning_delta(const std::string& text);
-    std::vector<std::string> content_delta(const std::string& text);
+    // A content delta event carries the logprob records of the tokens whose text it publishes.
+    std::vector<std::string> content_delta(const std::string& text,
+                                           std::span<const ninfer::TokenLogprob> logprobs = {});
     OpenAIResponsesStreamFinish finish(const GenerationOutcome& outcome);
     std::string terminal(const BuiltOpenAIResponse& response);
     std::string failed(const ApiError& error);

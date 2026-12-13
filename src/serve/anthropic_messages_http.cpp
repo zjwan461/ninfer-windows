@@ -20,7 +20,8 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
     try {
         const AnthropicCountTokensRequest request =
             parse_anthropic_count_tokens_request(parse_json_body(req));
-        const int input_tokens = service_->count_prompt_tokens(
+        const ModelRegistry::Lease lease = lease_model(anthropic_model(request.model), req);
+        const int input_tokens           = lease.service().count_prompt_tokens(
             request.generation, [&req] { return client_disconnected(req); });
         res.set_content(make_anthropic_count_tokens_response(input_tokens), "application/json");
     } catch (const ApiException& exception) {
@@ -42,9 +43,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     AnthropicMessagesRequest request;
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
-        request                   = parse_anthropic_messages_request(parse_json_body(req), limits);
+        const RequestLimits limits       = request_limits(options_);
+        const auto body                  = parse_json_body(req);
+        request                          = parse_anthropic_messages_request(body, limits);
+        request.generation.ngram_session = resolve_ngram_session(req, body, options_);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
         return;
@@ -59,16 +61,27 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         return;
     }
 
+    ModelRegistry::Lease lease;
+    try {
+        lease = lease_model(anthropic_model(request.model), req);
+    } catch (const ApiException& exception) {
+        write_anthropic_error(res, normalize_anthropic_error(exception.error()), request_id);
+        return;
+    }
+    GenerationService* const service = &lease.service();
     const std::uint64_t req_id = ++request_seq_;
     const RequestLogMetadata metadata{.model                  = request.model,
                                       .stream                 = request.stream,
                                       .output_tokens_explicit = request.output_tokens_explicit};
     PreparedRequest prepared;
+    offer_answer_now(request.generation);
     try {
-        prepared = service_->prepare(request.generation,
-                                     request.stream ? GenerationConsumerMode::Streaming
-                                                    : GenerationConsumerMode::Aggregate,
-                                     {}, [&req] { return client_disconnected(req); });
+        prepared            = service->prepare(request.generation,
+                                               request.stream ? GenerationConsumerMode::Streaming
+                                                              : GenerationConsumerMode::Aggregate,
+                                               {}, [&req] { return client_disconnected(req); });
+        prepared.model_hold = std::make_shared<ModelRegistry::Lease>(std::move(lease));
+        enroll_answer_now(prepared, request.generation, res);
     } catch (const ApiException& exception) {
         const ApiError error = normalize_anthropic_error(exception.error());
         record_request_rejected(make_request_rejection_log_context(
@@ -96,7 +109,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     if (!request.stream) {
         GenerationOutcome outcome;
         try {
-            outcome = service_->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            outcome = service->run(prepared, nullptr, [&req] { return client_disconnected(req); });
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));
@@ -112,9 +125,18 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             return;
         }
         lifecycle->done(outcome);
+        if (outcome.finish_reason == ninfer::FinishReason::Cancelled) {
+            // The client disconnected: an Anthropic message cannot express a cancelled
+            // outcome, and there is nobody left to answer.
+            lifecycle->response_failure(
+                make_client_disconnected_failure(RequestFailurePhase::Transport));
+            return;
+        }
         try {
-            set_owned_json_content(res, make_anthropic_messages_response(identity, outcome),
-                                   prepared.lifetime);
+            set_ngram_generation_header(res, outcome.metrics.ngram_archive);
+            set_owned_json_content(
+                res, make_anthropic_messages_response(identity, outcome, request.hide_thinking),
+                prepared.lifetime);
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
             lifecycle->response_failure(
@@ -133,17 +155,21 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     try {
         auto stream  = std::make_shared<HttpGenerationStream>(std::move(prepared));
-        auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens);
+        auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens,
+                                                                 request.hide_thinking);
 
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, stream, encoder, lifecycle](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, service, stream, encoder, lifecycle](std::size_t,
+                                                        httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
                 }
-                SseTransport transport(sink, stream->cancelled);
+                SseTransport transport(sink, stream->cancelled, SseTransport::kHeartbeatInterval,
+                                       SseTransport::Clock::now(),
+                                       SseTransport::kHeartbeatAnthropic);
                 const auto send_error = [&](const ApiError& error) {
                     try {
                         if (!encoder->started()) {
@@ -172,12 +198,13 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                     output.on_reasoning = [&](const std::string& text) {
                         render_and_write(transport, [&] { return encoder->reasoning_delta(text); });
                     };
-                    output.on_content = [&](const std::string& text) {
+                    output.on_content = [&](const std::string& text,
+                                            std::span<const ninfer::TokenLogprob>) {
                         render_and_write(transport, [&] { return encoder->content_delta(text); });
                     };
                     output.is_cancelled = [&] { return transport.poll(); };
 
-                    outcome = service_->run(stream->prepared, &output);
+                    outcome = service->run(stream->prepared, &output);
                 } catch (const ClientDisconnected&) {
                     lifecycle->failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
@@ -203,9 +230,20 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 }
 
                 lifecycle->done(outcome);
+                if (outcome.finish_reason == ninfer::FinishReason::Cancelled) {
+                    // The client disconnected mid-stream: terminal events have no recipient,
+                    // and rendering a cancelled outcome would be reported as a 500.
+                    lifecycle->response_failure(
+                        make_client_disconnected_failure(RequestFailurePhase::Transport));
+                    return false;
+                }
                 std::vector<std::string> terminal;
                 try {
                     terminal = encoder->finish(outcome);
+                    if (auto comment = ngram_generation_comment(outcome.metrics.ngram_archive);
+                        !comment.empty()) {
+                        terminal.insert(terminal.begin(), std::move(comment));
+                    }
                 } catch (const std::exception& exception) {
                     lifecycle->response_failure(make_internal_request_failure(
                         RequestFailurePhase::ResponseRender, exception.what()));

@@ -43,9 +43,15 @@ SATURATION_SEEDS = (
     1618033988749894848,
 )
 CORPUS_ORDER_SEED = 20260811
+SEED_SET_STRIDE = 0x9E3779B97F4A7C15
+
+
+def saturation_seed(index: int, seed_set: int) -> int:
+    """Seed of saturation request `index` in seed set `seed_set` (set 0 is the published set)."""
+    return (SATURATION_SEEDS[index] + seed_set * SEED_SET_STRIDE) % (1 << 63)
 POINT_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_point"
 SUMMARY_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_summary"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,13 +63,14 @@ class Point:
     speculative_backend: str
     draft_tokens: int
     sampling_mode: str
+    kv_dtype: str
     suite: str
     concurrency: int
 
     @property
     def key(self) -> str:
         return (
-            f"{corpus.filename_label(self.target)}_{self.speculative_mode}_{self.sampling_mode}_"
+            f"{corpus.filename_label(self.target)}_{self.kv_dtype}_{self.speculative_mode}_{self.sampling_mode}_"
             f"{self.suite.replace('-', '_')}_c{self.concurrency}"
         )
 
@@ -147,6 +154,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="shared Main KV capacity passed to ninfer-serve (default: 262144)",
     )
     parser.add_argument("--prefill-chunk", type=int, default=1024)
+    parser.add_argument(
+        "--seed-set",
+        type=int,
+        default=0,
+        metavar="N",
+        help="decode-saturation sampling seed set (default 0, the published seeds); other sets "
+        "sample different text, so several sets average out per-text speculative acceptance",
+    )
+    parser.add_argument(
+        "--serve-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="extra ninfer-serve argument appended to every point's command; repeat for each "
+        "token (e.g. --serve-arg=--ngram-draft-tokens --serve-arg=0)",
+    )
+    parser.add_argument("--kv-dtype", choices=tuple(corpus.KV_CACHE_NAMES), default="int8")
     parser.add_argument("--output", type=Path, required=True, help="benchmark output directory")
     parser.add_argument("--port", type=int, default=8080, help="loopback serving port")
     parser.add_argument("--device", type=int, default=0, help="CUDA device index")
@@ -203,6 +227,7 @@ def build_points(
                             speculative_backend=backend,
                             draft_tokens=draft_tokens,
                             sampling_mode=args.sampling,
+                            kv_dtype=args.kv_dtype,
                             suite=suite,
                             concurrency=concurrency,
                         )
@@ -211,7 +236,7 @@ def build_points(
 
 
 def build_jobs(
-    point: Point, fixtures: dict[str, corpus.Fixture], decode_tokens: int
+    point: Point, fixtures: dict[str, corpus.Fixture], decode_tokens: int, seed_set: int = 0
 ) -> list[Job]:
     if point.suite == "decode-saturation":
         fixture = fixtures[SATURATION_FIXTURE]
@@ -220,7 +245,7 @@ def build_jobs(
                 index=index,
                 case_index=index,
                 fixture=fixture,
-                seed=SATURATION_SEEDS[index],
+                seed=saturation_seed(index, seed_set),
                 max_tokens=decode_tokens,
             )
             for index in range(point.concurrency)
@@ -305,7 +330,7 @@ def server_command(
         "--request-log-jsonl",
         str(server_log),
         "--kv-dtype",
-        "int8",
+        point.kv_dtype,
         "--no-prefix-reuse",
     ]
     if point.speculative_backend != "none":
@@ -318,6 +343,7 @@ def server_command(
                 "--lm-head-draft",
             ]
         )
+    command.extend(args.serve_arg)
     if point.sampling_mode == "greedy":
         command.append("--greedy")
     else:
@@ -355,7 +381,7 @@ def validate_server_start(
         "pending_timeout_ms": PENDING_TIMEOUT_MS,
         "prefill_chunk": args.prefill_chunk,
         "log_stats_interval_ms": STATS_INTERVAL_MS,
-        "kv_cache": "int8-group64",
+        "kv_cache": corpus.KV_CACHE_NAMES[point.kv_dtype],
         "cuda_graph": True,
         "prefix_reuse": False,
         "speculative_backend": point.speculative_backend,
@@ -537,28 +563,29 @@ def load_server_events(path: Path, server_instance_id: str) -> list[dict[str, An
     return events
 
 
-def wait_for_throughput_flush(path: Path, server_instance_id: str, expected_requests: int) -> None:
-    """Wait until the periodic throughput events cover every completed request.
+def wait_for_final_throughput(
+    server_log: Path, server_instance_id: str, expected_requests: int
+) -> None:
+    """Waits until the throughput records account for every completed request's decode tokens.
 
-    The stats reporter records the last partial interval on its next tick, or as a tail on a
-    graceful stop. `Popen.terminate()` is SIGTERM on POSIX but TerminateProcess on Windows, which
-    skips that tail, so the server is stopped only once the log already accounts for all tokens.
-    """
-    deadline = time.monotonic() + 3.0 * STATS_INTERVAL_MS / 1000.0 + 2.0
-    while True:
-        events = load_server_events(path, server_instance_id)
+    The last stats interval of a point is written at the next interval tick after its final
+    request completes. A server stopped by a signal flushes it on shutdown, but on Windows
+    `terminate()` ends the process at once, so the point waits for that tick instead. A log that
+    never catches up is left to analyze_point's consistency check."""
+    deadline = time.monotonic() + 5.0 * STATS_INTERVAL_MS / 1000.0 + 2.0
+    while time.monotonic() < deadline:
+        try:
+            events = load_server_events(server_log, server_instance_id)
+        except corpus.CampaignError:
+            events = []  # a line being written; read again
         done = [event for event in events if event.get("event") == "request_done"]
         throughput = [event for event in events if event.get("event") == "throughput"]
-        if len(done) >= expected_requests:
-            done_totals = sum_request_done(done)
-            runtime_totals = sum_throughput(throughput)
-            if (
-                runtime_totals["committed_decode_tokens"] >= done_totals["decode_tokens"]
-                and runtime_totals["computed_prefill_tokens"] >= done_totals["computed_prefill_tokens"]
-            ):
-                return
-        if time.monotonic() >= deadline:
-            return  # analyze_point reports the mismatch
+        if (
+            len(done) >= expected_requests
+            and sum_throughput(throughput)["committed_decode_tokens"]
+            >= sum_request_done(done)["decode_tokens"]
+        ):
+            return
         time.sleep(0.1)
 
 
@@ -764,6 +791,7 @@ def analyze_point(
         "speculative_backend": point.speculative_backend,
         "draft_tokens": point.draft_tokens,
         "sampling_mode": point.sampling_mode,
+        "kv_dtype": point.kv_dtype,
         "suite": point.suite,
         "workload_order": workload_order(point),
         "concurrency": point.concurrency,
@@ -791,7 +819,7 @@ def run_point(
     output_dir: Path,
     args: argparse.Namespace,
 ) -> dict[str, Any]:
-    jobs = build_jobs(point, fixtures, args.decode_tokens)
+    jobs = build_jobs(point, fixtures, args.decode_tokens, args.seed_set)
     server_log = output_dir / "server" / f"{point.key}.jsonl"
     command = server_command(serve, point, server_log, args)
     print(
@@ -825,6 +853,7 @@ def run_point(
                         speculative_backend=point.speculative_backend,
                         draft_tokens=point.draft_tokens,
                         sampling_mode=point.sampling_mode,
+                        kv_dtype=point.kv_dtype,
                         fixture=job.fixture,
                         seed=job.seed,
                     )
@@ -852,13 +881,14 @@ def run_point(
                 results, campaign_start, campaign_end = run_clients(point, jobs, args.port, enqueue)
                 for future in pending_records:
                     future.result()
+                wait_for_final_throughput(server_log, server_instance_id, len(jobs))
             rows = corpus.build_summary_rows(
                 records, (point.target,), (point.speculative_mode,), point.sampling_mode
             )
             corpus.write_summaries(rows, detail_dir)
         else:
             results, campaign_start, campaign_end = run_clients(point, jobs, args.port)
-        wait_for_throughput_flush(server_log, server_instance_id, len(results))
+            wait_for_final_throughput(server_log, server_instance_id, len(jobs))
 
     events = load_server_events(server_log, server_instance_id)
     report = analyze_point(
@@ -892,13 +922,14 @@ def run_point(
 
 
 def add_speedups(reports: Sequence[dict[str, Any]]) -> None:
-    baselines: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    baselines: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
     for report in reports:
         key = (
             str(report["target"]),
             str(report["prefill_signature"]),
             str(report["speculative_mode"]),
             str(report["sampling_mode"]),
+            str(report["kv_dtype"]),
             str(report["suite"]),
         )
         if int(report["concurrency"]) == 1:
@@ -910,6 +941,7 @@ def add_speedups(reports: Sequence[dict[str, Any]]) -> None:
             str(report["prefill_signature"]),
             str(report["speculative_mode"]),
             str(report["sampling_mode"]),
+            str(report["kv_dtype"]),
             str(report["suite"]),
         )
         baseline = baselines.get(key)
@@ -931,6 +963,7 @@ SUMMARY_FIELDS = (
     "prefill_signature",
     "speculative_mode",
     "sampling_mode",
+    "kv_dtype",
     "corpus_order_seed",
     "concurrency",
     "request_count",
@@ -955,6 +988,7 @@ def summary_row(report: dict[str, Any]) -> dict[str, Any]:
         "prefill_signature": report["prefill_signature"],
         "speculative_mode": report["speculative_mode"],
         "sampling_mode": report["sampling_mode"],
+        "kv_dtype": report["kv_dtype"],
         "corpus_order_seed": report.get("workload_order", {}).get("seed"),
         "concurrency": report["concurrency"],
         "request_count": report["request_count"],
@@ -1028,20 +1062,21 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
             {field: csv_value(row.get(field)) for field in SUMMARY_FIELDS} for row in rows
         )
 
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         key = (
             str(row["target"]),
             str(row["prefill_signature"]),
+            str(row["kv_dtype"]),
             str(row["speculative_mode"]),
             str(row["suite"]),
         )
         groups.setdefault(key, []).append(row)
 
     sections: list[str] = []
-    for (target, prefill_signature, mode, suite), group in groups.items():
+    for (target, prefill_signature, kv_dtype, mode, suite), group in groups.items():
         group.sort(key=lambda row: int(row["concurrency"]))
-        title = f"## {target} / {prefill_signature} / {mode} / {suite}"
+        title = f"## {target} / {prefill_signature} / {kv_dtype} / {mode} / {suite}"
         if suite == "decode-saturation":
             table = markdown_table(
                 ("C", "Requests", "Steady s", "Avg batch", "Decode tok/s", "Speedup"),
@@ -1121,7 +1156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         for point in points:
             log_path = output_dir / "server" / f"{point.key}.jsonl"
-            jobs = build_jobs(point, fixtures, args.decode_tokens)
+            jobs = build_jobs(point, fixtures, args.decode_tokens, args.seed_set)
             print(
                 f"# {point.key}: {len(jobs)} request(s), "
                 f"order={workload_order_label(point)}"

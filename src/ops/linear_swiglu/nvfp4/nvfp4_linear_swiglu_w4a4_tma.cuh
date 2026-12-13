@@ -45,12 +45,13 @@ struct Nvfp4LinearSwiGluTmaSharedStorage {
 template <class Geometry, class Schedule>
 __global__ __launch_bounds__(
     Schedule::kThreads,
-    Schedule::
-        kMinBlocksPerSm) void nvfp4_linear_swiglu_w4a4_tma_kernel(const __grid_constant__
-                                                                      Nvfp4W4a4TmaDescriptors
-                                                                          descriptors,
-                                                                  float alpha,
-                                                                  __nv_bfloat16* __restrict__ output) {
+    Schedule::kMinBlocksPerSm) void nvfp4_linear_swiglu_w4a4_tma_kernel(
+#ifdef NINFER_TMA_STAGED_DESCRIPTORS
+    const Nvfp4W4a4TmaDescriptors* descriptors_pointer,
+#else
+    const __grid_constant__ Nvfp4W4a4TmaDescriptors descriptors,
+#endif
+    float alpha, __nv_bfloat16* __restrict__ output, int token_count) {
     static_assert(Geometry::kOutputRows == 34816);
     static_assert(Geometry::kInputRows == 5120);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
@@ -72,6 +73,13 @@ __global__ __launch_bounds__(
     const int token_begin = block_y * Schedule::kBlockM;
     const int pair_begin  = block_x * kPairN;
 
+#ifdef NINFER_TMA_STAGED_DESCRIPTORS
+    // The descriptors are stored into a device buffer by the launcher's staging kernel through
+    // the generic proxy; the producer acquires each tensor map for the TMA proxy before its first
+    // cp.async.bulk.tensor (core/tma_descriptor_staging.cuh).
+    const Nvfp4W4a4TmaDescriptors& descriptors = *descriptors_pointer;
+#endif
+
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int stage = 0; stage < Schedule::kStages; ++stage) {
@@ -89,6 +97,12 @@ __global__ __launch_bounds__(
             asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" : : : "memory");
         }
         if (threadIdx.x == 0) {
+#ifdef NINFER_TMA_STAGED_DESCRIPTORS
+            acquire_staged_tensor_map(&descriptors.a_codes);
+            acquire_staged_tensor_map(&descriptors.b_codes);
+            acquire_staged_tensor_map(&descriptors.a_scales);
+            acquire_staged_tensor_map(&descriptors.b_scales);
+#endif
 #pragma unroll 1
             for (int k_tile = 0; k_tile < kKTiles; ++k_tile) {
                 const int stage                 = k_tile % Schedule::kStages;
@@ -232,7 +246,7 @@ __global__ __launch_bounds__(
                 }
             }
         }
-        if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
+        cta_mbarrier_release_stage(&shared.empty[stage], lane);
     }
 
     asm volatile("bar.sync 1, %0;" : : "r"(Schedule::kConsumerThreads) : "memory");
@@ -256,12 +270,10 @@ __global__ __launch_bounds__(
                 shared_output + token1 * kOutputStride + pair_row);
             const auto& gate = accumulators[mma_m][mma_n];
             const auto& up   = accumulators[mma_m][mma_n + kGateMmaFragments];
-            // The store rounds to bf16 on the next instruction, so the activation is the
-            // approximate form; see silu_approx in ops/common/math.cuh.
-            *destination0 = __floats2bfloat162_rn(silu_approx(gate[0] * alpha) * (up[0] * alpha),
-                                                  silu_approx(gate[1] * alpha) * (up[1] * alpha));
-            *destination1 = __floats2bfloat162_rn(silu_approx(gate[2] * alpha) * (up[2] * alpha),
-                                                  silu_approx(gate[3] * alpha) * (up[3] * alpha));
+            *destination0    = __floats2bfloat162_rn(silu(gate[0] * alpha) * (up[0] * alpha),
+                                                     silu(gate[1] * alpha) * (up[1] * alpha));
+            *destination1    = __floats2bfloat162_rn(silu(gate[2] * alpha) * (up[2] * alpha),
+                                                     silu(gate[3] * alpha) * (up[3] * alpha));
         }
     }
 
@@ -272,6 +284,11 @@ __global__ __launch_bounds__(
         const int token_local = task / kVectorsPerRow;
         const int row_vector  = task - token_local * kVectorsPerRow;
         const int token       = token_begin + token_local;
+        // The last M tile may be partial. A padded row reads only memory this route owns - its
+        // codes are TMA zero-fill, because the code descriptor's row extent is the real token
+        // count, and its scales are the zeroes in the padded plane - so it computes without
+        // reaching past anything. It owns no output, so its store is dropped here.
+        if (token >= token_count) { continue; }
         const uint4 values =
             load_vec<uint4>(shared_output + token_local * kOutputStride + row_vector * 8);
         store_vec(output + static_cast<std::int64_t>(token) * kIntermediate + pair_begin +

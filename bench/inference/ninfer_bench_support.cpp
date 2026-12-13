@@ -1,4 +1,8 @@
 #include "ninfer_bench_support.h"
+#include "product/hybrid_expert_options.h"
+#include "product/launch_config/launch_config.h"
+#include "product/option_layers.h"
+#include "product/rope_yarn_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -51,16 +55,19 @@ std::uint32_t parse_u32(std::string_view text, const char* label, bool allow_zer
 
 KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
+    if (text == "fp16") { return KvCacheStorage::Float16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
+    if (text == "rk4v4") { return KvCacheStorage::RotatedLloyd4KeyInt4Value; }
+    if (text == "rk4v4-e8") { return KvCacheStorage::RotatedInt4KeyInt4ValueE8; }
+    if (text == "rk2v4-e8") { return KvCacheStorage::RotatedE8RootKeyInt4Value; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    if (text == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
-    if (text == "rk4v4-e8") { return KvCacheStorage::RK4V4E8; }
-    if (text == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
-    throw std::invalid_argument(
-        "--kv-dtype must be bf16, int8, fp8, nvfp4, k8v4, rk8v4, rk4v4, rk4v4-e8, or rk2v4-e8");
+    if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
+    throw std::invalid_argument("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
+                                "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, or mxfp8 (Inkling 2)");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -179,6 +186,9 @@ SpeculativeStats aggregate_speculative(const TestResult& result) {
         out.drafted_tokens += in.drafted_tokens;
         out.accepted_tokens += in.accepted_tokens;
         out.fallback_steps += in.fallback_steps;
+        out.ngram_rounds += in.ngram_rounds;
+        out.ngram_drafted_tokens += in.ngram_drafted_tokens;
+        out.ngram_accepted_tokens += in.ngram_accepted_tokens;
         if (out.accepted_per_position.size() < in.accepted_per_position.size()) {
             out.accepted_per_position.resize(in.accepted_per_position.size());
         }
@@ -237,6 +247,9 @@ void append_speculative_json(std::ostringstream& out, const SpeculativeStats& st
         << indent << "  \"drafted_tokens\": " << stats.drafted_tokens << ",\n"
         << indent << "  \"accepted_tokens\": " << stats.accepted_tokens << ",\n"
         << indent << "  \"fallback_steps\": " << stats.fallback_steps << ",\n"
+        << indent << "  \"ngram_rounds\": " << stats.ngram_rounds << ",\n"
+        << indent << "  \"ngram_drafted_tokens\": " << stats.ngram_drafted_tokens << ",\n"
+        << indent << "  \"ngram_accepted_tokens\": " << stats.ngram_accepted_tokens << ",\n"
         << indent << "  \"acceptance_rate\": ";
     if (stats.drafted_tokens == 0) {
         out << "null";
@@ -301,35 +314,83 @@ std::string usage_text(std::string_view program) {
         << "  --warmup <n>                discarded repetitions (default: " << kDefaultWarmup
         << ")\n"
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
+        << "  --rope-yarn-factor <F>      YaRN at this fixed factor, 1..4, for every position "
+           "(default: 1, native RoPE)\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
-        << " (default: " << kDefaultPrefillChunk << ")\n"
-        << "  --kv-dtype <bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8>  KV cache "
-           "storage (default: bf16)\n"
-        << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
-        << "  --draft-tokens <n>         MTP 1..5; DFlash/DFlash2 1..15\n"
-        << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
-           "backend\n"
+        << " (default: the Engine's automatic chunk)\n"
+        << "  --expert-residency <device|host|disk>  routed MoE experts on the GPU (default), in "
+           "pinned host memory, or in the artifact files\n"
+        << "  --embedding-residency <device|host>  token embedding on the GPU (default) or in "
+           "mapped pinned host memory\n"
+        << "  --expert-cache-mib <N|auto> persistent device expert cache (default: auto)\n"
+        << "  --expert-dma-share <F|auto> host or disk experts: the GPU's share of a decode "
+           "call's\n"
+           "                              cache misses, the CPU computing the rest (default: "
+           "auto)\n"
+        << "  --expert-cpu-threads <N>    host or disk experts: CPU workers (default: automatic)\n"
+        << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8>  "
+           "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
+        << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
+        << "  --spec <mtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
+           "  --draft-model PATH          dspine: the DSpine drafter artifact\n"
+        << "  --draft-tokens <n>         MTP, DFlash and DFlash2 1..15\n"
+        << "  --adaptive-mtp              verify an adaptive 3..K drafts per MTP round\n"
+        << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 15 with "
+           "--spec, 0 without)\n"
+        << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
+        << "  --lm-head-draft             use the optimized proposal head (the default when the "
+           "artifact stores one); requires a speculative backend\n"
+        << "  --full-draft-head           use the full output head for drafts\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
+        << "  --cuda-graph                graph decode also for host or disk experts on Windows "
+           "and WSL2, which decode eagerly by default\n"
+        << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
+        << "  --prefill-cublas            hand wide prefill GEMMs to cuBLAS (quality trade; wants "
+           "a "
+           "larger --prefill-chunk)\n"
+        << "  --no-prefill-cublas-projections  keep attention/GDN input projections off that "
+           "route\n"
+        << "  --lookup-ngram <n>          context-lookup drafting from the last n tokens (0 = "
+           "off)\n"
+        << "  --lookup-draft-tokens <n>   drafts a context lookup proposes a round, 1..15 "
+           "(default 7, 3 on Inkling 2, DeepSeek-V4.1, Hy4-Flash)\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
         << "  --output-file <path>        write report to a file\n"
+        << "  --config <file>             options from a launch configuration file (docs/cli.md);\n"
+           "                              repeatable, later files and the command line override\n"
+           "                              earlier ones; every switch also takes a --no- form\n"
         << "  -h, --help                  show this help\n\n"
         << "With no -p/-n/-pg, the matrix is pp" << kDefaultNPrompt << " and tg" << kDefaultNGen
         << ".\n";
     return out.str();
 }
 
-BenchOptions parse_args(int argc, char** argv) {
+namespace {
+
+// Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
+constexpr product::SettingAlias kSettingAliases[] = {
+    {"p", "n-prompt"},  {"n", "n-gen"},  {"pg", "prompt-gen"},
+    {"r", "repetitions"}, {"o", "output"}, {"full-draft-head", "lm-head-draft"},
+};
+
+// The options as one list. With `spans` it only splits them into options
+// (product::parse_layered); without, it also validates them together.
+BenchOptions parse_arguments(const std::vector<std::string>& arguments,
+                             std::vector<product::OptionSpan>* spans) {
     BenchOptions options;
-    bool saw_artifact = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
+    bool saw_artifact         = false;
+    bool ngram_width_explicit = false;
+    product::OptionSpanRecorder recorder(spans);
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        recorder.begin(i);
+        const std::string_view arg(arguments[i]);
         auto value = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
+            if (i + 1 >= arguments.size()) {
                 throw std::invalid_argument(std::string(flag) + " requires value");
             }
-            return argv[++i];
+            return arguments[++i];
         };
         if (arg == "-h" || arg == "--help") {
             options.help_requested = true;
@@ -355,22 +416,83 @@ BenchOptions parse_args(int argc, char** argv) {
             options.warmup = parse_nonnegative(value("--warmup"), "warmup");
         } else if (arg == "--max-ctx") {
             options.max_context = parse_u32(value("--max-ctx"), "max-ctx");
+        } else if (arg == "--rope-yarn-factor") {
+            options.rope_yarn_factor = product::parse_rope_yarn_factor(value("--rope-yarn-factor"));
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value("--kv-dtype"));
+            options.kv_cache          = parse_kv_cache(value("--kv-dtype"));
+            options.kv_cache_explicit = true;
+        } else if (arg == "--expert-residency") {
+            const std::string residency = value("--expert-residency");
+            if (residency == "device") {
+                options.expert_residency = ExpertResidency::Device;
+            } else if (residency == "host") {
+                options.expert_residency = ExpertResidency::Host;
+            } else if (residency == "disk") {
+                options.expert_residency = ExpertResidency::Disk;
+            } else {
+                throw std::invalid_argument("--expert-residency must be device, host or disk");
+            }
+        } else if (arg == "--embedding-residency") {
+            const std::string residency = value("--embedding-residency");
+            if (residency == "device") {
+                options.embedding_residency = EmbeddingResidency::Device;
+            } else if (residency == "host") {
+                options.embedding_residency = EmbeddingResidency::Host;
+            } else {
+                throw std::invalid_argument("--embedding-residency must be device or host");
+            }
+        } else if (arg == "--expert-cache-mib") {
+            const std::string mib = value("--expert-cache-mib");
+            if (mib == "auto") {
+                options.expert_cache_bytes.reset();
+            } else {
+                options.expert_cache_bytes = std::uint64_t(parse_u32(mib, "expert-cache-mib", true))
+                                             << 20;
+            }
+        } else if ((arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
+                   product::parse_hybrid_expert_option(arg, options.hybrid_experts,
+                                                       [&] { return value(arguments[i].c_str()); })) {
+        } else if (product::switch_option(arg, "fast-prefill-kernel", [&](bool on) { options.fast_prefill_kernel = on; })) {
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value("--spec"));
+        } else if (arg == "--draft-model") {
+            options.speculative.draft_model = value("--draft-model");
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = parse_u32(value("--draft-tokens"), "draft-tokens");
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
+        } else if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
+        } else if (arg == "--lookup-ngram") {
+            options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
+        } else if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens =
+                parse_u32(value("--lookup-draft-tokens"), "lookup-draft-tokens");
+        } else if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
+        } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) { options.prefill_cublas_projections = on; })) {
+        } else if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
+                       options.speculative.mtp_policy =
+                           on ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
+                   })) {
+        } else if (arg == "--ngram-draft-tokens") {
+            options.speculative.ngram_draft_tokens =
+                parse_u32(value("--ngram-draft-tokens"), "ngram-draft-tokens", true);
+            ngram_width_explicit = true;
+        } else if (arg == "--ngram-min-match") {
+            options.speculative.ngram_min_match =
+                parse_u32(value("--ngram-min-match"), "ngram-min-match");
+        } else if (product::switch_option(arg, "lm-head-draft", [&](bool on) {
+                       options.speculative.proposal_head =
+                           on ? ProposalHead::Optimized : ProposalHead::Auto;
+                   })) {
+        } else if (product::switch_option(arg, "full-draft-head", [&](bool on) {
+                       options.speculative.proposal_head = on ? ProposalHead::Full : ProposalHead::Auto;
+                   })) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
-        } else if (arg == "--no-cuda-graph") {
-            options.use_cuda_graph = false;
-        } else if (arg == "--profile-measured") {
-            options.profile_measured = true;
+        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                       options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+                   })) {
+        } else if (product::switch_option(arg, "profile-measured", [&](bool on) { options.profile_measured = on; })) {
         } else if (arg == "-o" || arg == "--output") {
             const std::string selected = value("--output");
             if (selected == "table") {
@@ -388,12 +510,28 @@ BenchOptions parse_args(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
+    recorder.finish(arguments.size());
+    if (recorder.splitting()) { return options; }
     if (!saw_artifact) { throw std::invalid_argument("--weights is required"); }
     if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
+    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
     product::validate_speculative_cli_options(options.speculative);
     return options;
+}
+
+} // namespace
+
+BenchOptions parse_args(int argc, char** argv) {
+    const product::CommandLine command_line =
+        product::read_command_line(argc, argv, product::PositionalArtifact::None);
+    if (command_line.help) {
+        BenchOptions options;
+        options.help_requested = true;
+        return options;
+    }
+    return product::parse_layered(command_line.layer_arguments(), kSettingAliases, parse_arguments);
 }
 
 std::vector<BenchTest> expand_tests(const BenchOptions& options) {
@@ -489,10 +627,18 @@ std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& spec
                      execution;
 }
 
+void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
+                         const std::vector<BenchTest>& tests) {
+    env.use_cuda_graph = engine.cuda_graph_mode == CudaGraphMode::On;
+    const bool decodes = std::ranges::any_of(tests, &BenchTest::has_decode);
+    env.decode_graph_prime_output_tokens =
+        env.use_cuda_graph && decodes ? decode_graph_prime_output_tokens(env.speculative) : 0;
+}
+
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative) {
     product::validate_speculative_cli_options(speculative);
-    return speculative.backend == SpeculativeBackend::None ? 3
-                                                           : 2 * (speculative.draft_tokens + 1) + 1;
+    const auto widest = std::max(speculative.draft_tokens, speculative.ngram_draft_tokens);
+    return speculative.backend == SpeculativeBackend::None ? 3 : 2 * (widest + 1) + 1;
 }
 
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative) {
@@ -550,7 +696,7 @@ std::vector<double> decode_engine_tok_s_series(const TestResult& result) {
     return out;
 }
 
-template <double GenerationTimings::*Field>
+template <double GenerationTimings::* Field>
 std::vector<double> timing_series(const TestResult& result) {
     std::vector<double> out;
     out.reserve(result.reps.size());
@@ -600,10 +746,16 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << format_bytes(env.memory.cuda_graph_allowance_bytes) << ", KV payload "
         << format_bytes(env.memory.kv_payload_bytes) << '\n'
         << "  corpus:     " << env.corpus_path << " (" << env.corpus_tokens << " tokens)\n"
-        << "  config:     max_context=" << env.max_context << " prefill_chunk=" << env.prefill_chunk
+        << "  config:     max_context=" << env.max_context
+        << " rope_yarn_factor=" << env.rope_yarn_factor << " prefill_chunk=" << env.prefill_chunk
+        << " fast_prefill_kernel=" << (env.fast_prefill_kernel ? "on" : "off")
         << " kv_cache=" << kv_cache_name(env.kv_cache)
+        << " experts=" << expert_residency_name(env.expert_residency)
+        << " embedding=" << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device")
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
+        << " ngram_draft_tokens=" << env.speculative.ngram_draft_tokens
+        << " ngram_min_match=" << env.speculative.ngram_min_match
         << " proposal_head=" << proposal_head_name(env.speculative.proposal_head)
         << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative)
         << " graph_prime="
@@ -612,10 +764,10 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
                 : "n/a")
         << " repetitions=" << env.repetitions << " warmup=" << env.warmup << "\n\n";
 
-    constexpr std::size_t cols                   = 9;
+    constexpr std::size_t cols                   = 10;
     const std::array<std::string, cols> headings = {
-        "test",           "n_prompt", "n_gen",         "prefill t/s", "decode out t/s",
-        "decode eng t/s", "spec acc", "spec round/fb", "work peak"};
+        "test",           "n_prompt", "n_gen",         "prefill t/s",           "decode out t/s",
+        "decode eng t/s", "spec acc", "spec round/fb", "ngram acc/draft/round", "work peak"};
     std::vector<std::array<std::string, cols>> rows;
     for (const TestResult& result : results) {
         const SpeculativeStats spec  = aggregate_speculative(result);
@@ -630,6 +782,9 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
                         std::to_string(result.test.n_gen), rate_cell(prefill_tok_s_series(result)),
                         rate_cell(decode_output_tok_s_series(result)),
                         rate_cell(decode_engine_tok_s_series(result)), acceptance, rounds,
+                        std::to_string(spec.ngram_accepted_tokens) + "/" +
+                            std::to_string(spec.ngram_drafted_tokens) + "/" +
+                            std::to_string(spec.ngram_rounds),
                         format_bytes(result.workspace_peak_bytes)});
     }
 
@@ -717,11 +872,23 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "  },\n"
         << "  \"config\": {\n"
         << "    \"max_context\": " << env.max_context << ",\n"
+        << "    \"rope_yarn_factor\": " << env.rope_yarn_factor << ",\n"
         << "    \"prefill_chunk\": " << env.prefill_chunk << ",\n"
+        << "    \"fast_prefill_kernel\": " << (env.fast_prefill_kernel ? "true" : "false") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
+        << "    \"expert_residency\": \"" << expert_residency_name(env.expert_residency) << "\",\n"
+        << "    \"embedding_residency\": \""
+        << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device") << "\",\n"
+        << "    \"expert_cache_bytes\": " << env.memory.expert_cache_bytes << ",\n"
+        << "    \"expert_routes\": " << env.experts.routes << ",\n"
+        << "    \"expert_hits\": " << env.experts.hits << ",\n"
+        << "    \"expert_admissions\": " << env.experts.admitted << ",\n"
+        << "    \"expert_transferred_bytes\": " << env.experts.transferred_bytes << ",\n"
         << "    \"speculative_backend\": \""
         << product::speculative_backend_name(env.speculative.backend) << "\",\n"
         << "    \"draft_tokens\": " << env.speculative.draft_tokens << ",\n"
+        << "    \"ngram_draft_tokens\": " << env.speculative.ngram_draft_tokens << ",\n"
+        << "    \"ngram_min_match\": " << env.speculative.ngram_min_match << ",\n"
         << "    \"proposal_head\": \"" << proposal_head_name(env.speculative.proposal_head)
         << "\",\n"
         << "    \"use_cuda_graph\": " << (env.use_cuda_graph ? "true" : "false") << ",\n"
@@ -800,15 +967,16 @@ std::string csv_field(std::string_view value) {
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results) {
     std::ostringstream out;
     out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,model_name,artifact_path,max_"
-           "context,prefill_chunk,"
+           "context,rope_yarn_factor,prefill_chunk,"
            "speculative_"
-           "backend,draft_tokens,"
+           "backend,draft_tokens,ngram_draft_tokens,ngram_min_match,"
            "proposal_head,decode_path,kv_cache,kv_payload_bytes,load_host_to_device_bytes,"
            "weights_capacity_bytes,sequence_capacity_bytes,workspace_capacity_bytes,"
            "workspace_general_capacity_bytes,vision_handoff_capacity_bytes,"
            "cuda_graph_allowance_bytes,"
            "workspace_peak_bytes,workspace_allocator_peak_bytes,"
            "spec_rounds,spec_fallback_steps,spec_acceptance_rate,"
+           "ngram_rounds,ngram_drafted_tokens,ngram_accepted_tokens,"
            "repetitions,prefill_tok_s_mean,prefill_tok_s_stddev,decode_output_tok_s_mean,"
            "decode_output_tok_s_stddev,decode_engine_tok_s_mean,decode_engine_tok_s_stddev,"
            "prepare_seconds_mean,prefill_seconds_mean,decode_seconds_mean,total_seconds_mean\n";
@@ -827,9 +995,11 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
         out << result.test.label << ',' << kind_string(result.test.kind) << ','
             << result.test.n_prompt << ',' << result.test.n_gen << ',' << env.load.architecture
             << ',' << env.load.prefill_signature << ',' << csv_field(env.load.model_name) << ','
-            << csv_field(env.artifact_path) << ',' << env.max_context << ',' << env.prefill_chunk
+            << csv_field(env.artifact_path) << ',' << env.max_context << ','
+            << env.rope_yarn_factor << ',' << env.prefill_chunk
             << ',' << product::speculative_backend_name(env.speculative.backend) << ','
-            << env.speculative.draft_tokens << ','
+            << env.speculative.draft_tokens << ',' << env.speculative.ngram_draft_tokens << ','
+            << env.speculative.ngram_min_match << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative) << ','
             << kv_cache_name(env.kv_cache) << ',' << env.memory.kv_payload_bytes << ','
@@ -845,9 +1015,11 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
                     : std::string())
             << ',' << env.memory.cuda_graph_allowance_bytes << ',' << result.workspace_peak_bytes
             << ',' << result.workspace_allocator_peak_bytes << ',' << spec.rounds << ','
-            << spec.fallback_steps << ',' << acceptance << ',' << result.reps.size() << ','
-            << mean(prefill_tok_s_series(result)) << ',' << stddev(prefill_tok_s_series(result))
-            << ',' << mean(decode_output_tok_s_series(result)) << ','
+            << spec.fallback_steps << ',' << acceptance << ',' << spec.ngram_rounds << ','
+            << spec.ngram_drafted_tokens << ',' << spec.ngram_accepted_tokens << ','
+            << result.reps.size() << ',' << mean(prefill_tok_s_series(result)) << ','
+            << stddev(prefill_tok_s_series(result)) << ','
+            << mean(decode_output_tok_s_series(result)) << ','
             << stddev(decode_output_tok_s_series(result)) << ','
             << mean(decode_engine_tok_s_series(result)) << ','
             << stddev(decode_engine_tok_s_series(result)) << ','
@@ -890,6 +1062,15 @@ std::string json_escape(std::string_view value) {
     return out;
 }
 
+std::string expert_residency_name(ExpertResidency residency) {
+    switch (residency) {
+    case ExpertResidency::Device: return "device";
+    case ExpertResidency::Host: return "host";
+    case ExpertResidency::Disk: return "disk";
+    }
+    return "unknown";
+}
+
 std::string kv_cache_name(KvCacheStorage storage) {
     switch (storage) {
     case KvCacheStorage::BFloat16:
@@ -900,22 +1081,30 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "fp8-e4m3-row256";
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
         return "rk8v4";
-    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
         return "rk4v4";
-    case KvCacheStorage::RK4V4E8:
+    case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
         return "rk4v4-e8";
-    case KvCacheStorage::RK2V4E8:
+    case KvCacheStorage::RotatedE8RootKeyInt4Value:
         return "rk2v4-e8";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case KvCacheStorage::Bf16Packed:
+        return "bf16p";
+    case KvCacheStorage::Float16:
+        return "fp16";
+    case KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     return "unknown";
 }
 
 std::string proposal_head_name(ProposalHead head) {
     switch (head) {
+    case ProposalHead::Auto:
+        return "auto";
     case ProposalHead::Full:
         return "full";
     case ProposalHead::Optimized:

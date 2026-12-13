@@ -4,7 +4,9 @@
 #include "core/weight.h"
 #include "ninfer/ops/gdn_input_proj.h"
 
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ninfer_bench_common.h"
 #include "quantized_weight.cuh"
 
@@ -30,7 +32,7 @@ using namespace ninfer;
 namespace {
 
 constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
-constexpr double kRtx5090DramGBs  = 1792.0;
+const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
 
 enum class Format : std::uint8_t { Q4Q5, Q8, Nvfp4, Fp8, All };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
@@ -40,7 +42,6 @@ struct Options {
     Format format                  = Format::All;
     ops::LinearPolicy nvfp4_policy = ops::LinearPolicy::AllowA4;
     ops::LinearPolicy fp8_policy   = ops::LinearPolicy::AllowA8;
-    ops::LinearPolicy q4q5_policy  = ops::LinearPolicy::A16Only;
     CacheMode cache                = CacheMode::Cold;
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 12, 16, 32, 64, 128, 256, 512, 1024};
     int warmup   = 5;
@@ -72,7 +73,7 @@ struct Measurement {
                  "error: %s\n"
                  "usage: ninfer_gdn_input_proj_bench "
                  "[--format q4q5|q8|nvfp4|fp8|all] [--nvfp4-policy a16|a4] "
-                 "[--fp8-policy a16|a8] [--q4q5-policy a16|a8] "
+                 "[--fp8-policy a16|a8] "
                  "[--tokens T,...] [--cache cold|warm|both] [--execution eager|graph] "
                  "[--warmup N] [--repeat N] "
                  "[--profile] [--csv-out PATH]\n",
@@ -146,14 +147,6 @@ Options parse_options(int argc, char** argv) {
                 options.fp8_policy = ops::LinearPolicy::AllowA8;
             else
                 usage("--fp8-policy expects a16 or a8");
-        } else if (argument == "--q4q5-policy") {
-            const std::string_view value(next("--q4q5-policy requires a value"));
-            if (value == "a16")
-                options.q4q5_policy = ops::LinearPolicy::A16Only;
-            else if (value == "a8")
-                options.q4q5_policy = ops::LinearPolicy::AllowA8;
-            else
-                usage("--q4q5-policy expects a16 or a8");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), "--tokens");
         } else if (argument == "--cache") {
@@ -320,33 +313,25 @@ void run_q4q5(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
     constexpr std::int32_t kZRows      = 6144;
     constexpr std::int32_t kOutputRows = kQkRows + kValueRows + kZRows;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
-    bench::PackedQuantizedWeight qk = bench::make_row_split_weight(
-        QType::Q4_G64_FP16, kQkRows, kHidden, kHidden, {0x31, 0x00, 0x3c00});
-    bench::PackedQuantizedWeight value_z = bench::make_row_split_weight(
-        QType::Q5_G64_FP16, kValueRows + kZRows, kHidden, kHidden, {0x31, 0xa5, 0x3c00});
+    bench::PackedQuantizedWeight qk =
+        bench::make_row_split_weight(QType::Q4_G64_FP16, kQkRows, kHidden, kHidden);
+    bench::PackedQuantizedWeight value_z =
+        bench::make_row_split_weight(QType::Q5_G64_FP16, kValueRows + kZRows, kHidden, kHidden);
     DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
     DeviceBuffer qkv(static_cast<std::size_t>(kQkRows + kValueRows) * max_tokens * 2);
     DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);
-    const auto capacity = [&](std::int32_t tokens) {
-        return ops::gdn_input_proj_workspace_capacity_bytes(
-            QType::Q4_G64_FP16, QType::Q5_G64_FP16, kHidden, options.q4q5_policy, tokens, tokens);
-    };
-    WorkspaceArena workspace(std::max<std::size_t>(
-        ops::gdn_input_proj_workspace_capacity_bytes(QType::Q4_G64_FP16, QType::Q5_G64_FP16,
-                                                     kHidden, options.q4q5_policy, 1, max_tokens),
-        256));
     const auto make_launch = [&](std::int32_t tokens) {
         return [&, tokens](cudaStream_t launch_stream) {
             Tensor x(input.p, DType::BF16, {kHidden, tokens});
             Tensor tqkv(qkv.p, DType::BF16, {kQkRows + kValueRows, tokens});
             Tensor tz(z.p, DType::BF16, {kZRows, tokens});
-            ops::gdn_input_proj(x, qk.weight, value_z.weight, tqkv, tz, options.q4q5_policy,
-                                workspace, launch_stream);
+            ops::gdn_input_proj(x, qk.weight, value_z.weight, tqkv, tz, launch_stream);
         };
     };
-    measure_points(options, "q4q5", policy_name(options.q4q5_policy), kHidden, kOutputRows,
-                   qk.model_weight_bytes() + value_z.model_weight_bytes(), capacity, make_launch,
-                   flush, stream, results);
+    measure_points(
+        options, "q4q5", "a16", kHidden, kOutputRows,
+        qk.model_weight_bytes() + value_z.model_weight_bytes(),
+        [](std::int32_t) { return std::size_t{0}; }, make_launch, flush, stream, results);
 }
 
 void run_q8(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
@@ -356,8 +341,8 @@ void run_q8(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
     constexpr std::int32_t kZRows      = 4096;
     constexpr std::int32_t kOutputRows = kQkvRows + kZRows;
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
-    bench::PackedQuantizedWeight parent = bench::make_row_split_weight(
-        QType::Q8_G32_FP16, kOutputRows, kHidden, kHidden, {0x31, 0x00, 0x3c00});
+    bench::PackedQuantizedWeight parent =
+        bench::make_row_split_weight(QType::Q8_G32_FP16, kOutputRows, kHidden, kHidden);
     DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens);
     DeviceBuffer qkv(static_cast<std::size_t>(kQkvRows) * max_tokens * 2);
     DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);

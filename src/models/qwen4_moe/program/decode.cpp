@@ -715,32 +715,35 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                       std::min(capacity, frontier + extent + draft_window));
         }
 
+        // The plan carries one slice per lane, so a batched verify stages each lane exactly the way
+        // a single-lane round does and then runs one batched pass; ple_inject already walks lanes.
         execution::PlePlan ple_plan;
         if (const auto& text_config = parameters.model.config().text; text_config.ple.has_value()) {
-            if (lanes.size() != 1) {
-                throw std::runtime_error(
-                    "Qwen4 PLE: batched MTP target verification staging is not implemented");
-            }
-            SequenceState& only = active_sequence(lanes.front());
-            const auto& ple      = text_config.ple.value();
+            const auto& ple = text_config.ple.value();
             const auto& ple_parameters =
                 *parameters.text.layers.at(static_cast<std::size_t>(ple.layers.front())).ple;
-            const std::int32_t ple_frontier =
-                checked_i32(only.execution_frontier, "PLE MTP verify frontier");
-            std::vector<TokenId> history;
-            for (std::int32_t p = std::max<std::int32_t>(0, ple_frontier - (ple.ngram_size - 1));
-                 p < ple_frontier; ++p) {
-                history.push_back(only.ledger[static_cast<std::size_t>(p)]);
+            const std::int32_t lane_count = static_cast<std::int32_t>(lanes.size());
+            for (std::int32_t lane = 0; lane < lane_count; ++lane) {
+                SequenceState& sequence = active_sequence(lanes[static_cast<std::size_t>(lane)]);
+                const std::int32_t ple_frontier =
+                    checked_i32(sequence.execution_frontier, "PLE MTP verify frontier");
+                std::vector<TokenId> history;
+                for (std::int32_t p = std::max<std::int32_t>(0, ple_frontier - (ple.ngram_size - 1));
+                     p < ple_frontier; ++p) {
+                    history.push_back(sequence.ledger[static_cast<std::size_t>(p)]);
+                }
+                const std::uint32_t ple_extent = std::min(usable_drafts[lane], verify_drafts);
+                std::vector<TokenId> ple_ids;
+                ple_ids.reserve(width);
+                ple_ids.push_back(sequence.ledger.back());
+                for (std::uint32_t j = 0; j + 1 < width; ++j) {
+                    ple_ids.push_back(j < ple_extent
+                                          ? row_drafts[lane * kMtpVerifyMaximumDrafts + j]
+                                          : sequence.ledger.back());
+                }
+                execution::stage_ple_lane(ple_plan, sequence.ple, ple_parameters, ple, ple_ids,
+                                          history, ple_frontier, lane, lane_count, device.stream);
             }
-            const std::uint32_t ple_extent = std::min(usable_drafts[0], verify_drafts);
-            std::vector<TokenId> ple_ids;
-            ple_ids.reserve(width);
-            ple_ids.push_back(only.ledger.back());
-            for (std::uint32_t j = 0; j + 1 < width; ++j) {
-                ple_ids.push_back(j < ple_extent ? row_drafts[j] : only.ledger.back());
-            }
-            ple_plan = execution::stage_ple(only.ple, ple_parameters, ple, ple_ids, history,
-                                            ple_frontier, device.stream);
         }
 
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),

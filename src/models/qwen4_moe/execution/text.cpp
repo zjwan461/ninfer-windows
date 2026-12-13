@@ -1628,7 +1628,9 @@ void TextContext::ple_commit_verify(const Tensor& counts) {
             continue;
         }
         Tensor state = ple_plan_->state[slot];
-        ops::ple_conv_state_commit(ple_plan_->snapshot[slot], ple_plan_->record[slot], counts,
+        // The commit op takes one sequence's count, so each lane hands it its own row.
+        Tensor lane_counts = counts.slice(0, lane, 1);
+        ops::ple_conv_state_commit(ple_plan_->snapshot[slot], ple_plan_->record[slot], lane_counts,
                                    state, S, H, ctx_.stream);
     }
 }

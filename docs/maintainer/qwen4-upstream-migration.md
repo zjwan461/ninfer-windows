@@ -92,3 +92,52 @@
 
 这条分支的任务已经完成——它证明了 qwen4 能在这个引擎里跑通；而要跑得稳、跑得快，正确做法是
 **换到上游那条已经为 qwen4 设计过的实现上**，我们这边只需要搬参数、试 artifact、跑验收。
+## 追加：从"我们的 main"拉分支、直接抄上游 qwen4 的规模评估（2026-12-13）
+
+用户选定的路线是：从本仓库 `origin/main` 拉分支，把上游 `src/models/qwen4_exp` 的实现抄过来，
+再做本仓库适配。下面是按这个路线实测出来的规模。
+
+### 事实
+
+- `origin/main` = `3deb40cc`，是当前 `analysis/qwen4-35b-a3b` 的祖先；main 里 **没有任何 qwen4 文件**。
+- 上游 qwen4 实现：`src/models/qwen4_exp/`，**33 个文件、23,273 行**，自带 executor、model、
+  expert 流式加载、ngram 表、DFlash2 —— 是一份自包含实现，不依赖 qwen3_5 的 program/planning 层。
+- 这 33 个文件共 include **123 个外部头文件**：
+  - **58 个** 我们 main 已有（同名）；
+  - **47 个** main 没有 —— 这就是"适配面"的第一层。
+- 47 个缺失头文件里，**19 个**在上游有对应实现（`.cpp/.cu`，合计约 348 KB），main 也都没有。
+
+### 缺失的基础设施（按被引用次数）
+
+| 头文件 | 被几个 qwen4 文件使用 |
+|---|---|
+| `core/device_buffer.h` | 7 |
+| `core/pinned_memory.h` | 7 |
+| `core/device_wait.h` | 6 |
+| `ninfer/model_enums.h` | 4 |
+| `ninfer/ops/moe_experts.h` | 3 |
+| `core/file_read_error.h` | 3 |
+| `core/expert_disk.h` / `expert_mirror.h` / `expert_direct.h` | 各 2 |
+| `core/mapped_host_copy.h` / `paged_kv_view.h` / `stage_plan.h` / `tensor_parallel.h` / `tensor_split.h` / `pdl_scope.h` | 各 1~2 |
+| `ninfer/ops/{qsa_indexer,ple_inject,ngram_rows,kv_stream,moe_route,moe_expert_cpu,moe_expert_prefetch,hyper_connection,loop}` | 各 1~2 |
+| `ninfer/{request,startup,engine_options,kv_cache_storage}` | 各 1~2 |
+| `models/{expert_parallel,expert_profile}`、`models/qwen3_5/{auxiliary_replicas,draft_config}`、`models/dspine/drafter.h` | 各 1 |
+
+这些不是边角料：`device_buffer`、`pinned_memory`、`device_wait`、`expert_*` 是**上游 core 层**，
+它们的实现自身还会再拖出第二层依赖（本层未展开计算）。
+
+### 结论修正
+
+"抄上游 qwen4 + 少量适配" 在本仓库上**并不成立为"少量"**：qwen4 代码本身只要 33 个文件，
+但它站在上游较新的 core/ops 之上，而我们的 main 落后一截（ops 653 vs 1182 文件、runtime 30 vs 76）。
+照这条路线做，实际工作 = 33 个 qwen4 文件 + 47 个缺失头（含 19 个实现，约 350 KB）+ 第二层传递依赖
++ 逐个头文件核对 API 差异，量级在**数百文件、上万行**。
+
+所以现在有两条真实可选的路，各自成本清楚：
+
+1. **以上游树为基线**（前文结论）：适配最少（CUDA 89、Windows 已支持、CUDA 13.4 对得上），风险最低；
+2. **在我们的 main 上做上游 core/ops 的回填**：工作量按上表估，好处是保住本仓库的 Windows 化、
+   预设、发布脚本与既有 tests，代价是要把上游 core 的基础设施和契约差异一层层补齐。
+
+从"能尽快跑起来并验证 2 并发不 cancelled、decode 达标"的目标看，第 1 条仍是更短的路；
+第 2 条适合"必须留在本仓库主线"的约束下再评估。

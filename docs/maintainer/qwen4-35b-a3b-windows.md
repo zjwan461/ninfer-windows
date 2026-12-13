@@ -16,7 +16,7 @@ D:\workspaces\c\vcpkg\vcpkg.exe install zstd --triplet=x64-windows
 ```bat
 cmake -DNINFER_MEDIA_SOURCES_DIR=<repo>\third_party\media-sources -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake\FetchMediaSources.cmake
 
-cmake -S . -B build-upstream -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_CUDA_ARCHITECTURES=89 ^
   -DNINFER_VCPKG_TREE=<带 FFmpeg 的 vcpkg 树> ^
   -DCMAKE_PREFIX_PATH=D:/workspaces/c/vcpkg/installed/x64-windows ^
@@ -24,7 +24,7 @@ cmake -S . -B build-upstream -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON ^
   -DCMAKE_CUDA_COMPILER=<CUDA v13.4>\bin\nvcc.exe
 
-cmake --build build-upstream -j 16 --target ninfer-serve ninfer
+cmake --build build-4080s -j 16 --target ninfer-serve ninfer
 ```
 
 ## 2. 转换权重
@@ -45,7 +45,7 @@ D:\ComfyUI\.venv\Scripts\python.exe -m tools.convert --model D:\models\Qwen4-35B
 ## 3. 运行
 
 ```bat
-build-upstream\apps\ninfer-serve.exe D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer ^
+build-4080s\apps\ninfer-serve.exe D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer ^
   --config configs\qwen4-35b-a3b-4080s.ini --adaptive-mtp
 ```
 
@@ -83,8 +83,8 @@ A2 6,039 tokens  cache 99.6% TTFT 157 ms   total 462 ms
 `feat/qwen4-upstream-engine` 分支（从 main 拉出、覆盖上游代码）在本机构建并运行：
 
 ```
-build-upstream\apps\ninfer-serve.exe  241 MB
-build-upstream\apps\ninfer.exe        239 MB
+build-4080s\apps\ninfer-serve.exe  241 MB
+build-4080s\apps\ninfer.exe        239 MB
 weights ready | 20.7 GiB | 3m 8.4s
 engine | experts in device memory, n-gram table in RAM (19836 MiB)
 capacity | KV 32,768 tokens, int8 | runtime 1.10 GiB | free 8.44 GiB
@@ -104,7 +104,7 @@ capacity | KV 32,768 tokens, int8 | runtime 1.10 GiB | free 8.44 GiB
 带视觉塔的 artifact 用 `--components text,mtp,ngram,vision` 重新转换：
 
 ```
-D:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngram/vision）
+E:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngram/vision）
 ```
 
 代价与实测：权重从 20.7 GiB 涨到 **21.5 GiB**，显存余量 8.44 → **6.08 GiB**；文本速度不受影响
@@ -128,7 +128,7 @@ D:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngra
 - 三个 Qwen4 预设：32 GB 卡（专家进显存）、32 GB + Vision、16 GB 卡（专家放内存，配
   `configs/qwen4-35b-a3b-16gb.ini`）；artifact 会在模型目录与 `D:/models` 之间自动找到。
 
-自检：预设产出的每个开关都能在 `build-upstream\apps\ninfer-serve.exe --help` 里找到，`py_compile` 通过。
+自检：预设产出的每个开关都能在 `build-4080s\apps\ninfer-serve.exe --help` 里找到，`py_compile` 通过。
 
 ### 注意：上游自带 qwen4 配置用的是他们发布的 artifact
 

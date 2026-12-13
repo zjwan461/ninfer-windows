@@ -463,29 +463,29 @@ FIELDS: tuple[Field, ...] = (
         cli="--kv-headroom-mib", minimum=0, advanced=True,
     ),
     Field(
-        "expert_residency", "perf", "专家放置（--expert-residency）", kind="enum",
+        "expert_residency", "perf", "专家放置（--expert-residency，仅 MoE）", kind="enum",
         cli="--expert-residency", choices=("device", "host", "disk"),
         help="device 全进显存；host 放 pinned 内存并保留设备缓存；disk 从 artifact 文件按层读入",
     ),
     Field(
-        "expert_cache_mib", "perf", "设备专家缓存（--expert-cache-mib）", kind="text",
+        "expert_cache_mib", "perf", "设备专家缓存（--expert-cache-mib，仅 MoE）", kind="text",
         cli="--expert-cache-mib", placeholder="auto 或 MiB",
     ),
     Field(
-        "expert_dma_share", "perf", "GPU 分摊比例（--expert-dma-share）", kind="text",
+        "expert_dma_share", "perf", "GPU 分摊比例（--expert-dma-share，仅 MoE）", kind="text",
         cli="--expert-dma-share", placeholder="auto 或 0..1",
         help="一次 decode 的缺失专家里 GPU 拷多少，其余由 CPU 线程算",
     ),
     Field(
-        "expert_cpu_threads", "perf", "CPU 专家线程（--expert-cpu-threads）", kind="int",
+        "expert_cpu_threads", "perf", "CPU 专家线程（--expert-cpu-threads，仅 MoE）", kind="int",
         cli="--expert-cpu-threads", minimum=1, maximum=256, advanced=True,
     ),
     Field(
-        "expert_host_mib", "perf", "pinned 专家上限（--expert-host-mib）", kind="int",
+        "expert_host_mib", "perf", "pinned 专家上限（--expert-host-mib，仅 MoE）", kind="int",
         cli="--expert-host-mib", minimum=0, advanced=True,
     ),
     Field(
-        "expert_mirror", "perf", "专家磁盘镜像目录（--expert-mirror）", kind="path",
+        "expert_mirror", "perf", "专家磁盘镜像目录（--expert-mirror，仅 MoE）", kind="path",
         cli="--expert-mirror", advanced=True,
     ),
     Field(
@@ -751,7 +751,14 @@ class ArtifactInfo:
     size_bytes: int = 0
     #: ``--lm-head-draft`` 用的是 text 组件里的 proposal 成员，不是顶层组件。
     proposal: bool = False
+    #: 文本配置里的路由专家数。0 表示稠密模型：``--expert-residency`` 一类的开关对它没有意义。
+    experts: int = 0
     error: str = ""
+
+    @property
+    def has_experts(self) -> bool:
+        """是否 MoE：只有带路由专家的 artifact 才认 ``--expert-residency`` 一族开关。"""
+        return self.experts > 0
 
     @property
     def speculative_backends(self) -> tuple[str, ...]:
@@ -767,6 +774,7 @@ class ArtifactInfo:
             "components": list(self.components),
             "speculative_backends": list(self.speculative_backends),
             "architecture": self.architecture,
+            "experts": self.experts,
             "max_context": self.max_context,
             "size_bytes": self.size_bytes,
             "proposal": self.proposal,
@@ -814,6 +822,10 @@ def inspect_artifact(path: str) -> ArtifactInfo:
             raise ValueError("text 组件不是对象，无法读取模型能力")
         text_config = text_component.get("config") or {}
         proposal = bool(text_component.get("proposal"))
+        raw_experts = text_config.get("num_experts")
+        experts = int(raw_experts) if isinstance(raw_experts, (int, float)) else 0
+        if experts == 0 and text_config.get("moe_intermediate_size"):
+            experts = 1  # 有 MoE 中间维但没写专家数：仍按 MoE 处理
         architectures = text_config.get("architectures") or []
         architecture = str(architectures[0]) if architectures else ""
         max_context = text_config.get("max_position_embeddings")
@@ -832,6 +844,7 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         name=name,
         components=components,
         architecture=architecture,
+        experts=experts,
         max_context=max_context,
         size_bytes=int(stat.st_size),
         proposal=proposal,
@@ -1119,6 +1132,28 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
         warnings.append("填写了 --draft-tokens 但未选择 --spec，该参数不会生效")
     if values.get("lm_head_draft") and not spec:
         warnings.append("--lm-head-draft 需要配合 --spec 使用")
+
+    # --expert-residency 一族只对 MoE 有意义：稠密模型没有路由专家。
+    if info is not None and info.ok and not info.has_experts:
+        expert_switches = {
+            "expert_residency": "--expert-residency",
+            "expert_cache_mib": "--expert-cache-mib",
+            "expert_dma_share": "--expert-dma-share",
+            "expert_cpu_threads": "--expert-cpu-threads",
+            "expert_host_mib": "--expert-host-mib",
+            "expert_mirror": "--expert-mirror",
+        }
+        used = [
+            flag
+            for key, flag in expert_switches.items()
+            if is_set(values.get(key)) and not (key == "expert_residency" and values.get(key) == "device")
+        ]
+        if used:
+            warnings.append(
+                "该 artifact 是稠密模型（没有路由专家），"
+                + "、".join(used)
+                + " 不会生效"
+            )
 
     if values.get("auto_save_evicted") and not is_set(values.get("slot_save_path")):
         errors.append("--auto-save-evicted 需要先设置 --slot-save-path")
@@ -1599,12 +1634,13 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 host_kv_mib=4096,
             )
         )
-    # -- Qwen4-35B-A3B：走本仓库现用的上游引擎（build-upstream），配置见 configs/qwen4-*.ini --
-    upstream_engine = str(REPO_ROOT / "build-upstream" / "apps" / "ninfer-serve.exe")
+    # -- Qwen4-35B-A3B：走本仓库现用的上游引擎（build-4080s），配置见 configs/qwen4-*.ini --
+    upstream_engine = str(REPO_ROOT / "build-4080s" / "apps" / "ninfer-serve.exe")
 
     def qwen4_artifact(filename: str) -> str:
         """模型目录里找，其次 D:/models，最后落到首个配置目录（下载后会出现在那里）。"""
         candidates = [Path(root) / filename for root in roots]
+        candidates.append(Path("E:/models") / filename)
         candidates.append(Path("D:/models") / filename)
         candidates.append(REPO_ROOT / "models" / filename)
         for candidate in candidates:
@@ -1642,7 +1678,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 "Qwen4-35B-A3B Q4/Q5 + Vision · 32 GB 卡",
                 upstream_engine,
                 qwen4_artifacts["q4v"],
-                config="configs/qwen4-35b-a3b-4080s.ini",
+                config="configs/qwen4-35b-a3b-4080s-vision.ini",
                 max_context=16384,
                 max_concurrency=2,
                 vision=True,

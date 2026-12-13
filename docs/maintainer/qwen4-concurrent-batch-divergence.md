@@ -4819,3 +4819,30 @@ rewritten case derives the geometry from the artifact's own config and passes th
 which is the contract for repeated calls. Keeping the note because "it crashed" is how a correct op
 gets a reputation it does not deserve: derive op-test geometry from the registered shapes, and size
 op scratch through the query the op documents.
+
+## The 2-lane 500 under `--spec mtp`: batched MTP verification staging is unimplemented (2026-12-13)
+
+Two requests that actually overlap on a server started with `--max-concurrency 2 --spec mtp` both
+return HTTP 500. The response body carries the cause, which the ERROR line in the log does not:
+
+```
+Qwen4 PLE: batched MTP target verification staging is not implemented
+```
+
+`src/models/qwen4_moe/program/decode.cpp` raises it in the MTP verify-round builder when
+`lanes.size() != 1`: the round builds one `execution::PlePlan`, which cannot represent two lanes, so
+the batched form was never written. Requests that arrive one after another never take that path, which
+is why the symptom looks like "only 2 concurrent requests are unusable" rather than a PLE defect.
+
+Two candidate fixes, neither implemented yet:
+
+1. run the round per lane - call `decode_mtp_batch` once per single-lane span and reassemble the
+   `BatchedGeneratedRound` rows (`tokens`, `row_counts`, `row_stride`, layout at `decode.cpp:1036`).
+   Both requests keep speculative decoding; the GPU work is serial across lanes;
+2. cap the combination at startup (`PLE + --spec mtp + concurrency > 1` -> warn and serve one
+   request at a time). Smallest change, no 500s, no parallelism.
+
+A first attempt that routed a multi-lane MTP round to `decode_ordinary_batch` failed with
+`ordinary batch execution requires the ordinary backend`: the backend is still `Mtp`, so plain batch
+is refused. Degrading therefore has to switch the round's backend or its budget, not just the entry
+point.

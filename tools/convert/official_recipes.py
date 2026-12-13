@@ -685,20 +685,20 @@ def _bonsai2_27b_mtp(layer):
     return configure
 
 
-def qwen4_35b_a3b(model, recipe, sources):
-    """Qwen4-35B-A3B: q4 routed experts, q8 dense/indexer/PLE table, bf16 hyper-connections."""
+def _qwen4_recipe(model, recipe, sources, *, ple, dense, experts_down, output_head, experts_gate):
+    """Shared Qwen4 traversal: one policy per class of tensor, everything unspecified stays bf16."""
     config = model.components["text"]["config"]
     if "ple" not in config:
         raise ValueError("this official recipe requires the Qwen4 PLE topology")
     _optional(model, recipe)
     _assign(recipe, "text/token_embedding", Q8)
-    _assign(recipe, "text/output_head", Q6)
+    _assign(recipe, "text/output_head", output_head)
     for name, parameter in model.parameters.items():
         if "/ple/" in name:
-            # The 20.5B-row hashed table is read once per token; q8 keeps it near half of bf16.
-            # The small gated-projection tensors stay bf16 so the gate ratio is not quantized.
+            # The 20.5B-row hashed table is the single largest object in the artifact (20.3 GiB at
+            # q8). The small gated-projection tensors stay bf16 so the gate ratio is not quantized.
             if name.startswith("text/layers/") and "/ple/embedding/shard_" in name:
-                _assign(recipe, name, Q8)
+                _assign(recipe, name, ple)
             continue
         if "/hyper/" in name or not name.startswith("text/layers/"):
             continue
@@ -708,11 +708,31 @@ def qwen4_35b_a3b(model, recipe, sources):
                           "/moe/shared_score")):
             continue
         if "/moe/experts/" in name:
-            layer = int(name.split("/")[2])
-            format = (Q6 if layer in (34, 38, 39) else Q5) if name.endswith("/down") else Q4
+            format = experts_down if name.endswith("/down") else experts_gate
         else:
-            format = Q8
+            format = dense
         _assign(recipe, name, format)
+
+
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B: q4 routed experts, q8 dense/indexer/PLE table, bf16 hyper-connections."""
+    _qwen4_recipe(model, recipe, sources, ple=Q8, dense=Q8, experts_down=Q5, output_head=Q6,
+                  experts_gate=Q4)
+
+
+def qwen4_35b_a3b_q4(model, recipe, sources):
+    """Qwen4-35B-A3B at GGUF-Q4_K-class size: the PLE table and the dense projections join the
+    experts at q4, landing near 30 GB. The PLE table is the lever that matters - 20.3 GiB at q8
+    against 1.65 GiB for every dense projection together."""
+    _qwen4_recipe(model, recipe, sources, ple=Q4, dense=Q4, experts_down=Q4, output_head=Q6,
+                  experts_gate=Q4)
+
+
+def qwen4_35b_a3b_q4_ple6(model, recipe, sources):
+    """The same step with the PLE table held at q6 - about 35 GB - for when the hashed table turns
+    out to be the sensitive one."""
+    _qwen4_recipe(model, recipe, sources, ple=Q6, dense=Q4, experts_down=Q4, output_head=Q6,
+                  experts_gate=Q4)
 
 
 def qwen4_bf16(model, recipe, sources):
@@ -755,6 +775,8 @@ RECIPES = {
     "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen4_35b_a3b": qwen4_35b_a3b,
+    "qwen4_35b_a3b_q4": qwen4_35b_a3b_q4,
+    "qwen4_35b_a3b_q4_ple6": qwen4_35b_a3b_q4_ple6,
     "qwen4_bf16": qwen4_bf16,
     "qwen4_q8": qwen4_q8,
     "bonsai2_27b": bonsai2_27b,

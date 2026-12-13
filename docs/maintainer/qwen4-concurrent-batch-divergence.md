@@ -4846,3 +4846,29 @@ A first attempt that routed a multi-lane MTP round to `decode_ordinary_batch` fa
 `ordinary batch execution requires the ordinary backend`: the backend is still `Mtp`, so plain batch
 is refused. Degrading therefore has to switch the round's backend or its budget, not just the entry
 point.
+### Resolution for the 500: refuse the unsupported combination at startup (2026-12-13)
+
+`validate_target_options` now rejects `--spec mtp` with `--max-concurrency > 1` on a PLE model:
+
+```
+qwen4 PLE stages one lane's MTP verification per round, so --spec mtp does not support
+--max-concurrency above 1; run with --max-concurrency 1 (requests queue) or without --spec mtp
+```
+
+The two configurations that do work, both measured on this artifact with bf16 KV:
+
+| configuration | behaviour |
+|---|---|
+| `--spec mtp --max-concurrency 1` | speculative decoding, one request at a time, ~164 tok/s |
+| `--max-concurrency 2` without `--spec mtp` | two requests genuinely parallel, verified correct |
+
+Two overlapping requests on the second configuration answer correctly - `hi` -> "Hi! What's on your
+mind today?" and `你是谁` -> "我是千问，由阿里巴巴集团自主研发的大语言模型。" - with `req#1` and `req#2`
+both admitted at the same timestamp.
+
+An attempt to keep concurrency and simply switch the round to `decode_ordinary_batch` failed earlier
+with `ordinary batch execution requires the ordinary backend`, and switching only the plan's
+`speculative_backend` to `None` failed at startup with `speculative accept workspace: invalid draft
+interval`, because the accept workspace and the MTP allocations are sized from the unmodified
+options. Making concurrency and speculation coexist therefore requires implementing the batched
+staging (per-lane replay), not a flag flip.

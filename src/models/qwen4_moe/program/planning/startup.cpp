@@ -836,6 +836,16 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
     }
+    // A round stages the MTP target verification of one lane; the batched staging that a second lane
+    // would need is not implemented, so two overlapping requests fail inside decode_mtp_batch. Refuse
+    // the combination at startup with something actionable instead of failing the requests later.
+    if (options.speculative.backend == SpeculativeBackend::Mtp && options.max_concurrency > 1 &&
+        parameters.model.config().text.ple.has_value()) {
+        throw std::invalid_argument(
+            "qwen4 PLE stages one lane's MTP verification per round, so --spec mtp does not support "
+            "--max-concurrency above 1; run with --max-concurrency 1 (requests queue) or without "
+            "--spec mtp");
+    }
     if (options.prefill_chunk > kPrefillChunkMaximum) {
         throw std::invalid_argument(
             "prefill_chunk must be <= 4096; 1024 is the measured optimum on sm_89 "

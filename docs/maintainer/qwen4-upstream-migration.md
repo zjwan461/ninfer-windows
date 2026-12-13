@@ -192,3 +192,60 @@ python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_
 
 风险集中在两处：上游转换器在 torch 2.11 上是否照常工作，以及上游 serve 的参数面与我们的预设不同
 （launcher 预设需要按它的 `--help` 重写）。
+## 落地进展：上游引擎在本机跑起来了（2026-12-13）
+
+### 构建（成功）
+
+上游浅克隆到 `E:\workspaces\ai\ninfer-upstream`（depth 1，master，3630 文件），用 VS2022 + CUDA 13.4 配置：
+
+```
+cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DNINFER_VCPKG_TREE=<本仓库 build-4080s 的 vcpkg 树> \
+  -DCMAKE_PREFIX_PATH=D:/workspaces/c/vcpkg/installed/x64-windows \
+  -DPython3_EXECUTABLE=D:\conda\envs\dc\python.exe -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON
+```
+
+两个坑，已解决：
+
+1. 上游比本仓库多依赖 **zstd**，本仓库的 vcpkg 树里没有 → 在 `D:\workspaces\c\vcpkg`（classic 模式，
+   必须在没有 `vcpkg.json` 的目录里跑）装了 `zstd 1.5.7`，再用 `CMAKE_PREFIX_PATH` 指过去；
+2. 上游需要 Python3（生成步骤）→ 指定 `Python3_EXECUTABLE`。
+
+构建产物 `1243` 个目标全部通过：`build-windows\apps\ninfer.exe`（239 MB）、`ninfer-serve.exe`（241 MB）。
+
+### 转换（第一版成功，但量化选错）
+
+```
+D:\ComfyUI\.venv\Scripts\python.exe -m tools.convert --model D:\models\Qwen4-35B-A3B \
+  --recipe qwen3_8_flash_next_q8 --components text,mtp,ngram \
+  --source ngram=D:\models\Qwen4-35B-A3B --out D:\models\qwen4-35b-a3b-q8-ninfer-v3.ninfer \
+  --rows-per-chunk 65536
+```
+
+- 产物 **55.2 GB**，838 个对象，用时约 **80 分钟**（torch 2.11.0+cu130 工作正常）；
+- 组件与架构完全符合上游要求：`Qwen4ExpForCausalLM`（text）、`Qwen4ExpMTP`（mtp）、
+  `Qwen4ExpNgramTable`（ngram）——正是上游 `config.cpp` 接受的命名，**先用现成 artifact 的路彻底关闭**。
+
+### 服务端加载（成功）与一个必须纠正的量化决定
+
+起服务后引擎正常加载并回答：
+
+```
+weights ready | 35.8 GiB | 5m 29.3s
+engine | Qwen4-35B-A3B: experts in host memory, CPU computes missing experts (14 pinned threads, avx-vnni)
+engine | Qwen4-35B-A3B: MTP speculative decoding, 3 drafts a round
+capacity | KV 32,768 tokens, int8 | runtime 1.47 GiB | free 97.6 MiB
+```
+
+回答正确（"Hi" + 思考内容），但 **decode 只有 1.8–4.2 tok/s**：`qwen3_8_flash_next_q8` 的专家是 Q8，
+35.8 GiB 放不进 32 GB 显存，只能 host 驻留 + CPU 补算，这条路在本机不可用。
+
+所以速度验收必须用 **Q4/Q5 专家 + 显存放置**：即 `--recipe qwen3_8_flash_next`（gate/up Q4、down Q5、
+共享专家 Q8，专家合计约 18.5 GB）+ `--expert-residency device`。第二版转换已启动，
+产物 `D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer`。
+
+### 待完成
+
+- 第二版（Q4）转换完成后用 `--expert-residency device` 起服务，量 decode tok/s；
+- 跑 `--max-concurrency 2` 顺序两条 6k prompt 的验收（本仓库实现的失败点）；
+- 把实测数据补进本文档。

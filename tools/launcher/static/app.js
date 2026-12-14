@@ -902,7 +902,7 @@
     $("#ov-draft-count").textContent = drafted > 0 ? `${fmtNum(accepted)} / ${fmtNum(drafted)}` : "—";
     $("#ov-draft-count").title = `草稿 ${fmtNum(drafted)} · 接受 ${fmtNum(accepted)}` +
       ` · n-gram 草稿 ${fmtNum(totals.ngram_drafted || 0)} / 接受 ${fmtNum(totals.ngram_accepted || 0)}`;
-    $("#ov-monitor-stamp").textContent = "每 2 秒刷新 · " + (data.model || "");
+    $("#ov-monitor-stamp").textContent = "近 6 秒窗口 · 每 2 秒刷新 · " + (data.model || "");
 
     const status = state.status || {};
     const instance = [];

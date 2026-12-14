@@ -217,3 +217,19 @@ ninfer:prefix_cache_hit_tokens_total 命中前缀缓存的 prompt token
 
 launcher 的 `/api/monitor` 现在多抓一份 `/metrics` 并解析这四个值，因此面板能显示真实接受率与命中率。
 实测（vision 预设、两次请求）：`requests=2, prompt=55, cached=20, drafted=247, accepted=114`，即接受率 46.2%。
+### 补充：速率改成 6 秒滑动窗口（2026-12-14）
+
+之前显示的 prefill/decode 是**启动以来的累计平均**（用 `tokens / 累计吞吐` 反推），所以即使没有请求也一直
+有数字、且不会衰减。现在 `/api/monitor` 维护一个 6 秒滑动窗口：每次被轮询时记录一次累计 token 数，
+用窗口内的增量除以窗口时长得到速率；窗口里没有增量（空闲）就返回 0。
+
+实测（vision 预设）：
+
+| 时刻 | prefill | decode |
+|---|---|---|
+| 空闲 | 0 tok（1.0 s 窗口） | 0 tok/s |
+| 两次请求期间 | 32 tok / 2.3 s | 256 tok / 2.3 s → **111.4 tok/s** |
+| 再空闲 8 秒 | 0 tok | 0 tok/s |
+
+面板标题也改成“近 6 秒窗口 · 每 2 秒刷新”，避免再被理解成累计值。
+`累计请求`、`提示词 tokens`、`生成 tokens`、`前缀命中率` 仍然按累计口径（那是计数器本身的语义）。

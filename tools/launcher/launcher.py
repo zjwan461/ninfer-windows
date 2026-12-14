@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import json
 import sys
 import threading
+import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -412,18 +414,15 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
 
         capacity = stats.get("capacity") or {}
         counters = stats.get("counters") or {}
-        throughput = stats.get("throughput_tokens_per_second") or {}
         scheduler = stats.get("scheduler") or {}
         occupancy = stats.get("occupancy") or {}
         context_occupancy = (stats.get("context_cache") or {}).get("occupancy") or {}
 
-        def seconds_for(total: float, rate: float) -> float:
-            return total / rate if rate else 0.0
-
-        prefill_tokens = float(counters.get("computed_prefill_tokens") or 0)
-        decode_tokens = float(counters.get("committed_decode_tokens") or 0)
-        prefill_rate = float(throughput.get("prefill") or 0)
-        decode_rate = float(throughput.get("decode") or 0)
+        prefill_total = float(counters.get("computed_prefill_tokens") or 0)
+        decode_total = float(counters.get("committed_decode_tokens") or 0)
+        prefill_delta, window_seconds, decode_delta, _ = _windowed_rates(
+            prefill_total, decode_total
+        )
 
         slot_list = slots if isinstance(slots, list) else []
         # 草稿与命中计数只在 /metrics 里；/stats 与 /slots 都不给。
@@ -443,16 +442,17 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                 "max_context": capacity.get("max_context") or 0,
                 "draft_window": None,
                 "totals": {
-                    "prefill_tokens": prefill_tokens,
-                    "prefill_seconds": seconds_for(prefill_tokens, prefill_rate),
-                    "decode_tokens": decode_tokens,
-                    "decode_seconds": seconds_for(decode_tokens, decode_rate),
+                    # 面板用 tokens/seconds 算速率，所以这里给窗口内的增量与窗口时长。
+                    "prefill_tokens": prefill_delta,
+                    "prefill_seconds": window_seconds,
+                    "decode_tokens": decode_delta,
+                    "decode_seconds": window_seconds,
                     "requests": int(
                         completed_requests
                         if completed_requests is not None
                         else (scheduler.get("terminal_pending") or 0)
                     ),
-                    "prompt_tokens": prefill_tokens,
+                    "prompt_tokens": prefill_total,
                     "cached_prompt_tokens": cache_hit_tokens,
                     "drafted": drafted,
                     "accepted": accepted,
@@ -614,6 +614,30 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
 
 def _sse(item: dict[str, Any]) -> bytes:
     return b"data: " + json.dumps(item, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+#: 首页指标的滑动窗口：每次 /api/monitor 记录一次累计计数，用窗口内增量算速率，
+#: 这样空闲时会自然回到 0，而不是一直显示启动以来的平均值。
+_MONITOR_WINDOW_SECONDS = 6.0
+_MONITOR_SAMPLES: collections.deque[tuple[float, float, float]] = collections.deque(maxlen=16)
+
+
+def _windowed_rates(prefill_tokens: float, decode_tokens: float) -> tuple[float, float, float, float]:
+    """返回 (prefill 增量, 窗口秒数, decode 增量, 窗口秒数)；样本不足时退回累计值。"""
+
+    now = time.monotonic()
+    _MONITOR_SAMPLES.append((now, prefill_tokens, decode_tokens))
+    while _MONITOR_SAMPLES and now - _MONITOR_SAMPLES[0][0] > _MONITOR_WINDOW_SECONDS:
+        _MONITOR_SAMPLES.popleft()
+    oldest = _MONITOR_SAMPLES[0]
+    span = now - oldest[0]
+    if span < 0.5:
+        # 样本不足或刚清空：窗口内没有可测的增量，速率按 0 处理，不要退回累计值，
+        # 否则空闲时面板会一直显示启动以来的平均值。
+        return 0.0, 1.0, 0.0, 1.0
+    prefill_delta = max(0.0, prefill_tokens - oldest[1])
+    decode_delta = max(0.0, decode_tokens - oldest[2])
+    return prefill_delta, span, decode_delta, span
 
 
 async def _serve_json(manager: ServeManager, path: str) -> JSONResponse:

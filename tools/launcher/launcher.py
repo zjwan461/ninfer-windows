@@ -391,8 +391,24 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                     slots = (await client.get(base + "/slots")).json()
                 except Exception:  # noqa: BLE001 - 槽位信息是可选装饰
                     slots = []
+                try:
+                    metrics_text = (await client.get(base + "/metrics")).text
+                except Exception:  # noqa: BLE001 - 指标缺失时退回 /stats
+                    metrics_text = ""
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"ok": False, "error": str(exc)})
+
+        def metric(name: str) -> float | None:
+            """从 Prometheus 文本里取一个 ninfer: 指标；取不到返回 None。"""
+
+            prefix = "ninfer:" + name
+            for line in metrics_text.splitlines():
+                if line.startswith(prefix + " "):
+                    try:
+                        return float(line[len(prefix) + 1 :].strip())
+                    except ValueError:
+                        return None
+            return None
 
         capacity = stats.get("capacity") or {}
         counters = stats.get("counters") or {}
@@ -410,14 +426,13 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         decode_rate = float(throughput.get("decode") or 0)
 
         slot_list = slots if isinstance(slots, list) else []
-        # 上游的 /slots 用布尔表示该槽位是否处于投机状态，不提供草稿计数；
-        # /stats 也没有投机计数，所以这两项留 0，面板会显示 “—”。
-        drafted = accepted = 0
-        for slot in slot_list:
-            speculative = (slot or {}).get("speculative")
-            if isinstance(speculative, dict):
-                drafted += int(speculative.get("drafted") or 0)
-                accepted += int(speculative.get("accepted") or 0)
+        # 草稿与命中计数只在 /metrics 里；/stats 与 /slots 都不给。
+        drafted = int(metric("draft_tokens_total") or 0)
+        accepted = int(metric("draft_accepted_tokens_total") or 0)
+        cache_hit_tokens = metric("prefix_cache_hit_tokens_total")
+        if cache_hit_tokens is None:
+            cache_hit_tokens = float(counters.get("reused_prompt_tokens") or 0)
+        completed_requests = metric("requests_total")
 
         return JSONResponse(
             {
@@ -432,9 +447,13 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                     "prefill_seconds": seconds_for(prefill_tokens, prefill_rate),
                     "decode_tokens": decode_tokens,
                     "decode_seconds": seconds_for(decode_tokens, decode_rate),
-                    "requests": int(scheduler.get("terminal_pending") or 0),
+                    "requests": int(
+                        completed_requests
+                        if completed_requests is not None
+                        else (scheduler.get("terminal_pending") or 0)
+                    ),
                     "prompt_tokens": prefill_tokens,
-                    "cached_prompt_tokens": float(counters.get("reused_prompt_tokens") or 0),
+                    "cached_prompt_tokens": cache_hit_tokens,
                     "drafted": drafted,
                     "accepted": accepted,
                     "ngram_drafted": 0,

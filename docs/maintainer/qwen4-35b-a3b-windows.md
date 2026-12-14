@@ -203,3 +203,17 @@ ngram-residency  = ram
 - `--expert-residency host`（或 `disk`）**要求 `--max-concurrency 1`**：并发 2 启动会报
   `native host experts require concurrency 1` 并退出。launcher 的校验已覆盖这条（选 host/disk 且并发 > 1 直接拦下）。
   这也是为什么 32 GB 显存配置用并发 2 + device 专家，而 host 专家配置必须用并发 1。
+### 补充：草稿接受率来自 /metrics（2026-12-14）
+
+面板的“草稿接受率 / 草稿·接受”之前显示 “—”，因为 `/stats` 与 `/slots` 都不给草稿计数。上游把这两个计数器
+放在 `/metrics` 里：
+
+```
+ninfer:draft_tokens_total           草稿提案数
+ninfer:draft_accepted_tokens_total  被接受的草稿数
+ninfer:requests_total               已完成请求数
+ninfer:prefix_cache_hit_tokens_total 命中前缀缓存的 prompt token
+```
+
+launcher 的 `/api/monitor` 现在多抓一份 `/metrics` 并解析这四个值，因此面板能显示真实接受率与命中率。
+实测（vision 预设、两次请求）：`requests=2, prompt=55, cached=20, drafted=247, accepted=114`，即接受率 46.2%。

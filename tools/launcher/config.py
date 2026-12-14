@@ -1117,6 +1117,15 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
             return None
 
     concurrency = as_int("max_concurrency")
+    # --kv-capacity auto 在 now 引擎里会把显存填到只剩 --kv-headroom-mib（默认 1 GiB）；
+    # 老引擎的 auto 还会把 KV 上限卡在 max_context × max_concurrency。单并发时两者差很多。
+    if str(values.get("kv_capacity") or "") == "auto" and concurrency == 1 and not is_set(
+        values.get("kv_headroom_mib")
+    ):
+        warnings.append(
+            "kv-capacity=auto 会把显存填到只剩 1 GiB 余量（可能远超 max_context）；"
+            "要可预期的占用，请显式填 kv-capacity = max-context，或调大 --kv-headroom-mib"
+        )
     residency = str(values.get("expert_residency") or "")
     if residency in ("host", "disk") and concurrency is not None and concurrency > 1:
         errors.append(

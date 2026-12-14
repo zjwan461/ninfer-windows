@@ -233,3 +233,37 @@ launcher 的 `/api/monitor` 现在多抓一份 `/metrics` 并解析这四个值�
 
 面板标题也改成“近 6 秒窗口 · 每 2 秒刷新”，避免再被理解成累计值。
 `累计请求`、`提示词 tokens`、`生成 tokens`、`前缀命中率` 仍然按累计口径（那是计数器本身的语义）。
+## 11. 回归：27B GSQ-RCO 显存占用变高（2026-12-14）
+
+现象：`Qwen3.8-27B-GSQ-RCO-IQ3_S` 在 4080 SUPER 上显存占到 31/32 GiB，比以前高很多。
+
+### 实测（同一模型、同一命令，只改 KV 参数）
+
+命令基线：`--max-context 262144 --kv-dtype fp8 --max-concurrency 1 --spec mtp --draft-tokens 3 --vision`。
+
+| KV 参数 | KV 容量 | runtime | 余量 | 显存占用 |
+|---|---|---|---|---|
+| `--kv-capacity auto`（默认） | **466,752 tok** | 16.9 GiB | 734 MiB | **31,877 MiB** |
+| `--kv-capacity 262144`（= max_context） | 262,144 tok | 10.2 GiB | 6.94 GiB | **25,229 MiB** |
+| `auto` + `--kv-headroom-mib 4096` | 374,912 tok | 13.9 GiB | 3.44 GiB | 28,794 MiB |
+| 并发 2 + `--kv-capacity 524288` | 启动失败 | — | — | `requires 20326221313 bytes, but only 19173212160 available` |
+| 并发 2 + `--kv-capacity 262144` | 262,144 tok | 10.8 GiB | 6.78 GiB | 正常 |
+
+### 结论：不是我改的参数，是 KV auto 的语义不同
+
+- 我这一串提交里**没有动过 `kv_capacity` 的默认值，也没有改 GSQ-RCO 的预设**（`git diff origin/main -- tools/launcher/config.py`
+  只多出 `kv_headroom_mib`、`expert_residency`、`config` 和三个 Qwen4 预设）；
+- 现在的引擎（上游）`--kv-capacity auto` = **把剩余显存填满，只留 `--kv-headroom-mib`（默认 1024 MiB）**，
+  所以单并发、`max-context 262144` 时它也给了 466,752 token——**超出上下文上限的部分根本用不到**；
+- 旧引擎（本仓库 main 的 `resolve_kv_capacity`）同样留 1 GiB 余量，但上限受 `maximum_main_page_groups` 约束
+  （由 max_context × 并发推出来的页面数），单并发时最多就是 262,144，所以占用停在 25 GiB 左右。
+
+### 怎么回到以前的占用
+
+选一个，都在 launcher 里改参数即可：
+
+- **单并发**：`kv-capacity = max-context`（262144）→ 25.2 GiB、余 6.94 GiB；
+- 想保留 auto 但少占：`kv-headroom-mib = 4096` → 28.8 GiB、余 3.44 GiB；
+- 并发 2 时显式 `524288` 放不下（20.3 GB > 可用 19.2 GB），要么用 262144，要么让 auto 自己缩。
+
+launcher 现在在"单并发 + kv-capacity=auto 且没填 headroom"时会给出告警，提示这两种做法。

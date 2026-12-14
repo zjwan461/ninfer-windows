@@ -458,10 +458,15 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                 },
                 "slots": [
                     {
+                        # 面板按 id/processing/retained/prompt_tokens/cached_tokens/checkpoints 渲染。
+                        # 上游的 checkpoints 是数组，这里给数量（面板直接把该格当文本显示）。
+                        "id": slot.get("id"),
                         "processing": bool(slot.get("is_processing")),
-                        "n_ctx": slot.get("n_ctx"),
+                        "retained": bool(slot.get("retained")),
                         "prompt_tokens": slot.get("n_prompt_tokens"),
                         "cached_tokens": slot.get("n_prompt_tokens_cache"),
+                        "checkpoints": len(slot.get("checkpoints") or []),
+                        "n_ctx": slot.get("n_ctx"),
                         "session": slot.get("session_digest"),
                     }
                     for slot in slot_list

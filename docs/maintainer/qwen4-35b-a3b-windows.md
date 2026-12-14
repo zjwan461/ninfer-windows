@@ -194,3 +194,12 @@ ngram-residency  = ram
 <https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer>，同目录带 `.conversion.json`；
 该仓库里原来的 `qwen4_35b_a3b_q4e_q8.ninfer`（44.58 GB，我们旧引擎的产物）与失效的 `SHA256SUMS`
 已删除。上传经 `http://localhost:11081` 代理完成。
+### 补充：面板槽位表与 host 专家的并发约束（2026-12-14）
+
+- 槽位表原来显示 `undefined`：前端读的是 `id` / `processing` / `retained` / `prompt_tokens` /
+  `cached_tokens` / `checkpoints`，而映射里给的是 `n_ctx` / `session` 这类上游原始字段名。
+  现已按前端字段输出（`checkpoints` 取上游数组的长度）。实测一行：
+  `{id: 0, processing: false, retained: true, prompt_tokens: 153, cached_tokens: 153, checkpoints: 1}`。
+- `--expert-residency host`（或 `disk`）**要求 `--max-concurrency 1`**：并发 2 启动会报
+  `native host experts require concurrency 1` 并退出。launcher 的校验已覆盖这条（选 host/disk 且并发 > 1 直接拦下）。
+  这也是为什么 32 GB 显存配置用并发 2 + device 专家，而 host 专家配置必须用并发 1。

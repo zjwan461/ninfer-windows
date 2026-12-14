@@ -1117,6 +1117,11 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
             return None
 
     concurrency = as_int("max_concurrency")
+    residency = str(values.get("expert_residency") or "")
+    if residency in ("host", "disk") and concurrency is not None and concurrency > 1:
+        errors.append(
+            f"--expert-residency {residency} 要求 --max-concurrency 1（引擎加载阶段会直接拒绝）"
+        )
     if concurrency is not None and not 1 <= concurrency <= 8:
         errors.append("最大并发必须在 1–8 之间（产品上限）")
 

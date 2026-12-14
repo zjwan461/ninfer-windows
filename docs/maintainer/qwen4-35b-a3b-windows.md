@@ -267,3 +267,56 @@ launcher 的 `/api/monitor` 现在多抓一份 `/metrics` 并解析这四个值�
 - 并发 2 时显式 `524288` 放不下（20.3 GB > 可用 19.2 GB），要么用 262144，要么让 auto 自己缩。
 
 launcher 现在在"单并发 + kv-capacity=auto 且没填 headroom"时会给出告警，提示这两种做法。
+## 12. UD-IQ4_XS + IQ4_NL 表：自己转了一版并实测（2026-12-15）
+
+既然 Unsloth 的 `UD-IQ4_XS` GGUF 已经在 `E:\models\unsloth--Qwen4-35B-A3B-GGUF`，就用上游的
+GGUF recipe 直接转了一份（块原样保留，不重新量化），并内嵌 IQ4_NL 表、加了 proposal 头：
+
+```bat
+python -m tools.convert --model D:\models\Qwen4-35B-A3B ^
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp,ngram ^
+  --source gguf=<...>\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ^
+  --source ngram=<...>\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf ^
+  --source vision=<...>\mmproj-BF16.gguf ^
+  --device cpu --rows-per-chunk 65536 --name qwen4-35b-a3b --proposal ^
+  --out E:\models\qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer
+```
+
+转换耗时 **78 秒**（纯块拷贝），产物 **33.16 GB**，组件 `text(含 proposal)`、`mtp`、`ngram`、`vision`。
+
+### 构成对比（q4v vs 新 iq4xs）
+
+| | q4v（自转 safetensors） | iq4xs（Unsloth GGUF） |
+|---|---|---|
+| 专家 | q4_g64/q5_g64/q6，19.29 GB | IQ4_XS + Q4_K + Q5_K，17.45 GB |
+| n-gram 表 | 内嵌 fp8 行，130 B/行，20.80 GB | 内嵌 **IQ4_NL** 行，72 B/行，11.52 GB |
+| proposal 头 | ❌ | ✅（`--lm-head-draft` 可用） |
+| 设备常驻 | 21.5 GiB | **20.15 GiB** |
+| 文件总量 | 43.94 GB | **33.16 GB** |
+
+### 实测（4080 SUPER，int8 KV，专家在显存，表在 RAM，MTP 7 草稿 + adaptive）
+
+| 场景 | q4v | iq4xs |
+|---|---|---|
+| 加载 | 4.3–14 s | **14 s** |
+| 短提示 decode | 193.5–198.1 | **262.0**（接受 48.0%） |
+| 3.2k 提示 decode / prefill | 177.8–181.1 / 3.3k | **244.7 / 6.33k**（52.5%） |
+| 6.1k 提示 decode / prefill | 192–195 / 3.30–4.01k | **239.7 / 6.41k**（42.5%） |
+| 视觉 | QWEN 42 | QWEN 42，decode 265.4 |
+| 并发共享前缀 | 99.5–99.6% | 87.6% / 96.0%，TTFT 144–202 ms |
+| 显存余量 | 5.8 GiB | 5.84 GiB |
+
+启动日志确认 proposal 头参与草稿：
+
+```
+engine | Qwen4-35B-A3B: MTP speculative decoding, 7 drafts a round, through the proposal head
+```
+
+已发布到 <https://huggingface.co/zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3>（独立仓库，q4v 仓库保持不动）。
+
+### 为什么不直接上 DFlash2
+
+DFlash2 需要 RadixArk/incoai 的 drafter 作为独立 `dflash2` 组件；我们这棵树（以及上游 master 的
+`qwen4_exp_gguf.py`）都没有给 Qwen4 接这条写入路径，上游是用 `quasar_nvfp4.py` 的 `_collect_dflash2`
+做 graft 的。drafter 权重本身公开（`incoai/Qwen4-35B-A3B-DFlash2`），要 graft 需先移植那段逻辑，
+并把 target 标识校验跑通（`config.cpp` 会拒掉"为别的目标训练"的 drafter）。

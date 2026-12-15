@@ -119,6 +119,15 @@ jobs:
 
       # The packager requires the shared runtime and the portable layout: it collects
       # portable\*. exe plus portable\backends\cuda<major>\*.dll into one archive.
+      # third_party/media-sources/ is git-ignored: Configure fails without the pinned Mbed TLS
+      # archive. FFmpeg comes from vcpkg, so only Mbed TLS is fetched here.
+      - name: Fetch the pinned media sources
+        shell: pwsh
+        run: |
+          cmake -DNINFER_MEDIA_SOURCES_DIR="$pwd/third_party/media-sources" `
+            -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake/FetchMediaSources.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'media source fetch failed' }
+
       - name: Configure
         shell: pwsh
         run: |

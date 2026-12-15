@@ -29,6 +29,9 @@ permissions:
   contents: write
 
 env:
+  # GenerateBuildId.cmake takes this as the version when a pipeline publishes a tag that does not
+  # exist yet; empty on a dispatch run, which then stamps 'untagged+<hash>'.
+  NINFER_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
   # 13.3.1 is the newest release Jimver/cuda-toolkit can install on Windows and the line this fork
   # is validated on (13.4 locally); sm120a needs 13.1 or newer, and 13.2.0/13.2.1 are excluded.
   CUDA_VERSION: 13.3.1
@@ -49,7 +52,12 @@ jobs:
           - arch: '120a'
             label: sm120a
     steps:
+      # The build stamps its version with `git describe --tags`; a shallow clone without tags would
+      # stamp 'untagged+<hash>' even on a release tag.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Report free disk space
         shell: pwsh

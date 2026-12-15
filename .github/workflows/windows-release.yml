@@ -137,7 +137,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} `
             -DNINFER_SHARED_RUNTIME=ON -DNINFER_WINDOWS_KERNEL_DLL=ON `
-            -DNINFER_CUDA_PTX=OFF -DNINFER_NVCC_SPLIT_COMPILE=2 `
+            -DNINFER_CUDA_PTX=OFF `
             "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_CUDA_HOST_COMPILER=cl `

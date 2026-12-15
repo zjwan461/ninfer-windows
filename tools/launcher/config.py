@@ -1709,7 +1709,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.extend(
         [
             profile(
-                "Qwen4-35B-A3B Q4/Q5 · 32 GB 卡（专家全进显存）",
+                "Qwen4-35B-A3B Q4/Q5（32 GB 卡，专家进显存）",
                 upstream_engine,
                 qwen4_artifacts["q4"],
                 config="configs/qwen4-35b-a3b-4080s.ini",
@@ -1722,7 +1722,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 **qwen4_common,
             ),
             profile(
-                "Qwen4-35B-A3B Q4/Q5 + Vision · 32 GB 卡",
+                "Qwen4-35B-A3B Q4/Q5 + Vision（32 GB 卡）",
                 upstream_engine,
                 qwen4_artifacts["q4v"],
                 config="configs/qwen4-35b-a3b-4080s-vision.ini",
@@ -1736,7 +1736,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 **qwen4_common,
             ),
             profile(
-                "Qwen4-35B-A3B IQ4_XS/IQ4_NL · 32 GB 卡（最快）",
+                "Qwen4-35B-A3B IQ4_XS/IQ4_NL（最快，32 GB 卡）",
                 upstream_engine,
                 qwen4_artifacts["iq4xs"],
                 config="configs/qwen4-35b-a3b-iq4xs.ini",
@@ -1750,7 +1750,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 **qwen4_common,
             ),
             profile(
-                "Qwen4-35B-A3B Q4/Q5 · 16 GB 卡（专家放内存）",
+                "Qwen4-35B-A3B Q4/Q5（16 GB 卡，专家放内存）",
                 upstream_engine,
                 qwen4_artifacts["q4"],
                 config="configs/qwen4-35b-a3b-16gb.ini",
@@ -1892,6 +1892,24 @@ class Store:
     @property
     def last_profile(self) -> str | None:
         return self._profiles.get("last")
+
+    def prune_builtin_profiles(self, keep: set[str]) -> list[str]:
+        """删掉内置档案里已经不在内置预设集合中的条目，返回删掉的名字。
+
+        预设改名或删除后，用户档案里的旧条目会一直留着；内置条目的语义是"跟随代码"，
+        用户自己另存的档案（builtin=False）不受影响。
+        """
+
+        removed: list[str] = []
+        for name, entry in list(self._profiles["profiles"].items()):
+            if isinstance(entry, dict) and entry.get("builtin") and name not in keep:
+                del self._profiles["profiles"][name]
+                removed.append(name)
+        if removed:
+            if self._profiles.get("last") in removed:
+                self._profiles["last"] = None
+            self._write_json(self.profiles_path, self._profiles)
+        return removed
 
     def import_presets(self, overwrite: bool = False) -> list[str]:
         """导入内置预设；默认只补缺失的。返回新增的名字。"""

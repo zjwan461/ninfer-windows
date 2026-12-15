@@ -108,6 +108,11 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         # 首次运行：导入内置预设。
         # 每次启动补齐新增的内置预设；同名条目不会被覆盖，用户改动保留。
         added = store.import_presets()
+        removed = store.prune_builtin_profiles(
+            {preset["name"] for preset in config.builtin_presets()}
+        )
+        if removed:
+            logbus.append(f"已清理 {len(removed)} 个改名或移除的内置预设", "launcher")
         if added:
             logbus.append(f"已导入 {len(added)} 个内置预设", "launcher")
 
@@ -595,7 +600,10 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     @app.post("/api/profiles/presets")
     async def import_presets(overwrite: bool = Query(default=False)) -> dict[str, Any]:
         added = store.import_presets(overwrite=overwrite)
-        return {"added": added, "profiles": store.list_profiles()}
+        removed = store.prune_builtin_profiles(
+            {preset["name"] for preset in config.builtin_presets()}
+        )
+        return {"added": added, "removed": removed, "profiles": store.list_profiles()}
 
     @app.get("/api/profiles/bat")
     async def export_bat(name: str = Query(...)) -> PlainTextResponse:

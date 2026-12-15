@@ -337,3 +337,17 @@ ninfer-serve: unknown argument: -- qwen4-35b-a3b, unsloth ud-iq4_xs ...
 PowerShell 的 `Set-Content -Encoding utf8` 会写 BOM，仓库里的 ini 一律用无 BOM 的 UTF-8
 （`[IO.File]::WriteAllText(..., New-Object Text.UTF8Encoding($false))`）。launcher 的 `validate()` 现在
 会在配置文件带 BOM 时报错并提示另存，不用等到启动才发现。
+### 补充：预设命名与卡型过滤（2026-12-15）
+
+launcher 的档案下拉框按**卡型过滤内置预设**：前端 `presetCard(name)` 取名字里**最后一个 "·" 之后**
+的文字当卡型，只有等于本机卡型（`4080s` / `4090` / `5060Ti`）或名字里**没有 "·"** 的预设才会显示。
+
+所以 Qwen4 的预设最初写成 `… · 32 GB 卡（最快）` 就被当成"别的卡"隐藏了。现在的命名规则：
+
+- 通用预设不写 "·"，例如 `Qwen4-35B-A3B IQ4_XS/IQ4_NL（最快，32 GB 卡）` —— 任何卡型都显示；
+- 卡型专用预设把卡型放在**最后一段**，例如 `GSQ-RCO IQ3_S · 4080s`。
+
+另外 `import_presets()` 只会补缺失的名字，预设改名后旧档案会一直留在 `profiles.json` 里；现在启动时
+和 `/api/profiles/presets` 会调用 `prune_builtin_profiles()`，把 `builtin=True` 但已不在代码集合中的
+条目标掉（用户自己另存的 `builtin=False` 档案不受影响）。本轮清理后 Qwen4 相关档案从 6 条降为 4 条，
+顺带移除了两条指向已删除 `out/qwen4_35b_a3b_q4e_q8.ninfer` 的旧档案。

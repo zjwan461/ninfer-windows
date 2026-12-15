@@ -320,3 +320,20 @@ DFlash2 需要 RadixArk/incoai 的 drafter 作为独立 `dflash2` 组件；我�
 `qwen4_exp_gguf.py`）都没有给 Qwen4 接这条写入路径，上游是用 `quasar_nvfp4.py` 的 `_collect_dflash2`
 做 graft 的。drafter 权重本身公开（`incoai/Qwen4-35B-A3B-DFlash2`），要 graft 需先移植那段逻辑，
 并把 target 标识校验跑通（`config.cpp` 会拒掉"为别的目标训练"的 drafter）。
+### 补充：launcher 预设与 ini（2026-12-15）
+
+新 artifact 加了一份预设 **「Qwen4-35B-A3B IQ4_XS/IQ4_NL · 32 GB 卡（最快）」**，配
+`configs/qwen4-35b-a3b-iq4xs.ini`（16384 上下文、并发 2、vision、专家进显存、表在 RAM、7 草稿 +
+adaptive、端口 8083、`kv-capacity auto` + `kv-headroom-mib 1024`）。实测经 launcher 起服务可用：
+状态 ready、文本 200、视觉读出 QWEN 42、启动日志 `through the proposal head`、KV 32,768 token int8、
+余 5.97 GiB。
+
+**坑：ini 不能带 UTF-8 BOM。** 引擎按行解析配置，BOM 会被当成参数名，启动直接失败：
+
+```
+ninfer-serve: unknown argument: -- qwen4-35b-a3b, unsloth ud-iq4_xs ...
+```
+
+PowerShell 的 `Set-Content -Encoding utf8` 会写 BOM，仓库里的 ini 一律用无 BOM 的 UTF-8
+（`[IO.File]::WriteAllText(..., New-Object Text.UTF8Encoding($false))`）。launcher 的 `validate()` 现在
+会在配置文件带 BOM 时报错并提示另存，不用等到启动才发现。

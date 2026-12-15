@@ -1117,6 +1117,17 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
             return None
 
     concurrency = as_int("max_concurrency")
+    # 引擎按行解析 ini，带 UTF-8 BOM 时会把 BOM 当成参数名并拒绝启动。
+    config_path = str(values.get("config") or "").strip()
+    if config_path:
+        candidate = Path(config_path) if Path(config_path).is_absolute() else REPO_ROOT / config_path
+        try:
+            if candidate.is_file() and candidate.read_bytes()[:3] == b"\xef\xbb\xbf":
+                errors.append(
+                    f"配置文件 {config_path} 带 UTF-8 BOM，引擎会拒绝启动；请另存为 UTF-8 without BOM"
+                )
+        except OSError:
+            pass
     # --kv-capacity auto 在 now 引擎里会把显存填到只剩 --kv-headroom-mib（默认 1 GiB）；
     # 老引擎的 auto 还会把 KV 上限卡在 max_context × max_concurrency。单并发时两者差很多。
     if str(values.get("kv_capacity") or "") == "auto" and concurrency == 1 and not is_set(
@@ -1684,6 +1695,8 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     qwen4_artifacts = {
         "q4": qwen4_artifact("qwen4-35b-a3b-q4-ninfer-v3.ninfer"),
         "q4v": qwen4_artifact("qwen4-35b-a3b-q4v-ninfer-v3.ninfer"),
+        # Unsloth UD-IQ4_XS 的块直拷版：专家更小、表是 IQ4_NL、带 proposal 头。
+        "iq4xs": qwen4_artifact("qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer"),
     }
     qwen4_common = dict(
         model_id="qwen4-35b-a3b",
@@ -1713,6 +1726,20 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 upstream_engine,
                 qwen4_artifacts["q4v"],
                 config="configs/qwen4-35b-a3b-4080s-vision.ini",
+                max_context=16384,
+                max_concurrency=2,
+                vision=True,
+                expert_residency="device",
+                ngram_residency="ram",
+                draft_tokens=7,
+                draft_min_p=0.6,
+                **qwen4_common,
+            ),
+            profile(
+                "Qwen4-35B-A3B IQ4_XS/IQ4_NL · 32 GB 卡（最快）",
+                upstream_engine,
+                qwen4_artifacts["iq4xs"],
+                config="configs/qwen4-35b-a3b-iq4xs.ini",
                 max_context=16384,
                 max_concurrency=2,
                 vision=True,

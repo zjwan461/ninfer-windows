@@ -115,6 +115,9 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             logbus.append(f"已清理 {len(removed)} 个改名或移除的内置预设", "launcher")
         if added:
             logbus.append(f"已导入 {len(added)} 个内置预设", "launcher")
+        forgotten = store.forget_missing_profile()
+        if forgotten:
+            logbus.append(f"上次选中的档案已不存在，已清除：{forgotten}", "launcher")
 
         last = store.settings.get("last_values") or {}
         host = str(last.get("host") or "127.0.0.1")

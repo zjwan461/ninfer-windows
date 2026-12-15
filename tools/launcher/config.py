@@ -1848,6 +1848,17 @@ class Store:
             return values
         return {**values, "engine_binary": engine}
 
+    def forget_missing_profile(self) -> str | None:
+        """``last_profile`` 指向已不存在的档案时清空，返回被清掉的名字。"""
+
+        name = self.settings.get("last_profile")
+        if not name:
+            return None
+        if name in self._profiles["profiles"]:
+            return None
+        self.update_settings({"last_profile": None})
+        return str(name)
+
     def list_profiles(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for name, entry in sorted(self._profiles["profiles"].items(), key=lambda kv: kv[0].lower()):

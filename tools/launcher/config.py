@@ -198,8 +198,8 @@ FIELDS: tuple[Field, ...] = (
     # ---------------------------------------------------------------- 模型
     Field(
         "engine_binary", "model", "引擎（ninfer-serve.exe）", kind="path", default="",
-        help="启动的子进程；界面载入时按 NINFER_SERVER → build → build-5060ti → build-4080s "
-             "→ build-4090 → dist 顺序探测本机产物，探测不到就留空，需要手动选择",
+        help="启动的子进程；界面载入时按 NINFER_SERVER → build-<本机架构> → build 顺序探测"
+             "本机产物，探测不到就留空，需要手动选择",
     ),
     Field(
         "artifact", "model", "模型文件（.ninfer）", kind="path", default="",
@@ -571,7 +571,7 @@ def engine_identity(engine_binary: str | None) -> str:
 
     1. 引擎同目录的 ``VERSION``（``dist/.../sm80-rtx4080s/VERSION`` → ``0.7.0-rtx4080s``）；
     2. ``dist/<包>/VERSION``（产品级标签 ``0.7.0-sm89``），且引擎确实位于该 dist 包内；
-    3. 都不匹配时退化为构建目录名（``build-4080s``），不臆造版本号。
+    3. 都不匹配时退化为构建目录名（``build-sm89``），不臆造版本号。
     """
 
     if not engine_binary:
@@ -619,12 +619,13 @@ def default_engine_binary() -> str:
     if env and Path(env).is_file():
         return str(Path(env))
 
-    candidates: list[Path] = [
-        REPO_ROOT / "build" / "apps" / "ninfer-serve.exe",
-        REPO_ROOT / "build-5060ti" / "apps" / "ninfer-serve.exe",
-        REPO_ROOT / "build-4080s" / "apps" / "ninfer-serve.exe",
-        REPO_ROOT / "build-4090" / "apps" / "ninfer-serve.exe",
-    ]
+    # 先按本机算力找对应构建（build-sm89 / build-sm120a），再退回任何已有的构建目录。
+    arch = gpu_arch(read_gpu_quick())
+    candidates: list[Path] = []
+    if arch:
+        candidates.append(REPO_ROOT / f"build-{arch}" / "apps" / "ninfer-serve.exe")
+    for name in ("build", "build-sm89", "build-sm120a"):
+        candidates.append(REPO_ROOT / name / "apps" / "ninfer-serve.exe")
     dist = REPO_ROOT / "dist"
     if dist.is_dir():
         try:
@@ -970,7 +971,12 @@ def resolve_config_path(path: str) -> str:
 def build_argv(values: dict[str, Any], engine_binary: str | None = None) -> list[str]:
     """参数字典 → 完整 argv（不含 shell 引号）。"""
 
-    binary = engine_binary or str(values.get("engine_binary") or "").strip()
+    # 预设不写引擎：调用方没给也没配时按本机架构解析，保证 argv[0] 永远是可执行路径。
+    binary = (
+        engine_binary
+        or str(values.get("engine_binary") or "").strip()
+        or default_engine_binary()
+    )
     argv: list[str] = [binary]
     artifact = expand_artifact(str(values.get("artifact") or "").strip())
     if artifact:
@@ -1070,6 +1076,9 @@ def normalize(values: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     rows, custom_errors = normalize_custom_args(values.get("custom_args"))
     out["custom_args"] = rows
     errors.extend(custom_errors)
+    # 预设不写死引擎：留空时按本机架构（build-sm89 / build-sm120a）解析。
+    if not str(out.get("engine_binary") or "").strip():
+        out["engine_binary"] = default_engine_binary()
     return out, errors
 
 
@@ -1245,15 +1254,20 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
 # --------------------------------------------------------------------- 预设
 
 
-#: 显卡型号关键字 → 预设的卡型后缀。先按名字精确认，认不出再按显存分档。
-_GPU_CARD_HINTS: tuple[tuple[str, str], ...] = (
-    ("5060", "5060Ti"),
-    ("5070", "5060Ti"),
-    ("4090", "4090"),
-    ("4080", "4080s"),
-)
-#: 预设家族，从新到旧；同一次建议优先挑最新的模型。
-_PRESET_FAMILIES: tuple[str, ...] = ("Bonsai2.5-27B VL", "Bonsai2-27B VL")
+#: 算力（compute capability）→ 引擎架构。发布只出 sm89（40 系）与 sm120a（50 系）。
+COMPUTE_CAP_TO_ARCH = {
+    "12.0": "sm120a",
+    "8.9": "sm89",
+    "8.6": "sm86",
+    "8.0": "sm80",
+    "7.5": "sm75",
+    "7.0": "sm70",
+    "6.1": "sm61",
+    "6.0": "sm60",
+}
+
+#: 本仓库实际发布的架构（build-sm89 / build-sm120a）。
+SHIPPED_ARCHS = ("sm89", "sm120a")
 
 
 # ---------------------------------------------------------------- 显存估算
@@ -1356,97 +1370,144 @@ def estimate_fit(
     return result
 
 
-def card_bucket(gpu: dict[str, Any] | None) -> str | None:
-    """从 nvidia-smi 的读数判断该用哪一档卡型预设。
+_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "value": None}
 
-    先按型号名精确认（4080/4090/5060 的 SM 数与显存差异是预设的全部依据）；名字认不出时按显存
-    归到**最接近且更保守**的一档：≤20 GiB 当作 16 GB 档，20-40 GiB 当作 24 GB 档，≥40 GiB 才用
-    32 GB 档——预设里上下文×并发是按显存算的，往上归类只会在启动时报显存不足。
+
+def read_gpu_quick(ttl: float = 30.0) -> dict[str, Any] | None:
+    """直接读一次 nvidia-smi 的算力与显存（带缓存）。
+
+    进程内的 ``process.read_gpu`` 有轮询线程；这里只要解析预设时的一个快照，所以在 config
+    里单独实现，避免循环导入。
     """
+
+    import time
+
+    now = time.time()
+    cached = _GPU_CACHE.get("value")
+    if cached is not None and now - float(_GPU_CACHE.get("ts") or 0.0) < ttl:
+        return cached
+    query = "name,compute_cap,memory.total,memory.used,utilization.gpu,temperature.gpu"
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        _GPU_CACHE.update({"ts": now, "value": None})
+        return None
+    lines = completed.stdout.decode("utf-8", "replace").strip().splitlines()
+    if completed.returncode != 0 or not lines:
+        _GPU_CACHE.update({"ts": now, "value": None})
+        return None
+    parts = [part.strip() for part in lines[0].split(",")]
+    value: dict[str, Any] | None
+    try:
+        value = {
+            "ok": True,
+            "name": parts[0],
+            "compute_cap": parts[1] if len(parts) > 1 else "",
+            "total_mib": float(parts[2]) if len(parts) > 2 else None,
+            "used_mib": float(parts[3]) if len(parts) > 3 else None,
+            "util_percent": float(parts[4]) if len(parts) > 4 else None,
+            "temp_c": float(parts[5]) if len(parts) > 5 else None,
+        }
+    except (TypeError, ValueError):
+        value = None
+    _GPU_CACHE.update({"ts": now, "value": value})
+    return value
+
+
+def gpu_arch(gpu: dict[str, Any] | None) -> str | None:
+    """从 nvidia-smi 的 compute_cap 判断引擎架构；读不到时按型号名兜底。"""
 
     if not gpu:
         return None
+    cap = str(gpu.get("compute_cap") or "").strip()
+    if cap in COMPUTE_CAP_TO_ARCH:
+        return COMPUTE_CAP_TO_ARCH[cap]
     name = str(gpu.get("name") or "").lower()
-    if not name and not gpu.get("ok"):
+    if not name:
         return None
-    for needle, card in _GPU_CARD_HINTS:
-        if needle in name:
-            return card
-    total = gpu.get("total_mib")
-    if total is None:
-        # 型号没认出来、显存也读不到：不猜，界面就保持原样。
-        return None
+    if "rtx 50" in name or "blackwell" in name:
+        return "sm120a"
+    if "rtx 40" in name or "rtx 30" in name or "ada" in name:
+        return "sm89"
+    return None
+
+
+def gpu_vram_gb(gpu: dict[str, Any] | None) -> int | None:
+    """显存 GiB（向下取整：32760 MiB → 31 GiB）。"""
+
     try:
-        total = float(total)
+        total = float((gpu or {}).get("total_mib"))
     except (TypeError, ValueError):
         return None
-    if total <= 20480:
-        return "5060Ti"
-    if total >= 40960:
-        return "4080s"
-    return "4090"
+    # 32760 MiB 是 32 GB 的卡：四舍五入到最近的 GiB，避免 31 把 32 GB 档全部滤掉。
+    return int(round(total / 1024)) if total > 0 else None
 
 
-#: 低于这个显存就不在预设的覆盖范围内（最小的一档按 16 GB 卡调的上下文×并发）。
-_PRESET_MEMORY_FLOOR_MIB = 12288.0
+def hardware_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
+    """把「架构 + 显存」交给界面：内置预设按这两条过滤，不再按显卡型号。"""
 
-
-def card_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
-    """把 ``card_bucket`` 的判断结果连同「是精确型号还是按显存猜的」一起交给界面。
-
-    界面据此决定要不要提示用户：预设是按卡型写死上下文/并发的，型号没认出来时那些值只是近似。
-    """
-
-    card = card_bucket(gpu)
-    info: dict[str, Any] = {"card": card, "exact": False, "note": None, "low_memory": False}
-    if not card:
-        if gpu and gpu.get("ok") is False:
-            info["note"] = "读不到显卡信息（nvidia-smi 不可用），内置预设全部显示"
+    arch = gpu_arch(gpu)
+    vram = gpu_vram_gb(gpu)
+    info: dict[str, Any] = {
+        "arch": arch,
+        "vram_gb": vram,
+        "supported": arch in SHIPPED_ARCHS,
+        "note": None,
+    }
+    name = str((gpu or {}).get("name") or "").strip() or "本机显卡"
+    if not gpu or gpu.get("ok") is False:
+        info["note"] = "读不到显卡信息（nvidia-smi 不可用），内置预设全部显示"
         return info
-    name = str((gpu or {}).get("name") or "").strip()
-    lowered = name.lower()
-    exact = any(needle in lowered for needle, _ in _GPU_CARD_HINTS)
-    info["exact"] = exact
-    try:
-        total_mib = float((gpu or {}).get("total_mib"))
-    except (TypeError, ValueError):
-        total_mib = None
-    if total_mib is not None and total_mib < _PRESET_MEMORY_FLOOR_MIB:
-        info["low_memory"] = True
+    if arch is None:
+        info["note"] = f"{name} 的算力读不出来，内置预设全部显示，请自行核对参数"
+        return info
+    if arch not in SHIPPED_ARCHS:
         info["note"] = (
-            f"{name or '本机显卡'} 只有 {total_mib / 1024:.0f} GiB 显存，低于预设覆盖范围"
-            f"（最小一档按 16 GB 卡设定），载入预设后需要自己调小 --max-context / --max-concurrency"
+            f"{name} 是 {arch}，本仓库只发布 sm89（40 系）与 sm120a（50 系）两份构建；"
+            "这个架构需要自己编译"
         )
-    elif not exact:
-        shown = name or "未知型号"
+    elif vram is not None and vram < 16:
         info["note"] = (
-            f"{shown} 不在预设覆盖范围内，已按显存归到 {card} 档；"
-            "上下文与并发可以先用，启动前建议核对"
+            f"{name} 只有 {vram} GiB 显存，低于预设最小一档（16 GB）；载入后需要自己调小上下文与并发"
         )
     return info
 
 
 def suggest_preset(
-    gpu: dict[str, Any] | None, available: Iterable[str]
+    gpu: dict[str, Any] | None, profiles: Iterable[dict[str, Any]]
 ) -> str | None:
-    """给这张卡推荐一个已存在的档案名；没有合适的返回 None（界面就保持原样）。"""
+    """按架构与显存挑一个内置预设：能装下的最大显存档，同档取名字最小的一个。"""
 
-    card = card_bucket(gpu)
-    if not card:
-        return None
-    names = set(available)
-    for family in _PRESET_FAMILIES:
-        candidate = f"{family} · {card}"
-        if candidate in names:
-            return candidate
-    return None
+    arch = gpu_arch(gpu)
+    vram = gpu_vram_gb(gpu)
+    best: tuple[int, str] | None = None
+    for profile in profiles:
+        if not profile.get("builtin"):
+            continue
+        wanted_arch = profile.get("arch")
+        if wanted_arch and arch and wanted_arch != arch:
+            continue
+        floor = profile.get("min_vram_gb")
+        if floor is not None and vram is not None and floor > vram:
+            continue
+        score = int(floor or 0)
+        name = str(profile.get("name") or "")
+        if best is None or (score, name) > (best[0], best[1]):
+            best = (score, name)
+    return best[1] if best else None
 
 
 def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
-    """仓库 ``start-*.bat`` 的等价档案（值逐字段对照脚本；三张卡、每个模型族的全部量化）。
+    """开箱可用的内置预设：按 **算力架构 + 显存档** 组织，不按显卡型号。
 
-    ``roots`` 是用户配置的模型目录（settings.models_roots）；它排在最前面，这样尚未下载的
-    artifact 会落到用户真正使用的目录，而不是仓库里的 ``out/``。
+    引擎不再按 SM 数特化（上游树里没有 NINFER_TARGET_SM_COUNT），同一架构一份二进制在运行时
+    按 device profile 选路由，所以预设只声明两件事：``arch``（None = 通用）与 ``min_vram_gb``
+    （低于这个显存的卡不显示）。界面据此过滤，不再解析名字里的型号。
     """
 
     search = [str(path) for path in (roots or []) if str(path).strip()]
@@ -1455,324 +1516,459 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         if fallback.lower() not in seen:
             search.append(fallback)
     roots = search or [str(REPO_ROOT / "models")]
-    engine_4080s = str(REPO_ROOT / "build-4080s" / "apps" / "ninfer-serve.exe")
-    engine_4090 = str(REPO_ROOT / "build-4090" / "apps" / "ninfer-serve.exe")
-    engine_5060ti = str(REPO_ROOT / "build-5060ti" / "apps" / "ninfer-serve.exe")
-    if not Path(engine_4080s).is_file():
-        engine_4080s = default_engine_binary()
-    if not Path(engine_4090).is_file():
-        engine_4090 = engine_4080s
-    if not Path(engine_5060ti).is_file():
-        engine_5060ti = default_engine_binary()
 
-    qwen = resolve_artifact("qwen3_8_27b_a8.ninfer", roots)
-    bonsai = resolve_artifact("bonsai2-27b.ninfer", roots)
-    bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
-    # 下载目录（DOWNLOAD_CATALOG）用的名字是 qwen3_8_27b_dspine.ninfer，旧档案曾用
-    # qwen3_8_27b_a8_dspine.ninfer；两个都认，否则预设会因为文件名对不上而消失。
-    dspine = resolve_artifact("qwen3_8_27b_dspine.ninfer", roots)
-    if not Path(dspine).is_file():
-        dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
-    gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer", roots)
-    gsq_xxs = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer", roots)
-    gsq_iq2 = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer", roots)
-    # 容器目录布局（<name>/<name>.ninfer）在 .bat 里是靠目录参数解析的，这里直接指向文件。
-    qwen = qwen if qwen.lower().endswith(".ninfer") else str(Path(qwen) / "qwen3_8_27b_a8.ninfer")
-    bonsai = bonsai if bonsai.lower().endswith(".ninfer") else str(Path(bonsai) / "bonsai2-27b.ninfer")
-    bonsai25 = (
-        bonsai25
-        if bonsai25.lower().endswith(".ninfer")
-        else str(Path(bonsai25) / "bonsai25-VL-MTP.ninfer")
-    )
-    dspine = (
-        dspine
-        if dspine.lower().endswith(".ninfer")
-        else str(Path(dspine) / Path(dspine).name)
-    )
-
-    base = {
-        "kv_capacity": "auto",
-        "kv_dtype": "rk4v4-e8",
-        "host": "127.0.0.1",
-        "port": 8080,
-        "default_max_tokens": 32768,
-        # 脚本都不传 --log-level（serve 的缺省就是 info）：预设也不该凭空多出一条，
-        # 否则「预设 == 脚本」这条不变式只在这一个字段上失效。
-        "log_level": None,
-    }
-
-    def profile(name: str, engine: str, artifact: str, **overrides: Any) -> dict[str, Any]:
-        values = default_values(engine)
-        values.update(base)
-        values["artifact"] = artifact
+    def profile(
+        label: str,
+        artifact: str,
+        *,
+        min_vram_gb: int | None = None,
+        arch: str | None = None,
+        **overrides: Any,
+    ) -> dict[str, Any]:
+        values = default_values(None)
+        # 引擎留空：载入/启动时按本机架构解析（build-sm89 / build-sm120a），
+        # 这样同一份预设换机器也能用。
+        values["engine_binary"] = ""
+        values["artifact"] = resolve_artifact(artifact, roots)
         values.update(overrides)
-        return {"name": name, "values": values}
+        tier = f"（≥{min_vram_gb} GB）" if min_vram_gb else ""
+        return {"name": f"{label}{tier}", "arch": arch, "min_vram_gb": min_vram_gb,
+                "values": values}
 
-    presets = [
+    presets: list[dict[str, Any]] = []
+
+    presets.append(
         profile(
-            "Qwen3.8-27B int8 · 4080s", engine_4080s, qwen,
-            model_id="qwen3.8-27b",
-            max_context=262144,
-            max_concurrency=2,
-            prefill_chunk=1024,
-            max_pending_requests=10,
-            pending_timeout_ms=600000,
-            spec="mtp",
-            draft_tokens=3,
-            lm_head_draft=True,
-            ngram_draft_tokens=15,
-            preserve_thinking=True,
-            device_state_slots=3,
-            host_state_slots=4,
-            host_kv_mib=4096,
-        ),
-        profile(
-            "Qwen3.8-27B int8 · 4090", engine_4090, qwen,
-            model_id="qwen3.8-27b",
-            max_context=100000,
-            max_concurrency=3,
-            prefill_chunk=1408,
-            max_pending_requests=10,
-            pending_timeout_ms=600000,
-            spec="mtp",
-            draft_tokens=3,
-            lm_head_draft=True,
-            ngram_draft_tokens=15,
-            preserve_thinking=True,
-            device_state_slots=3,
-            host_state_slots=4,
-            host_kv_mib=4096,
-        ),
-        profile(
-            "Bonsai2-27B VL · 4080s", engine_4080s, bonsai,
-            model_id="bonsai-27b",
-            max_context=262144,
-            max_concurrency=3,
-            prefill_chunk=1024,
+            "Bonsai2-27B VL",
+            "bonsai2-27b.ninfer",
+            min_vram_gb=32,
             default_max_tokens=65536,
             default_thinking_budget=32768,
-            spec="mtp",
             draft_tokens=2,
+            kv_dtype="rk4v4-e8",
             lm_head_draft=True,
-            ngram_draft_tokens=15,
-            vision=True,
-        ),
-        profile(
-            "Bonsai2-27B VL · 4090", engine_4090, bonsai,
-            model_id="bonsai-27b",
-            max_context=262144,
             max_concurrency=3,
-            prefill_chunk=1408,
+            max_context=262144,
+            model_id="bonsai-27b",
+            ngram_draft_tokens=15,
+            prefill_chunk=1024,
+            spec="mtp",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Bonsai2.5-27B VL",
+            "bonsai25-VL-MTP.ninfer",
+            min_vram_gb=32,
             default_max_tokens=65536,
             default_thinking_budget=32768,
-            spec="mtp",
             draft_tokens=2,
+            kv_dtype="rk4v4-e8",
             lm_head_draft=True,
+            max_concurrency=3,
+            max_context=262144,
+            model_id="bonsai25-27b",
             ngram_draft_tokens=15,
+            prefill_chunk=1024,
+            spec="mtp",
             vision=True,
-        ),
+        )
+    )
+
+    presets.append(
         profile(
-            "Bonsai2-27B VL · 5060Ti", engine_5060ti, bonsai,
+            "GSQ-RCO IQ2_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
+            min_vram_gb=32,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            max_context=262144,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1024,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
+            min_vram_gb=32,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            max_context=262144,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1024,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_XXS",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
+            min_vram_gb=32,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            max_context=262144,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1024,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen3.8-27B int8",
+            "qwen3_8_27b_a8.ninfer",
+            min_vram_gb=32,
+            default_max_tokens=32768,
+            device_state_slots=3,
+            draft_tokens=3,
+            host_kv_mib=4096,
+            host_state_slots=4,
+            kv_dtype="rk4v4-e8",
+            lm_head_draft=True,
+            max_context=262144,
+            max_pending_requests=10,
+            model_id="qwen3.8-27b",
+            ngram_draft_tokens=15,
+            pending_timeout_ms=600000,
+            prefill_chunk=1024,
+            preserve_thinking=True,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen3.8-27B int8 + DSpine",
+            "qwen3_8_27b_dspine.ninfer",
+            min_vram_gb=32,
+            default_max_tokens=32768,
+            device_state_slots=3,
+            draft_tokens=15,
+            host_kv_mib=4096,
+            host_state_slots=4,
+            kv_dtype="rk4v4-e8",
+            max_context=262144,
+            max_pending_requests=10,
+            model_id="qwen3.8-27b",
+            pending_timeout_ms=600000,
+            prefill_chunk=1024,
+            preserve_thinking=True,
+            spec="dspine",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen4-35B-A3B IQ4_XS/IQ4_NL",
+            "qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer",
+            min_vram_gb=32,
+            adaptive_mtp=True,
+            config="configs/qwen4-35b-a3b-iq4xs.ini",
+            default_max_tokens=2048,
+            draft_min_p=0.6,
+            draft_tokens=7,
+            expert_residency="device",
+            kv_dtype="int8",
+            max_context=16384,
+            model_id="qwen4-35b-a3b",
+            ngram_residency="ram",
+            port=8083,
+            spec="mtp",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen4-35B-A3B Q4/Q5",
+            "qwen4-35b-a3b-q4-ninfer-v3.ninfer",
+            min_vram_gb=32,
+            adaptive_mtp=True,
+            config="configs/qwen4-35b-a3b-4080s.ini",
+            default_max_tokens=2048,
+            draft_min_p=0.6,
+            draft_tokens=7,
+            expert_residency="device",
+            kv_dtype="int8",
+            max_context=16384,
+            model_id="qwen4-35b-a3b",
+            ngram_residency="ram",
+            port=8083,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen4-35B-A3B Q4/Q5 + Vision",
+            "qwen4-35b-a3b-q4v-ninfer-v3.ninfer",
+            min_vram_gb=32,
+            adaptive_mtp=True,
+            config="configs/qwen4-35b-a3b-4080s-vision.ini",
+            default_max_tokens=2048,
+            draft_min_p=0.6,
+            draft_tokens=7,
+            expert_residency="device",
+            kv_dtype="int8",
+            max_context=16384,
+            model_id="qwen4-35b-a3b",
+            ngram_residency="ram",
+            port=8083,
+            spec="mtp",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Bonsai2-27B VL",
+            "bonsai2-27b.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=65536,
+            default_thinking_budget=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            lm_head_draft=True,
+            max_concurrency=3,
+            max_context=262144,
             model_id="bonsai-27b",
+            ngram_draft_tokens=15,
+            prefill_chunk=1408,
+            spec="mtp",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Bonsai2.5-27B VL",
+            "bonsai25-VL-MTP.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=65536,
+            default_thinking_budget=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            lm_head_draft=True,
+            max_concurrency=3,
+            max_context=262144,
+            model_id="bonsai25-27b",
+            ngram_draft_tokens=15,
+            prefill_chunk=1408,
+            spec="mtp",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ2_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
             max_context=131072,
-            max_concurrency=2,
-            prefill_chunk=768,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1408,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            max_context=131072,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1408,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_XXS",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_dtype="rk4v4-e8",
+            max_context=131072,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=1408,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen3.8-27B int8",
+            "qwen3_8_27b_a8.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=32768,
+            device_state_slots=3,
+            draft_tokens=3,
+            host_kv_mib=4096,
+            host_state_slots=4,
+            kv_dtype="rk4v4-e8",
+            lm_head_draft=True,
+            max_concurrency=3,
+            max_context=100000,
+            max_pending_requests=10,
+            model_id="qwen3.8-27b",
+            ngram_draft_tokens=15,
+            pending_timeout_ms=600000,
+            prefill_chunk=1408,
+            preserve_thinking=True,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen3.8-27B int8 + DSpine",
+            "qwen3_8_27b_dspine.ninfer",
+            min_vram_gb=24,
+            default_max_tokens=32768,
+            device_state_slots=3,
+            draft_tokens=15,
+            host_kv_mib=4096,
+            host_state_slots=4,
+            kv_dtype="rk4v4-e8",
+            max_concurrency=3,
+            max_context=100000,
+            max_pending_requests=10,
+            model_id="qwen3.8-27b",
+            pending_timeout_ms=600000,
+            prefill_chunk=1408,
+            preserve_thinking=True,
+            spec="dspine",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Bonsai2-27B VL",
+            "bonsai2-27b.ninfer",
+            min_vram_gb=16,
             default_max_tokens=65536,
             default_thinking_budget=32768,
-            host_kv_mib=2048,
-            spec="mtp",
             draft_tokens=2,
+            host_kv_mib=2048,
+            kv_dtype="rk4v4-e8",
             lm_head_draft=True,
+            max_context=131072,
+            model_id="bonsai-27b",
             ngram_draft_tokens=15,
+            prefill_chunk=768,
+            spec="mtp",
             vision=True,
-        ),
-    ]
-    for card, engine, card_overrides in (
-        ("4080s", engine_4080s,
-         {"max_context": 262144, "max_concurrency": 3, "prefill_chunk": 1024}),
-        ("4090", engine_4090,
-         {"max_context": 262144, "max_concurrency": 3, "prefill_chunk": 1408}),
-        ("5060Ti", engine_5060ti,
-         {"max_context": 131072, "max_concurrency": 2, "prefill_chunk": 768,
-          "host_kv_mib": 2048}),
-    ):
-        presets.append(
-            profile(
-                f"Bonsai2.5-27B VL · {card}", engine, bonsai25,
-                model_id="bonsai25-27b",
-                default_max_tokens=65536,
-                default_thinking_budget=32768,
-                spec="mtp",
-                draft_tokens=2,
-                lm_head_draft=True,
-                ngram_draft_tokens=15,
-                vision=True,
-                **card_overrides,
-            )
         )
-    # 同一个 GSQ-RCO 产物有三种量化档（IQ3_S / IQ3_XXS / IQ2_S），组件完全相同，只是量化
-    # 激进程度不同；每档都在三张卡上给一份预设，否则界面里只有 IQ3_S 可选。
-    for quant, gsq_artifact in (
-        ("IQ3_S", gsq),
-        ("IQ3_XXS", gsq_xxs),
-        ("IQ2_S", gsq_iq2),
-    ):
-        for card, engine, card_overrides in (
-            ("4080s", engine_4080s,
-             {"max_context": 262144, "max_concurrency": 2, "prefill_chunk": 1024}),
-            ("4090", engine_4090,
-             {"max_context": 131072, "max_concurrency": 2, "prefill_chunk": 1408}),
-            # 16 GB: 49152 tokens at concurrency 2 with --spec mtp is the largest pairing measured to
-            # start (65536 needs 2.80 GiB of runtime reservation against 2.60 GiB free after the 12.13
-            # GiB artifact). Without speculation 81920 fits, and the automatic capacity mode reserves an
-            # extra 1 GiB of headroom that does not, so the token count is explicit here. 更小的量化
-            # 档沿用同一保守配对（没有在 16 GB 卡上实测过更大的上下文）。
-            ("5060Ti", engine_5060ti,
-             {"max_context": 49152, "max_concurrency": 2, "prefill_chunk": 768,
-              "kv_capacity": 49152}),
-        ):
-            # The artifact does carry the indexed proposal head, but on this 12 GiB trunk
-            # --lm-head-draft measured inside the run-to-run noise (45.8 -> 46.1 tok/s at one draft),
-            # so the preset leaves it off and spends the 0.33 GiB on context instead. Two drafts of the
-            # full-vocabulary MTP head measure best on prose.
-            presets.append(
-                profile(
-                    f"GSQ-RCO {quant} · {card}", engine, gsq_artifact,
-                    model_id="qwen3.8-27b-gsq-rco",
-                    kv_capacity=card_overrides.get("kv_capacity", "auto"),
-                    spec="mtp",
-                    draft_tokens=2,
-                    default_max_tokens=32768,
-                    **{k: v for k, v in card_overrides.items() if k != "kv_capacity"},
-                )
-            )
-    if Path(dspine).is_file():
-        # DSpine 只换 draft：目标权重与上面的 int8 产物相同（新产物从旧产物导入）。
-        presets.append(
-            profile(
-                "Qwen3.8-27B int8 + DSpine · 4080s", engine_4080s, dspine,
-                model_id="qwen3.8-27b",
-                max_context=262144,
-                max_concurrency=2,
-                prefill_chunk=1024,
-                max_pending_requests=10,
-                pending_timeout_ms=600000,
-                spec="dspine",
-                draft_tokens=15,
-                preserve_thinking=True,
-                device_state_slots=3,
-                host_state_slots=4,
-                host_kv_mib=4096,
-            )
-        )
-        presets.append(
-            profile(
-                "Qwen3.8-27B int8 + DSpine · 4090", engine_4090, dspine,
-                model_id="qwen3.8-27b",
-                max_context=100000,
-                max_concurrency=3,
-                prefill_chunk=1408,
-                max_pending_requests=10,
-                pending_timeout_ms=600000,
-                spec="dspine",
-                draft_tokens=15,
-                preserve_thinking=True,
-                device_state_slots=3,
-                host_state_slots=4,
-                host_kv_mib=4096,
-            )
-        )
-    # -- Qwen4-35B-A3B：走本仓库现用的上游引擎（build-4080s），配置见 configs/qwen4-*.ini --
-    upstream_engine = str(REPO_ROOT / "build-4080s" / "apps" / "ninfer-serve.exe")
-
-    def qwen4_artifact(filename: str) -> str:
-        """模型目录里找，其次 D:/models，最后落到首个配置目录（下载后会出现在那里）。"""
-        candidates = [Path(root) / filename for root in roots]
-        candidates.append(Path("E:/models") / filename)
-        candidates.append(Path("D:/models") / filename)
-        candidates.append(REPO_ROOT / "models" / filename)
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
-        return str(Path(roots[0]) / filename)
-
-    qwen4_artifacts = {
-        "q4": qwen4_artifact("qwen4-35b-a3b-q4-ninfer-v3.ninfer"),
-        "q4v": qwen4_artifact("qwen4-35b-a3b-q4v-ninfer-v3.ninfer"),
-        # Unsloth UD-IQ4_XS 的块直拷版：专家更小、表是 IQ4_NL、带 proposal 头。
-        "iq4xs": qwen4_artifact("qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer"),
-    }
-    qwen4_common = dict(
-        model_id="qwen4-35b-a3b",
-        port=8083,
-        kv_dtype="int8",
-        spec="mtp",
-        adaptive_mtp=True,
-        default_max_tokens=2048,
     )
-    presets.extend(
-        [
-            profile(
-                "Qwen4-35B-A3B Q4/Q5（32 GB 卡，专家进显存）",
-                upstream_engine,
-                qwen4_artifacts["q4"],
-                config="configs/qwen4-35b-a3b-4080s.ini",
-                max_context=16384,
-                max_concurrency=2,
-                expert_residency="device",
-                ngram_residency="ram",
-                draft_tokens=7,
-                draft_min_p=0.6,
-                **qwen4_common,
-            ),
-            profile(
-                "Qwen4-35B-A3B Q4/Q5 + Vision（32 GB 卡）",
-                upstream_engine,
-                qwen4_artifacts["q4v"],
-                config="configs/qwen4-35b-a3b-4080s-vision.ini",
-                max_context=16384,
-                max_concurrency=2,
-                vision=True,
-                expert_residency="device",
-                ngram_residency="ram",
-                draft_tokens=7,
-                draft_min_p=0.6,
-                **qwen4_common,
-            ),
-            profile(
-                "Qwen4-35B-A3B IQ4_XS/IQ4_NL（最快，32 GB 卡）",
-                upstream_engine,
-                qwen4_artifacts["iq4xs"],
-                config="configs/qwen4-35b-a3b-iq4xs.ini",
-                max_context=16384,
-                max_concurrency=2,
-                vision=True,
-                expert_residency="device",
-                ngram_residency="ram",
-                draft_tokens=7,
-                draft_min_p=0.6,
-                **qwen4_common,
-            ),
-            profile(
-                "Qwen4-35B-A3B Q4/Q5（16 GB 卡，专家放内存）",
-                upstream_engine,
-                qwen4_artifacts["q4"],
-                config="configs/qwen4-35b-a3b-16gb.ini",
-                max_context=8192,
-                max_concurrency=1,
-                expert_residency="host",
-                ngram_residency="ram",
-                draft_tokens=3,
-                draft_min_p=0.5,
-                **qwen4_common,
-            ),
-        ]
+
+    presets.append(
+        profile(
+            "Bonsai2.5-27B VL",
+            "bonsai25-VL-MTP.ninfer",
+            min_vram_gb=16,
+            default_max_tokens=65536,
+            default_thinking_budget=32768,
+            draft_tokens=2,
+            host_kv_mib=2048,
+            kv_dtype="rk4v4-e8",
+            lm_head_draft=True,
+            max_context=131072,
+            model_id="bonsai25-27b",
+            ngram_draft_tokens=15,
+            prefill_chunk=768,
+            spec="mtp",
+            vision=True,
+        )
     )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ2_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
+            min_vram_gb=16,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_capacity=49152,
+            kv_dtype="rk4v4-e8",
+            max_context=49152,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=768,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_S",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
+            min_vram_gb=16,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_capacity=49152,
+            kv_dtype="rk4v4-e8",
+            max_context=49152,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=768,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "GSQ-RCO IQ3_XXS",
+            "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
+            min_vram_gb=16,
+            default_max_tokens=32768,
+            draft_tokens=2,
+            kv_capacity=49152,
+            kv_dtype="rk4v4-e8",
+            max_context=49152,
+            model_id="qwen3.8-27b-gsq-rco",
+            prefill_chunk=768,
+            spec="mtp",
+        )
+    )
+
+    presets.append(
+        profile(
+            "Qwen4-35B-A3B Q4/Q5",
+            "qwen4-35b-a3b-q4-ninfer-v3.ninfer",
+            min_vram_gb=16,
+            adaptive_mtp=True,
+            config="configs/qwen4-35b-a3b-16gb.ini",
+            default_max_tokens=2048,
+            draft_min_p=0.5,
+            draft_tokens=3,
+            expert_residency="host",
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=8192,
+            model_id="qwen4-35b-a3b",
+            ngram_residency="ram",
+            port=8083,
+            spec="mtp",
+        )
+    )
+
     return presets
-
-
-# ---------------------------------------------------------------------- 存储
-
 
 class Store:
     """profiles 与 launcher 设置的 JSON 持久化（单进程、单写者，足够）。"""
@@ -1836,7 +2032,7 @@ class Store:
     def _fill_engine(self, values: dict[str, Any]) -> dict[str, Any]:
         """用本机当前配置补上为空的引擎路径。
 
-        引擎是机器级设置：内置预设里写的是仓库内的构建路径（``build-4080s/apps/...``），而本机
+        引擎是机器级设置：预设不写引擎，载入时按本机架构解析（``build-sm89`` / ``build-sm120a``），而本机
         引擎可能来自下载的 release——bootstrap 用 ``--engine`` 把它写进 settings，预设并不知道。
         档案里的引擎为空时不补，载入预设与「导出 .bat」都会带着一个空路径。
         """
@@ -1867,6 +2063,8 @@ class Store:
                 "name": name,
                 "values": self._fill_engine(values),
                 "builtin": bool(entry.get("builtin")),
+                "arch": entry.get("arch"),
+                "min_vram_gb": entry.get("min_vram_gb"),
                 "updated": entry.get("updated"),
                 "errors": errors,
             })
@@ -1879,7 +2077,14 @@ class Store:
         values, _ = normalize(entry.get("values") or {})
         return {"name": name, "values": self._fill_engine(values), "builtin": bool(entry.get("builtin"))}
 
-    def save_profile(self, name: str, values: dict[str, Any], builtin: bool = False) -> dict[str, Any]:
+    def save_profile(
+        self,
+        name: str,
+        values: dict[str, Any],
+        builtin: bool = False,
+        arch: str | None = None,
+        min_vram_gb: int | None = None,
+    ) -> dict[str, Any]:
         import datetime as _dt
 
         name = name.strip()
@@ -1889,11 +2094,20 @@ class Store:
         self._profiles["profiles"][name] = {
             "values": normalized,
             "builtin": builtin,
+            "arch": arch,
+            "min_vram_gb": min_vram_gb,
             "updated": _dt.datetime.now().isoformat(timespec="seconds"),
         }
         self._profiles["last"] = name
         self._write_json(self.profiles_path, self._profiles)
-        return {"name": name, "values": normalized, "builtin": builtin, "errors": errors}
+        return {
+            "name": name,
+            "values": normalized,
+            "builtin": builtin,
+            "arch": arch,
+            "min_vram_gb": min_vram_gb,
+            "errors": errors,
+        }
 
     def delete_profile(self, name: str) -> bool:
         if name not in self._profiles["profiles"]:
@@ -1919,12 +2133,8 @@ class Store:
         for name, entry in list(self._profiles["profiles"].items()):
             if not isinstance(entry, dict) or not entry.get("builtin") or name in keep:
                 continue
-            # 预设可能因为 artifact 暂时找不到而不出现在集合里（文件名/目录变化），
-            # 只要档案指向的权重还在盘上就别动它，避免把用户正在用的配置删掉。
-            values = entry.get("values") or {}
-            artifact = str(values.get("artifact") or "")
-            if artifact and Path(artifact).is_file():
-                continue
+            # 内置档案跟随代码：预设改名/合并后旧名字一律清掉。用户自己另存的档案
+            # （builtin=False）不在这里处理，永远不会被删。
             del self._profiles["profiles"][name]
             removed.append(name)
         if removed:
@@ -1943,7 +2153,13 @@ class Store:
             name = preset["name"]
             if name in self._profiles["profiles"] and not overwrite:
                 continue
-            self.save_profile(name, preset["values"], builtin=True)
+            self.save_profile(
+                name,
+                preset["values"],
+                builtin=True,
+                arch=preset.get("arch"),
+                min_vram_gb=preset.get("min_vram_gb"),
+            )
             added.append(name)
         # save_profile 会把 last 改成最后一个预设；首次导入时改为第一个，其余情况保持原值。
         if previous_last is not None:

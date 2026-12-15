@@ -459,9 +459,9 @@ function Get-EngineCandidates {
     $candidates += (Join-Path $RepoRoot 'ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'dist\*\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'build\apps\ninfer-serve.exe')
-    $candidates += (Join-Path $RepoRoot 'build-5060ti\apps\ninfer-serve.exe')
-    $candidates += (Join-Path $RepoRoot 'build-4080s\apps\ninfer-serve.exe')
-    $candidates += (Join-Path $RepoRoot 'build-4090\apps\ninfer-serve.exe')
+    # One build per compute architecture: sm89 (RTX 40) and sm120a (RTX 50).
+    $candidates += (Join-Path $RepoRoot 'build-sm89\apps\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'build-sm120a\apps\ninfer-serve.exe')
     return $candidates
 }
 

@@ -20,11 +20,12 @@
     visionAutoArmed: false,
     values: {},
     profiles: [],
-    //: 本机卡型（4080s / 4090 / 5060Ti）与「只看本机」开关：内置预设按卡型过滤，自己存的档案始终显示。
-    card: null,
-    //: 卡型是精确认出来的还是按显存归的档；不是精确型号时界面会提示核对参数。
-    cardNote: null,
-    cardLowMemory: false,
+    //: 本机算力架构（sm89 / sm120a / 其它）、显存 GiB 与「只看本机」开关：
+    //: 内置预设按「架构 + 显存」过滤，自己存的档案始终显示。
+    arch: null,
+    vramGb: null,
+    archSupported: true,
+    hardwareNote: null,
     showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
     profileName: null,
     status: null,
@@ -474,7 +475,7 @@
     if (!result.ok && result.note) {
       // 启动按钮旁只放一行，细节留到 title；状态行同步一份，免得用户只看日志区。
       $("#profile-status") &&
-        $("#profile-status").classList.toggle("warn", Boolean(result.note) && !state.cardNote);
+        $("#profile-status").classList.toggle("warn", Boolean(result.note) && !state.hardwareNote);
     }
   }
 
@@ -992,9 +993,10 @@
     try {
       const result = await api("/api/profiles");
       state.profiles = result.profiles;
-      state.card = result.card || null;
-      state.cardNote = result.card_note || null;
-      state.cardLowMemory = Boolean(result.card_low_memory);
+      state.arch = result.arch || null;
+      state.vramGb = result.vram_gb ?? null;
+      state.archSupported = result.arch_supported !== false;
+      state.hardwareNote = result.hardware_note || null;
       // 上次用过的档案优先；首次运行没有记录时用按显卡推荐的预设。
       const desired = result.last || result.suggested || "";
       renderProfileOptions(desired);
@@ -1016,22 +1018,24 @@
     }
   }
 
-  //: 内置预设的名字以「· <卡型>」结尾；自己保存的档案没有卡型，永远显示。
-  function presetCard(name) {
-    const at = name.lastIndexOf("·");
-    return at < 0 ? null : name.slice(at + 1).trim();
+  //: 内置预设自带 arch（null = 通用）与 min_vram_gb；自己保存的档案没有这两项，永远显示。
+  function profileFits(profile) {
+    if (!profile.builtin) return true;
+    if (profile.arch && state.arch && profile.arch !== state.arch) return false;
+    if (profile.min_vram_gb != null && state.vramGb != null && profile.min_vram_gb > state.vramGb) {
+      return false;
+    }
+    return true;
   }
 
   function visibleProfiles(keep = "") {
-    const card = state.card;
+    const knowsHardware = Boolean(state.arch || state.vramGb != null);
     return state.profiles.filter((profile) => {
       // 用户自己保存的档案：一律显示。
       if (!profile.builtin) return true;
-      if (state.showAllProfiles || !card) return true;
+      if (state.showAllProfiles || !knowsHardware) return true;
       if (profile.name === keep || profile.name === state.profileName) return true;
-      const preset = presetCard(profile.name);
-      // 不带卡型的内置预设（通用预设）也保留。
-      return preset === null || preset.toLowerCase() === String(card).toLowerCase();
+      return profileFits(profile);
     });
   }
 
@@ -1047,9 +1051,11 @@
     }
     // 当前/上次使用的档案即使被过滤掉也要留在列表里，否则会悄悄丢掉选择。
     if (keep && ![...select.options].some((option) => option.value === keep)) {
+      const kept = state.profiles.find((profile) => profile.name === keep);
+      const label = kept && kept.builtin && !profileFits(kept) ? "（不适用本机）" : "";
       const option = document.createElement("option");
       option.value = keep;
-      option.textContent = `${keep}（其他卡）`;
+      option.textContent = `${keep}${label}`;
       select.appendChild(option);
     }
     if (keep) select.value = keep;
@@ -1058,10 +1064,9 @@
     const scope = $("#btn-profile-scope");
     if (scope) {
       scope.textContent = state.showAllProfiles ? "只看本机" : "显示全部";
-      scope.disabled = !state.card;
-      scope.title = state.card
-        ? `内置预设按本机卡型（${state.card}）过滤，自己保存的档案始终显示`
-        : "未识别本机显卡，内置预设全部显示";
+      scope.disabled = !(state.arch || state.vramGb != null);
+      const local = [state.arch || "未知架构", state.vramGb != null ? `${state.vramGb} GB` : "显存未知"];
+      scope.title = `内置预设按本机硬件（${local.join(" / ")}）过滤，自己保存的档案始终显示`;
     }
   }
 
@@ -1072,14 +1077,14 @@
     if (shown < total) {
       const hidden = state.profiles.filter(
         (profile) => !visibleProfiles().some((visible) => visible.name === profile.name));
-      const cards = [...new Set(hidden.map((profile) => presetCard(profile.name)).filter(Boolean))];
-      text += ` · 已隐藏 ${total - shown} 个其他卡型的预设`;
-      if (cards.length) text += `（${cards.join("/")}）`;
+      const arches = [...new Set(hidden.map((profile) => profile.arch).filter(Boolean))];
+      text += ` · 已隐藏 ${total - shown} 个不适用本机的预设`;
+      if (arches.length) text += `（${arches.join("/")}）`;
     }
-    if (state.cardNote) text += ` · ${state.cardNote}`;
+    if (state.hardwareNote) text += ` · ${state.hardwareNote}`;
     if (extra) text += ` · ${extra}`;
     $("#profile-status").textContent = text;
-    $("#profile-status").classList.toggle("warn", Boolean(state.cardNote));
+    $("#profile-status").classList.toggle("warn", Boolean(state.hardwareNote));
   }
 
   function toggleProfileScope() {

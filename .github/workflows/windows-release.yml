@@ -1,0 +1,168 @@
+name: Windows release
+
+# Builds one Windows archive per compute architecture - sm89 (the RTX 40 series) and sm120a (the
+# RTX 50 series) - and attaches both to a `v*` tag or uploads them as artifacts on demand.
+#
+# There is deliberately no per-card build. The engine no longer specializes by SM count (the
+# upstream tree has no NINFER_TARGET_SM_COUNT): one binary per architecture selects the card's
+# device profile at run time, so a 4080 SUPER and a 4090 share the sm89 archive, and a 5060 Ti and
+# a 5090 share the sm120a one. The launcher picks presets by architecture plus VRAM.
+#
+# The hosted runner has no GPU, so these jobs prove the tree configures, compiles and links for
+# each architecture; kernel correctness still comes from running the result on a card.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Assemble the release archives and upload them as artifacts
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # 13.x is the line this fork is validated on (13.4); sm120a needs 13.1 or newer.
+  CUDA_VERSION: 13.4.0
+  VCPKG_INSTALLED_DIR: ${{ github.workspace }}\vcpkg_installed
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per shipped architecture: the CMake architecture string and the archive label.
+        include:
+          - arch: '89'
+            label: sm89
+          - arch: '120a'
+            label: sm120a
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report free disk space
+        shell: pwsh
+        run: Get-PSDrive C | Select-Object @{ Name = 'FreeGB'; Expression = { [math]::Round($_.Free / 1GB, 1) } }
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          # The full local installer is slower than the network stub but does not depend on the
+          # stub's component list, which the action only partly supports on Windows.
+          method: local
+
+      # The image does not run a VS developer prompt, so cl.exe is not on PATH and nvcc fails with
+      # "Cannot find compiler 'cl.exe'". This also keeps MinGW (present on the image) from being
+      # picked as the C/CXX compiler.
+      - name: Set up the MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          (Get-Command cl).Source
+          nvcc --version
+          cmake --version
+          ninja --version
+
+      # The manifest pins the vcpkg baseline; checking vcpkg out at that revision keeps the
+      # ffmpeg/zstd/zlib binaries reproducible.
+      - name: Resolve the pinned vcpkg revision
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          "baseline=$baseline" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.baseline }}
+          path: .vcpkg
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: .\.vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Prepare the vcpkg binary cache directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-${{ runner.os }}-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-${{ steps.vcpkg.outputs.baseline }}-
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$($env:VCPKG_DEFAULT_BINARY_CACHE),readwrite"
+          cmake -S . -B build-${{ matrix.label }} -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} `
+            "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_CUDA_HOST_COMPILER=cl `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
+            -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON
+          if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build-${{ matrix.label }} -j 4 --target ninfer ninfer-serve
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
+      - name: Package the archive
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
+        shell: pwsh
+        run: |
+          $env:NINFER_BUILD_ROOT = "$pwd/build-${{ matrix.label }}"
+          & .\scripts\package-release.ps1
+          if (-not $?) { throw 'packaging failed' }
+          Get-ChildItem dist -File | Select-Object Name, Length
+
+      - name: Upload the archive
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ninfer-windows-${{ matrix.label }}-${{ github.sha }}
+          path: |
+            dist/*.7z
+            dist/SHA256SUMS-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach the archive to the tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $assets = Get-ChildItem dist -File | Where-Object { $_.Name -like '*.7z' -or $_.Name -like 'SHA256SUMS*.txt' }
+          if ($assets.Count -eq 0) { throw 'no release assets were produced' }
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "could not create release $tag" }
+          }
+          gh release upload $tag $assets.FullName --clobber
+          if ($LASTEXITCODE -ne 0) { throw "could not upload assets for $tag" }

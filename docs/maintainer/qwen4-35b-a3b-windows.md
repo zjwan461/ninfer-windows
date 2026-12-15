@@ -16,7 +16,7 @@ D:\workspaces\c\vcpkg\vcpkg.exe install zstd --triplet=x64-windows
 ```bat
 cmake -DNINFER_MEDIA_SOURCES_DIR=<repo>\third_party\media-sources -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake\FetchMediaSources.cmake
 
-cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+cmake -S . -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_CUDA_ARCHITECTURES=89 ^
   -DNINFER_VCPKG_TREE=<带 FFmpeg 的 vcpkg 树> ^
   -DCMAKE_PREFIX_PATH=D:/workspaces/c/vcpkg/installed/x64-windows ^
@@ -24,7 +24,7 @@ cmake -S . -B build-4080s -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON ^
   -DCMAKE_CUDA_COMPILER=<CUDA v13.4>\bin\nvcc.exe
 
-cmake --build build-4080s -j 16 --target ninfer-serve ninfer
+cmake --build build-sm89 -j 16 --target ninfer-serve ninfer
 ```
 
 ## 2. 转换权重
@@ -45,7 +45,7 @@ D:\ComfyUI\.venv\Scripts\python.exe -m tools.convert --model D:\models\Qwen4-35B
 ## 3. 运行
 
 ```bat
-build-4080s\apps\ninfer-serve.exe D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer ^
+build-sm89\apps\ninfer-serve.exe D:\models\qwen4-35b-a3b-q4-ninfer-v3.ninfer ^
   --config configs\qwen4-35b-a3b-4080s.ini --adaptive-mtp
 ```
 
@@ -83,8 +83,8 @@ A2 6,039 tokens  cache 99.6% TTFT 157 ms   total 462 ms
 `feat/qwen4-upstream-engine` 分支（从 main 拉出、覆盖上游代码）在本机构建并运行：
 
 ```
-build-4080s\apps\ninfer-serve.exe  241 MB
-build-4080s\apps\ninfer.exe        239 MB
+build-sm89\apps\ninfer-serve.exe  241 MB
+build-sm89\apps\ninfer.exe        239 MB
 weights ready | 20.7 GiB | 3m 8.4s
 engine | experts in device memory, n-gram table in RAM (19836 MiB)
 capacity | KV 32,768 tokens, int8 | runtime 1.10 GiB | free 8.44 GiB
@@ -128,7 +128,7 @@ E:\models\qwen4-35b-a3b-q4v-ninfer-v3.ninfer   40.9 GB   （组件 text/mtp/ngra
 - 三个 Qwen4 预设：32 GB 卡（专家进显存）、32 GB + Vision、16 GB 卡（专家放内存，配
   `configs/qwen4-35b-a3b-16gb.ini`）；artifact 会在模型目录与 `D:/models` 之间自动找到。
 
-自检：预设产出的每个开关都能在 `build-4080s\apps\ninfer-serve.exe --help` 里找到，`py_compile` 通过。
+自检：预设产出的每个开关都能在 `build-sm89\apps\ninfer-serve.exe --help` 里找到，`py_compile` 通过。
 
 ### 注意：上游自带 qwen4 配置用的是他们发布的 artifact
 
@@ -377,3 +377,50 @@ launcher 的档案下拉框按**卡型过滤内置预设**：前端 `presetCard(
 
 现在启动时会调 `forget_missing_profile()`：`last_profile` 指向的档案不存在就置空并记一行日志，
 前端不再补占位选项。
+## 13. 架构化改造：不再按显卡型号（2026-12-15）
+
+上游树里**没有 `NINFER_TARGET_SM_COUNT`**（按 SM 数特化编译），一份二进制在运行时按 device
+profile 选路由（日志：`device profile nvidia-geforce-rtx-4080-super-sm89: 159 routed keys`）。
+所以"每张卡一个构建"没有再存在的理由，整条链路改成按 **算力架构 + 显存档**：
+
+### 构建目录
+
+| 旧 | 新 | 说明 |
+|---|---|---|
+| `build-4080s` | **`build-sm89`** | 40 系（4080 SUPER / 4090 / 4070 …）通用 |
+| `build-4090` | 取消 | 与 sm89 同一份 |
+| `build-5060ti` | **`build-sm120a`** | 50 系（5060 Ti / 5080 / 5090 …）通用 |
+
+重命名已有构建树后 CMake 会报 `CMakeCache.txt directory ... is different`；直接把缓存里的旧路径
+改一遍也会破坏第三方头文件，**正确做法是重新 configure**（本机约 20 分钟）：
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S . -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 ^
+  -DNINFER_VCPKG_TREE=D:/vcpkg-tree-4080s/x64-windows ^
+  -DCMAKE_PREFIX_PATH=D:/workspaces/c/vcpkg/installed/x64-windows ^
+  -DPython3_EXECUTABLE=D:\conda\envs\dc\python.exe -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON ^
+  -DCMAKE_CUDA_COMPILER="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\nvcc.exe"
+cmake --build build-sm89 -j 16 --target ninfer-serve ninfer
+```
+
+### launcher：按「架构 + 显存」选预设
+
+- 探测：`nvidia-smi --query-gpu=name,compute_cap,memory.total` → `compute_cap 8.9 → sm89`、
+  `12.0 → sm120a`；显存四舍五入到 GiB（32760 MiB → 32 GB，向下取整会漏掉 32 GB 档）。
+- 预设自带两个字段：`arch`（`None` = 通用）与 `min_vram_gb`；名字里不再出现任何型号，
+  只用显存档：`Qwen4-35B-A3B IQ4_XS/IQ4_NL（≥32 GB）`、`GSQ-RCO IQ3_S（≥16 GB）` …
+- 过滤在前端 `profileFits()` 里做（结构化字段，不再解析 "·" 后缀）；"显示全部"仍然可用。
+- 预设**不写引擎**：`normalize()` 留空时按本机架构解析 `build-sm89` / `build-sm120a`，探测不到再退回
+  `build`。
+- 推荐项 `suggest_preset()` 按"能装下的最大显存档"挑。
+
+### CI
+
+| workflow | 触发 | 内容 |
+|---|---|---|
+| `checks.yml` | push main / PR | Python 编译、`tests/launcher`、PS1 语法（无 GPU） |
+| `windows-release.yml` | `v*` tag / 手动 | 矩阵 `89` / `120a`，vcpkg（`vcpkg.json` 固定 baseline）+ `scripts/package-release.ps1` 产两个包 |
+
+包名由上游脚本生成：`ninfer-windows-x64-cuda13.4-sm89-<rev>.7z` 与 `…-sm120a-<rev>.7z`，
+不再有 `rtx4080s` / `rtx5060ti` 这类卡名。

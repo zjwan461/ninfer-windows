@@ -1,0 +1,130 @@
+"""Launcher logic that must not regress: hardware detection, preset tiers, config checks.
+
+These tests are GPU-free: they feed `nvidia-smi` shaped dictionaries into the pure helpers and
+exercise the preset table. The card-model era is over - presets are selected by compute architecture
+plus VRAM, so the assertions below pin that contract.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+
+from launcher import config  # noqa: E402
+
+
+def gpu(name="NVIDIA GeForce RTX 4080 SUPER", cap="8.9", total=32760.0, ok=True):
+    return {"ok": ok, "name": name, "compute_cap": cap, "total_mib": total}
+
+
+def test_arch_comes_from_compute_cap():
+    assert config.gpu_arch(gpu(cap="8.9")) == "sm89"
+    assert config.gpu_arch(gpu("NVIDIA GeForce RTX 5060 Ti", "12.0", 16311.0)) == "sm120a"
+    assert config.gpu_arch(gpu("Tesla V100", "7.0", 16384.0)) == "sm70"
+
+
+def test_arch_falls_back_to_the_name_when_the_driver_omits_the_capability():
+    assert config.gpu_arch(gpu("NVIDIA GeForce RTX 5090", "", 32760.0)) == "sm120a"
+    assert config.gpu_arch(gpu("NVIDIA GeForce RTX 4070", "", 12282.0)) == "sm89"
+    assert config.gpu_arch(gpu("Some Accelerator", "", 8192.0)) is None
+
+
+def test_vram_rounds_to_the_nearest_gib():
+    # 32760 MiB is a 32 GB card; flooring to 31 would hide every >=32 GB preset.
+    assert config.gpu_vram_gb(gpu(total=32760.0)) == 32
+    assert config.gpu_vram_gb(gpu(total=16311.0)) == 16
+    assert config.gpu_vram_gb(gpu(total=None)) is None
+
+
+def test_hardware_info_flags_an_architecture_without_a_build():
+    info = config.hardware_info(gpu("Tesla V100", "7.0", 16384.0))
+    assert info["arch"] == "sm70"
+    assert info["supported"] is False
+    assert "sm89" in info["note"] and "sm120a" in info["note"]
+
+
+def test_hardware_info_is_quiet_for_a_supported_card():
+    info = config.hardware_info(gpu())
+    assert info == {"arch": "sm89", "vram_gb": 32, "supported": True, "note": None}
+
+
+def test_hardware_info_survives_a_missing_gpu():
+    info = config.hardware_info({"ok": False})
+    assert info["arch"] is None
+    assert info["note"]
+
+
+@pytest.fixture(scope="module")
+def presets():
+    return config.builtin_presets(["E:/models", "D:/models"])
+
+
+def test_presets_are_selected_by_architecture_and_vram_not_card_models(presets):
+    names = [preset["name"] for preset in presets]
+    assert len(names) == len(set(names)), "preset names must be unique"
+    for name in names:
+        lowered = name.lower()
+        for card in ("4080s", "4090", "5060ti", "4090d"):
+            assert card not in lowered, f"{name!r} still names a card model"
+    for preset in presets:
+        assert preset.get("min_vram_gb") in (16, 24, 32, None), preset["name"]
+        assert preset.get("arch") in (None, "sm89", "sm120a"), preset["name"]
+        assert preset["values"].get("artifact"), preset["name"]
+
+
+def test_every_preset_carries_its_own_engine_choice(presets):
+    # Presets leave the engine empty on purpose; the launcher resolves it per architecture.
+    for preset in presets:
+        assert not str(preset["values"].get("engine_binary") or "").strip(), preset["name"]
+
+
+def test_suggest_preset_prefers_the_largest_tier_that_fits():
+    entries = [
+        {"name": "small", "builtin": True, "arch": None, "min_vram_gb": 16},
+        {"name": "big", "builtin": True, "arch": None, "min_vram_gb": 32},
+        {"name": "huge", "builtin": True, "arch": None, "min_vram_gb": 48},
+        {"name": "mine", "builtin": False, "arch": None, "min_vram_gb": 48},
+    ]
+    assert config.suggest_preset(gpu(total=32760.0), entries) == "big"
+    assert config.suggest_preset(gpu(total=16311.0), entries) == "small"
+
+
+def test_suggest_preset_skips_other_architectures():
+    entries = [
+        {"name": "sm120-only", "builtin": True, "arch": "sm120a", "min_vram_gb": 16},
+        {"name": "any", "builtin": True, "arch": None, "min_vram_gb": 16},
+    ]
+    assert config.suggest_preset(gpu(), entries) == "any"
+
+
+def test_validate_rejects_a_bom_prefixed_config(tmp_path):
+    bom_config = tmp_path / "bom.ini"
+    bom_config.write_bytes(b"\xef\xbb\xbfmodel = x.ninfer\n")
+    values = config.default_values(None)
+    values["config"] = str(bom_config)
+    errors, _ = config.validate(config.normalize(values)[0])
+    assert any("BOM" in error for error in errors)
+
+
+def test_validate_clean_config_passes(tmp_path):
+    clean = tmp_path / "clean.ini"
+    clean.write_bytes(b"model = x.ninfer\n")
+    model = tmp_path / "x.ninfer"
+    model.write_bytes(b"")
+    values = config.default_values(None)
+    values["config"] = str(clean)
+    values["artifact"] = str(model)
+    errors, _ = config.validate(config.normalize(values)[0])
+    assert errors == []
+
+
+def test_host_experts_require_one_lane():
+    values = config.default_values(None)
+    values["expert_residency"] = "host"
+    values["max_concurrency"] = 2
+    errors, _ = config.validate(config.normalize(values)[0])
+    assert any("max-concurrency 1" in error for error in errors)

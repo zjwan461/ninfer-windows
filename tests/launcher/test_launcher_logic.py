@@ -115,7 +115,12 @@ def test_validate_clean_config_passes(tmp_path):
     clean.write_bytes(b"model = x.ninfer\n")
     model = tmp_path / "x.ninfer"
     model.write_bytes(b"")
+    # The CI runner has no build tree, so default_engine_binary() finds nothing and validate()
+    # would report a missing engine. Pin one so the test only exercises the config check.
+    engine = tmp_path / "ninfer-serve.exe"
+    engine.write_bytes(b"")
     values = config.default_values(None)
+    values["engine_binary"] = str(engine)
     values["config"] = str(clean)
     values["artifact"] = str(model)
     errors, _ = config.validate(config.normalize(values)[0])

@@ -29,8 +29,9 @@ permissions:
   contents: write
 
 env:
-  # 13.x is the line this fork is validated on (13.4); sm120a needs 13.1 or newer.
-  CUDA_VERSION: 13.4.0
+  # 13.3.1 is the newest release Jimver/cuda-toolkit can install on Windows and the line this fork
+  # is validated on (13.4 locally); sm120a needs 13.1 or newer, and 13.2.0/13.2.1 are excluded.
+  CUDA_VERSION: 13.3.1
   VCPKG_INSTALLED_DIR: ${{ github.workspace }}\vcpkg_installed
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
 

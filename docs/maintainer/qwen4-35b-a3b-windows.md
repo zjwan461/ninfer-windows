@@ -351,3 +351,19 @@ launcher 的档案下拉框按**卡型过滤内置预设**：前端 `presetCard(
 和 `/api/profiles/presets` 会调用 `prune_builtin_profiles()`，把 `builtin=True` 但已不在代码集合中的
 条目标掉（用户自己另存的 `builtin=False` 档案不受影响）。本轮清理后 Qwen4 相关档案从 6 条降为 4 条，
 顺带移除了两条指向已删除 `out/qwen4_35b_a3b_q4e_q8.ninfer` 的旧档案。
+### 补充：DSpine 预设消失的两个原因（2026-12-15）
+
+现象：`Qwen3.8-27B int8 + DSpine · 4080s` 从档案下拉框里消失了。
+
+1. **文件名对不上**：预设里解析的是 `qwen3_8_27b_a8_dspine.ninfer`，而下载目录与磁盘上的文件叫
+   `qwen3_8_27b_dspine.ninfer`（在 `E:\models\hf_qwen3_8_27b_a8_dspine\` 下，19.22 GB）。
+   `resolve_artifact` 找不到就把路径退回到 `<root>/<name>`，于是 `Path(dspine).is_file()` 为假，
+   这两个预设根本不会被生成。
+   现在两个名字都认：先找 `qwen3_8_27b_dspine.ninfer`，没有再退回旧名，并且容器目录归一化用实际
+   解析到的文件名。
+
+2. **我加的清理逻辑太激进**：`prune_builtin_profiles()` 会把"不在当前预设集合里"的内置档案删掉；
+   预设因为上面第 1 点临时不出现时，正在用的档案就被误删了。
+   现在只有**权重文件已经不在盘上**的内置档案才会被清理，条件性缺席的预设不会再连带删掉档案。
+
+修复后预设数 21 → 23（DSpine 的 4080s / 4090 两条回来了），档案同样回到 23 条。

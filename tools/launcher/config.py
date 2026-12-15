@@ -1468,7 +1468,11 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     qwen = resolve_artifact("qwen3_8_27b_a8.ninfer", roots)
     bonsai = resolve_artifact("bonsai2-27b.ninfer", roots)
     bonsai25 = resolve_artifact("bonsai25-VL-MTP.ninfer", roots)
-    dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
+    # 下载目录（DOWNLOAD_CATALOG）用的名字是 qwen3_8_27b_dspine.ninfer，旧档案曾用
+    # qwen3_8_27b_a8_dspine.ninfer；两个都认，否则预设会因为文件名对不上而消失。
+    dspine = resolve_artifact("qwen3_8_27b_dspine.ninfer", roots)
+    if not Path(dspine).is_file():
+        dspine = resolve_artifact("qwen3_8_27b_a8_dspine.ninfer", roots)
     gsq = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer", roots)
     gsq_xxs = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer", roots)
     gsq_iq2 = resolve_artifact("Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer", roots)
@@ -1483,7 +1487,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     dspine = (
         dspine
         if dspine.lower().endswith(".ninfer")
-        else str(Path(dspine) / "qwen3_8_27b_a8_dspine.ninfer")
+        else str(Path(dspine) / Path(dspine).name)
     )
 
     base = {
@@ -1902,9 +1906,16 @@ class Store:
 
         removed: list[str] = []
         for name, entry in list(self._profiles["profiles"].items()):
-            if isinstance(entry, dict) and entry.get("builtin") and name not in keep:
-                del self._profiles["profiles"][name]
-                removed.append(name)
+            if not isinstance(entry, dict) or not entry.get("builtin") or name in keep:
+                continue
+            # 预设可能因为 artifact 暂时找不到而不出现在集合里（文件名/目录变化），
+            # 只要档案指向的权重还在盘上就别动它，避免把用户正在用的配置删掉。
+            values = entry.get("values") or {}
+            artifact = str(values.get("artifact") or "")
+            if artifact and Path(artifact).is_file():
+                continue
+            del self._profiles["profiles"][name]
+            removed.append(name)
         if removed:
             if self._profiles.get("last") in removed:
                 self._profiles["last"] = None

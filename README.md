@@ -1,3 +1,71 @@
+# NInfer for Windows — sm89 / sm120a
+
+[![Windows release](https://github.com/zjwan461/ninfer-windows/actions/workflows/windows-release.yml/badge.svg)](https://github.com/zjwan461/ninfer-windows/actions/workflows/windows-release.yml)
+
+这个仓库是 [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all) 的 **Windows 分支**：
+引擎代码跟随上游（`git log` 里 `vendor drop` 之后基本都是上游内容），本 fork 负责的是
+**Windows 构建、WebUI 启动器、量化产物与预编译发布**。
+
+只交付 Windows：没有 Linux 构建，没有容器镜像，也没有上游那套对象缓存/分片编译流水线。
+
+## 本 fork 自己的东西
+
+| 内容 | 位置 | 说明 |
+|---|---|---|
+| **启动器（WebUI）** | [`tools/launcher/`](tools/launcher) | ~7k 行，配置/下载/日志/监控/测试；按 **算力架构 + 显存** 选预设，不按显卡型号 |
+| **预编译发布** | [Releases](https://github.com/zjwan461/ninfer-windows/releases) | `ninfer-windows-x64-cuda13.4-sm89-<rev>.7z`（40 系）、`…-sm120a-<rev>.7z`（50 系） |
+| **Windows 构建与发布** | [`.github/workflows/`](.github/workflows) | `checks.yml`（无 GPU 回归）+ `windows-release.yml`（两个架构各一个包） |
+| **Qwen4-35B-A3B 落地记录** | [`docs/maintainer/qwen4-35b-a3b-windows.md`](docs/maintainer/qwen4-35b-a3b-windows.md) | 转换、参数、实测、踩坑，23 节 |
+| **发布流程** | [`docs/maintainer/release-process.md`](docs/maintainer/release-process.md) | 两个架构、打包、本地等价命令 |
+| **模型卡 / 性能记录** | [`model-cards/`](model-cards)、[`docs/performance/`](docs/performance) | 早前发布的 27B / 35B 产物 |
+
+## 快速开始
+
+下载对应架构的 release，解压后：
+
+```bat
+start-launcher.bat
+```
+
+界面里选预设（`Qwen4-35B-A3B IQ4_XS/IQ4_NL（≥32 GB）` 之类），点启动即可。启动器会自动识别
+本机算力（sm89 / sm120a）与显存，按需收起不适用的预设。
+
+自己构建（需要 MSVC 2022 + CUDA 12.8+，`120a` 需要 13.1+）：
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S . -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 ^
+  -DCMAKE_TOOLCHAIN_FILE=<vcpkg>\scripts\buildsystems\vcpkg.cmake ^
+  -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_CUDA_HOST_COMPILER=cl ^
+  -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON
+cmake --build build-sm89 -j 16 --target ninfer ninfer-serve
+```
+
+## 我们发布的权重
+
+| 仓库 | 大小 | 特点 |
+|---|---:|---|
+| [`zjwan461/Qwen4-35B-A3B-NInfer`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer) | 43.94 GB | 自 safetensors 转的 Q4/Q5 专家 + fp8 表，带视觉，单文件 |
+| [`zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 33.16 GB | Unsloth UD-IQ4_XS 块直拷 + IQ4_NL 表 + proposal 头，4080 SUPER 上 **240–265 tok/s** |
+
+## 文档从哪读
+
+- **引擎内部、支持的模型、CLI 与 API**：本文件下方是上游 README 原文（`docs/` 里所有
+  `../README.md` 链接都指向这里），也可以直接看[上游仓库](https://github.com/iamwavecut/ninfer-all)；
+- **Windows 相关的实际经验**：`docs/maintainer/qwen4-35b-a3b-windows.md`（Qwen4 全流程）、
+  `docs/maintainer/release-process.md`（发布）、`docs/launcher.md`（启动器）；
+- **文档总索引**：[`docs/README.md`](docs/README.md)。
+
+## 归属
+
+引擎、Artifact 格式与转换器来自上游 NInfer（Neroued / `iamwavecut`），本仓库保留其提交历史与
+LICENSE。本 fork 的改动集中在 Windows 工具链、启动器、CI 与 Qwen4 产物的适配，逐条写在
+`git log` 与上述文档里。
+
+---
+
+# 以下为上游 README 原文（engine reference）
+
 # NInfer-all
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,

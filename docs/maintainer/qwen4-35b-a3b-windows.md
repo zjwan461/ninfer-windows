@@ -312,7 +312,7 @@ python -m tools.convert --model D:\models\Qwen4-35B-A3B ^
 engine | Qwen4-35B-A3B: MTP speculative decoding, 7 drafts a round, through the proposal head
 ```
 
-已发布到 <https://huggingface.co/zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3>（独立仓库，q4v 仓库保持不动）。
+已发布到 <https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer>（与 q4v 同仓库，文件名 `qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer`；原先的独立仓库已合并删除）。
 
 ### 为什么不直接上 DFlash2
 

@@ -47,8 +47,7 @@ cmake --build build-sm89 -j 16 --target ninfer ninfer-serve
 
 | 仓库 | 体积 | 内容 | 状态 |
 |---|---:|---|---|
-| [`Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 33.16 GB | Unsloth UD-IQ4_XS 块直拷 + **IQ4_NL 表** + proposal 头 + 视觉，单文件 | ✅ 推荐，4080 SUPER 上 **240–265 tok/s** |
-| [`Qwen4-35B-A3B-NInfer`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer) | 43.94 GB | 自 safetensors 转的 Q4/Q5 专家 + fp8 表 + 视觉，单文件 | ✅ **192–198 tok/s** |
+| [`Qwen4-35B-A3B-NInfer`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer) | 33.16 GB + 43.94 GB | 同一基座两档：Unsloth UD-IQ4_XS 块直拷（推荐，240–265 tok/s）/ 自 safetensors 的 Q4/Q5 + fp8 表（192–198 tok/s） | ✅ |
 | [`Qwen3.8-27B-GSQ-RCO-NInfer`](https://huggingface.co/zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer) | 37.1 GB | 27B 的 GGUF 块三档：IQ2_S / IQ3_S / IQ3_XXS，各带视觉 + MTP | ✅ |
 | [`Qwen3.8-27B-NInfer-int8`](https://huggingface.co/zjwan461/Qwen3.8-27B-NInfer-int8) | 20.44 GB + 2.43 GB | 27B int8（带 MTP 与 DFlash2 草稿）与独立的 DSpine drafter 放在同一仓库 | ✅ |
 | [`bonsai2.5-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2.5-27b-ninfer) | 26.0 GB | Ternary Bonsai 2.5 27B：四档旧文件 + 当前引擎用的 `bonsai25-VL-MTP-v2` | ✅ 预设走 `bonsai25-VL-MTP-v2` |

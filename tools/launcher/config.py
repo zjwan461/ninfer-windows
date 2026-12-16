@@ -632,6 +632,21 @@ def default_engine_binary() -> str:
     return ""
 
 
+
+def resolve_engine(saved: str | None = None) -> str:
+    """本机该用的引擎：先按架构探测本地构建（build-sm89 等），再退回保存过的路径。
+
+    bootstrap 启动时把选中的引擎写进 settings；这里保证即使有人直接运行 launcher（没有
+    bootstrap），工程里刚编好的 build-smXX 也会被用上，而不是一份过期的下载产物。
+    """
+
+    detected = default_engine_binary()
+    if detected:
+        return detected
+    if saved and Path(saved).is_file():
+        return saved
+    return ""
+
 def default_models_roots() -> list[str]:
     """常见模型目录：环境变量、仓库内、同盘根目录的 models、用户目录。"""
 
@@ -1065,9 +1080,10 @@ def normalize(values: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     rows, custom_errors = normalize_custom_args(values.get("custom_args"))
     out["custom_args"] = rows
     errors.extend(custom_errors)
-    # 预设不写死引擎：留空时按本机架构（build-sm89 / build-sm120a）解析。
-    if not str(out.get("engine_binary") or "").strip():
-        out["engine_binary"] = default_engine_binary()
+    # 引擎留空是合法状态：档案/预设不写死它，载入与启动时按本机解析（见 _fill_engine 与
+    # build_argv）。这里不再填入具体路径，否则档案会把某台机器、某次构建的路径存下来。
+    if str(out.get("engine_binary") or "").strip() == "":
+        out["engine_binary"] = ""
     return out, errors
 
 
@@ -1972,7 +1988,7 @@ class Store:
 
         if values.get("engine_binary"):
             return values
-        engine = str(self.settings.get("engine_binary") or "")
+        engine = resolve_engine(str(self.settings.get("engine_binary") or ""))
         if not engine:
             return values
         return {**values, "engine_binary": engine}
@@ -1992,6 +2008,10 @@ class Store:
         out: list[dict[str, Any]] = []
         for name, entry in sorted(self._profiles["profiles"].items(), key=lambda kv: kv[0].lower()):
             values, errors = normalize(entry.get("values") or {})
+            if entry.get("builtin"):
+                # 内置档案的引擎是机器级设置，旧文件里存的具体路径不再可信（换机器、换构建都会
+                # 失效）；清掉后由 _fill_engine 用本机设置/自动探测补上。
+                values = {**values, "engine_binary": ""}
             out.append({
                 "name": name,
                 "values": self._fill_engine(values),

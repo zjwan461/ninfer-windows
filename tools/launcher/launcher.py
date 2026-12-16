@@ -171,11 +171,11 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         settings = store.settings
         return {
             # 引擎构建标识：卖的是二进制来自哪个档位，不是仓库级版本标签。
-            "build": config.engine_identity(settings["engine_binary"]),
+            "build": config.engine_identity(config.resolve_engine(settings["engine_binary"])),
             "ui_port": settings["ui_port"],
             "groups": [{"id": gid, "title": title} for gid, title in config.GROUPS],
             "fields": [fld.to_json() for fld in config.FIELDS],
-            "defaults": config.default_values(settings["engine_binary"]),
+            "defaults": config.default_values(config.resolve_engine(settings["engine_binary"])),
             "models_roots": settings["models_roots"],
             "context_ceiling": config.CONTEXT_CEILING,
             "presets": [preset["name"] for preset in config.builtin_presets()],

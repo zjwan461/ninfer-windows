@@ -133,3 +133,39 @@ def test_host_experts_require_one_lane():
     values["max_concurrency"] = 2
     errors, _ = config.validate(config.normalize(values)[0])
     assert any("max-concurrency 1" in error for error in errors)
+
+def test_normalize_keeps_an_empty_engine_empty():
+    # Profiles and presets must not persist a machine-specific path; the engine is resolved when
+    # the values are listed or used.
+    values = config.default_values(None)
+    values["engine_binary"] = ""
+    normalized, errors = config.normalize(values)
+    assert errors == []
+    assert normalized["engine_binary"] == ""
+
+
+def test_resolve_engine_prefers_a_detected_build_over_a_saved_path(monkeypatch, tmp_path):
+    saved = tmp_path / "saved.exe"
+    saved.write_bytes(b"")
+    detected = tmp_path / "build-sm89.exe"
+    detected.write_bytes(b"")
+    monkeypatch.setattr(config, "default_engine_binary", lambda: str(detected))
+    assert config.resolve_engine(str(saved)) == str(detected)
+
+
+def test_resolve_engine_falls_back_to_a_saved_path_when_no_build_is_detected(monkeypatch, tmp_path):
+    saved = tmp_path / "saved.exe"
+    saved.write_bytes(b"")
+    monkeypatch.setattr(config, "default_engine_binary", lambda: "")
+    assert config.resolve_engine(str(saved)) == str(saved)
+    assert config.resolve_engine(str(tmp_path / "missing.exe")) == ""
+
+
+def test_builtin_profiles_do_not_pin_an_engine(monkeypatch, tmp_path):
+    store = config.Store(home=tmp_path)
+    fake_engine = tmp_path / "build-sm89.exe"
+    fake_engine.write_bytes(b"")
+    monkeypatch.setattr(config, "default_engine_binary", lambda: str(fake_engine))
+    store.save_profile("builtin-one", {"engine_binary": str(tmp_path / "stale-dist.exe")}, builtin=True)
+    listed = {profile["name"]: profile for profile in store.list_profiles()}
+    assert listed["builtin-one"]["values"]["engine_binary"] == str(fake_engine)

@@ -484,7 +484,37 @@ function Get-EngineCandidates {
     return $candidates
 }
 
+function Get-LocalBuildEngine {
+    # A build in this checkout beats a downloaded or extracted release: it matches the local
+    # revision, and the per-architecture directory name says which cards it runs on. Ask the GPU
+    # first (build-sm89 on a 40 series card, build-sm120a on a 50 series one), then any build.
+    $order = @()
+    $gpu = Get-GpuProfile
+    if ($gpu) {
+        switch ($gpu.ComputeCapability) {
+            86  { $order += 'build-sm86' }
+            89  { $order += 'build-sm89' }
+            120 { $order += 'build-sm120a' }
+        }
+    }
+    $order += @('build-sm86', 'build-sm89', 'build-sm120a', 'build', 'build-ninja')
+    foreach ($name in ($order | Select-Object -Unique)) {
+        $candidate = Join-Path $RepoRoot "$name\apps\ninfer-serve.exe"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return $null
+}
+
 function Find-ExistingEngine {
+    # NINFER_SERVER is the explicit override; a source build in the checkout is the default;
+    # a saved choice (a release the WebUI picked, or a path the user typed) comes after it.
+    if ($env:NINFER_SERVER -and (Test-Path -LiteralPath $env:NINFER_SERVER -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $env:NINFER_SERVER).Path
+    }
+    $local = Get-LocalBuildEngine
+    if ($local) { return $local }
     $saved = Get-SavedEngine
     if ($saved) { return $saved }
     foreach ($candidate in Get-EngineCandidates) {

@@ -17,9 +17,15 @@ start-launcher.bat --no-browser     :: 不自动开浏览器
 ### 第一次运行：引擎从哪来
 
 启动器只负责编排，真正跑推理的是 `ninfer-serve.exe`。`bootstrap.ps1` 在启动界面前会先按下面的
-顺序找引擎：`NINFER_SERVER` → 上次保存的设置 → 下载过的 release
-（`%LOCALAPPDATA%\NInfer-Launcher\engine\`）→ 脚本旁边的 `ninfer-serve.exe` / `apps\` /
-`dist\*\` / `build*\apps\` / 解压出来的 `ninfer-windows-*\`。
+顺序找引擎：**`NINFER_SERVER` → 工程里的本地构建 `build-<本机算力>\apps\ninfer-serve.exe`
+（40 系 `build-sm89`、50 系 `build-sm120a`、30 系 `build-sm86`）→ 上次保存的设置 → 下载过的
+release（`%LOCALAPPDATA%\NInfer-Launcher\engine\`）→ 脚本旁边 / `build\apps\` /
+`dist\*\` / 解压出来的 `ninfer-windows-*\`**。
+
+**本地构建优先**：只要 `build-sm89`（或本机算力对应的那个）里有刚编好的 `ninfer-serve.exe`，就
+用它，不会被 `settings.json` 里某个旧的下载产物路径顶掉。载入内置档案时引擎字段也从这里取；
+`profiles.json` 不再保存具体的引擎路径（内置档案里存过的一律按本机重新解析）。手动换引擎填
+WebUI 的「引擎」字段即可。
 
 **一个都没找到时不再询问**，而是：
 

@@ -98,10 +98,12 @@ start-launcher.bat
 
 ## 下载模型
 
-「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B（推荐）**、Bonsai 2.5 27B 纯文本、
-Bonsai 2 27B、Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2）、Qwen3.8-27B + DSpine、
-Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）；也可以选「自定义」填任意
-`owner/name` + 仓库内文件名。
+「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B v2（推荐）**、Qwen3.8-27B int8 prefill
+（带 MTP 与 DFlash2）、Qwen3.8-27B DSpine 草稿模型、Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）、
+Qwen4-35B-A3B（IQ4_XS/IQ4_NL、Q4/Q5 + Vision）、Qwen4-35B-A3B Uncensored AD-IQ4_XS；也可以选
+「自定义」填任意 `owner/name` + 仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：
+Bonsai 旧的三档（`bonsai25.ninfer` 等）已从 HF 删除，故不再列出；`jarvis-coder` /
+`jarvis-coder-min` 是 Transformers 多文件权重、不是 `.ninfer` 容器，也不在下载下拉里。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：

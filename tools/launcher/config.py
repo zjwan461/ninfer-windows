@@ -38,50 +38,26 @@ HF_MIRRORS: tuple[tuple[str, str], ...] = (
 )
 
 #: 「下载」页的官方产物清单。``size_gb`` 是**与 Hugging Face 文件页同一个口径**的十进制 GB
-#: （字节数 / 1e9，2026-12 用 ``/api/models/<repo>/tree/main`` 逐个核对）；括号里的字节数是核对
+#: （字节数 / 1e9，2026-12-16 用 ``/api/models/<repo>/tree/main`` 逐个核对（含新换的 Qwen4 两档与无审查版））；括号里的字节数是核对
 #: 依据，不要换算成 GiB——换过去会显示成 6.56 而 HF 页面写 7.05，用户会以为两边对不上。
 #: ``preset`` 是开箱可用的内置档案（空表示要用同架构档案换 artifact）。
 MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     {
-        "label": "Ternary Bonsai 2.5 27B（文本+视觉+MTP，当前引擎用 v2，推荐）",
+        "label": "Ternary Bonsai 2.5 27B（v2，文本+视觉+MTP，推荐）",
         "repo": "zjwan461/bonsai2.5-27b-ninfer",
         "filename": "bonsai25-VL-MTP-v2.ninfer",
         "size_gb": 6.48,  # 6 478 166 784 B
-        "preset": "Bonsai2.5-27B VL · 4080s",
+        "preset": "Bonsai2.5-27B VL（≥32 GB）",
         "note": "v2 在转换时把 Prism 的 Hadamard 旋转折进权重，当前引擎可直接加载；"
-                "同仓库的 bonsai25*.ninfer（v2 之前的 VL-MTP 等）配置里带 prism_hadamard，当前引擎报错不认，"
-                "只供 2026-12 之前的引擎；v2 同上代一样只支持 --spec mtp",
-    },
-    {
-        "label": "Ternary Bonsai 2.5 27B（纯文本，最小）",
-        "repo": "zjwan461/bonsai2.5-27b-ninfer",
-        "filename": "bonsai25.ninfer",
-        "size_gb": 5.94,  # 5 943 384 576 B
-        "preset": "",
-        "note": "无 vision、无 mtp 组件：载入 Bonsai2.5 预设后取消「启用视觉」并清空 --spec 即可",
-    },
-    {
-        "label": "Ternary Bonsai 2.5 27B（文本+MTP，无视觉）",
-        "repo": "zjwan461/bonsai2.5-27b-ninfer",
-        "filename": "bonsai25-MTP.ninfer",
-        "size_gb": 6.75,  # 6 751 696 384 B
-        "preset": "",
-        "note": "有 mtp、无 vision：载入 Bonsai2.5 预设后取消「启用视觉」，其余照旧",
-    },
-    {
-        "label": "Ternary Bonsai 2.5 27B（文本+视觉，无 MTP）",
-        "repo": "zjwan461/bonsai2.5-27b-ninfer",
-        "filename": "bonsai25-VL.ninfer",
-        "size_gb": 6.24,  # 6 239 203 072 B
-        "preset": "",
-        "note": "有 vision、无 mtp：载入 Bonsai2.5 预设后清空 --spec / --draft-tokens / --lm-head-draft",
+                "文本、视觉、MTP 与 indexed proposal head 同在一个文件；"
+                "v2 之前的 bonsai25*.ninfer 配置里带 prism_hadamard，当前引擎不认，也已从仓库删除",
     },
     {
         "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-NInfer-int8",
         "filename": "qwen3_8_27b_a8.ninfer",
         "size_gb": 20.44,  # 20 437 521 664 B
-        "preset": "Qwen3.8-27B int8 · 4080s",
+        "preset": "Qwen3.8-27B int8（≥32 GB）",
         "note": "Q4/Q5 权重 + int8 prefill，带 MTP 与 DFlash2（可直接用内置预设）",
     },
     {
@@ -89,7 +65,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen3.8-27B-NInfer-int8",
         "filename": "qwen3_8_27b_dspine-drafter.ninfer",
         "size_gb": 2.43,  # 2 434 027 008 B
-        "preset": "Qwen3.8-27B int8 + DSpine · 4080s",
+        "preset": "Qwen3.8-27B int8 + DSpine（≥32 GB）",
         "note": "当前引擎要求 drafter 是独立 artifact（--spec dspine --draft-model，--draft-tokens 15）；"
                 "主模型用同仓库的 qwen3_8_27b_a8.ninfer；旧的一体式 qwen3_8_27b_dspine.ninfer 已不可用并已删除",
     },
@@ -98,7 +74,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_S.ninfer",
         "size_gb": 13.67,  # 13 674 133 760 B
-        "preset": "GSQ-RCO IQ3_S · 5060Ti",
+        "preset": "GSQ-RCO IQ3_S（≥32 GB）",
         "note": "llama.cpp 的 ggml 块直接沿用（IQ3_S/IQ4_XS/IQ3_XXS 混合 3.5 bpw）；"
                 "一个文件同时带文本、视觉塔、MTP 草稿和 indexed proposal head；"
                 "需要含 GGUF 块支持的引擎构建（0.8.0 起；更早的构建要切 feat/gsq-rco 分支）",
@@ -108,7 +84,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
         "size_gb": 12.07,  # 12 069 529 856 B
-        "preset": "GSQ-RCO IQ3_XXS · 4080s",
+        "preset": "GSQ-RCO IQ3_XXS（≥32 GB）",
         "note": "同 IQ3_S 的四个组件，量化更激进；内置预设覆盖三张卡的 IQ3_XXS 档",
     },
     {
@@ -116,8 +92,34 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
         "size_gb": 11.66,  # 11 660 294 400 B
-        "preset": "GSQ-RCO IQ2_S · 4080s",
+        "preset": "GSQ-RCO IQ2_S（≥32 GB）",
         "note": "最小的一档，质量代价可见；长上下文优先时选它，内置预设覆盖三张卡的 IQ2_S 档",
+    },
+    {
+        "label": "Qwen4-35B-A3B IQ4_XS/IQ4_NL（GGUF 块，带视觉与 MTP，推荐）",
+        "repo": "zjwan461/Qwen4-35B-A3B-NInfer",
+        "filename": "qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer",
+        "size_gb": 33.16,  # 33 155 511 296 B
+        "preset": "Qwen4-35B-A3B IQ4_XS/IQ4_NL（≥32 GB）",
+        "note": "Unsloth UD-IQ4_XS 的 GGUF 块直拷 + 内嵌 IQ4_NL 表（160,003,584 行）；"
+                "文本、MTP、proposal 与视觉塔都在一个文件里；decode 240–265 tok/s",
+    },
+    {
+        "label": "Qwen4-35B-A3B Q4/Q5 + Vision（自 safetensors 重新量化）",
+        "repo": "zjwan461/Qwen4-35B-A3B-NInfer",
+        "filename": "qwen4-35b-a3b-q4v-ninfer-v3.ninfer",
+        "size_gb": 43.94,  # 43 937 165 312 B
+        "preset": "Qwen4-35B-A3B Q4/Q5 + Vision（≥32 GB）",
+        "note": "Q4/Q5 专家 + fp8 表（表 20.80 GB），带视觉与 MTP；decode 181–198 tok/s",
+    },
+    {
+        "label": "Qwen4-35B-A3B Uncensored AD-IQ4_XS（无审查，仅 Hugging Face）",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-NInfer",
+        "filename": "qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",
+        "size_gb": 45.25,  # 45 246 764 800 B
+        "preset": "",
+        "note": "AtomicChat 的无审查版 AD-IQ4_XS：IQ4_XS 专家 + Q8_0 PLE 表 + 视觉 + MTP；"
+                "没有 indexed proposal head（--lm-head-draft 不可用）；只放在 Hugging Face，未镜像到 ModelScope",
     },
 )
 

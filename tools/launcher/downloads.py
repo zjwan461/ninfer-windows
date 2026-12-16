@@ -194,10 +194,13 @@ class SubprocessTransfer:
             stale.unlink(missing_ok=True)
 
         url = job.url or f"{job.endpoint.rstrip('/')}/{job.repo}/resolve/main/{job.filename}"
+        # Run the script by path rather than ``-m tools.launcher.transfer``: the launcher's private
+        # runtime is an embeddable CPython whose ``._pth`` isolates sys.path, so it cannot import the
+        # ``tools`` package even with the repository as cwd (the download page failed with
+        # "No module named 'tools'"). transfer.py imports nothing from the package.
         command = [
             sys.executable,
-            "-m",
-            "tools.launcher.transfer",
+            str(Path(__file__).resolve().with_name("transfer.py")),
             "--url", url,
             "--dest", str(job.dest),
             "--progress", str(progress_path),

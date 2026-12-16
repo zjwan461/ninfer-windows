@@ -43,13 +43,14 @@ HF_MIRRORS: tuple[tuple[str, str], ...] = (
 #: ``preset`` 是开箱可用的内置档案（空表示要用同架构档案换 artifact）。
 MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     {
-        "label": "Ternary Bonsai 2.5 27B（文本+视觉+MTP，推荐）",
+        "label": "Ternary Bonsai 2.5 27B（文本+视觉+MTP，当前引擎用 v2，推荐）",
         "repo": "zjwan461/bonsai2.5-27b-ninfer",
-        "filename": "bonsai25-VL-MTP.ninfer",
-        "size_gb": 7.05,  # 7 047 514 880 B
+        "filename": "bonsai25-VL-MTP-v2.ninfer",
+        "size_gb": 6.48,  # 6 478 166 784 B
         "preset": "Bonsai2.5-27B VL · 4080s",
-        "note": "2.5 同上代一样只支持 --spec mtp；同一仓库另有纯文本 bonsai25.ninfer（5.94 GB）、"
-                "text+MTP（6.75 GB）、text+视觉（6.24 GB）三个更小的产物",
+        "note": "v2 在转换时把 Prism 的 Hadamard 旋转折进权重，当前引擎可直接加载；"
+                "同仓库的 bonsai25*.ninfer（v2 之前的 VL-MTP 等）配置里带 prism_hadamard，当前引擎报错不认，"
+                "只供 2026-12 之前的引擎；v2 同上代一样只支持 --spec mtp",
     },
     {
         "label": "Ternary Bonsai 2.5 27B（纯文本，最小）",
@@ -94,20 +95,20 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",
-        "repo": "zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer",
+        "repo": "zjwan461/Qwen3.8-27B-NInfer-int8",
         "filename": "qwen3_8_27b_a8.ninfer",
         "size_gb": 20.44,  # 20 437 521 664 B
         "preset": "Qwen3.8-27B int8 · 4080s",
         "note": "Q4/Q5 权重 + int8 prefill，带 MTP 与 DFlash2（可直接用内置预设）",
     },
     {
-        "label": "Qwen3.8-27B + DSpine int8（社区构建）",
-        "repo": "zjwan461/Qwen3.8-27B-DSpine-int8-ninfer",
-        "filename": "qwen3_8_27b_dspine.ninfer",
-        "size_gb": 20.64,  # 20 639 484 160 B
+        "label": "Qwen3.8-27B DSpine 草稿模型（独立 drafter，配 a8 主模型）",
+        "repo": "zjwan461/Qwen3.8-27B-NInfer-int8",
+        "filename": "qwen3_8_27b_dspine-drafter.ninfer",
+        "size_gb": 2.43,  # 2 434 027 008 B
         "preset": "Qwen3.8-27B int8 + DSpine · 4080s",
-        "note": "int8 权重 + MTP + DSpine 草稿（--spec dspine --draft-tokens 15）；"
-                "需要含 dspine Ops 的引擎构建（feat/dspine-draft）",
+        "note": "当前引擎要求 drafter 是独立 artifact（--spec dspine --draft-model，--draft-tokens 15）；"
+                "主模型用同仓库的 qwen3_8_27b_a8.ninfer；旧的一体式 qwen3_8_27b_dspine.ninfer 已不可用并已删除",
     },
     {
         "label": "Qwen3.8-27B GSQ-RCO IQ3_S（GGUF 块，全功能，推荐）",
@@ -273,7 +274,7 @@ FIELDS: tuple[Field, ...] = (
             "dspine": {
                 "label": "DSpine",
                 "note": "块大小 16 的 DSpine 草稿；建议草稿 15；必须用全词表 head"
-                        "（不支持 --lm-head-draft）；artifact 需含 dspine 组件。",
+                        "（不支持 --lm-head-draft）；必须用 --draft-model 指定独立的 DSpine drafter artifact。",
                 "draft_tokens": 15,
             },
         },
@@ -282,6 +283,11 @@ FIELDS: tuple[Field, ...] = (
         "draft_tokens", "perf", "草稿 token 数（--draft-tokens）", kind="int",
         cli="--draft-tokens", minimum=1, maximum=15,
         show_if={"key": "spec", "nonempty": True},
+    ),
+    Field(
+        "draft_model", "perf", "草稿模型（--draft-model）", kind="path",
+        cli="--draft-model", show_if={"key": "spec", "values": ["dspine"]},
+        help="独立 drafter artifact；当前引擎的 DSpine 必须是单独文件",
     ),
     Field(
         "lm_head_draft", "perf", "优化提案头（--lm-head-draft）", kind="bool",
@@ -1560,7 +1566,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.append(
         profile(
             "Bonsai2.5-27B VL",
-            "bonsai25-VL-MTP.ninfer",
+            "bonsai25-VL-MTP-v2.ninfer",
             min_vram_gb=32,
             default_max_tokens=65536,
             default_thinking_budget=32768,
@@ -1648,7 +1654,8 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.append(
         profile(
             "Qwen3.8-27B int8 + DSpine",
-            "qwen3_8_27b_dspine.ninfer",
+            "qwen3_8_27b_a8.ninfer",
+            draft_model=resolve_artifact("qwen3_8_27b_dspine-drafter.ninfer", roots),
             min_vram_gb=32,
             default_max_tokens=32768,
             device_state_slots=3,
@@ -1751,7 +1758,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.append(
         profile(
             "Bonsai2.5-27B VL",
-            "bonsai25-VL-MTP.ninfer",
+            "bonsai25-VL-MTP-v2.ninfer",
             min_vram_gb=24,
             default_max_tokens=65536,
             default_thinking_budget=32768,
@@ -1840,7 +1847,8 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.append(
         profile(
             "Qwen3.8-27B int8 + DSpine",
-            "qwen3_8_27b_dspine.ninfer",
+            "qwen3_8_27b_a8.ninfer",
+            draft_model=resolve_artifact("qwen3_8_27b_dspine-drafter.ninfer", roots),
             min_vram_gb=24,
             default_max_tokens=32768,
             device_state_slots=3,
@@ -1882,7 +1890,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
     presets.append(
         profile(
             "Bonsai2.5-27B VL",
-            "bonsai25-VL-MTP.ninfer",
+            "bonsai25-VL-MTP-v2.ninfer",
             min_vram_gb=16,
             default_max_tokens=65536,
             default_thinking_budget=32768,

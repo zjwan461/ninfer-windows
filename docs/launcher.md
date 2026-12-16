@@ -123,9 +123,10 @@ GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 lla
 `--kv-capacity auto` 会多留 1 GiB 余量，在这种紧配置下反而起不来，所以预设和脚本都写了显式的
 token 数。
 
-Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，同一仓库有四个尺寸：`bonsai25-VL-MTP.ninfer`
-（7.05 GB，文本+视觉+MTP，下载页默认项）、`bonsai25-VL.ninfer`（6.24 GB，文本+视觉）、`bonsai25-MTP.ninfer`
-（6.75 GB，文本+MTP）、`bonsai25.ninfer`（5.94 GB，纯文本）。下载页的体积一律按 Hugging Face
+Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，当前引擎用 `bonsai25-VL-MTP-v2.ninfer`
+（6.48 GB，文本+视觉+MTP，转换时把 Prism 的 Hadamard 旋转折进了权重）。同仓库的四个旧尺寸
+`bonsai25-VL-MTP.ninfer` / `bonsai25-VL.ninfer` / `bonsai25-MTP.ninfer` / `bonsai25.ninfer` 配置里
+带 `prism_hadamard`，当前引擎报错不认，只供 2026-12 之前的引擎。下载页的体积一律按 Hugging Face
 文件页的十进制 GB 显示（同一文件换成 GiB 会显示成 6.56，容易被当成两个数对不上）。
 
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点

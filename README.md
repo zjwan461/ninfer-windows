@@ -50,14 +50,15 @@ cmake --build build-sm89 -j 16 --target ninfer ninfer-serve
 | [`Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 33.16 GB | Unsloth UD-IQ4_XS 块直拷 + **IQ4_NL 表** + proposal 头 + 视觉，单文件 | ✅ 推荐，4080 SUPER 上 **240–265 tok/s** |
 | [`Qwen4-35B-A3B-NInfer`](https://huggingface.co/zjwan461/Qwen4-35B-A3B-NInfer) | 43.94 GB | 自 safetensors 转的 Q4/Q5 专家 + fp8 表 + 视觉，单文件 | ✅ **192–198 tok/s** |
 | [`Qwen3.8-27B-GSQ-RCO-NInfer`](https://huggingface.co/zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer) | 37.1 GB | 27B 的 GGUF 块三档：IQ2_S / IQ3_S / IQ3_XXS，各带视觉 + MTP | ✅ |
-| [`Qwen3.8-27B-DFlash2-int8-ninfer`](https://huggingface.co/zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer) | 20.44 GB | 27B int8 prefill，带 MTP 与 DFlash2 草稿 | ✅ |
-| [`Qwen3.8-27B-DSpine-int8-ninfer`](https://huggingface.co/zjwan461/Qwen3.8-27B-DSpine-int8-ninfer) | 20.64 GB | 27B int8 + DSpine 草稿（**旧布局**） | ⚠️ 需重转，见 [STALE-ARTIFACTS.md](STALE-ARTIFACTS.md) |
-| [`bonsai2.5-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2.5-27b-ninfer) | 26.0 GB | Ternary Bonsai 2.5 27B 四档：纯文本 / +MTP / +视觉 / +视觉+MTP | ✅ 预设走 `bonsai25-VL-MTP` |
+| [`Qwen3.8-27B-NInfer-int8`](https://huggingface.co/zjwan461/Qwen3.8-27B-NInfer-int8) | 20.44 GB + 2.43 GB | 27B int8（带 MTP 与 DFlash2 草稿）与独立的 DSpine drafter 放在同一仓库 | ✅ |
+| [`bonsai2.5-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2.5-27b-ninfer) | 26.0 GB | Ternary Bonsai 2.5 27B：四档旧文件 + 当前引擎用的 `bonsai25-VL-MTP-v2` | ✅ 预设走 `bonsai25-VL-MTP-v2` |
 | [`bonsai2-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2-27b-ninfer) | 13.7 GB | Ternary Bonsai 2 27B：`bonsai2-27b-vl-mtp`（带 proposal）/ 纯文本版 | ✅ |
 | [`jarvis-coder`](https://huggingface.co/zjwan461/jarvis-coder) · [`jarvis-coder-min`](https://huggingface.co/zjwan461/jarvis-coder-min) | — | 代码模型实验 | — |
 
-DSpine 那份是早期 fork 布局（drafter 打包在模型里），当前引擎要求 drafter 是独立 artifact，
-所以 launcher 里那两个 DSpine 预设暂时会启动失败；重转步骤写在 [`DSPINE.md`](DSPINE.md)。
+DSpine 的旧布局（drafter 打包在模型里）已被当前引擎淘汰：2026-12-16 重新转换后，Drafter 是独立
+artifact `qwen3_8_27b_dspine-drafter.ninfer`（`--spec dspine --draft-model`），与 a8 主模型同放在
+`Qwen3.8-27B-NInfer-int8` 仓库，旧的 `Qwen3.8-27B-DSpine-int8-ninfer` 与
+`Qwen3.8-27B-DFlash2-int8-ninfer` 两个仓库已删除。
 
 ## 文档从哪读
 

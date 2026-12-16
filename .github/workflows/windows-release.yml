@@ -1,12 +1,14 @@
 name: Windows release
 
-# Builds one Windows archive per compute architecture - sm89 (the RTX 40 series) and sm120a (the
-# RTX 50 series) - and attaches both to a `v*` tag or uploads them as artifacts on demand.
+# Builds one Windows archive per compute architecture - sm86 (the RTX 30 series), sm89 (the RTX 40
+# series) and sm120a (the RTX 50 series) - and attaches them to a `v*` tag or uploads them as
+# artifacts on demand.
 #
 # There is deliberately no per-card build. The engine no longer specializes by SM count (the
 # upstream tree has no NINFER_TARGET_SM_COUNT): one binary per architecture selects the card's
-# device profile at run time, so a 4080 SUPER and a 4090 share the sm89 archive, and a 5060 Ti and
-# a 5090 share the sm120a one. The launcher picks presets by architecture plus VRAM.
+# device profile at run time, so a 3080 and a 3090 share the sm86 archive, a 4080 SUPER and a 4090
+# share the sm89 archive, and a 5060 Ti and a 5090 share the sm120a one. The launcher picks presets
+# by architecture plus VRAM.
 #
 # The hosted runner has no GPU, so these jobs prove the tree configures, compiles and links for
 # each architecture; kernel correctness still comes from running the result on a card.
@@ -47,6 +49,8 @@ jobs:
       matrix:
         # One entry per shipped architecture: the CMake architecture string and the archive label.
         include:
+          - arch: '86'
+            label: sm86
           - arch: '89'
             label: sm89
           - arch: '120a'

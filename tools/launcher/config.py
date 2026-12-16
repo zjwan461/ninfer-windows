@@ -613,7 +613,7 @@ def default_engine_binary() -> str:
     candidates: list[Path] = []
     if arch:
         candidates.append(REPO_ROOT / f"build-{arch}" / "apps" / "ninfer-serve.exe")
-    for name in ("build", "build-sm89", "build-sm120a"):
+    for name in ("build", "build-sm86", "build-sm89", "build-sm120a"):
         candidates.append(REPO_ROOT / name / "apps" / "ninfer-serve.exe")
     dist = REPO_ROOT / "dist"
     if dist.is_dir():
@@ -1243,7 +1243,7 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
 # --------------------------------------------------------------------- 预设
 
 
-#: 算力（compute capability）→ 引擎架构。发布只出 sm89（40 系）与 sm120a（50 系）。
+#: 算力（compute capability）→ 引擎架构。发布只出 sm86（30 系）、sm89（40 系）与 sm120a（50 系）。
 COMPUTE_CAP_TO_ARCH = {
     "12.0": "sm120a",
     "8.9": "sm89",
@@ -1255,8 +1255,8 @@ COMPUTE_CAP_TO_ARCH = {
     "6.0": "sm60",
 }
 
-#: 本仓库实际发布的架构（build-sm89 / build-sm120a）。
-SHIPPED_ARCHS = ("sm89", "sm120a")
+#: 本仓库实际发布的架构（build-sm86 / build-sm89 / build-sm120a）。
+SHIPPED_ARCHS = ("sm86", "sm89", "sm120a")
 
 
 # ---------------------------------------------------------------- 显存估算
@@ -1421,8 +1421,10 @@ def gpu_arch(gpu: dict[str, Any] | None) -> str | None:
         return None
     if "rtx 50" in name or "blackwell" in name:
         return "sm120a"
-    if "rtx 40" in name or "rtx 30" in name or "ada" in name:
+    if "rtx 40" in name or "ada" in name:
         return "sm89"
+    if "rtx 30" in name or "ampere" in name:
+        return "sm86"
     return None
 
 
@@ -1457,7 +1459,7 @@ def hardware_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
         return info
     if arch not in SHIPPED_ARCHS:
         info["note"] = (
-            f"{name} 是 {arch}，本仓库只发布 sm89（40 系）与 sm120a（50 系）两份构建；"
+            f"{name} 是 {arch}，本仓库只发布 sm86（30 系）、sm89（40 系）与 sm120a（50 系）三份构建；"
             "这个架构需要自己编译"
         )
     elif vram is not None and vram < 16:

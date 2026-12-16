@@ -12,10 +12,10 @@ rem py launcher, PATH, common install dirs, conda). When none exists it download
 rem Python once into %LOCALAPPDATA%\NInfer-Launcher\runtime and installs the launcher
 rem dependencies there, so the system Python is never touched.
 rem
-rem First run: bootstrap asks how to get ninfer-serve.exe - download the latest
-rem GitHub release for this card (or the closest published build of the same
-rem compute capability) or point at a local build - and remembers the answer.
-rem NINFER_LAUNCHER_NO_PROMPT=1 skips the question.
+rem First run: with no ninfer-serve.exe in the tree or the launcher home, the GPU
+rem is detected and the latest GitHub release for its architecture (RTX 30 = sm86,
+rem RTX 40 = sm89, RTX 50 = sm120a) is downloaded and extracted automatically.
+rem NINFER_LAUNCHER_NO_PROMPT=1 skips that download.
 rem
 rem The launcher only listens on 127.0.0.1 and never modifies the engine.
 

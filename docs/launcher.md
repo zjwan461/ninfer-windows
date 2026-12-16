@@ -16,49 +16,36 @@ start-launcher.bat --no-browser     :: 不自动开浏览器
 
 ### 第一次运行：引擎从哪来
 
-启动器只负责编排，真正跑推理的是 `ninfer-serve.exe`。`bootstrap.ps1` 在启动界面前会先找
-引擎，顺序是：`NINFER_SERVER` → 上次保存的设置 → 下载过的 release（`%LOCALAPPDATA%\NInfer-Launcher\engine\`）
-→ 脚本旁边的 `ninfer-serve.exe` / `dist\**` / `build*\apps\`。
+启动器只负责编排，真正跑推理的是 `ninfer-serve.exe`。`bootstrap.ps1` 在启动界面前会先按下面的
+顺序找引擎：`NINFER_SERVER` → 上次保存的设置 → 下载过的 release
+（`%LOCALAPPDATA%\NInfer-Launcher\engine\`）→ 脚本旁边的 `ninfer-serve.exe` / `apps\` /
+`dist\*\` / `build*\apps\` / 解压出来的 `ninfer-windows-*\`。
 
-**一个都没找到时**，控制台会问一次：
+**一个都没找到时不再询问**，而是：
 
-```
-[launcher] No ninfer-serve.exe found yet.
-           1) Download the latest release from GitHub (recommended; matches your card)
-           2) Point at a local build (ninfer-serve.exe or the build folder)
-           3) Skip for now (set it later in the WebUI)
-```
+1. 读 `nvidia-smi` 的 `name` 与 `compute_cap`；
+2. 只支持三个系列：**RTX 30 系（8.6 → sm86）、RTX 40 系（8.9 → sm89）、RTX 50 系（12.0 → sm120a）**。
+   其它算力（Hopper 9.0、B200 10.x、更老的卡）直接提示自建，并给出 `cmake -DCMAKE_CUDA_ARCHITECTURES=...`；
+3. 自动从 `zjwan461/ninfer-windows` 的 latest release 取本架构的产物
+   （`ninfer-windows-x64-cuda<ver>-sm<arch>-<rev>.7z.001`，也兼容旧的
+   `ninfer-windows-<arch>-<card>-x64-<ver>.zip`），校验 release 公布的 SHA-256；
+4. 自动解压到 `%LOCALAPPDATA%\NInfer-Launcher\engine\<tag>\`：7z/7z.001 优先用 7-Zip
+   （`7z x`），没有 7-Zip 时用 Windows 自带的 `tar.exe`，zip 回退 `Expand-Archive`；
+5. 把 `--engine` 交给启动器写入设置，随后**自动打开浏览器**到 WebUI（`--no-browser` 可关）。
 
-- **选 1**：读 `nvidia-smi` 的 `name` 与 `compute_cap` 判断这张卡，从
-  `zjwan461/ninfer-windows` 的 latest release 下对应的
-  `ninfer-windows-<arch>-<card>-x64-<ver>.zip`，校验 release 公布的
-  SHA-256，解压到 `%LOCALAPPDATA%\NInfer-Launcher\engine\<tag>\`，再把 `--engine` 交给
-  启动器写入设置。
+选择记在 `%LOCALAPPDATA%\NInfer-Launcher\engine-choice.json`。非交互场景设
+`NINFER_LAUNCHER_NO_PROMPT=1` 直接跳过这次自动下载。想换引擎：在 WebUI 的「模型 / 引擎」里填，
+或设 `NINFER_SERVER`。
 
-  卡不在这三张里时**不再直接放弃**，而是按 compute capability 选一个能跑的包：
+| compute capability | 系列 | 发布的产物 |
+|---|---|---|
+| 8.6 | RTX 30 系 | `sm86` 归档 |
+| 8.9 | RTX 40 系 | `sm89` 归档 |
+| 12.0 | RTX 50 系 | `sm120a` 归档 |
+| 其它 | — | 不发布；自建或自备引擎 |
 
-  | 你的卡 | 选中的包 | 命中方式 |
-  |---|---|---|
-  | 4090 / 4090 D | `rtx4090`（sm89，128 SM） | 型号命中 |
-  | 4080 / 4080 SUPER | `rtx4080s`（sm89，80 SM） | 型号命中（两者差 4 个 SM） |
-  | 4070 / 4060 Ti / L4 等其它 8.9 卡 | `rtx4080s` | 同 capability，取同族里 SM 数最小的包 |
-  | 5060 Ti | `rtx5060ti`（sm120，36 SM） | 型号命中 |
-  | 5090 / 5080 / 5070 Ti 等其它 12.0 卡 | `rtx5060ti` | 同 capability |
-  | 30 系（8.6）、Hopper（9.0）、B200（10.x）等 | 无 | 打印针对该 capability 的源码编译命令 |
-
-  **为什么可以这样近似**：compute capability 是硬门槛——引擎在加载前逐位比对，构建也不嵌
-  PTX，所以别的 capability 的包根本起不来；而 `NINFER_TARGET_SM_COUNT` 只决定 attention 的
-  分片几何，实测把 128-SM 的构建跑在 80-SM 卡上结果一致（`NINFER_4080S_BASELINE.md` 第 1 节：
-  37.7 对 37.8 tok/s、3.32k 对 3.31k tok/s），所以近似的包只损失一部分 wave 填充率，不影响
-  正确性。同 capability 里优先取 **SM 数最小**的包：分片上限小一些只可能让窄卡少跑一轮 wave，
-  而在更宽的卡上少填一些实测是噪声。卡比这个常量宽很多时（例如 5090 用 36-SM 的包）会明确提示
-  「只损失一部分宽度」，并给出把 SM 数对齐后的自建命令。
-- **选 2**：输入 `ninfer-serve.exe` 的路径，或者直接给构建目录 / release 解压目录
-  （会在 `apps\`、`build\apps\`、`bin\` 和其子目录里找）。
-- **选 3**：跳过，界面照常起，之后在「模型 / 引擎」里填路径。
-
-选择记在 `%LOCALAPPDATA%\NInfer-Launcher\engine-choice.json`，下次不再问；删掉这个文件
-就能让引导重来。非交互场景（脚本、CI）设 `NINFER_LAUNCHER_NO_PROMPT=1` 直接跳过提问。
+> compute capability 是硬门槛：引擎加载前会逐位比对，构建不嵌 PTX，跨 capability 的归档跑不起来。
+> 一份二进制通过运行期 device profile 适配同架构的所有卡（不再按 SM 数编译）。
 
 ## Python 从哪来
 

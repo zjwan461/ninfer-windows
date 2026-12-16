@@ -379,9 +379,9 @@ function Ensure-Dependencies([string]$Python) {
 $EngineMarker = Join-Path $HomeDir 'engine-choice.json'
 $ReleaseRepo = 'zjwan461/ninfer-windows'
 
-# Published archives: one per (architecture, card) pair, and the asset name carries both tokens
-# (ninfer-windows-sm89-rtx4080s-x64-<ver>.zip), so they are matched explicitly instead of by card
-# name alone.
+# Published archives: one per compute architecture (ninfer-windows-x64-cuda<ver>-sm<arch>-<rev>.7z.001
+# since the per-arch release workflow; older per-card releases used <arch>-<card>-x64-<ver>.zip).
+# They are matched by the architecture token; a card token in the name is preferred when present.
 #
 # A card that is not one of the measured targets still gets a published archive as long as its
 # compute capability matches one of them:
@@ -393,11 +393,12 @@ $ReleaseRepo = 'zjwan461/ninfer-windows'
 # Among same-capability archives the smallest SM count is picked: a smaller split cap never pushes
 # a narrower card into a second attention wave, while under-filling a wider card measured as noise.
 $ReleaseCards = @(
+    @{ Card = 'rtx3090';   Match = '3090'; Arch = 86;  SmCount = 82 },
     @{ Card = 'rtx4090';   Match = '4090'; Arch = 89;  SmCount = 128 },
     @{ Card = 'rtx4080s';  Match = '4080'; Arch = 89;  SmCount = 80 },
     @{ Card = 'rtx5060ti'; Match = '5060'; Arch = 120; SmCount = 36 }
 )
-$ArchTokens = @{ 89 = 'sm89'; 120 = 'sm120' }
+$ArchTokens = @{ 86 = 'sm86'; 89 = 'sm89'; 120 = 'sm120' }
 
 function Get-GpuProfile {
     # Name, compute capability (89 / 120 / ...) and total VRAM of the first GPU. $null when
@@ -457,9 +458,15 @@ function Get-EngineCandidates {
     # from %LOCALAPPDATA%; scanning the hardcoded default would then miss its own download.
     $candidates += (Join-Path $HomeDir 'engine\*\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'apps\ninfer-serve.exe')
+    # A release extracted beside the launcher: <ProductName>\ninfer-serve.exe
+    $candidates += (Join-Path $RepoRoot 'ninfer-windows-*\ninfer-serve.exe')
+    $candidates += (Join-Path $RepoRoot 'dist\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'dist\*\*\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'build\apps\ninfer-serve.exe')
-    # One build per compute architecture: sm89 (RTX 40) and sm120a (RTX 50).
+    $candidates += (Join-Path $RepoRoot 'build-ninja\apps\ninfer-serve.exe')
+    # One build per compute architecture: sm86 (RTX 30), sm89 (RTX 40) and sm120a (RTX 50).
+    $candidates += (Join-Path $RepoRoot 'build-sm86\apps\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'build-sm89\apps\ninfer-serve.exe')
     $candidates += (Join-Path $RepoRoot 'build-sm120a\apps\ninfer-serve.exe')
     return $candidates
@@ -533,6 +540,21 @@ function Invoke-DownloadStreamed([string]$Uri, [string]$OutFile) {
 }
 
 function Expand-ArchiveTool([string]$Archive, [string]$Destination) {
+    # 7z archives: prefer the 7-Zip CLI (it also reads split .7z.001 volumes), then tar.exe, whose
+    # libarchive reads 7z, then Expand-Archive for a plain .zip.
+    if ($Archive -like '*.7z*') {
+        $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+        $sevenZipPath = if ($sevenZip) { $sevenZip.Source } else { $null }
+        if (-not $sevenZipPath -and $env:ProgramFiles) {
+            $candidate = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+            if (Test-Path -LiteralPath $candidate) { $sevenZipPath = $candidate }
+        }
+        if ($sevenZipPath) {
+            $code = Invoke-Native $sevenZipPath @('x', '-y', "-o$Destination", $Archive)
+            if ($code -eq 0) { return }
+            Write-Warning "7z failed with exit code $code; trying tar."
+        }
+    }
     $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
     if ($tar) {
         $code = Invoke-Native $tar.Source @('-xf', $Archive, '-C', $Destination)
@@ -609,24 +631,39 @@ function Install-ReleaseEngine {
     }
 
     $archToken = $ArchTokens[$entry.Arch]
-    $asset = @($release.assets | Where-Object {
-        $_.name -like '*.zip' -and $_.name -like "*$($entry.Card)*" -and $_.name -like "*$archToken*"
-    }) | Select-Object -First 1
+    # One archive per architecture since the release workflow moved to per-arch builds; older
+    # per-card releases named the card too. Accept .zip and 7z (.7z / .7z.001).
+    $archives = @($release.assets | Where-Object {
+        ($_.name -like '*.zip' -or $_.name -like '*.7z' -or $_.name -like '*.7z.001') -and
+        $_.name -like "*$archToken*"
+    })
+    $asset = @($archives | Where-Object { $_.name -like "*$($entry.Card)*" }) | Select-Object -First 1
+    if (-not $asset) { $asset = $archives | Select-Object -First 1 }
     if (-not $asset) {
-        Write-Host "[launcher] Release $($release.tag_name) has no $archToken archive for $($entry.Card)." -ForegroundColor Yellow
+        Write-Host "[launcher] Release $($release.tag_name) has no $archToken archive." -ForegroundColor Yellow
         return $null
+    }
+    # A split 7z archive is .7z.001, .7z.002, ...; .001 names the set.
+    $volumes = @($asset)
+    if ($asset.name -match '\.7z\.\d+$') {
+        $base = $asset.name -replace '\.7z\.\d+$', ''
+        $volumes = @($release.assets | Where-Object {
+            $_.name -match ('^' + [regex]::Escape($base) + '\.7z\.\d+$')
+        } | Sort-Object name)
     }
     Write-Step "Release $($release.tag_name): $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MiB)"
 
     $target = Join-Path (Join-Path $HomeDir 'engine') $release.tag_name
     New-Item -ItemType Directory -Force -Path $target | Out-Null
-    $archive = Join-Path $target $asset.name
-    if ((Test-Path -LiteralPath $archive) -and ((Get-Item -LiteralPath $archive).Length -eq $asset.size)) {
-        Write-Step "Using the archive already downloaded at $archive"
-    } else {
+    foreach ($volume in $volumes) {
+        $archive = Join-Path $target $volume.name
+        if ((Test-Path -LiteralPath $archive) -and ((Get-Item -LiteralPath $archive).Length -eq $volume.size)) {
+            Write-Step "Using the archive already downloaded at $archive"
+            continue
+        }
         if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-        Invoke-DownloadStreamed -Uri $asset.browser_download_url -OutFile $archive
-        $digest = "$($asset.digest)"
+        Invoke-DownloadStreamed -Uri $volume.browser_download_url -OutFile $archive
+        $digest = "$($volume.digest)"
         if ($digest -like 'sha256:*') {
             $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
             if ($actual -ne $digest.Substring(7).ToLower()) {
@@ -637,6 +674,7 @@ function Install-ReleaseEngine {
             Write-Step 'SHA-256 matches the release digest.'
         }
     }
+    $archive = Join-Path $target $asset.name
 
     Write-Step "Extracting into $target"
     Expand-ArchiveTool -Archive $archive -Destination $target
@@ -689,42 +727,28 @@ function Invoke-EngineOnboarding {
     if ($env:NINFER_LAUNCHER_NO_PROMPT) { return $null }
     $existing = Find-ExistingEngine
     if ($existing) { return $existing }
-    if (Test-Path -LiteralPath $EngineMarker) {
-        Write-Host '[launcher] No engine configured; set one in the WebUI, or delete' -ForegroundColor Yellow
-        Write-Host "           $EngineMarker to see the first-run choices again." -ForegroundColor Yellow
+
+    # No prompt any more: detect the GPU and take the matching release automatically. The
+    # repository ships sm86 (RTX 30), sm89 (RTX 40) and sm120a (RTX 50) only.
+    $gpu = Get-GpuProfile
+    if (-not $gpu) {
+        Write-Host '[launcher] No ninfer-serve.exe found, and the GPU could not be read (nvidia-smi is missing or its output is unreadable).' -ForegroundColor Yellow
+        Write-Host '           Build the engine locally, or set NINFER_SERVER to its path.' -ForegroundColor Yellow
         return $null
     }
-
-    Write-Host ''
-    Write-Host '[launcher] No ninfer-serve.exe found yet.' -ForegroundColor Cyan
-    Write-Host '           1) Download the latest release from GitHub (recommended; best match for this GPU)'
-    Write-Host '           2) Point at a local build (ninfer-serve.exe or the build folder)'
-    Write-Host '           3) Skip for now (set it later in the WebUI)'
-    $answer = Read-Host '[launcher] Choose 1-3'
-    if (-not $answer) { $answer = '1' }
-
-    if ($answer -eq '1') {
-        $engine = Install-ReleaseEngine
-        if ($engine) {
-            Save-EngineChoice -Choice 'release' -Engine $engine
-            return $engine
-        }
-        Write-Host '[launcher] Falling back to a local build path.' -ForegroundColor Yellow
-        $answer = '2'
-    }
-    if ($answer -eq '2') {
-        $path = Read-Host '[launcher] Path to ninfer-serve.exe or to the build/release folder'
-        $engine = Resolve-LocalEngine $path
-        if ($engine) {
-            Save-EngineChoice -Choice 'local' -Engine $engine
-            return $engine
-        }
-        Write-Host '[launcher] Keeping the prompt for next time.' -ForegroundColor Yellow
+    $capability = '{0}.{1}' -f [math]::Floor($gpu.ComputeCapability / 10), ($gpu.ComputeCapability % 10)
+    if ($gpu.ComputeCapability -notin 86, 89, 120) {
+        Write-Host ("[launcher] {0} is compute capability {1}; this repository ships archives for the RTX 30, 40 and 50 series (sm86, sm89, sm120a) only." -f $gpu.Name, $capability) -ForegroundColor Yellow
+        Write-Host '           Build the engine for that capability, or set NINFER_SERVER.' -ForegroundColor Yellow
         return $null
     }
-
-    Save-EngineChoice -Choice 'skip' -Engine ''
-    Write-Host '[launcher] Skipped; the WebUI still starts.' -ForegroundColor Yellow
+    Write-Step "Detected $($gpu.Name) - downloading the latest release for this architecture."
+    $engine = Install-ReleaseEngine
+    if ($engine) {
+        Save-EngineChoice -Choice 'release' -Engine $engine
+        return $engine
+    }
+    Write-Host '[launcher] The automatic download failed; set the engine later in the WebUI or via NINFER_SERVER.' -ForegroundColor Yellow
     return $null
 }
 

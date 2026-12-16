@@ -38,6 +38,14 @@ class TransferError(RuntimeError):
     """Raised when a download cannot continue."""
 
 
+class HttpStatusError(TransferError):
+    """A non-success HTTP status from the download server."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def _write_progress(path: Path | None, done: int, total: int) -> None:
     if path is None:
         return
@@ -86,7 +94,26 @@ def _probe_total(url: str, proxy: str) -> int:
         return parsed[1]
     if status == 200:
         return int(headers.get("Content-Length", "0"))
-    raise TransferError(f"服务器返回 {status} {reason}".rstrip())
+    raise HttpStatusError(f"服务器返回 {status} {reason}".rstrip(), status)
+
+
+def _probe_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, HttpStatusError):
+        # 429 and 5xx are transient; 404 and friends mean the repo or file is wrong.
+        return exc.status == 429 or exc.status >= 500
+    return isinstance(exc, (httpx.TransportError, OSError))
+
+
+def _retry_probe(url: str, proxy: str) -> int:
+    """Probe with the same retry budget as a segment; DNS and 429/5xx glitches are common."""
+    for attempt in range(max(1, ATTEMPTS)):
+        try:
+            return _probe_total(url, proxy)
+        except (httpx.HTTPError, OSError, TransferError) as exc:
+            if attempt == ATTEMPTS - 1 or not _probe_retryable(exc):
+                raise
+            time.sleep(2.0 * (attempt + 1))
+    raise TransferError("无法确定远程文件大小")
 
 
 def _adopt_legacy_part(dest: Path, total: int, segment_size: int) -> None:
@@ -255,7 +282,7 @@ def download(
     progress = Path(progress_path) if progress_path is not None else None
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.with_name(dest.name + ".assembling").unlink(missing_ok=True)
-    total = _probe_total(url, proxy)
+    total = _retry_probe(url, proxy)
     if total <= 0:
         raise TransferError("无法确定远程文件大小")
     if dest.is_file() and dest.stat().st_size == total:

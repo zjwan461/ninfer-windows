@@ -146,3 +146,48 @@ def test_legacy_partial_is_split_into_segments(tmp_path: Path) -> None:
         assert "bytes=500000-799999" in server.requested
     finally:
         server.close()
+
+def test_probe_retries_a_transient_network_failure(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    server = _Server()
+    real = transfer._probe_total
+    calls = {"n": 0}
+
+    def flaky(url, proxy):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ConnectError("[Errno 11001] getaddrinfo failed")
+        return real(url, proxy)
+
+    monkeypatch.setattr(transfer, "ATTEMPTS", 2)
+    monkeypatch.setattr(transfer, "_probe_total", flaky)
+    monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
+    try:
+        transfer.download(
+            server.url(), tmp_path / "model.ninfer",
+            connections=1, segment_size=1_000_000,
+        )
+        assert (tmp_path / "model.ninfer").read_bytes() == PAYLOAD
+        assert calls["n"] == 2
+    finally:
+        server.close()
+
+
+def test_probe_does_not_retry_a_missing_file(tmp_path: Path, monkeypatch) -> None:
+    server = _Server()
+    real = transfer._probe_total
+    calls = {"n": 0}
+
+    def counting(url, proxy):
+        calls["n"] += 1
+        return real(url, proxy)
+
+    monkeypatch.setattr(transfer, "ATTEMPTS", 4)
+    monkeypatch.setattr(transfer, "_probe_total", counting)
+    try:
+        with pytest.raises(transfer.TransferError, match="404"):
+            transfer.download(server.url("/missing/model.ninfer"), tmp_path / "model.ninfer")
+        assert calls["n"] == 1
+    finally:
+        server.close()

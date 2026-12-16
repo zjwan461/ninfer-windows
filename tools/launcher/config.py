@@ -77,23 +77,6 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "有 vision、无 mtp：载入 Bonsai2.5 预设后清空 --spec / --draft-tokens / --lm-head-draft",
     },
     {
-        "label": "Ternary Bonsai 2 27B（文本+视觉+MTP+proposal，推荐）",
-        "repo": "zjwan461/bonsai2-27b-ninfer",
-        "filename": "bonsai2-27b-vl-mtp.ninfer",
-        "size_gb": 7.05,  # 7 047 514 880 B
-        "preset": "Bonsai2-27B VL · 4080s",
-        "note": "Q4/Q5 三元权重 + vision + MTP + indexed proposal head（预设的 --lm-head-draft 需要它）；"
-                "只支持 --spec mtp（24/32 GB 用 4080s/4090 预设，16 GB 的 5060 Ti 用 5060Ti 预设）",
-    },
-    {
-        "label": "Ternary Bonsai 2 27B（文本+视觉+MTP，无 proposal）",
-        "repo": "zjwan461/bonsai2-27b-ninfer",
-        "filename": "bonsai2-27b.ninfer",
-        "size_gb": 6.69,  # 6 690 474 752 B
-        "preset": "",
-        "note": "同一份权重的旧文件，没有 indexed proposal head：载入预设后必须去掉 --lm-head-draft",
-    },
-    {
         "label": "Qwen3.8-27B int8 prefill（带 MTP 与 DFlash2，推荐）",
         "repo": "zjwan461/Qwen3.8-27B-NInfer-int8",
         "filename": "qwen3_8_27b_a8.ninfer",
@@ -1545,26 +1528,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
 
     presets.append(
         profile(
-            "Bonsai2-27B VL",
-            "bonsai2-27b.ninfer",
-            min_vram_gb=32,
-            default_max_tokens=65536,
-            default_thinking_budget=32768,
-            draft_tokens=2,
-            kv_dtype="rk4v4-e8",
-            lm_head_draft=True,
-            max_concurrency=3,
-            max_context=262144,
-            model_id="bonsai-27b",
-            ngram_draft_tokens=15,
-            prefill_chunk=1024,
-            spec="mtp",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
             "Bonsai2.5-27B VL",
             "bonsai25-VL-MTP-v2.ninfer",
             min_vram_gb=32,
@@ -1737,26 +1700,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
 
     presets.append(
         profile(
-            "Bonsai2-27B VL",
-            "bonsai2-27b.ninfer",
-            min_vram_gb=24,
-            default_max_tokens=65536,
-            default_thinking_budget=32768,
-            draft_tokens=2,
-            kv_dtype="rk4v4-e8",
-            lm_head_draft=True,
-            max_concurrency=3,
-            max_context=262144,
-            model_id="bonsai-27b",
-            ngram_draft_tokens=15,
-            prefill_chunk=1408,
-            spec="mtp",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
             "Bonsai2.5-27B VL",
             "bonsai25-VL-MTP-v2.ninfer",
             min_vram_gb=24,
@@ -1864,26 +1807,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             prefill_chunk=1408,
             preserve_thinking=True,
             spec="dspine",
-        )
-    )
-
-    presets.append(
-        profile(
-            "Bonsai2-27B VL",
-            "bonsai2-27b.ninfer",
-            min_vram_gb=16,
-            default_max_tokens=65536,
-            default_thinking_budget=32768,
-            draft_tokens=2,
-            host_kv_mib=2048,
-            kv_dtype="rk4v4-e8",
-            lm_head_draft=True,
-            max_context=131072,
-            model_id="bonsai-27b",
-            ngram_draft_tokens=15,
-            prefill_chunk=768,
-            spec="mtp",
-            vision=True,
         )
     )
 

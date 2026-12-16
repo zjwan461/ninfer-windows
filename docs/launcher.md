@@ -220,7 +220,7 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 | `--vision` | `vision` |
 | `--lm-head-draft` | `text` 组件里的 `proposal` 段（不是顶层组件） |
 
-形状示例：`bonsai2-27b.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
+形状示例：`bonsai25-VL-MTP-v2.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
 `--spec mtp`；`qwen3_8_27b_a8.ninfer` 带 `mtp` 与 `dflash2`，可用 `--spec dflash2`，但
 `--spec dflash` 会被拒绝。`--max-context` 也会对照产物声明的 `max_position_embeddings` 校验，
 超过直接报错而不是等 serve 拒绝。
@@ -239,7 +239,7 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
   `%LOCALAPPDATA%\NInfer-Launcher\profiles.json`；
 - 首次运行自动导入内置预设，对应仓库的 `start-*.bat`：
   `Qwen3.8-27B int8 · 4080s/4090`、`Bonsai2.5-27B VL · 4080s/4090/5060Ti`、
-  `Bonsai2-27B VL · 4080s/4090/5060Ti`、`GSQ-RCO IQ3_S/IQ3_XXS/IQ2_S · 4080s/4090/5060Ti`
+  `GSQ-RCO IQ3_S/IQ3_XXS/IQ2_S · 4080s/4090/5060Ti`
   （DSpine 的两个预设只在装了对应 artifact 时出现）；
 - **按卡型过滤预设**：下拉里默认只列本机卡型的内置预设（名字里 `·` 后面那段与
   `/api/profiles` 返回的 `card` 比对），旁边的 **显示全部 / 只看本机** 按钮切换；选择记在浏览器

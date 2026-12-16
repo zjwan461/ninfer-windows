@@ -51,7 +51,6 @@ cmake --build build-sm89 -j 16 --target ninfer ninfer-serve
 | [`Qwen3.8-27B-GSQ-RCO-NInfer`](https://huggingface.co/zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer) | 37.1 GB | 27B 的 GGUF 块三档：IQ2_S / IQ3_S / IQ3_XXS，各带视觉 + MTP | ✅ |
 | [`Qwen3.8-27B-NInfer-int8`](https://huggingface.co/zjwan461/Qwen3.8-27B-NInfer-int8) | 20.44 GB + 2.43 GB | 27B int8（带 MTP 与 DFlash2 草稿）与独立的 DSpine drafter 放在同一仓库 | ✅ |
 | [`bonsai2.5-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2.5-27b-ninfer) | 26.0 GB | Ternary Bonsai 2.5 27B：四档旧文件 + 当前引擎用的 `bonsai25-VL-MTP-v2` | ✅ 预设走 `bonsai25-VL-MTP-v2` |
-| [`bonsai2-27b-ninfer`](https://huggingface.co/zjwan461/bonsai2-27b-ninfer) | 13.7 GB | Ternary Bonsai 2 27B：`bonsai2-27b-vl-mtp`（带 proposal）/ 纯文本版 | ✅ |
 | [`jarvis-coder`](https://huggingface.co/zjwan461/jarvis-coder) · [`jarvis-coder-min`](https://huggingface.co/zjwan461/jarvis-coder-min) | — | 代码模型实验 | — |
 
 DSpine 的旧布局（drafter 打包在模型里）已被当前引擎淘汰：2026-12-16 重新转换后，Drafter 是独立

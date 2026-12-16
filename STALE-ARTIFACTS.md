@@ -7,7 +7,8 @@
 |---|---|---|
 | `zjwan461/Qwen3.8-27B-DSpine-int8-ninfer` | ❌ 启动失败：drafter 打包在模型里 | 仓库已删除；drafter 转为独立 artifact `qwen3_8_27b_dspine-drafter.ninfer`，与 `qwen3_8_27b_a8.ninfer` 同放 `zjwan461/Qwen3.8-27B-NInfer-int8` |
 | `zjwan461/Qwen3.8-27B-DFlash2-int8-ninfer` | ✅ 可用 | 仓库已删除，`qwen3_8_27b_a8.ninfer` 原样复制进 `zjwan461/Qwen3.8-27B-NInfer-int8` |
-| `zjwan461/bonsai2.5-27b-ninfer` 旧四档 | ❌ 启动失败：配置里有 `prism_hadamard` | 新增 `bonsai25-VL-MTP-v2.ninfer`（recipe `bonsai2_27b_ternary`，Hadamard 折进权重）；旧文件保留供老引擎 |
+| `zjwan461/bonsai2.5-27b-ninfer` 旧四档 | ❌ 启动失败：配置里有 `prism_hadamard` | 新增 `bonsai25-VL-MTP-v2.ninfer`（recipe `bonsai2_27b_ternary`，Hadamard 折进权重）；**旧四档 2026-12-16 已从 HF 删除** |
+| `zjwan461/bonsai2-27b-ninfer` | ❌ 同一旧配方（`bonsai2_27b`，带 `prism_hadamard`） | **仓库已从 HF 删除** |
 | `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer` | ✅ 已实测可用 | 未动 |
 | `zjwan461/Qwen4-35B-A3B-NInfer` / `-UD-IQ4_XS-…` | ✅ 已实测可用 | 未动 |
 
@@ -42,7 +43,7 @@ python -m tools.convert --model <Qwen3.8-27B base 配置目录> --recipe bonsai2
 - 源：`prism-ml/Ternary-Bonsai-2.5-27B-GGUF` 的 `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` 与
   `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf`；recipe 只认 `ternary` / `vision` 这两个 source 名
   （本文旧版写的 `gguf=` / `--source vision=` 对不上代码）。
-- `bonsai25-VL-MTP-v2.ninfer` 6.48 GB，1061 个对象；旧四档保留供老引擎。
+- `bonsai25-VL-MTP-v2.ninfer` 6.48 GB，1061 个对象；旧四档 2026-12-16 已从 HF 删除（只留 v2）。
 - launcher 预设与下载目录条目已指向 v2。
 
 ## 校验

@@ -40,6 +40,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Windows PowerShell 5.1 started from a PowerShell 7 shell (the .bat launched by pwsh, or a
+# Start-Process from it) inherits PowerShell 7's module directory first in PSModulePath. Cmdlet
+# auto-loading then binds the 7 build of Microsoft.PowerShell.Utility, that module has no
+# Get-FileHash under 5.1, and the launcher dies with CommandNotFoundException. Drop the 7 entries
+# before the first command; a 7 session keeps its own path untouched.
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $kept = @($env:PSModulePath -split ';' | Where-Object {
+        $_ -and $_ -notmatch '(?i)microsoft\.powershell_7|\\PowerShell\\7(\\|$)'
+    })
+    $env:PSModulePath = ($kept -join ';')
+}
+
 $MinMinor = 10
 $PinnedVersion = if ($env:NINFER_LAUNCHER_PYTHON_VERSION) { $env:NINFER_LAUNCHER_PYTHON_VERSION } else { '3.11.9' }
 # SHA256 of python-3.11.9-embed-amd64.zip; other versions are downloaded unverified.

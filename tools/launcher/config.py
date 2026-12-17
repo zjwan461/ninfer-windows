@@ -807,6 +807,17 @@ class ArtifactInfo:
     proposal: bool = False
     #: 文本配置里的路由专家数。0 表示稠密模型：``--expert-residency`` 一类的开关对它没有意义。
     experts: int = 0
+    #: 文本层数；其中全注意力层数（KV 缓存只给这些层，其余是 Gated DeltaNet）。
+    layers: int = 0
+    attention_layers: int = 0
+    #: 全注意力的 KV 头数与每头维度；KV 缓存每 token 的字节数由它们算。
+    kv_heads: int = 0
+    head_dim: int = 0
+    #: Flash-Next 稀疏注意力的 indexer：每层每 token 的 pooled keys 是 FP32、按压缩比缩小。
+    indexer_head_dim: int = 0
+    indexer_compress_ratio: int = 0
+    #: 各组件绑定的权重字节（按 bindings 的组件前缀汇总、对象去重）；显存按启用组件累加。
+    component_bytes: tuple[tuple[str, int], ...] = ()
     error: str = ""
 
     @property
@@ -864,6 +875,31 @@ def _continuation_signature(entry: Path) -> tuple[tuple[str, int, int], ...]:
     return tuple(sorted(rows))
 
 
+def _component_weight_bytes(directory: Any) -> tuple[tuple[str, int], ...]:
+    """把 bindings 按组件前缀（text / vision / mtp / ngram / dflash2 / proposal …）汇总成字节数。
+
+    同一个对象可能被多个参数分片引用，这里按对象去重；只统计绑定到组件的权重，
+    tokenizer 之类的资源不计。显存预检据此只算这次启动真正启用的组件。
+    """
+
+    objects = {str(obj.id): int(obj.bytes) for obj in directory.objects}
+    per_component: dict[str, set[str]] = {}
+    for key, binding in directory.bindings.items():
+        if not isinstance(binding, dict):
+            continue
+        component = str(key).split("/", 1)[0]
+        refs = per_component.setdefault(component, set())
+        if binding.get("object"):
+            refs.add(str(binding["object"]))
+        for part in binding.get("parts") or []:
+            if isinstance(part, dict) and part.get("object"):
+                refs.add(str(part["object"]))
+    return tuple(
+        (component, sum(objects.get(object_id, 0) for object_id in ids))
+        for component, ids in sorted(per_component.items())
+    )
+
+
 def inspect_artifact(path: str) -> ArtifactInfo:
     """用项目自带的 artifact 读取器列组件；失败只返回错误，不抛异常。"""
 
@@ -909,6 +945,31 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         architecture = str(architectures[0]) if architectures else ""
         max_context = text_config.get("max_position_embeddings")
         max_context = int(max_context) if isinstance(max_context, (int, float)) else None
+        raw_layers = text_config.get("num_hidden_layers")
+        layers = int(raw_layers) if isinstance(raw_layers, (int, float)) else 0
+        layer_types = text_config.get("layer_types")
+        if isinstance(layer_types, (list, tuple)):
+            attention_layers = sum(1 for item in layer_types if str(item) == "full_attention")
+        elif isinstance(layer_types, dict):
+            raw_attention = layer_types.get("full_attention")
+            attention_layers = int(raw_attention) if isinstance(raw_attention, (int, float)) else 0
+        else:
+            attention_layers = 0
+        if attention_layers <= 0:
+            attention_layers = layers
+        raw_kv_heads = text_config.get("num_key_value_heads")
+        kv_heads = int(raw_kv_heads) if isinstance(raw_kv_heads, (int, float)) else 0
+        raw_head_dim = text_config.get("head_dim")
+        head_dim = int(raw_head_dim) if isinstance(raw_head_dim, (int, float)) else 0
+        raw_indexer_dim = text_config.get("indexer_head_dim")
+        indexer_head_dim = (
+            int(raw_indexer_dim) if isinstance(raw_indexer_dim, (int, float)) else 0
+        )
+        raw_indexer_ratio = text_config.get("indexer_compress_ratio")
+        indexer_compress_ratio = (
+            int(raw_indexer_ratio) if isinstance(raw_indexer_ratio, (int, float)) else 0
+        )
+        component_bytes = _component_weight_bytes(artifact.directory)
         files = artifact.directory.files
         parts = tuple(str(file.path) for file in files[1:])
         missing: list[str] = []
@@ -938,6 +999,13 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         architecture=architecture,
         experts=experts,
         max_context=max_context,
+        layers=layers,
+        attention_layers=attention_layers,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        indexer_head_dim=indexer_head_dim,
+        indexer_compress_ratio=indexer_compress_ratio,
+        component_bytes=component_bytes,
         size_bytes=total_bytes,
         parts=parts,
         missing_parts=tuple(missing),
@@ -1384,18 +1452,70 @@ SHIPPED_ARCHS = ("sm86", "sm89", "sm120a")
 
 # ---------------------------------------------------------------- 显存估算
 
-#: 运行时预留的经验模型：固定开销约 1.36 GiB（CUDA 图、staging、日志缓冲），再按
-#: 「每个 token × 每个并发序列」8.7 KiB 增长。系数是在 Qwen3.5/3.8 27B 混合架构
-#: （48 GDN + 16 全注意力、KV 4 头）上用 `--kv-capacity auto` 的实测反推出来的：
-#:   32 k×2 = 1.86 GiB、98 k×2 = 2.93 GiB、131 k×2 = 3.46 GiB，三点共线。
-_RUNTIME_BASE_MIB = 1364.0
-_RUNTIME_PER_TOKEN_SEQUENCE_MIB = 0.0083
-#: 带投机后端时草稿头自己的状态（实测 64 k×2 比无投机多约 0.2 GiB）。
-_RUNTIME_SPEC_EXTRA_MIB = 210.0
 #: 估算「可用」时留给驱动/碎片的安全余量。
 _FIT_SAFETY_MIB = 512.0
 #: ``--kv-capacity auto``（预设默认）会自己再留 1 GiB 余量，估算时必须扣掉，否则会高估。
 _AUTO_HEADROOM_MIB = 1024.0
+_MIB = 1024.0 * 1024.0
+
+#: 稠密 Qwen3.5/3.8 27B 的老系数：固定开销约 1.36 GiB（CUDA 图、staging、日志缓冲），再按
+#: 「每个 token × 每个并发序列」8.7 KiB 增长。系数是在 Qwen3.5/3.8 27B 混合架构
+#: （48 GDN + 16 全注意力、KV 4 头）上用 `--kv-capacity auto` 的实测反推出来的：
+#:   32 k×2 = 1.86 GiB、98 k×2 = 2.93 GiB、131 k×2 = 3.46 GiB，三点共线。
+#: 没有实测几何档案的 artifact（含稠密 27B）继续用它。
+_RUNTIME_BASE_MIB = 1364.0
+_RUNTIME_PER_TOKEN_SEQUENCE_MIB = 0.0083
+#: 带投机后端时草稿头自己的状态（实测 64 k×2 比无投机多约 0.2 GiB）。
+_RUNTIME_SPEC_EXTRA_MIB = 210.0
+
+#: KV 每元素字节数（K、V 各一份；含量化格式的 scale 与页对齐开销）。
+#: 数值来自 docs/qwen3-8-flash-next.md 的每位置 KV 字节表（12 层 × 2 KV 头 × 256 维）。
+#: 未列出的格式按 bf16 保守估。
+_KV_BYTES_PER_ELEMENT: dict[str, float] = {
+    "bf16": 2.0,
+    "fp16": 2.0,
+    "bf16p": 1.533,
+    "int8": 1.033,
+    "fp8": 1.008,
+    "rk8v4": 0.800,
+    "k8v4": 0.783,
+    "nvfp4": 0.567,
+    "rk4v4": 0.550,
+    "rk4v4-e8": 0.550,
+    "rk2v4-e8": 0.425,
+}
+
+
+@dataclass(frozen=True)
+class RuntimeProfile:
+    """按模型几何算运行时显存的形状（KV 之外的部分）。
+
+    ``Qwen4ExpForCausalLM``（MoE，Qwen4-35B-A3B）在 RTX 4080 SUPER、prefill-chunk 1024、
+    int8 / bf16 KV 上实测反推的常量：
+      max-context 8192×2 = 3.18 GiB、16384×2 = 3.36、32768×2 = 3.72、16384×1 = 3.12；
+      关视觉 16384×2 = 2.49；开 MTP 16384×2 = 3.40、16384×1 = 3.14；bf16 16384×2 = 3.66。
+    KV 每 token 按几何算（全注意力层数 × 2 × KV 头数 × 每头维度 × 每元素字节，另加
+    indexer 的 pooled keys），其余是每个并发序列的状态与视觉 / 投机的固定开销。
+    """
+
+    base_mib: float
+    lane_mib: float = 0.0
+    vision_mib: float = 0.0
+    spec_mib_per_lane: float = 0.0
+    #: 稀疏注意力的 indexer 每层每 token 还有一份 FP32 pooled keys。
+    indexer: bool = False
+
+
+#: 有实测数据的架构；其余（含稠密 27B）继续用上面的老系数。
+_RUNTIME_PROFILES: dict[str, RuntimeProfile] = {
+    "Qwen4ExpForCausalLM": RuntimeProfile(
+        base_mib=2050.0,
+        lane_mib=64.0,
+        vision_mib=890.0,
+        spec_mib_per_lane=20.0,
+        indexer=True,
+    ),
+}
 
 
 def _headroom_mib(values: dict[str, Any]) -> float:
@@ -1403,11 +1523,77 @@ def _headroom_mib(values: dict[str, Any]) -> float:
     return 0.0 if capacity not in (None, "", "auto") else _AUTO_HEADROOM_MIB
 
 
-def runtime_need_mib(context_tokens: int, concurrency: int, spec: bool = False) -> float:
+def device_weights_mib(info: ArtifactInfo, values: dict[str, Any]) -> float:
+    """这次启动会进显存的权重 MiB：只算启用的组件。
+
+    PLE / n-gram 表（ngram 组件）常驻 RAM 或磁盘，从不进显存；没开的视觉塔、没用到的
+    投机后端（例如 27B 产物里自带的 dflash2）、没开的 proposal head 也不算。
+    组件字节取自 bindings 前缀；没有组件信息的产物退回整个文件大小（老行为）。
+    """
+
+    fallback = (info.size_bytes / _MIB) if info.size_bytes else 0.0
+    if not info.ok or not info.component_bytes:
+        return fallback
+    wanted = {"text"}
+    if values.get("vision"):
+        wanted.add("vision")
+    spec = str(values.get("spec") or "").strip()
+    if spec:
+        wanted.add(spec)
+    if values.get("lm_head_draft"):
+        wanted.add("proposal")  # 文本组件里单列的 indexed proposal head
+    total = sum(size for name, size in info.component_bytes if name in wanted)
+    return (total / _MIB) if total > 0 else fallback
+
+
+def _runtime_profile(info: "ArtifactInfo | None") -> RuntimeProfile | None:
+    if info is None or not info.ok or not info.component_bytes:
+        return None
+    if not (info.attention_layers and info.kv_heads and info.head_dim):
+        return None
+    return _RUNTIME_PROFILES.get(info.architecture)
+
+
+def _kv_bytes_per_token(
+    info: "ArtifactInfo", profile: RuntimeProfile, kv_dtype: str | None
+) -> float:
+    name = (kv_dtype or "bf16").strip().lower() or "bf16"
+    element = _KV_BYTES_PER_ELEMENT.get(name, _KV_BYTES_PER_ELEMENT["bf16"])
+    per_token = info.attention_layers * 2 * info.kv_heads * info.head_dim * element
+    if profile.indexer and info.indexer_head_dim and info.indexer_compress_ratio:
+        # 每层每 token 的 indexer pooled keys 是 FP32 的 indexer_head_dim 个值，按压缩比缩小。
+        per_token += (
+            info.attention_layers
+            * info.indexer_head_dim
+            * 4
+            / info.indexer_compress_ratio
+        )
+    return per_token
+
+
+def runtime_need_mib(
+    context_tokens: int,
+    concurrency: int,
+    spec: bool = False,
+    *,
+    info: "ArtifactInfo | None" = None,
+    kv_dtype: str | None = None,
+    vision: bool = False,
+) -> float:
     """估一次启动要预留多少运行时显存（不含权重本身）。"""
 
     tokens = max(0, int(context_tokens))
     lanes = max(1, int(concurrency))
+    profile = _runtime_profile(info)
+    if profile is not None:
+        per_token = _kv_bytes_per_token(info, profile, kv_dtype)
+        return (
+            profile.base_mib
+            + per_token * tokens * lanes / _MIB
+            + profile.lane_mib * lanes
+            + (profile.vision_mib if vision else 0.0)
+            + (profile.spec_mib_per_lane * lanes if spec else 0.0)
+        )
     need = _RUNTIME_BASE_MIB + tokens * lanes * _RUNTIME_PER_TOKEN_SEQUENCE_MIB
     if spec:
         need += _RUNTIME_SPEC_EXTRA_MIB
@@ -1419,6 +1605,10 @@ def suggest_context(
     concurrency: int,
     limit: int | None,
     spec: bool = False,
+    *,
+    info: "ArtifactInfo | None" = None,
+    kv_dtype: str | None = None,
+    vision: bool = False,
 ) -> int | None:
     """按可用的运行时显存反推一个「能启动且尽量大」的上下文，按 4096 向下取整。
 
@@ -1428,12 +1618,33 @@ def suggest_context(
 
     if available_mib is None or available_mib <= 0:
         return None
+    lanes = max(1, int(concurrency))
+    profile = _runtime_profile(info)
+    if profile is not None:
+        per_token = _kv_bytes_per_token(info, profile, kv_dtype)
+        if per_token <= 0:
+            return None
+        budget = (
+            available_mib
+            - profile.base_mib
+            - profile.lane_mib * lanes
+            - (profile.vision_mib if vision else 0.0)
+            - (profile.spec_mib_per_lane * lanes if spec else 0.0)
+        )
+        if budget <= 0:
+            return None
+        tokens = int(budget * _MIB / per_token / lanes)
+        tokens = (tokens // 4096) * 4096
+        if tokens < 8192:
+            return None
+        if limit:
+            tokens = min(tokens, int(limit))
+        return tokens
     budget = available_mib - _RUNTIME_BASE_MIB
     if spec:
         budget -= _RUNTIME_SPEC_EXTRA_MIB
     if budget <= 0:
         return None
-    lanes = max(1, int(concurrency))
     tokens = int(budget / (_RUNTIME_PER_TOKEN_SEQUENCE_MIB * lanes))
     tokens = (tokens // 4096) * 4096
     if tokens < 8192:
@@ -1447,6 +1658,8 @@ def estimate_fit(
     free_mib: float | None,
     values: dict[str, Any],
     limit: int | None = None,
+    *,
+    info: "ArtifactInfo | None" = None,
 ) -> dict[str, Any]:
     """给界面用的预检：这次启动大概要多少运行时显存、现在够不够。
 
@@ -1457,7 +1670,11 @@ def estimate_fit(
     context = values.get("max_context") or 0
     concurrency = values.get("max_concurrency") or 1
     spec = bool(values.get("spec"))
-    need = runtime_need_mib(int(context), int(concurrency), spec)
+    kv_dtype = str(values.get("kv_dtype") or "")
+    vision = bool(values.get("vision"))
+    need = runtime_need_mib(
+        int(context), int(concurrency), spec, info=info, kv_dtype=kv_dtype, vision=vision
+    )
     free = None
     if free_mib is not None:
         free = max(0.0, float(free_mib) - _headroom_mib(values) - _FIT_SAFETY_MIB)
@@ -1467,7 +1684,9 @@ def estimate_fit(
         "ok": None,
         "context": int(context),
         "concurrency": int(concurrency),
-        "suggested": suggest_context(free, int(concurrency), limit, spec),
+        "suggested": suggest_context(
+            free, int(concurrency), limit, spec, info=info, kv_dtype=kv_dtype, vision=vision
+        ),
         "note": None,
     }
     if free is not None:

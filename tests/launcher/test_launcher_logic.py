@@ -207,6 +207,131 @@ def test_split_artifact_continuations_are_checked_and_listed(tmp_path):
     assert listed["parts"] == len(info.parts)
 
 
+def _moe_info(**overrides):
+    base = dict(
+        path="qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",
+        ok=True,
+        architecture="Qwen4ExpForCausalLM",
+        experts=256,
+        layers=40,
+        attention_layers=10,
+        kv_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        component_bytes=(
+            ("mtp", round(0.85 * 2**30)),
+            ("ngram", round(20.27 * 2**30)),
+            ("text", round(20.17 * 2**30)),
+            ("vision", round(0.83 * 2**30)),
+        ),
+        size_bytes=45_246_764_800,
+    )
+    base.update(overrides)
+    return config.ArtifactInfo(**base)
+
+
+def test_moe_runtime_estimate_matches_the_measured_points():
+    """Qwen4-35B-A3B (Qwen4ExpForCausalLM) measured on RTX 4080 SUPER, prefill-chunk 1024."""
+
+    info = _moe_info()
+    measured = [
+        # context, concurrency, spec, vision, kv dtype, measured runtime GiB
+        (8192, 2, False, True, "int8", 3.18),
+        (16384, 2, False, True, "int8", 3.36),
+        (32768, 2, False, True, "int8", 3.72),
+        (16384, 1, False, True, "int8", 3.12),
+        (16384, 2, False, False, "int8", 2.49),
+        (16384, 2, True, True, "int8", 3.40),
+        (16384, 1, True, True, "int8", 3.14),
+        (16384, 2, False, True, "bf16", 3.66),
+    ]
+    for context, lanes, spec, vision, dtype, gib in measured:
+        need = config.runtime_need_mib(
+            context, lanes, spec, info=info, kv_dtype=dtype, vision=vision
+        )
+        assert need / 1024 == pytest.approx(gib, abs=0.05), (context, lanes, spec, vision, dtype)
+
+
+def test_non_moe_artifacts_keep_the_dense_coefficients():
+    dense = config.ArtifactInfo(
+        path="qwen3_8_27b_a8.ninfer",
+        ok=True,
+        architecture="Qwen3_5ForCausalLM",
+        attention_layers=16,
+        kv_heads=4,
+        head_dim=256,
+        component_bytes=(("text", 1),),
+    )
+    need = config.runtime_need_mib(100000, 3, True, info=dense, kv_dtype="rk4v4-e8")
+    assert need == pytest.approx(1364.0 + 100000 * 3 * 0.0083 + 210.0)
+
+
+def test_device_weights_count_only_the_enabled_components():
+    info = _moe_info()
+    weights = config.device_weights_mib(info, {"vision": True, "spec": "mtp"})
+    assert weights / 1024 == pytest.approx(20.17 + 0.83 + 0.85, abs=0.01)
+    assert config.device_weights_mib(info, {"vision": False, "spec": ""}) / 1024 == pytest.approx(
+        20.17, abs=0.01
+    )
+    assert config.device_weights_mib(info, {"vision": True, "spec": ""}) / 1024 == pytest.approx(
+        20.17 + 0.83, abs=0.01
+    )
+
+    dense = config.ArtifactInfo(
+        path="qwen3_8_27b_a8.ninfer",
+        ok=True,
+        component_bytes=(("text", 4 * 2**30), ("proposal", 2**30)),
+    )
+    assert config.device_weights_mib(dense, {"lm_head_draft": True}) / 1024 == pytest.approx(5.0)
+    assert config.device_weights_mib(dense, {}) / 1024 == pytest.approx(4.0)
+
+
+def test_component_weight_bytes_dedupes_shared_objects():
+    from types import SimpleNamespace
+
+    directory = SimpleNamespace(
+        objects=[
+            SimpleNamespace(id="w0", bytes=100),
+            SimpleNamespace(id="w1", bytes=50),
+        ],
+        bindings={
+            "text/a": {"parts": [{"object": "w0", "range": [0, 100]},
+                                 {"object": "w0", "range": [0, 50]}]},
+            "text/b": {"object": "w0"},
+            "vision/a": {"object": "w1"},
+            "proposal/a": {"object": "w1"},
+        },
+    )
+    assert dict(config._component_weight_bytes(directory)) == {
+        "text": 100,
+        "vision": 50,
+        "proposal": 50,
+    }
+
+
+def test_estimate_fit_and_suggestion_use_the_moe_geometry():
+    info = _moe_info()
+    values = {
+        "max_context": 16384,
+        "max_concurrency": 2,
+        "spec": "mtp",
+        "kv_dtype": "int8",
+        "vision": True,
+        "kv_capacity": "auto",
+    }
+    result = config.estimate_fit(8036.0, values, limit=1_048_576, info=info)
+    assert result["ok"] is True
+    assert result["need_mib"] == round(
+        config.runtime_need_mib(
+            16384, 2, True, info=info, kv_dtype="int8", vision=True
+        )
+    )
+    # free = 8036 - 1024 (auto headroom) - 512 (safety) = 6500 MiB;
+    # after base/lane/vision/spec: 6500 - 2050 - 128 - 890 - 40 = 3392 MiB for KV.
+    assert result["suggested"] == 147456
+
+
 def test_host_experts_require_one_lane():
     values = config.default_values(None)
     values["expert_residency"] = "host"

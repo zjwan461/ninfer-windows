@@ -43,6 +43,7 @@ class FakeTransfer:
                 "endpoint": job.endpoint,
                 "proxy": job.proxy,
                 "offset": start,
+                "connections": job.connections,
             }
         )
         with partial.open("ab") as handle:
@@ -100,6 +101,37 @@ def test_start_rejects_bad_proxy(tmp_path: Path, transfer: FakeTransfer) -> None
         manager.start(
             "owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co", proxy="127.0.0.1:7897"
         )
+
+
+def test_start_rejects_an_out_of_range_connection_count(tmp_path: Path, transfer: FakeTransfer) -> None:
+    manager = manager_with(transfer)
+    for bad in (0, downloads.MAX_CONNECTIONS + 1):
+        with pytest.raises(ValueError, match="线程"):
+            manager.start(
+                "owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co", connections=bad
+            )
+
+
+def test_connection_count_defaults_to_eight_and_reaches_the_transfer(
+    tmp_path: Path, transfer: FakeTransfer
+) -> None:
+    async def scenario() -> None:
+        manager = manager_with(transfer)
+        job = manager.start(
+            "owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co", connections=3
+        )
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        assert FakeTransfer.seen[-1]["connections"] == 3
+        assert manager.get(job["id"]).to_json()["connections"] == 3
+
+        default_job = manager.start(
+            "owner/repo", "other.ninfer", str(tmp_path), "https://huggingface.co"
+        )
+        await _wait_for(lambda: manager.get(default_job["id"]).state == "done")
+        assert FakeTransfer.seen[-1]["connections"] == downloads.DEFAULT_CONNECTIONS
+        assert downloads.DEFAULT_CONNECTIONS == 8
+
+    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------ 传输
@@ -476,6 +508,48 @@ def test_interrupted_job_is_restored_as_paused_and_resumes(tmp_path: Path) -> No
     asyncio.run(scenario())
 
 
+def test_resumed_job_keeps_its_connection_count(tmp_path: Path) -> None:
+    state = tmp_path / "downloads.json"
+    dest = tmp_path / "model.ninfer"
+    state.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-conn",
+                        "repo": "owner/repo",
+                        "filename": "model.ninfer",
+                        "dest": str(dest),
+                        "url": "https://example.invalid/model.ninfer",
+                        "endpoint": "https://huggingface.co",
+                        "state": "paused",
+                        "total": len(PAYLOAD),
+                        "done": 0,
+                        "connections": 5,
+                        "error": "",
+                        "proxy": "",
+                        "created_at": 1.0,
+                        "started_at": 2.0,
+                        "finished_at": None,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        restored = manager.get("job-conn")
+        assert restored is not None
+        assert restored.connections == 5
+        assert await manager.resume("job-conn") is True
+        await _wait_for(lambda: manager.get("job-conn").state == "done")
+        assert FakeTransfer.seen[-1]["connections"] == 5
+
+    asyncio.run(scenario())
+
+
 def test_restart_does_not_lose_a_paused_job(tmp_path: Path) -> None:
     """用户自己暂停的任务同样跨重启保留，且进度不归零。"""
 
@@ -570,6 +644,7 @@ class ProbingTransfer:
         self.gate = gate
         self.started = asyncio.Event()
         self.probed: list[str] = []
+        self.connections: list[int] = []
 
     def probe_parts(self, url: str, proxy: str = "") -> tuple[int, list[tuple[str, int]]]:
         name = url.rsplit("/", 1)[-1]
@@ -578,6 +653,7 @@ class ProbingTransfer:
         return entry.stat().st_size, downloads.artifact_parts(entry)
 
     async def run(self, job, on_progress, should_stop) -> str:
+        self.connections.append(job.connections)
         data = (self.source / job.filename).read_bytes()
         if downloads.artifact_parts(self.source / job.filename):
             # The entry: report an entry-only total, then wait so the test can inspect the job
@@ -599,17 +675,21 @@ def test_split_download_shows_the_continuations_in_the_total_before_the_entry_la
         gate = asyncio.Event()
         transfer = ProbingTransfer(source, gate)
         manager = DownloadManager(transfer=transfer)
-        job = manager.start("owner/repo", entry.name, str(tmp_path / "out"), "https://huggingface.co")
+        job = manager.start(
+            "owner/repo", entry.name, str(tmp_path / "out"), "https://huggingface.co", connections=4
+        )
         await asyncio.wait_for(transfer.started.wait(), timeout=10)
         snapshot = manager.get(job["id"]).to_json()
         assert transfer.probed, "the entry's directory must be probed before downloading"
         assert snapshot["total"] == total
         assert snapshot["done"] == 0
+        assert snapshot["connections"] == 4
         assert snapshot["parts"] == [name for name, _ in downloads.artifact_parts(entry)]
         gate.set()
         await _wait_for(lambda: manager.get(job["id"]).state == "done")
         snapshot = manager.get(job["id"]).to_json()
         assert snapshot["total"] == snapshot["done"] == total
+        assert set(transfer.connections) == {4}, "continuation fetches keep the job's connection count"
 
     asyncio.run(scenario())
 

@@ -1409,6 +1409,17 @@
       proxyInput.value = info.proxy || "";
       proxyToggle.checked = Boolean(info.proxy);
       proxyInput.disabled = !proxyToggle.checked;
+      const connections = $("#dl-connections");
+      if (connections) {
+        connections.max = info.max_connections || 32;
+        connections.value = info.connections || 8;
+      }
+      const connectionsNote = $("#dl-connections-note");
+      if (connectionsNote) {
+        connectionsNote.textContent =
+          `每个文件同时用 N 路 HTTP Range 连接（1–${info.max_connections || 32}，默认 8；`
+          + `任务最多同时 ${info.job_concurrency || 2} 个）。改动只影响新任务，进行中的任务用开始时的值。`;
+      }
     }
     dl.loaded = true;
 
@@ -1489,6 +1500,13 @@
     return select.value === "custom" ? $("#dl-endpoint-custom").value.trim() : select.value;
   }
 
+  function downloadConnections() {
+    const max = (dl.info && dl.info.max_connections) || 32;
+    const value = Math.round(Number($("#dl-connections").value));
+    if (!Number.isFinite(value)) return 8;
+    return Math.min(max, Math.max(1, value));
+  }
+
   async function startDownload() {
     const preset = $("#dl-preset").value;
     let repo, filename;
@@ -1510,6 +1528,7 @@
           dest_root: $("#dl-root").value || null,
           endpoint: currentEndpoint() || null,
           proxy: $("#dl-proxy-enable").checked ? ($("#dl-proxy").value.trim() || "") : "",
+          connections: downloadConnections(),
         }),
       });
       toast(`开始下载 ${filename}`, "ok");
@@ -1628,6 +1647,9 @@
       const enabled = $("#dl-proxy-enable").checked;
       $("#dl-proxy").disabled = !enabled;
       if (enabled) $("#dl-proxy").focus();
+    });
+    $("#dl-connections").addEventListener("change", () => {
+      $("#dl-connections").value = downloadConnections();
     });
 
     $("#log-filter").addEventListener("input", (event) => {

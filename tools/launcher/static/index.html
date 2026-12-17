@@ -208,6 +208,10 @@
             <label class="inline"><input type="checkbox" id="dl-proxy-enable"> 使用代理</label>
             <button class="btn btn-primary" id="btn-dl-start">开始下载</button>
           </div>
+          <div class="row">
+            <label class="inline">下载线程 <input id="dl-connections" class="input num" type="number" min="1" max="32" step="1" value="8" style="width:5em"></label>
+            <span class="muted small" id="dl-connections-note"></span>
+          </div>
           <div class="muted small" id="dl-note"></div>
           <div class="muted small">代理留空时直连；如果启动器进程本身带着 <span class="mono">HTTPS_PROXY</span> 环境变量，会自动沿用。</div>
         </div>

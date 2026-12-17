@@ -26,6 +26,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 MAX_CONCURRENT = 2
+#: 每个文件默认的并行 HTTP Range 连接数；与 transfer.py 的 CONNECTIONS 缺省值一致。
+DEFAULT_CONNECTIONS = 8
+MIN_CONNECTIONS = 1
+MAX_CONNECTIONS = 32
 
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -149,6 +153,8 @@ class DownloadJob:
     done: int = 0
     #: 拆分产物的续卷文件名（入口目录 files[1:]），进度界面据此显示「入口 + N 个续卷」。
     parts: list[str] = field(default_factory=list)
+    #: 这个任务每个文件同时使用的 HTTP Range 连接数（开始下载时定下，暂停/继续沿用）。
+    connections: int = DEFAULT_CONNECTIONS
     error: str = ""
     proxy: str = ""
     created_at: float = field(default_factory=time.time)
@@ -203,6 +209,7 @@ class DownloadJob:
             "total": self.total,
             "done": self.done,
             "parts": list(self.parts),
+            "connections": self.connections,
             "percent": percent,
             "speed_bps": self.speed_bps,
             "eta_s": remaining,
@@ -216,7 +223,7 @@ class DownloadJob:
     #: 跨重启持久化的字段。刻意不含 speed_bps / 事件对象这些瞬时状态。
     _RECORD_FIELDS = (
         "id", "repo", "filename", "dest", "url", "endpoint", "state", "total", "done",
-        "parts", "error", "proxy", "created_at", "started_at", "finished_at",
+        "parts", "connections", "error", "proxy", "created_at", "started_at", "finished_at",
     )
 
     def record(self) -> dict[str, Any]:
@@ -240,6 +247,10 @@ class DownloadJob:
         job.total = data.get("total") if isinstance(data.get("total"), int) else None
         job.done = int(data.get("done") or 0)
         job.parts = [str(name) for name in data.get("parts") or [] if isinstance(name, str)]
+        try:
+            job.connections = int(data.get("connections") or DEFAULT_CONNECTIONS)
+        except (TypeError, ValueError):
+            job.connections = DEFAULT_CONNECTIONS
         job.error = str(data.get("error") or "")
         job.proxy = str(data.get("proxy") or "")
         job.created_at = float(data.get("created_at") or time.time())
@@ -282,6 +293,7 @@ class SubprocessTransfer:
             "--url", url,
             "--dest", str(job.dest),
             "--progress", str(progress_path),
+            "--connections", str(job.connections or DEFAULT_CONNECTIONS),
         ]
         if job.proxy:
             command += ["--proxy", job.proxy]
@@ -494,7 +506,13 @@ class DownloadManager:
 
     # -- 启动 --------------------------------------------------------------
     def start(
-        self, repo: str, filename: str, dest_root: str, endpoint: str, proxy: str = ""
+        self,
+        repo: str,
+        filename: str,
+        dest_root: str,
+        endpoint: str,
+        proxy: str = "",
+        connections: int | None = None,
     ) -> dict[str, Any]:
         repo = (repo or "").strip().strip("/")
         filename = (filename or "").strip().strip("/")
@@ -507,6 +525,16 @@ class DownloadManager:
             raise ValueError("镜像地址必须以 http:// 或 https:// 开头")
         if proxy and not proxy.startswith(("http://", "https://")):
             raise ValueError("代理地址必须以 http:// 或 https:// 开头，例如 http://127.0.0.1:7897")
+        if connections is None:
+            connections = DEFAULT_CONNECTIONS
+        try:
+            connections = int(connections)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("下载线程数必须是整数") from exc
+        if not MIN_CONNECTIONS <= connections <= MAX_CONNECTIONS:
+            raise ValueError(
+                f"下载线程数要在 {MIN_CONNECTIONS}–{MAX_CONNECTIONS} 之间，收到 {connections}"
+            )
 
         root = Path(dest_root).expanduser()
         try:
@@ -523,6 +551,7 @@ class DownloadManager:
             url=f"{endpoint}/{repo}/resolve/main/{filename}",
             endpoint=endpoint,
             proxy=proxy,
+            connections=connections,
         )
         self._jobs[job.id] = job
         self._save()
@@ -586,6 +615,7 @@ class DownloadManager:
                 url=f"{job.endpoint}/{job.repo}/resolve/main/{name}" if job.endpoint else "",
                 endpoint=job.endpoint,
                 proxy=job.proxy,
+                connections=job.connections,
             )
             return await self._transfer.run(
                 child,

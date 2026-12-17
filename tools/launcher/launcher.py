@@ -31,7 +31,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.launcher import config  # noqa: E402
-from tools.launcher.downloads import DownloadManager  # noqa: E402
+from tools.launcher.downloads import (  # noqa: E402
+    MAX_CONCURRENT,
+    MAX_CONNECTIONS,
+    DownloadManager,
+)
 from tools.launcher import process  # noqa: E402
 from tools.launcher.process import GpuMonitor, LogBus, ServeManager, kill_pid, port_in_use  # noqa: E402
 
@@ -57,6 +61,7 @@ class SettingsBody(BaseModel):
     last_profile: str | None = None
     hf_endpoint: str | None = None
     hf_proxy: str | None = None
+    hf_connections: int | None = None
 
 
 class DownloadBody(BaseModel):
@@ -65,6 +70,7 @@ class DownloadBody(BaseModel):
     dest_root: str | None = None
     endpoint: str | None = None
     proxy: str | None = None
+    connections: int | None = None
 
 
 class ChatBody(BaseModel):
@@ -197,6 +203,9 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         return {
             "endpoint": settings["hf_endpoint"],
             "proxy": settings["hf_proxy"],
+            "connections": settings["hf_connections"],
+            "max_connections": MAX_CONNECTIONS,
+            "job_concurrency": MAX_CONCURRENT,
             "mirrors": [{"value": url, "label": label} for url, label in config.HF_MIRRORS],
             "catalog": [dict(item) for item in config.MODEL_CATALOG],
             "roots": settings["models_roots"],
@@ -210,13 +219,21 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         dest_root = body.dest_root or (roots[0] if roots else str(config.REPO_ROOT / "models"))
         endpoint = body.endpoint or settings["hf_endpoint"]
         proxy = settings["hf_proxy"] if body.proxy is None else body.proxy.strip()
+        connections = settings["hf_connections"] if body.connections is None else body.connections
         try:
-            job = downloads.start(body.repo, body.filename, dest_root, endpoint, proxy)
+            job = downloads.start(
+                body.repo, body.filename, dest_root, endpoint, proxy, connections=connections
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"errors": [str(exc)]}) from exc
-        store.update_settings({"hf_endpoint": endpoint, "hf_proxy": proxy})
+        store.update_settings(
+            {"hf_endpoint": endpoint, "hf_proxy": proxy, "hf_connections": connections}
+        )
         suffix = f"（代理 {proxy}）" if proxy else "（直连/系统代理）"
-        logbus.append(f"开始下载 {body.repo}/{body.filename} → {job['dest']} {suffix}", "launcher")
+        logbus.append(
+            f"开始下载 {body.repo}/{body.filename} → {job['dest']} {suffix} · {connections} 线程",
+            "launcher",
+        )
         return job
 
     @app.post("/api/downloads/{job_id}/pause")

@@ -2106,12 +2106,13 @@ class Store:
         settings.setdefault("last_profile", None)
         settings.setdefault("hf_endpoint", DEFAULT_HF_ENDPOINT)
         settings.setdefault("hf_proxy", "")
+        settings.setdefault("hf_connections", 8)
         return settings
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         settings = self.settings
         for key in ("ui_port", "engine_binary", "models_roots", "last_values", "last_profile",
-                    "hf_endpoint", "hf_proxy"):
+                    "hf_endpoint", "hf_proxy", "hf_connections"):
             if key in patch:
                 settings[key] = patch[key]
         self._settings = settings

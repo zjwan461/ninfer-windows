@@ -134,7 +134,9 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，当前引擎用 `bo
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
 - 传输由启动器自己走 HTTP `Range`（`tools/launcher/transfer.py`，`httpx` 多连接并行）：文件按
-  32 MiB 切成分段，最多 8 路连接同时下载，每段写自己的 `<file>.part-<i>`）；字节一落盘就是断点。
+  32 MiB 切成分段，默认 8 路连接同时下载，每段写自己的 `<file>.part-<i>`）；字节一落盘就是断点。
+  下载页「下载线程」可把每个文件的连接数改成 1–32，记进 `settings.json` 的 `hf_connections`；
+  只影响之后新开始的任务，暂停/继续沿用任务开始时定下的连接数。启动器最多同时跑 2 个下载任务；
   不再使用 `huggingface_hub` / `hf_xet`——它每次尝试都写随机命名的临时文件、退出时删掉，
   暂停之后只能从 0 重来；
 - 传输跑在**子进程**里，进度通过 JSON 文件回传。这样做是为了让暂停立刻生效：直接结束子进程，

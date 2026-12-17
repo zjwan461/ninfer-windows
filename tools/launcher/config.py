@@ -131,6 +131,15 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
                 "同样只放在 Hugging Face，未镜像到 ModelScope",
     },
     {
+        "label": "Qwen4-35B-A3B Uncensored AD-IQ2_XS（无审查，仅 Hugging Face）",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
+        "filename": "qwen4-35b-a3b-uncensored-AD-IQ2_XS.ninfer",
+        "size_gb": 35.46,  # 35 460 673 280 B
+        "preset": "",
+        "note": "同一无审查模型的 IQ2_XS：体积最小的一档，2-bit 专家（IQ2_XS/IQ2_S/IQ3_XXS 混合）；"
+                "仅 Hugging Face，未镜像到 ModelScope",
+    },
+    {
         "label": "Qwen4-35B-A3B Uncensored AD-Q6_K（无审查，仅 Hugging Face，2 个文件）",
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-Q6_K.ninfer",

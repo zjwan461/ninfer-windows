@@ -898,7 +898,7 @@
     $("#ov-requests").title = "已完成请求数（不含启动预热）";
     $("#ov-prompt-tokens").textContent = fmtNum(totals.prompt_tokens);
     $("#ov-prompt-tokens").title = "累计提示词 tokens";
-    $("#ov-gen-tokens").textContent = fmtNum(totals.decode_tokens);
+    $("#ov-gen-tokens").textContent = fmtNum(totals.generated_tokens);
     $("#ov-gen-tokens").title = "累计生成 tokens（不含草稿）";
 
     const promptTokens = Number(totals.prompt_tokens) || 0;
@@ -912,7 +912,9 @@
     $("#ov-draft-count").textContent = drafted > 0 ? `${fmtNum(accepted)} / ${fmtNum(drafted)}` : "—";
     $("#ov-draft-count").title = `草稿 ${fmtNum(drafted)} · 接受 ${fmtNum(accepted)}` +
       ` · n-gram 草稿 ${fmtNum(totals.ngram_drafted || 0)} / 接受 ${fmtNum(totals.ngram_accepted || 0)}`;
-    $("#ov-monitor-stamp").textContent = "近 6 秒窗口 · 每 2 秒刷新 · " + (data.model || "");
+    const monitorWindow = Number(data.window_seconds) || 2;
+    $("#ov-monitor-stamp").textContent =
+      `近 ${monitorWindow} 秒窗口 · 每 2 秒刷新 · ` + (data.model || "");
 
     const status = state.status || {};
     const instance = [];

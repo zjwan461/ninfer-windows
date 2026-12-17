@@ -374,3 +374,30 @@ def test_builtin_profiles_do_not_pin_an_engine(monkeypatch, tmp_path):
     store.save_profile("builtin-one", {"engine_binary": str(tmp_path / "stale-dist.exe")}, builtin=True)
     listed = {profile["name"]: profile for profile in store.list_profiles()}
     assert listed["builtin-one"]["values"]["engine_binary"] == str(fake_engine)
+
+
+def test_monitor_window_is_two_seconds_and_keeps_the_previous_sample():
+    from tools.launcher import launcher as launcher_app
+
+    assert launcher_app._MONITOR_WINDOW_SECONDS == 2.0
+    launcher_app._MONITOR_SAMPLES.clear()
+    try:
+        rate = launcher_app._windowed_rates
+        # First sample: nothing to compare against yet.
+        assert rate(0, 0, now=100.0) == (0.0, 1.0, 0.0, 1.0)
+        # The next 2-second poll uses the previous sample as the baseline even though it is
+        # just outside the 2 s window.
+        prefill, seconds, decode, _ = rate(256, 512, now=102.05)
+        assert (prefill, decode) == (256, 512)
+        assert seconds == pytest.approx(2.05)
+        # Idle: no increment, the stale sample is dropped.
+        prefill, seconds, decode, _ = rate(256, 512, now=104.07)
+        assert (prefill, decode) == (0, 0)
+        assert seconds == pytest.approx(2.02)
+        # A long gap (e.g. the page was closed) reports no rate until the next poll.
+        assert rate(256, 512, now=300.0) == (0.0, 1.0, 0.0, 1.0)
+        prefill, seconds, decode, _ = rate(300, 700, now=302.0)
+        assert (prefill, decode) == (44, 188)
+        assert seconds == pytest.approx(2.0)
+    finally:
+        launcher_app._MONITOR_SAMPLES.clear()

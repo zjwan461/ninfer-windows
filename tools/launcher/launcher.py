@@ -463,6 +463,7 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                 "ok": True,
                 "object": stats.get("object") or "ninfer.stats",
                 "model": stats.get("model") or "",
+                "window_seconds": _MONITOR_WINDOW_SECONDS,
                 "lanes": capacity.get("max_concurrency") or 0,
                 "max_context": capacity.get("max_context") or 0,
                 "draft_window": None,
@@ -472,6 +473,7 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                     "prefill_seconds": window_seconds,
                     "decode_tokens": decode_delta,
                     "decode_seconds": window_seconds,
+                    "generated_tokens": decode_total,
                     "requests": int(
                         completed_requests
                         if completed_requests is not None
@@ -646,23 +648,30 @@ def _sse(item: dict[str, Any]) -> bytes:
 
 
 #: 首页指标的滑动窗口：每次 /api/monitor 记录一次累计计数，用窗口内增量算速率，
-#: 这样空闲时会自然回到 0，而不是一直显示启动以来的平均值。
-_MONITOR_WINDOW_SECONDS = 6.0
+#: 这样空闲时会自然回到 0，而不是一直显示启动以来的平均值。首页每 2 秒轮询一次，
+#: 所以 2 秒窗口的读数基本就是最近一个轮询间隔的速率。
+_MONITOR_WINDOW_SECONDS = 2.0
+#: 2 秒窗口和 2 秒轮询正好在边界上：允许窗口比 2 秒长这么一点，保留上一次样本做基线。
+_MONITOR_SPAN_SLACK_SECONDS = 1.0
 _MONITOR_SAMPLES: collections.deque[tuple[float, float, float]] = collections.deque(maxlen=16)
 
 
-def _windowed_rates(prefill_tokens: float, decode_tokens: float) -> tuple[float, float, float, float]:
-    """返回 (prefill 增量, 窗口秒数, decode 增量, 窗口秒数)；样本不足时退回累计值。"""
+def _windowed_rates(
+    prefill_tokens: float, decode_tokens: float, *, now: float | None = None
+) -> tuple[float, float, float, float]:
+    """返回 (prefill 增量, 窗口秒数, decode 增量, 窗口秒数)；没有可测的增量时返回 0。"""
 
-    now = time.monotonic()
+    now = time.monotonic() if now is None else float(now)
     _MONITOR_SAMPLES.append((now, prefill_tokens, decode_tokens))
-    while _MONITOR_SAMPLES and now - _MONITOR_SAMPLES[0][0] > _MONITOR_WINDOW_SECONDS:
+    # 丢掉窗口外的旧样本，但至少留两条：2 秒轮询与 2 秒窗口在边界上，上一次样本通常正好
+    # 超出窗口，它正是最近一个轮询间隔的基线；只留当前样本的话会每两次才有一个读数。
+    while len(_MONITOR_SAMPLES) > 2 and now - _MONITOR_SAMPLES[0][0] > _MONITOR_WINDOW_SECONDS:
         _MONITOR_SAMPLES.popleft()
     oldest = _MONITOR_SAMPLES[0]
     span = now - oldest[0]
-    if span < 0.5:
-        # 样本不足或刚清空：窗口内没有可测的增量，速率按 0 处理，不要退回累计值，
-        # 否则空闲时面板会一直显示启动以来的平均值。
+    if span < 0.5 or span > _MONITOR_WINDOW_SECONDS + _MONITOR_SPAN_SLACK_SECONDS:
+        # 样本不足、刚清空，或上一条样本太旧（页面刚打开、上一次采样在很久以前）：
+        # 没有可测的增量，按 0 处理，不要退回累计值或算出一个跨了很久的平均。
         return 0.0, 1.0, 0.0, 1.0
     prefill_delta = max(0.0, prefill_tokens - oldest[1])
     decode_delta = max(0.0, decode_tokens - oldest[2])

@@ -117,7 +117,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",
         "size_gb": 45.25,  # 45 246 764 800 B
-        "preset": "",
+        "preset": "Qwen4-35B-A3B Uncensored AD-IQ4_XS（≥32 GB）",
         "note": "AtomicChat 的无审查版 AD-IQ4_XS：IQ4_XS 专家 + Q8_0 PLE 表 + 视觉 + MTP；"
                 "没有 indexed proposal head（--lm-head-draft 不可用）；只放在 Hugging Face，未镜像到 ModelScope",
     },
@@ -126,7 +126,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-IQ3_S.ninfer",
         "size_gb": 42.18,  # 42 184 922 880 B
-        "preset": "",
+        "preset": "Qwen4-35B-A3B Uncensored AD-IQ3_S（≥32 GB）",
         "note": "同一无审查模型的 AD-IQ3_S：体积最小的一档，IQ3_S/IQ4_XS/Q4_K 混合；"
                 "同样只放在 Hugging Face，未镜像到 ModelScope",
     },
@@ -135,7 +135,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-IQ2_XS.ninfer",
         "size_gb": 35.46,  # 35 460 673 280 B
-        "preset": "",
+        "preset": "Qwen4-35B-A3B Uncensored AD-IQ2_XS（≥24 GB）",
         "note": "同一无审查模型的 IQ2_XS：体积最小的一档，2-bit 专家（IQ2_XS/IQ2_S/IQ3_XXS 混合）；"
                 "仅 Hugging Face，未镜像到 ModelScope",
     },
@@ -144,7 +144,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-Q6_K.ninfer",
         "size_gb": 55.00,  # 54 998 521 600 B
-        "preset": "",
+        "preset": "Qwen4-35B-A3B Uncensored AD-Q6_K（≥48 GB）",
         "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；"
                 "Q6_K 专家 + Q8_0 投影 + Q8_0 PLE 表；仅 Hugging Face，未镜像到 ModelScope",
     },
@@ -153,7 +153,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-Q8_0.ninfer",
         "size_gb": 60.85,  # 60 849 575 680 B
-        "preset": "",
+        "preset": "Qwen4-35B-A3B Uncensored AD-Q8_0（≥48 GB）",
         "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；文本全部 Q8_0；"
                 "仅 Hugging Face，未镜像到 ModelScope",
     },
@@ -225,7 +225,7 @@ FIELDS: tuple[Field, ...] = (
     ),
     Field(
         "artifact", "model", "模型文件（.ninfer）", kind="path", default="",
-        help="v3 .ninfer 产物；也可选包含它的目录",
+        help="v3 .ninfer 产物；拆分产物（Q6_K/Q8_0）选入口 .ninfer，续卷 .part-NNNN 必须与入口同目录；也可选包含它的目录",
     ),
     Field(
         "model_id", "model", "模型别名（--model-id）", cli="--model-id",
@@ -714,7 +714,11 @@ def default_models_roots() -> list[str]:
 
 
 def scan_models(roots: Iterable[str]) -> list[dict[str, Any]]:
-    """列出 roots 下的 .ninfer（含一层子目录，兼容 ``<name>/<name>.ninfer`` 容器）。"""
+    """列出 roots 下的 .ninfer（含一层子目录，兼容 ``<name>/<name>.ninfer`` 容器）。
+
+    拆分产物只列入口（续卷名 ``<入口>.part-NNNN`` 不是 ``*.ninfer``），``size`` 是入口加
+    全部续卷的总字节，``parts`` 是续卷个数，界面据此显示真实体积。
+    """
 
     found: dict[str, dict[str, Any]] = {}
     for raw_root in roots:
@@ -733,10 +737,13 @@ def scan_models(roots: Iterable[str]) -> list[dict[str, Any]]:
             except OSError:
                 continue
             key = str(path.resolve())
+            info = inspect_artifact(str(path))
+            size = info.size_bytes if info.ok and info.size_bytes else stat.st_size
             found[key] = {
                 "path": str(path),
                 "name": path.name,
-                "size": stat.st_size,
+                "size": size,
+                "parts": len(info.parts) if info.ok else 0,
                 "mtime": stat.st_mtime,
                 "root": str(root),
             }
@@ -790,8 +797,12 @@ class ArtifactInfo:
     components: tuple[str, ...] = ()
     architecture: str = ""
     max_context: int | None = None
-    #: artifact 文件大小（字节）；显存预检要从「当前空闲」里再扣掉这块权重。
+    #: artifact 全部文件的大小（字节，入口 + 续卷）；显存预检从「当前空闲」里扣掉这块权重。
     size_bytes: int = 0
+    #: 拆分产物的续卷文件名（入口目录 files[1:]），按目录顺序；单文件产物为空。
+    parts: tuple[str, ...] = ()
+    #: 缺失或字节数不符的续卷文件名；非空说明产物不完整、引擎加载会失败。
+    missing_parts: tuple[str, ...] = ()
     #: ``--lm-head-draft`` 用的是 text 组件里的 proposal 成员，不是顶层组件。
     proposal: bool = False
     #: 文本配置里的路由专家数。0 表示稠密模型：``--expert-residency`` 一类的开关对它没有意义。
@@ -820,13 +831,37 @@ class ArtifactInfo:
             "experts": self.experts,
             "max_context": self.max_context,
             "size_bytes": self.size_bytes,
+            "parts": list(self.parts),
+            "missing_parts": list(self.missing_parts),
             "proposal": self.proposal,
             "error": self.error,
         }
 
 
-#: (路径, mtime_ns, 大小) → 能力信息；读目录 JSON 很便宜，但表单预览会频繁调用。
-_ARTIFACT_CACHE: dict[tuple[str, int, int], ArtifactInfo] = {}
+#: 拆分产物的续卷名：``<入口>.part-NNNN``（writer 的命名规则）。
+_PART_FILE = re.compile(r"\.part-\d{4,}$")
+
+#: (路径, mtime_ns, 大小, 续卷状态) → 能力信息；读目录 JSON 很便宜，但表单预览会频繁调用。
+_ARTIFACT_CACHE: dict[tuple[str, int, int, tuple[tuple[str, int, int], ...]], ArtifactInfo] = {}
+
+
+def _continuation_signature(entry: Path) -> tuple[tuple[str, int, int], ...]:
+    """续卷文件的 (名字, 大小, mtime)；补下或改动续卷后缓存的入口信息要重新读。"""
+
+    try:
+        candidates = entry.parent.glob(entry.name + ".part-*")
+        rows: list[tuple[str, int, int]] = []
+        for item in candidates:
+            if not _PART_FILE.search(item.name):
+                continue
+            try:
+                stat = item.stat()
+            except OSError:
+                continue
+            rows.append((item.name, stat.st_size, stat.st_mtime_ns))
+    except OSError:
+        return ()
+    return tuple(sorted(rows))
 
 
 def inspect_artifact(path: str) -> ArtifactInfo:
@@ -840,13 +875,14 @@ def inspect_artifact(path: str) -> ArtifactInfo:
     except OSError as exc:
         return ArtifactInfo(path=resolved, ok=False, error=f"无法访问：{exc}")
 
-    key = (resolved, stat.st_mtime_ns, stat.st_size)
+    key = (resolved, stat.st_mtime_ns, stat.st_size, _continuation_signature(Path(resolved)))
     cached = _ARTIFACT_CACHE.get(key)
     if cached is not None:
         return cached
 
     try:
         from tools.artifact.reader import Artifact  # 延迟导入：仅在选择模型文件时需要
+        from tools.artifact.framing import PAYLOAD_ALIGNMENT
     except Exception as exc:  # noqa: BLE001 - 读取器缺失不应让 launcher 起不来
         return ArtifactInfo(path=resolved, ok=False, error=f"artifact 读取器不可用：{exc}")
 
@@ -873,6 +909,19 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         architecture = str(architectures[0]) if architectures else ""
         max_context = text_config.get("max_position_embeddings")
         max_context = int(max_context) if isinstance(max_context, (int, float)) else None
+        files = artifact.directory.files
+        parts = tuple(str(file.path) for file in files[1:])
+        missing: list[str] = []
+        for file in files[1:]:
+            continuation = Path(resolved).parent / str(file.path)
+            try:
+                actual = continuation.stat().st_size
+            except OSError:
+                missing.append(str(file.path))
+                continue
+            if actual != PAYLOAD_ALIGNMENT + int(file.payload_bytes):
+                missing.append(str(file.path))
+        total_bytes = int(artifact.file_bytes)
     except Exception as exc:  # noqa: BLE001
         return ArtifactInfo(path=resolved, ok=False, error=f"无法解析 artifact 目录：{exc}")
     finally:
@@ -889,7 +938,9 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         architecture=architecture,
         experts=experts,
         max_context=max_context,
-        size_bytes=int(stat.st_size),
+        size_bytes=total_bytes,
+        parts=parts,
+        missing_parts=tuple(missing),
         proposal=proposal,
     )
     _ARTIFACT_CACHE[key] = info
@@ -1145,17 +1196,35 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
         errors.append(f"引擎二进制不存在：{binary}")
 
     artifact = expand_artifact(str(values.get("artifact") or "").strip())
+    continuation = False
     if not artifact:
         errors.append("请选择 .ninfer 模型文件")
     elif not Path(artifact).is_file():
         errors.append(f"模型文件不存在：{artifact}")
+    elif _PART_FILE.search(Path(artifact).name):
+        continuation = True
+        entry_name = Path(artifact).name.rsplit(".part-", 1)[0]
+        errors.append(
+            f"{Path(artifact).name} 是拆分产物的续卷，不能当模型文件；"
+            f"请改成同目录的入口文件 {entry_name}（入口与续卷必须放在一起）"
+        )
 
     # artifact 能力校验：--spec / --vision / --lm-head-draft 都要求产物里带对应组件，
     # 缺失时引擎会在加载阶段直接拒绝启动，这里提前拦住。
-    info = inspect_artifact(artifact) if artifact and Path(artifact).is_file() else None
+    info = (
+        inspect_artifact(artifact)
+        if artifact and Path(artifact).is_file() and not continuation
+        else None
+    )
     if info is not None:
         if info.ok:
             errors.extend(capability_errors(values, info))
+            if info.missing_parts:
+                errors.append(
+                    "拆分产物不完整：缺少续卷 "
+                    + "、".join(info.missing_parts)
+                    + "（或字节数不符）；入口和续卷必须放在同一目录，下载页会一起下好"
+                )
         else:
             warnings.append(f"无法读取 artifact 组件，跳过能力校验（{info.error}）")
 
@@ -1753,6 +1822,40 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             vision=True,
         )
     )
+
+    # 无审查 Qwen4（AtomicChat AD）：同一份权重按 VRAM 分五档。Q6_K/Q8_0 是拆分产物，
+    # 预设只写入口文件 .ninfer；续卷 .part-NNNN 必须和入口放在同一目录，下载页会一起下。
+    # 参数沿用 Qwen4-35B-A3B IQ4_XS/IQ4_NL 的 4080 实测配方（int8 KV、MTP 7 自适应、
+    # PLE 表驻留 RAM、专家全进显存），只是不再带 configs/*.ini 里的 model 行。
+    for label, artifact_name, tier in (
+        ("Qwen4-35B-A3B Uncensored AD-IQ4_XS", "qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer", 32),
+        ("Qwen4-35B-A3B Uncensored AD-IQ3_S", "qwen4-35b-a3b-uncensored-AD-IQ3_S.ninfer", 32),
+        ("Qwen4-35B-A3B Uncensored AD-IQ2_XS", "qwen4-35b-a3b-uncensored-AD-IQ2_XS.ninfer", 24),
+        ("Qwen4-35B-A3B Uncensored AD-Q6_K", "qwen4-35b-a3b-uncensored-AD-Q6_K.ninfer", 48),
+        ("Qwen4-35B-A3B Uncensored AD-Q8_0", "qwen4-35b-a3b-uncensored-AD-Q8_0.ninfer", 48),
+    ):
+        presets.append(
+            profile(
+                label,
+                artifact_name,
+                min_vram_gb=tier,
+                adaptive_mtp=True,
+                default_max_tokens=2048,
+                draft_min_p=0.6,
+                draft_tokens=7,
+                expert_residency="device",
+                kv_dtype="int8",
+                kv_headroom_mib=1024,
+                max_concurrency=2,
+                max_context=16384,
+                model_id="qwen4-35b-a3b",
+                ngram_residency="ram",
+                port=8083,
+                prefill_chunk=1024,
+                spec="mtp",
+                vision=True,
+            )
+        )
 
     presets.append(
         profile(

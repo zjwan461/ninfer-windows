@@ -569,8 +569,16 @@
       if (!info.components.includes("vision")) parts.push("无视觉");
       if (info.architecture) parts.push("架构 " + info.architecture);
       if (info.max_context) parts.push("上下文上限 " + info.max_context);
+      if (info.parts && info.parts.length) {
+        parts.push(`拆分产物：入口 + ${info.parts.length} 个续卷（${info.parts.join("、")}）`);
+        if (info.missing_parts && info.missing_parts.length) {
+          parts.push(`缺少续卷：${info.missing_parts.join("、")}（入口和续卷必须放在同一目录）`);
+        }
+      }
       if (info.name) parts.push(info.name);
-      node.className = "artifact-hint";
+      node.className = info.missing_parts && info.missing_parts.length
+        ? "artifact-hint warn"
+        : "artifact-hint";
       node.textContent = parts.join(" · ");
       applyArtifactCapabilities(info);
     } catch (error) {
@@ -699,7 +707,8 @@
       for (const model of result.models) {
         const option = document.createElement("option");
         option.value = model.path;
-        option.label = `${model.name} · ${(model.size / 1024 ** 3).toFixed(1)} GiB`;
+        option.label = `${model.name} · ${(model.size / 1024 ** 3).toFixed(1)} GiB`
+          + (model.parts ? ` · 入口 + ${model.parts} 个续卷` : "");
         list.appendChild(option);
       }
     } catch { /* 忽略：模型扫描是辅助功能 */ }
@@ -1458,6 +1467,7 @@
       <div class="bar"><div class="bar-fill" data-percent="${percent === null ? 0 : percent.toFixed(1)}"></div></div>
       <div class="sub mono">${size}${speed ? " · " + speed : ""}${percent !== null ? " · " + percent.toFixed(1) + "%" : ""}${job.state === "paused" ? " · 已暂停，点「继续」从断点续传" : ""}</div>
       <div class="sub mono">${esc(job.dest)}</div>
+      ${job.parts && job.parts.length ? `<div class="sub mono">拆分产物：入口 + ${job.parts.length} 个续卷（${esc(job.parts.join("、"))}）</div>` : ""}
       ${job.proxy ? `<div class="sub mono">代理 ${esc(job.proxy)}</div>` : ""}
       ${job.error ? `<div class="sub" style="color:var(--red)">${esc(job.error)}</div>` : ""}
     </div>`;

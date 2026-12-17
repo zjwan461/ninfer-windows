@@ -80,6 +80,58 @@ def artifact_parts(entry: Path) -> list[tuple[str, int]]:
         return []
 
 
+def remote_artifact_layout(
+    url: str, proxy: str = ""
+) -> tuple[int, list[tuple[str, int]]] | None:
+    """下载开始前用 Range 读入口的 header 与目录，得到 (入口字节, [(续卷名, 字节)])。
+
+    续卷清单只写在入口的目录里；先读这几 MB 就能让进度条从第一秒起按「入口 + 续卷」
+    计总大小。读不到（网络、非 v3 产物、单文件）返回 None，下载退回入口下完再读目录。
+    """
+
+    try:
+        import httpx
+        from tools.artifact.framing import HEADER, MAGIC, PAYLOAD_ALIGNMENT
+        from tools.artifact.schema import decode_directory
+    except Exception:  # noqa: BLE001 - 读取器缺失时按单文件处理
+        return None
+
+    entry_name = url.rsplit("/", 1)[-1]
+
+    def read(client: Any, start: int, length: int) -> tuple[bytes, int]:
+        if length <= 0 or length > 512 * 1024 * 1024:
+            raise ValueError("unreasonable artifact header length")
+        with client.stream(
+            "GET", url, headers={"Range": f"bytes={start}-{start + length - 1}"}
+        ) as response:
+            if response.status_code != 206:
+                raise ValueError(f"range request returned {response.status_code}")
+            content_range = response.headers.get("Content-Range", "")
+            total_text = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
+            total = int(total_text) if total_text.isdigit() else -1
+            data = b"".join(response.iter_bytes())
+        if len(data) != length or total <= 0:
+            raise ValueError("short range response")
+        return data, total
+
+    try:
+        timeout = httpx.Timeout(90.0, connect=20.0)
+        with httpx.Client(follow_redirects=True, timeout=timeout, proxy=proxy or None) as client:
+            raw_header, entry_total = read(client, 0, HEADER.size)
+            magic, json_bytes, _artifact_id = HEADER.unpack(raw_header)
+            if magic != MAGIC:
+                return None
+            raw_json, _ = read(client, HEADER.size, json_bytes)
+            directory = decode_directory(raw_json, entry_name=entry_name)
+            parts = [
+                (str(file.path), PAYLOAD_ALIGNMENT + int(file.payload_bytes))
+                for file in directory.files[1:]
+            ]
+            return entry_total, parts
+    except Exception:  # noqa: BLE001 - 探测失败不挡下载
+        return None
+
+
 class TransferError(RuntimeError):
     """子进程传输失败（网络错误、鉴权失败、磁盘写满都走这里）。"""
 
@@ -95,6 +147,8 @@ class DownloadJob:
     state: str = "queued"
     total: int | None = None
     done: int = 0
+    #: 拆分产物的续卷文件名（入口目录 files[1:]），进度界面据此显示「入口 + N 个续卷」。
+    parts: list[str] = field(default_factory=list)
     error: str = ""
     proxy: str = ""
     created_at: float = field(default_factory=time.time)
@@ -148,6 +202,7 @@ class DownloadJob:
             "state": self.state,
             "total": self.total,
             "done": self.done,
+            "parts": list(self.parts),
             "percent": percent,
             "speed_bps": self.speed_bps,
             "eta_s": remaining,
@@ -161,7 +216,7 @@ class DownloadJob:
     #: 跨重启持久化的字段。刻意不含 speed_bps / 事件对象这些瞬时状态。
     _RECORD_FIELDS = (
         "id", "repo", "filename", "dest", "url", "endpoint", "state", "total", "done",
-        "error", "proxy", "created_at", "started_at", "finished_at",
+        "parts", "error", "proxy", "created_at", "started_at", "finished_at",
     )
 
     def record(self) -> dict[str, Any]:
@@ -184,6 +239,7 @@ class DownloadJob:
         job.state = str(data.get("state") or "paused")
         job.total = data.get("total") if isinstance(data.get("total"), int) else None
         job.done = int(data.get("done") or 0)
+        job.parts = [str(name) for name in data.get("parts") or [] if isinstance(name, str)]
         job.error = str(data.get("error") or "")
         job.proxy = str(data.get("proxy") or "")
         job.created_at = float(data.get("created_at") or time.time())
@@ -200,6 +256,11 @@ class SubprocessTransfer:
 
     #: 轮询进度文件的间隔；太密没必要，太疏会让暂停看着迟钝。
     POLL_SECONDS = 0.2
+
+    def probe_parts(self, url: str, proxy: str = "") -> tuple[int, list[tuple[str, int]]] | None:
+        """开始下载前探测拆分产物的入口大小与续卷清单（见 ``remote_artifact_layout``）。"""
+
+        return remote_artifact_layout(url, proxy)
 
     async def run(self, job: DownloadJob, on_progress: ProgressSink, should_stop: StopCheck) -> str:
         """返回 ``"done"`` 或 ``"stopped"``。"""
@@ -349,6 +410,38 @@ class DownloadManager:
             size = job.dest.stat().st_size if job.dest.is_file() else None
         except OSError:
             size = None
+        parts = artifact_parts(job.dest) if size is not None else []
+        if size is not None and parts:
+            # 拆分产物：入口在不算完，续卷齐全才算下完；入口大小永远小于总大小，
+            # 不能套下面「大小 == 总大小」的完成判断。
+            total = size + sum(part_size for _, part_size in parts)
+            base = size
+            complete = True
+            for name, part_size in parts:
+                try:
+                    actual = (job.dest.parent / name).stat().st_size
+                except OSError:
+                    complete = False
+                    continue
+                if actual != part_size:
+                    complete = False
+                    continue
+                base += part_size
+            job.total = total
+            job.done = min(base, total)
+            job.parts = [name for name, _ in parts]
+            if complete:
+                job.done = total
+                job.state = "done"
+                job.error = ""
+                if job.finished_at is None:
+                    job.finished_at = time.time()
+                return
+            if job.state in ("running", "queued", "done"):
+                job.state = "paused"
+                job.finished_at = None
+                job.error = ""
+            return
         if size is not None and (job.total is None or size == job.total):
             # 上次其实下完了，只是没来得及标记。
             job.total = job.done = size
@@ -470,8 +563,9 @@ class DownloadManager:
     async def _download(self, job: DownloadJob) -> bool:
         """返回是否完整下完；暂停/取消时返回 False（分段文件保留，供续传）。
 
-        拆分产物（入口 + 续卷 ``.part-NNNN``）把续卷也算作下载的一部分：入口下完后读取它的
-        目录，依次下载里面列出的续卷，进度按全部文件的总大小累计。
+        拆分产物（入口 + 续卷 ``.part-NNNN``）把续卷也算作下载的一部分。开始前先用两次
+        HTTP Range 读入口的目录，拿到续卷清单，总大小从第一秒起就是「入口 + 全部续卷」；
+        入口下完后再按本地目录核对并继续下续卷。探测失败时退回「入口下完再读目录」。
         """
 
         def on_progress(done: int, total: int | None) -> None:
@@ -481,7 +575,9 @@ class DownloadManager:
         def should_stop() -> bool:
             return job.pause_requested.is_set() or job.cancel.is_set()
 
-        async def fetch(name: str, dest: Path, identity: str, base: int) -> str:
+        async def fetch(
+            name: str, dest: Path, identity: str, base: int, overall: int | None = None
+        ) -> str:
             child = DownloadJob(
                 id=identity,
                 repo=job.repo,
@@ -494,14 +590,30 @@ class DownloadManager:
             return await self._transfer.run(
                 child,
                 lambda done, total: on_progress(
-                    base + done, None if total is None else base + total
+                    base + done,
+                    overall if overall is not None
+                    else (None if total is None else base + total),
                 ),
                 should_stop,
             )
 
         # 新一轮的进度以磁盘上的分段文件为准，先把上一轮的读数清掉。
         job.done = 0
-        outcome = await fetch(job.filename, job.dest, job.id, 0)
+        remote_parts: list[tuple[str, int]] = []
+        overall: int | None = None
+        probe = getattr(self._transfer, "probe_parts", None)
+        if callable(probe):
+            try:
+                layout = await asyncio.to_thread(probe, job.url, job.proxy)
+            except Exception:  # noqa: BLE001 - 探测只用来提前算总大小
+                layout = None
+            if layout is not None:
+                entry_bytes, remote_parts = layout
+                if entry_bytes:
+                    overall = entry_bytes + sum(size for _, size in remote_parts)
+                    job.total = overall
+                    job.parts = [name for name, _ in remote_parts]
+        outcome = await fetch(job.filename, job.dest, job.id, 0, overall)
         if outcome == "stopped":
             job.state = "paused" if job.pause_requested.is_set() else "cancelled"
             return False
@@ -509,22 +621,24 @@ class DownloadManager:
             # 传输进程返回成功，但文件没落到目标位置——不能把这种任务标成已完成。
             raise TransferError("传输结束但目标文件不存在，请重新下载")
         size = job.dest.stat().st_size
-        parts = artifact_parts(job.dest)
+        parts = artifact_parts(job.dest) or remote_parts
         if not parts:
             if job.total and size != job.total:
                 raise TransferError(f"传输结束但文件大小不符（{size} / {job.total} 字节）")
             job.total = job.done = size
             return True
-        # 拆分产物：入口 + 全部续卷。入口下完才读得到目录里的续卷清单。
+        # 拆分产物：入口 + 全部续卷。入口下完才读得到目录里的续卷清单（探测成功时已经知道）。
         total = size + sum(part_size for _, part_size in parts)
         base = size
+        job.total = total
+        job.parts = [name for name, _ in parts]
         for index, (name, part_size) in enumerate(parts, start=1):
             dest = job.dest.parent / name
             if dest.is_file() and dest.stat().st_size == part_size:
                 base += part_size
                 job.report(base, total)
                 continue
-            outcome = await fetch(name, dest, f"{job.id}-p{index}", base)
+            outcome = await fetch(name, dest, f"{job.id}-p{index}", base, total)
             if outcome == "stopped":
                 job.state = "paused" if job.pause_requested.is_set() else "cancelled"
                 return False
@@ -592,7 +706,15 @@ class DownloadManager:
         del self._jobs[job_id]
         self._tasks.pop(job_id, None)
         # 清除记录就不再保留半截文件，否则 10 GB 量级的分段文件会永远留在模型目录里。
+        # 拆分产物已经下好的续卷属于 artifact 本身，不能当临时文件删掉。
+        continuation = (
+            {job.dest.parent / name for name, _ in artifact_parts(job.dest)}
+            if job.dest.is_file()
+            else set()
+        )
         for partial in partial_paths(job):
+            if partial in continuation:
+                continue
             try:
                 partial.unlink(missing_ok=True)
             except OSError:

@@ -71,9 +71,43 @@ def test_presets_are_selected_by_architecture_and_vram_not_card_models(presets):
         for card in ("4080s", "4090", "5060ti", "4090d"):
             assert card not in lowered, f"{name!r} still names a card model"
     for preset in presets:
-        assert preset.get("min_vram_gb") in (16, 24, 32, None), preset["name"]
+        assert preset.get("min_vram_gb") in (16, 24, 32, 48, None), preset["name"]
         assert preset.get("arch") in (None, "sm89", "sm120a"), preset["name"]
         assert preset["values"].get("artifact"), preset["name"]
+
+
+def test_uncensored_presets_use_entry_paths_and_vram_tiers(presets):
+    expected = {
+        "Qwen4-35B-A3B Uncensored AD-IQ4_XS（≥32 GB）": (
+            "qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer", 32,
+        ),
+        "Qwen4-35B-A3B Uncensored AD-IQ3_S（≥32 GB）": (
+            "qwen4-35b-a3b-uncensored-AD-IQ3_S.ninfer", 32,
+        ),
+        "Qwen4-35B-A3B Uncensored AD-IQ2_XS（≥24 GB）": (
+            "qwen4-35b-a3b-uncensored-AD-IQ2_XS.ninfer", 24,
+        ),
+        "Qwen4-35B-A3B Uncensored AD-Q6_K（≥48 GB）": (
+            "qwen4-35b-a3b-uncensored-AD-Q6_K.ninfer", 48,
+        ),
+        "Qwen4-35B-A3B Uncensored AD-Q8_0（≥48 GB）": (
+            "qwen4-35b-a3b-uncensored-AD-Q8_0.ninfer", 48,
+        ),
+    }
+    by_name = {preset["name"]: preset for preset in presets}
+    for name, (artifact, tier) in expected.items():
+        preset = by_name[name]
+        values = preset["values"]
+        assert preset["min_vram_gb"] == tier, name
+        assert Path(values["artifact"]).name == artifact, name
+        # Split artifacts pass the entry only; the engine opens the continuation from its directory.
+        assert ".part-" not in artifact, name
+        assert values["model_id"] == "qwen4-35b-a3b", name
+        assert values["vision"] is True and values["spec"] == "mtp", name
+        assert values["ngram_residency"] == "ram", name
+        assert values["expert_residency"] == "device", name
+        assert not values["config"], name
+        assert values["kv_headroom_mib"] == 1024 and values["prefill_chunk"] == 1024, name
 
 
 def test_every_preset_carries_its_own_engine_choice(presets):
@@ -125,6 +159,52 @@ def test_validate_clean_config_passes(tmp_path):
     values["artifact"] = str(model)
     errors, _ = config.validate(config.normalize(values)[0])
     assert errors == []
+
+
+def _build_split_artifact(root: Path) -> Path:
+    from tools.artifact.schema import ResourceSpec
+    from tools.artifact.writer import ArtifactWriter
+
+    path = root / "split.ninfer"
+    payload = bytes(range(256)) * 36  # 9216 字节，足以拆成入口 + 续卷
+    with ArtifactWriter(
+        path,
+        [ResourceSpec("data", len(payload))],
+        components={"text": {"config": {}, "resources": {"data": "data"}}},
+        bindings={},
+        max_file_bytes=8192,
+    ) as writer:
+        writer.write_object("data", payload)
+    return path
+
+
+def test_split_artifact_continuations_are_checked_and_listed(tmp_path):
+    entry = _build_split_artifact(tmp_path)
+    info = config.inspect_artifact(str(entry))
+    assert info.ok and info.parts and not info.missing_parts
+    assert info.size_bytes == sum(item.stat().st_size for item in tmp_path.iterdir())
+
+    engine = tmp_path / "ninfer-serve.exe"
+    engine.write_bytes(b"")
+    values = config.default_values(str(engine))
+    values["artifact"] = str(entry)
+    values = config.normalize(values)[0]
+    assert config.validate(values)[0] == []
+
+    part = tmp_path / info.parts[0]
+    saved = part.read_bytes()
+    part.unlink()
+    assert config.inspect_artifact(str(entry)).missing_parts == (info.parts[0],)
+    errors, _ = config.validate(config.normalize({**values, "artifact": str(entry)})[0])
+    assert any(info.parts[0] in error for error in errors)
+
+    part.write_bytes(saved)
+    errors, _ = config.validate(config.normalize({**values, "artifact": str(part)})[0])
+    assert any("续卷" in error and entry.name in error for error in errors)
+
+    listed = {item["path"]: item for item in config.scan_models([str(tmp_path)])}[str(entry)]
+    assert listed["size"] == info.size_bytes
+    assert listed["parts"] == len(info.parts)
 
 
 def test_host_experts_require_one_lane():

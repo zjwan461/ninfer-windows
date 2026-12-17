@@ -126,8 +126,11 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，当前引擎用 `bo
 
 - **拆分产物**：Q6_K、Q8_0 两档超过 HF 的单文件 50 GB 上限，产物按 artifact 规范拆成入口
   `…Q6_K.ninfer` + 续卷 `…Q6_K.ninfer.part-0001`（`.part-0001` 起的编号见
-  `docs/maintainer/artifact-container.md`）。下载时先下入口、再读它的目录自动下载列出的续卷，
-  进度按全部文件的总大小累计；入口和续卷必须在同一目录，启动引擎时只传入口路径；
+  `docs/maintainer/artifact-container.md`）。下载开始前启动器先用两次 HTTP `Range` 读入口的
+  目录，拿到续卷清单，所以进度条从第一秒起就按「入口 + 全部续卷」的总量显示，速度/剩余时间
+  也按这个总量算；入口下完后再按目录自动下载列出的续卷。入口和续卷必须在同一目录，启动引擎
+  时只传入口路径；「清除」只删任务记录和分段临时文件，已经下好的续卷不会跟着删；重启后入口在
+  而续卷不全的任务不会被认成「已完成」，点「继续」补下续卷；
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
 - 传输由启动器自己走 HTTP `Range`（`tools/launcher/transfer.py`，`httpx` 多连接并行）：文件按
@@ -232,6 +235,11 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 `--spec dflash2` 切到 Bonsai 会自动改成 `--spec mtp`，并提示原因；`--vision`/`--lm-head-draft`
 在不支持的产物上会被取消勾选），避免留下一个"看起来能选、启动必失败"的组合。
 
+**拆分产物**（入口 `.ninfer` + 续卷 `.part-NNNN`，如无审查 Q6_K / Q8_0）在「模型文件」里只填
+入口；入口目录里写明了续卷清单。模型文件下方会标出「拆分产物：入口 + N 个续卷」，续卷缺失或
+字节数不符时校验报错并阻止启动；把续卷本身填进模型文件也会被直接指出，提示改成同目录的入口。
+模型下拉列出来的只有入口，标注的体积与显存预检按入口 + 全部续卷的总大小算。
+
 ## 档案（profile）
 
 - 档案 = 一整套参数（含引擎路径与模型文件），保存在
@@ -240,6 +248,8 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
   `Qwen3.8-27B int8 · 4080s/4090`、`Bonsai2.5-27B VL · 4080s/4090/5060Ti`、
   `GSQ-RCO IQ3_S/IQ3_XXS/IQ2_S · 4080s/4090/5060Ti`
   （DSpine 的两个预设只在装了对应 artifact 时出现）；
+- 无审查 Qwen4-35B-A3B 另有五档内置预设：AD-IQ2_XS ≥24 GB，AD-IQ3_S / AD-IQ4_XS ≥32 GB，
+  AD-Q6_K / AD-Q8_0 ≥48 GB；Q6_K/Q8_0 是拆分产物，预设只写入口；
 - **按卡型过滤预设**：下拉里默认只列本机卡型的内置预设（名字里 `·` 后面那段与
   `/api/profiles` 返回的 `card` 比对），旁边的 **显示全部 / 只看本机** 按钮切换；选择记在浏览器
   localStorage。**自己保存的档案永远显示**，当前选中的档案即使属于别的卡型也会保留（标注「其他卡」）；

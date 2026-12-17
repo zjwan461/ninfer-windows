@@ -554,8 +554,106 @@ def test_split_artifact_downloads_entry_and_parts(tmp_path: Path) -> None:
         total = sum((source / name).stat().st_size for name in names)
         assert snapshot["total"] == total
         assert snapshot["done"] == total
+        assert snapshot["parts"] == [name for name, _ in downloads.artifact_parts(path)]
         for name in names:
             assert (out / name).is_file()
             assert (out / name).stat().st_size == (source / name).stat().st_size
 
     asyncio.run(scenario())
+
+
+class ProbingTransfer:
+    """MirrorTransfer with a probe: the launcher learns the continuation list up front."""
+
+    def __init__(self, source: Path, gate: asyncio.Event) -> None:
+        self.source = source
+        self.gate = gate
+        self.started = asyncio.Event()
+        self.probed: list[str] = []
+
+    def probe_parts(self, url: str, proxy: str = "") -> tuple[int, list[tuple[str, int]]]:
+        name = url.rsplit("/", 1)[-1]
+        entry = self.source / name
+        self.probed.append(name)
+        return entry.stat().st_size, downloads.artifact_parts(entry)
+
+    async def run(self, job, on_progress, should_stop) -> str:
+        data = (self.source / job.filename).read_bytes()
+        if downloads.artifact_parts(self.source / job.filename):
+            # The entry: report an entry-only total, then wait so the test can inspect the job
+            # while the entry is still downloading.
+            on_progress(0, len(data))
+            self.started.set()
+            await self.gate.wait()
+        job.dest.write_bytes(data)
+        on_progress(len(data), len(data))
+        return "done"
+
+
+def test_split_download_shows_the_continuations_in_the_total_before_the_entry_lands(tmp_path):
+    source = tmp_path / "src"
+    entry = _build_split_artifact(source)
+    total = sum(item.stat().st_size for item in source.iterdir())
+
+    async def scenario() -> None:
+        gate = asyncio.Event()
+        transfer = ProbingTransfer(source, gate)
+        manager = DownloadManager(transfer=transfer)
+        job = manager.start("owner/repo", entry.name, str(tmp_path / "out"), "https://huggingface.co")
+        await asyncio.wait_for(transfer.started.wait(), timeout=10)
+        snapshot = manager.get(job["id"]).to_json()
+        assert transfer.probed, "the entry's directory must be probed before downloading"
+        assert snapshot["total"] == total
+        assert snapshot["done"] == 0
+        assert snapshot["parts"] == [name for name, _ in downloads.artifact_parts(entry)]
+        gate.set()
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        snapshot = manager.get(job["id"]).to_json()
+        assert snapshot["total"] == snapshot["done"] == total
+
+    asyncio.run(scenario())
+
+
+def test_clear_keeps_the_split_artifacts_continuation(tmp_path):
+    source = tmp_path / "src"
+    entry = _build_split_artifact(source)
+    names = sorted(item.name for item in source.iterdir())
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=MirrorTransfer(source))
+        job = manager.start("owner/repo", entry.name, str(tmp_path / "out"), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        assert manager.clear(job["id"])
+        out = tmp_path / "out"
+        for name in names:
+            assert (out / name).is_file(), f"{name} must survive clearing the job record"
+
+    asyncio.run(scenario())
+
+
+def test_restored_split_job_without_its_continuation_is_not_done(tmp_path):
+    source = tmp_path / "src"
+    entry = _build_split_artifact(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / entry.name).write_bytes(entry.read_bytes())
+    job = downloads.DownloadJob(
+        id="restored",
+        repo="owner/repo",
+        filename=entry.name,
+        dest=out / entry.name,
+        url="https://huggingface.co/owner/repo/resolve/main/" + entry.name,
+    )
+    job.total = job.done = (out / entry.name).stat().st_size
+    job.state = "done"
+
+    DownloadManager._reconcile(job)
+    assert job.state == "paused", "the entry alone is not a finished split artifact"
+    assert job.total == sum(item.stat().st_size for item in source.iterdir())
+    assert job.done == (out / entry.name).stat().st_size
+
+    for item in source.iterdir():
+        (out / item.name).write_bytes(item.read_bytes())
+    DownloadManager._reconcile(job)
+    assert job.state == "done"
+    assert job.total == job.done

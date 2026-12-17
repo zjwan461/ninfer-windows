@@ -114,12 +114,39 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "label": "Qwen4-35B-A3B Uncensored AD-IQ4_XS（无审查，仅 Hugging Face）",
-        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-NInfer",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
         "filename": "qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",
         "size_gb": 45.25,  # 45 246 764 800 B
         "preset": "",
         "note": "AtomicChat 的无审查版 AD-IQ4_XS：IQ4_XS 专家 + Q8_0 PLE 表 + 视觉 + MTP；"
                 "没有 indexed proposal head（--lm-head-draft 不可用）；只放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Qwen4-35B-A3B Uncensored AD-IQ3_S（无审查，仅 Hugging Face）",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
+        "filename": "qwen4-35b-a3b-uncensored-AD-IQ3_S.ninfer",
+        "size_gb": 42.18,  # 42 184 922 880 B
+        "preset": "",
+        "note": "同一无审查模型的 AD-IQ3_S：体积最小的一档，IQ3_S/IQ4_XS/Q4_K 混合；"
+                "同样只放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Qwen4-35B-A3B Uncensored AD-Q6_K（无审查，仅 Hugging Face，2 个文件）",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
+        "filename": "qwen4-35b-a3b-uncensored-AD-Q6_K.ninfer",
+        "size_gb": 55.00,  # 54 998 521 600 B
+        "preset": "",
+        "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；"
+                "Q6_K 专家 + Q8_0 投影 + Q8_0 PLE 表；仅 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Qwen4-35B-A3B Uncensored AD-Q8_0（无审查，仅 Hugging Face，2 个文件）",
+        "repo": "zjwan461/Qwen4-35B-A3B-Uncensored-NInfer",
+        "filename": "qwen4-35b-a3b-uncensored-AD-Q8_0.ninfer",
+        "size_gb": 60.85,  # 60 849 575 680 B
+        "preset": "",
+        "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；文本全部 Q8_0；"
+                "仅 Hugging Face，未镜像到 ModelScope",
     },
 )
 

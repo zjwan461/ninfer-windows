@@ -63,6 +63,23 @@ def partial_paths(job: "DownloadJob") -> list[Path]:
     return sorted(dest.parent.glob(dest.name + ".part-*")) + [partial_path(job)]
 
 
+def artifact_parts(entry: Path) -> list[tuple[str, int]]:
+    """拆分产物（入口 + 续卷）的续卷名与应有字节数；单文件产物返回空表。"""
+
+    try:
+        from tools.artifact.reader import Artifact  # 延迟导入：单文件产物用不到
+    except Exception:  # noqa: BLE001 - 读取器缺失时按单文件处理
+        return []
+    try:
+        with Artifact(str(entry)) as artifact:
+            return [
+                (str(file.path), 4096 + int(file.payload_bytes))
+                for file in artifact.directory.files[1:]
+            ]
+    except Exception:  # noqa: BLE001 - 不是完整入口时按单文件处理，由传输和大小校验兜底
+        return []
+
+
 class TransferError(RuntimeError):
     """子进程传输失败（网络错误、鉴权失败、磁盘写满都走这里）。"""
 
@@ -451,7 +468,11 @@ class DownloadManager:
                 self._save()
 
     async def _download(self, job: DownloadJob) -> bool:
-        """返回是否完整下完；暂停/取消时返回 False（分段文件保留，供续传）。"""
+        """返回是否完整下完；暂停/取消时返回 False（分段文件保留，供续传）。
+
+        拆分产物（入口 + 续卷 ``.part-NNNN``）把续卷也算作下载的一部分：入口下完后读取它的
+        目录，依次下载里面列出的续卷，进度按全部文件的总大小累计。
+        """
 
         def on_progress(done: int, total: int | None) -> None:
             job.report(done, total)
@@ -460,9 +481,27 @@ class DownloadManager:
         def should_stop() -> bool:
             return job.pause_requested.is_set() or job.cancel.is_set()
 
+        async def fetch(name: str, dest: Path, identity: str, base: int) -> str:
+            child = DownloadJob(
+                id=identity,
+                repo=job.repo,
+                filename=name,
+                dest=dest,
+                url=f"{job.endpoint}/{job.repo}/resolve/main/{name}" if job.endpoint else "",
+                endpoint=job.endpoint,
+                proxy=job.proxy,
+            )
+            return await self._transfer.run(
+                child,
+                lambda done, total: on_progress(
+                    base + done, None if total is None else base + total
+                ),
+                should_stop,
+            )
+
         # 新一轮的进度以磁盘上的分段文件为准，先把上一轮的读数清掉。
         job.done = 0
-        outcome = await self._transfer.run(job, on_progress, should_stop)
+        outcome = await fetch(job.filename, job.dest, job.id, 0)
         if outcome == "stopped":
             job.state = "paused" if job.pause_requested.is_set() else "cancelled"
             return False
@@ -470,9 +509,29 @@ class DownloadManager:
             # 传输进程返回成功，但文件没落到目标位置——不能把这种任务标成已完成。
             raise TransferError("传输结束但目标文件不存在，请重新下载")
         size = job.dest.stat().st_size
-        if job.total and size != job.total:
-            raise TransferError(f"传输结束但文件大小不符（{size} / {job.total} 字节）")
-        job.total = job.done = size
+        parts = artifact_parts(job.dest)
+        if not parts:
+            if job.total and size != job.total:
+                raise TransferError(f"传输结束但文件大小不符（{size} / {job.total} 字节）")
+            job.total = job.done = size
+            return True
+        # 拆分产物：入口 + 全部续卷。入口下完才读得到目录里的续卷清单。
+        total = size + sum(part_size for _, part_size in parts)
+        base = size
+        for index, (name, part_size) in enumerate(parts, start=1):
+            dest = job.dest.parent / name
+            if dest.is_file() and dest.stat().st_size == part_size:
+                base += part_size
+                job.report(base, total)
+                continue
+            outcome = await fetch(name, dest, f"{job.id}-p{index}", base)
+            if outcome == "stopped":
+                job.state = "paused" if job.pause_requested.is_set() else "cancelled"
+                return False
+            if not dest.is_file():
+                raise TransferError(f"传输结束但续卷 {name} 不存在，请重新下载")
+            base += part_size
+        job.total = job.done = base
         return True
 
     # -- 控制 --------------------------------------------------------------

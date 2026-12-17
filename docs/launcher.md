@@ -100,7 +100,7 @@ start-launcher.bat
 
 「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B v2（推荐）**、Qwen3.8-27B int8 prefill
 （带 MTP 与 DFlash2）、Qwen3.8-27B DSpine 草稿模型、Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）、
-Qwen4-35B-A3B（IQ4_XS/IQ4_NL、Q4/Q5 + Vision）、Qwen4-35B-A3B Uncensored AD-IQ4_XS；也可以选
+Qwen4-35B-A3B（IQ4_XS/IQ4_NL、Q4/Q5 + Vision）、Qwen4-35B-A3B Uncensored（IQ4_XS / IQ3_S / Q6_K / Q8_0，同一仓库）；也可以选
 「自定义」填任意 `owner/name` + 仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：
 Bonsai 旧的三档（`bonsai25.ninfer` 等）已从 HF 删除，故不再列出；`jarvis-coder` /
 `jarvis-coder-min` 是 Transformers 多文件权重、不是 `.ninfer` 容器，也不在下载下拉里。
@@ -124,6 +124,10 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，当前引擎用 `bo
 带 `prism_hadamard`，当前引擎报错不认，只供 2026-12 之前的引擎。下载页的体积一律按 Hugging Face
 文件页的十进制 GB 显示（同一文件换成 GiB 会显示成 6.56，容易被当成两个数对不上）。
 
+- **拆分产物**：Q6_K、Q8_0 两档超过 HF 的单文件 50 GB 上限，产物按 artifact 规范拆成入口
+  `…Q6_K.ninfer` + 续卷 `…Q6_K.ninfer.part-0001`（`.part-0001` 起的编号见
+  `docs/maintainer/artifact-container.md`）。下载时先下入口、再读它的目录自动下载列出的续卷，
+  进度按全部文件的总大小累计；入口和续卷必须在同一目录，启动引擎时只传入口路径；
 - 走 `https://huggingface.co/<repo>/resolve/main/<file>`；镜像可选 `hf-mirror.com` 或自定义端点
   （上一次选择会记进 `settings.json` 的 `hf_endpoint`）；
 - 传输由启动器自己走 HTTP `Range`（`tools/launcher/transfer.py`，`httpx` 多连接并行）：文件按

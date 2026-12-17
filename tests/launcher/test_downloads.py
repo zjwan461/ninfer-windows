@@ -502,3 +502,60 @@ def test_restart_does_not_lose_a_paused_job(tmp_path: Path) -> None:
 
     asyncio.run(second_run())
     assert (tmp_path / "model.ninfer").read_bytes() == PAYLOAD
+
+
+# ------------------------------------------------------------------ 拆分产物（入口 + .part-NNNN）
+
+class MirrorTransfer:
+    """把源目录里的同名文件写进下载目标；拆分产物测试用。"""
+
+    def __init__(self, source: Path) -> None:
+        self.source = source
+
+    async def run(self, job, on_progress, should_stop) -> str:
+        data = (self.source / job.filename).read_bytes()
+        partial = job.dest.with_name(job.dest.name + ".part-0")
+        partial.write_bytes(data)
+        on_progress(len(data), len(data))
+        partial.replace(job.dest)
+        return "done"
+
+
+def _build_split_artifact(root: Path) -> Path:
+    from tools.artifact.schema import ResourceSpec
+    from tools.artifact.writer import ArtifactWriter
+
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "split.ninfer"
+    payload = bytes(range(256)) * 36  # 9216 字节，足以拆成入口 + 续卷
+    with ArtifactWriter(
+        path,
+        [ResourceSpec("data", len(payload))],
+        components={"text": {"config": {}, "resources": {"data": "data"}}},
+        bindings={},
+        max_file_bytes=8192,
+    ) as writer:
+        writer.write_object("data", payload)
+    return path
+
+
+def test_split_artifact_downloads_entry_and_parts(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    path = _build_split_artifact(source)
+    names = sorted(item.name for item in source.iterdir())
+    assert len(names) > 1, "门禁：拆分产物必须真的拆出了续卷"
+
+    async def scenario() -> None:
+        manager = DownloadManager(transfer=MirrorTransfer(source))
+        job = manager.start("owner/repo", path.name, str(tmp_path / "out"), "https://huggingface.co")
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        snapshot = manager.get(job["id"]).to_json()
+        out = tmp_path / "out"
+        total = sum((source / name).stat().st_size for name in names)
+        assert snapshot["total"] == total
+        assert snapshot["done"] == total
+        for name in names:
+            assert (out / name).is_file()
+            assert (out / name).stat().st_size == (source / name).stat().st_size
+
+    asyncio.run(scenario())

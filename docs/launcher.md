@@ -204,7 +204,7 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 |---|---|
 | 模型 | `--model-id`、`--vision`、`--vision-max-tokens`、`--chat-template` |
 | 容量 | `--max-context`、`--kv-capacity`（auto/整数）、`--kv-dtype`、`--max-concurrency`（1–8）、`--max-pending-requests`、`--pending-timeout-ms` |
-| 性能与投机解码 | `--prefill-chunk`、`--spec mtp/dflash/dflash2`、`--draft-tokens`、`--lm-head-draft`、`--ngram chain`（及子参数）、`--no-cuda-graph` |
+| 性能与投机解码 | `--prefill-chunk`、`--spec mtp/dflash/dflash2/dspine`、`--draft-tokens`、`--draft-model`（DSpine）、`--lm-head-draft`、`--ngram chain`（及子参数）、`--no-cuda-graph` |
 | KV 与会话缓存 | `--device-state-slots`、`--host-state-slots`、`--host-kv-mib`、`--no-prefix-reuse`、长锚点与 Responses 存储上限（高级） |
 | 请求默认值 | `--default-max-tokens`、`--default-thinking-budget`、`--preserve-thinking`、`--no-thinking`、采样器覆盖（高级） |
 | 网络、日志与媒体 | `--host`、`--port`、`--api-key`、`--cors`、`--log-level`、请求日志、媒体缓存上限（高级） |
@@ -236,8 +236,13 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 | `--spec mtp` | `mtp` |
 | `--spec dflash` | `dflash`（v1，面向 35B-A3B 产物） |
 | `--spec dflash2` | `dflash2` |
+| `--spec dspine` | 主模型不需要；`--draft-model` 指向的独立 drafter 里要有 `dspine` 组件 |
 | `--vision` | `vision` |
 | `--lm-head-draft` | `text` 组件里的 `proposal` 段（不是顶层组件） |
+
+DSpine 是外挂草稿：`qwen3_8_27b_a8.ninfer` 本身只有 `mtp`/`dflash2`，没有 `dspine` 组件，所以
+`--spec dspine` 不会因为主模型没有该组件而被禁用；校验改看 `--draft-model` 指向的 drafter
+（必须存在、含 `dspine` 组件，拆分件的续卷齐全）。
 
 形状示例：`bonsai25-VL-MTP-v2.ninfer` 只有 `mtp`/`text`/`vision`，所以 Bonsai 只能
 `--spec mtp`；`qwen3_8_27b_a8.ninfer` 带 `mtp` 与 `dflash2`，可用 `--spec dflash2`，但

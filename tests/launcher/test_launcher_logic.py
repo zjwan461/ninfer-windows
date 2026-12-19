@@ -207,6 +207,47 @@ def test_split_artifact_continuations_are_checked_and_listed(tmp_path):
     assert listed["parts"] == len(info.parts)
 
 
+def _build_artifact(root: Path, name: str, components: dict) -> Path:
+    from tools.artifact.schema import ResourceSpec
+    from tools.artifact.writer import ArtifactWriter
+
+    path = root / name
+    payload = b"x" * 64
+    with ArtifactWriter(
+        path, [ResourceSpec("data", len(payload))], components=components, bindings={}
+    ) as writer:
+        writer.write_object("data", payload)
+    return path
+
+
+def test_dspine_is_checked_on_the_drafter_not_on_the_main_artifact(tmp_path):
+    # DSpine lives in its own artifact (--draft-model): the main model has no dspine component,
+    # so --spec dspine must not be rejected for it, and the drafter is what gets inspected.
+    main = _build_artifact(
+        tmp_path, "main.ninfer", {"text": {"config": {}, "resources": {"data": "data"}}}
+    )
+    drafter = _build_artifact(
+        tmp_path, "drafter.ninfer", {"dspine": {"config": {}, "resources": {"data": "data"}}}
+    )
+    engine = tmp_path / "ninfer-serve.exe"
+    engine.write_bytes(b"")
+    values = config.default_values(str(engine))
+    values.update(
+        {"artifact": str(main), "spec": "dspine", "draft_model": str(drafter), "draft_tokens": 15}
+    )
+    errors, _ = config.validate(config.normalize(values)[0])
+    assert errors == []
+
+    # Without a draft model the error names the missing --draft-model.
+    missing = {key: value for key, value in values.items() if key != "draft_model"}
+    errors, _ = config.validate(config.normalize(missing)[0])
+    assert any("--draft-model" in error for error in errors)
+
+    # A non-DSpine artifact in --draft-model is rejected by its components.
+    errors, _ = config.validate(config.normalize({**values, "draft_model": str(main)})[0])
+    assert any("dspine" in error for error in errors)
+
+
 def _moe_info(**overrides):
     base = dict(
         path="qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",

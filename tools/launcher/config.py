@@ -1030,7 +1030,9 @@ def capability_errors(values: dict[str, Any], info: ArtifactInfo) -> list[str]:
         errors.append(f"该 artifact 不含 vision 组件，不能启用 --vision（组件：{available}）")
 
     spec = str(values.get("spec") or "")
-    if spec and spec not in components:
+    # DSpine is not a component of the main artifact: the engine takes its drafter from
+    # --draft-model (an artifact whose only component is dspine).  validate() checks that pair.
+    if spec and spec != "dspine" and spec not in components:
         backends = info.speculative_backends
         hint = "、".join(backends) if backends else "无"
         errors.append(f"该 artifact 不含 {spec} 组件，不能使用 --spec {spec}（可用投机后端：{hint}）")
@@ -1295,6 +1297,26 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
                 )
         else:
             warnings.append(f"无法读取 artifact 组件，跳过能力校验（{info.error}）")
+
+    if str(values.get("spec") or "") == "dspine":
+        draft_model = str(values.get("draft_model") or "").strip()
+        if not draft_model:
+            errors.append("DSpine 需要 --draft-model 指定独立的 drafter artifact")
+        elif not Path(draft_model).is_file():
+            errors.append(f"DSpine 草稿模型不存在：{draft_model}")
+        else:
+            drafter = inspect_artifact(draft_model)
+            if drafter.ok:
+                if "dspine" not in drafter.components:
+                    errors.append(f"DSpine 草稿模型缺少 dspine 组件：{draft_model}")
+                if drafter.missing_parts:
+                    errors.append(
+                        "DSpine 草稿模型不完整：缺少续卷 " + "、".join(drafter.missing_parts)
+                    )
+            else:
+                warnings.append(
+                    f"无法读取 DSpine 草稿模型，跳过能力校验（{drafter.error}）"
+                )
 
     def as_int(key: str) -> int | None:
         value = values.get(key)

@@ -80,10 +80,10 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
                 "需要含 GGUF 块支持的引擎构建（0.8.0 起；更早的构建要切 feat/gsq-rco 分支）",
     },
     {
-        "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 1.6 GB）",
+        "label": "Qwen3.8-27B GSQ-RCO IQ3_XXS（GGUF 块，全功能，省 2.6 GB）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.ninfer",
-        "size_gb": 12.07,  # 12 069 529 856 B
+        "size_gb": 11.09,  # 11 092 470 016 B
         "preset": "GSQ-RCO IQ3_XXS（≥32 GB）",
         "note": "同 IQ3_S 的四个组件，量化更激进；内置预设覆盖三张卡的 IQ3_XXS 档",
     },
@@ -91,7 +91,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "label": "Qwen3.8-27B GSQ-RCO IQ2_S（GGUF 块，全功能，最小）",
         "repo": "zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer",
         "filename": "Qwen3.8-27B-GSQ-RCO-IQ2_S.ninfer",
-        "size_gb": 11.66,  # 11 660 294 400 B
+        "size_gb": 10.26,  # 10 257 623 296 B
         "preset": "GSQ-RCO IQ2_S（≥32 GB）",
         "note": "最小的一档，质量代价可见；长上下文优先时选它，内置预设覆盖三张卡的 IQ2_S 档",
     },
@@ -2003,26 +2003,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
 
     presets.append(
         profile(
-            "Qwen4-35B-A3B Q4/Q5",
-            "qwen4-35b-a3b-q4-ninfer-v3.ninfer",
-            min_vram_gb=32,
-            adaptive_mtp=True,
-            config="configs/qwen4-35b-a3b-4080s.ini",
-            default_max_tokens=2048,
-            draft_min_p=0.6,
-            draft_tokens=7,
-            expert_residency="device",
-            kv_dtype="int8",
-            max_context=16384,
-            model_id="qwen4-35b-a3b",
-            ngram_residency="ram",
-            port=8083,
-            spec="mtp",
-        )
-    )
-
-    presets.append(
-        profile(
             "Qwen4-35B-A3B Q4/Q5 + Vision",
             "qwen4-35b-a3b-q4v-ninfer-v3.ninfer",
             min_vram_gb=32,
@@ -2252,27 +2232,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             max_context=49152,
             model_id="qwen3.8-27b-gsq-rco",
             prefill_chunk=768,
-            spec="mtp",
-        )
-    )
-
-    presets.append(
-        profile(
-            "Qwen4-35B-A3B Q4/Q5",
-            "qwen4-35b-a3b-q4-ninfer-v3.ninfer",
-            min_vram_gb=16,
-            adaptive_mtp=True,
-            config="configs/qwen4-35b-a3b-16gb.ini",
-            default_max_tokens=2048,
-            draft_min_p=0.5,
-            draft_tokens=3,
-            expert_residency="host",
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=8192,
-            model_id="qwen4-35b-a3b",
-            ngram_residency="ram",
-            port=8083,
             spec="mtp",
         )
     )

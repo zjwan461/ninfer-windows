@@ -39,6 +39,7 @@ set(NINFER_ARCH_PASCAL OFF)
 set(NINFER_ARCH_VOLTA OFF)
 set(NINFER_ARCH_TURING OFF)
 set(NINFER_ARCH_AMPERE OFF)
+set(NINFER_ARCH_ADA OFF)
 set(NINFER_ARCH_BLACKWELL OFF)
 if("60" IN_LIST _ninfer_architectures OR "61" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_PASCAL ON)
@@ -52,6 +53,11 @@ endif()
 if("80" IN_LIST _ninfer_architectures OR "86" IN_LIST _ninfer_architectures OR
    "89" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_AMPERE ON)
+endif()
+# 89 (early Ada) is the tier's only architecture with FP8 tensor cores: it runs the plain E4M3
+# m16n8k32 MMA the FP8 A8 unit emits in an sm_89 image.
+if("89" IN_LIST _ninfer_architectures)
+  set(NINFER_ARCH_ADA ON)
 endif()
 if("120a" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_BLACKWELL ON)
@@ -167,6 +173,11 @@ endif()
 if(NINFER_ARCH_BLACKWELL)
   add_compile_definitions(NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
+# Every build listing 89 includes Ada's plain E4M3 MMA. Only --ada-fp8 enables it
+# at load time. Use the requested architectures before sharing common 86 images.
+if(NINFER_ARCH_ADA)
+  add_compile_definitions(NINFER_SM89_FP8=1)
+endif()
 # The driver compiles embedded PTX at load time for a card that no listed architecture covers (a
 # Hopper or data-center Blackwell card, say). The objects carry it for one architecture: the newest
 # generated one below 120a, whose PTX every newer card accepts. compute_120a PTX runs only on a card
@@ -175,10 +186,9 @@ endif()
 option(NINFER_CUDA_PTX "Embed PTX, which the driver compiles for a card outside the listed architectures" ON)
 # NINFER_ARCHITECTURES keeps the listed names for the build's own records; CMAKE_CUDA_ARCHITECTURES
 # from here on is the generated set: machine code for every listed architecture, with one exception.
-# A card of sm_89 runs sm_86 code, and the compiler emits the same instructions for both except
-# where a kernel converts FP8 values, which sm_89 does in one instruction. A build that lists both
-# therefore compiles sm_89 code only for the units that do so (ninfer_cuda_fp8_units,
-# cmake/NinferTargets.cmake); ops/common/fp8_device.cuh refuses any other unit.
+# Ada runs ordinary sm_86 code. When the build lists both architectures, keep a separate
+# sm_89 image for FP8 conversions and E4M3 MMA. Mixed kernels use ninfer_cuda_fp8_units
+# (cmake/NinferTargets.cmake). The FP8 A8 kernels have their own targets in src/ops.
 set(NINFER_ARCHITECTURES ${_ninfer_architectures})
 set(NINFER_SM86_SERVES_SM89 OFF)
 if("86" IN_LIST _ninfer_architectures AND "89" IN_LIST _ninfer_architectures)

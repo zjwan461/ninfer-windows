@@ -41,13 +41,24 @@ struct DeviceContext;
 pinnable_host_memory_bytes(const DeviceContext& device) noexcept;
 
 // Dedicated VRAM usage and OS budget for this process on a WDDM adapter (Windows via DXGI,
-// WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, WDDM is paging dedicated GPU allocations
-// into shared system memory over PCIe. Empty on native Linux or when the driver gives no budget.
+// WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, the process is above its budget
+// and WDDM may evict allocations. Empty on native Linux or when the driver gives no budget.
 struct LocalVideoMemory {
     std::uint64_t usage_bytes  = 0;
     std::uint64_t budget_bytes = 0;
 };
 [[nodiscard]] std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept;
+
+// CUDA's free device memory, no more than a WDDM local budget less this process's use of it, which
+// can be lower than CUDA's figure. CUDA's figure without a budget sample.
+[[nodiscard]] inline std::uint64_t
+budgeted_free_bytes(std::uint64_t cuda_free, const std::optional<LocalVideoMemory>& local) noexcept {
+    if (!local) { return cuda_free; }
+    const std::uint64_t left =
+        local->budget_bytes - (local->usage_bytes < local->budget_bytes ? local->usage_bytes
+                                                                        : local->budget_bytes);
+    return cuda_free < left ? cuda_free : left;
+}
 
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>

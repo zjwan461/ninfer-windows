@@ -74,6 +74,12 @@ const char* storage_name(KvCacheStorage storage) {
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
     case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Mxfp8: return "mxfp8";
     }
     return "?";
@@ -155,7 +161,11 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             key[d] = f16(k.at<std::uint16_t>(page, head, slot, d));
             break;
         case S::BFloat16:
-        case S::Mxfp8: break;
+        case S::Mxfp8:
+        case S::SealedK4V4:
+        case S::SealedK4V2:
+        case S::SealedK2V2:
+            break;
         }
         switch (storage) {
         case S::Int8Group64:
@@ -186,7 +196,11 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             value[d] = f16(v.at<std::uint16_t>(page, head, slot, d));
             break;
         case S::BFloat16:
-        case S::Mxfp8: break;
+        case S::Mxfp8:
+        case S::SealedK4V4:
+        case S::SealedK4V2:
+        case S::SealedK2V2:
+            break;
         }
     }
 }
@@ -460,6 +474,36 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
         failures += verify_exact(label.c_str(), from_device<std::uint16_t>(d_out.data(), q.size()),
                                  scalar);
     }
+    if (storage == KvCacheStorage::Int8Group64 && tokens >= 2 && tokens <= 8 &&
+        kv_heads == 2 && group == 8 && !streamed) {
+        std::vector<std::int32_t> pos(tokens);
+        std::iota(pos.begin(), pos.end(), first_position);
+        DeviceBuffer positions = to_device(pos);
+        Tensor at(positions.p, DType::I32, {tokens});
+        ops::SparseDecodeRows rows{};
+        std::vector<std::uint8_t> zeros(d_v->bytes(), 0);
+        DeviceBuffer empty = to_device(zeros);
+        // The nonzero rows require their shuffled table. Odd rows have zero values
+        // and use the identity fallback, as a call without per-sequence mappings would.
+        auto fallback = table;
+        std::iota(fallback.begin(), fallback.end(), 0);
+        DeviceBuffer identity = to_device(fallback);
+        auto reference = expected;
+        for (int j = 0; j < tokens; ++j) {
+            rows.rows[j] = {cache.k_pages.data, j % 2 ? empty.p : cache.v_pages.data,
+                            cache.k_scale_pages.data, cache.v_scale_pages.data,
+                            j % 2 ? nullptr : static_cast<const std::int32_t*>(d_table.data())};
+            if (j % 2) {
+                std::fill_n(reference.begin() + j * kDim * q_heads, kDim * q_heads, 0.0);
+            }
+        }
+        ops::sparse_decode_rows(t_q, at, t_selected, t_counts, rows,
+                                Tensor(identity.p, DType::I32, {pages}), scale, workspace, t_out, nullptr);
+        cuda_synchronize();
+        failures += verify_reduction(label + " rows", from_device_bf16(d_out.data(), q.size()),
+                                     reference, {4.0e-3, 1.0e-4, 2.0 * 3.90625e-3});
+        attend();
+    }
     if (tokens <= 8) {
         // The merge with an output gate writes the bytes of sigmoid_mul after the call above.
         std::vector<float> gate(q.size());
@@ -581,6 +625,9 @@ int main() {
         return 77;
     }
     int failures = 0;
+    for (int n : {2, 4, 7, 8}) {
+        failures += run(KvCacheStorage::Int8Group64, 59, n, 9362u + n, 2, 8);
+    }
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,

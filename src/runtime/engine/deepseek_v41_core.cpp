@@ -1,4 +1,5 @@
 #include "runtime/engine/deepseek_v41_core.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -11,12 +12,12 @@
 #include "models/expert_profile.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
-#include "ninfer/ops/target_logprobs.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
@@ -33,8 +34,10 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -225,7 +228,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays);
+    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::deepseek_v41::parse_text_config(reader.directory(), options.loop_depth);
     if (dspark && !models::deepseek_v41::has_dspark(reader)) {
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark needs an artifact converted with "
@@ -262,8 +265,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     auto model = models::deepseek_v41::load_model(
         reader,
         {.artifact = options.artifact_path,
+         .experts_per_token = hybrid.experts_per_token,
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
+         .expert_locked_bytes = options.hybrid_experts.locked_bytes,
+         .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
          .dspark   = dspark,
          .draft_experts = speculative.draft_experts,
          .vision   = vision,
@@ -334,6 +340,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_cpu_threads = hybrid.cpu_threads;
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
+    executor.record_expert_profile     = !hybrid.record_profile.empty();
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     // Expert parallelism: every device serves a share of the routed experts from host memory or
     // the files over its own bus; without --tensor-split the executor sizes the shares by each
@@ -341,16 +348,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     if (options.tensor_parallel) { executor.expert_split = options.tensor_split; }
     executor.engram_table       = std::move(engram);
     // ram-hot holds the profile's leading rows in 4 GiB unless --ngram-ram-mib says otherwise.
-    executor.engram_read        = {.residency    = table.residency,
-                                   .io           = table.io,
-                                   .budget_bytes = table.ram_budget_bytes.value_or(
-                                       table.residency == NgramResidency::RamHot
-                                           ? std::uint64_t{4} << 30U
-                                           : 0),
-                                   .hot_rows     = std::move(hot_rows),
-                                   .lock         = table.lock,
-                                   .depth        = table.io_depth,
-                                   .dedupe       = table.dedupe};
+    executor.engram_read = {
+        .residency    = table.residency,
+        .io           = table.io,
+        .budget_bytes = table.ram_budget_bytes.value_or(
+            table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
+        .hot_rows  = std::move(hot_rows),
+        .lock      = table.lock,
+        .depth     = table.io_depth,
+        .dedupe    = table.dedupe,
+        .zero_rows = options.memory_plan};
     executor.engram_read_ahead  = table.read_ahead;
     executor.prefill_tail       = options.prefill_tail;
     executor.prefill_tail_rows  = options.prefill_tail_rows;
@@ -372,12 +379,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     if (options.expert_residency != ExpertResidency::Device) {
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
-        if (!hybrid.routing_profile.empty()) {
-            executor.expert_profile = models::read_expert_profile(hybrid.routing_profile,
-                                                                  model->info().artifact_id, widths);
-        } else {
-            executor.expert_profile = models::builtin_expert_profile("deepseek-v4.1", widths);
-        }
+        executor.expert_profile =
+            models::expert_profile(hybrid.routing_profile, model->info().artifact_id,
+                                   "deepseek-v4.1", widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests. A banned word's hold (structured output)
     // keeps its state as a stop string's does.
@@ -484,11 +488,13 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     if (!executor.expert_split.empty()) {
         const std::uint32_t experts = model->config().num_experts;
-        const auto ends = split_shares(experts, unit_positions(experts, 1), executor.expert_split);
+        const auto ends             = split_experts(experts, executor.expert_split);
         std::string ranges;
         for (std::size_t rank = 0; rank + 1 < ends.size(); ++rank) {
-            ranges += (rank == 0 ? "" : ", ") + std::to_string(ends[rank]) + "-" +
-                      std::to_string(ends[rank + 1] - 1);
+            if (rank != 0) { ranges += ", "; }
+            ranges += ends[rank] == ends[rank + 1]
+                          ? "none"
+                          : std::to_string(ends[rank]) + "-" + std::to_string(ends[rank + 1] - 1);
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: expert parallelism, routed experts by device %s, each "
@@ -534,14 +540,17 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
             double(experts.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
             double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
             "DeepSeek-V4.1: missing experts %s; cache seeded %s",
-            cpu.empty() ? (options.expert_residency == ExpertResidency::Disk && !hybrid.dma_share
-                               ? "copied to the GPU (disk experts: a CPU share needs --expert-dma-share)"
-                               : "copied to the GPU")
-                        : ("split between copies and " + cpu + (hybrid.dma_share
-                               ? " (fixed share)" : " (by measured speeds)")).c_str(),
-            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the built-in profile"
+            cpu.empty()
+                ? (options.expert_residency == ExpertResidency::Disk && !hybrid.dma_share
+                       ? "copied to the GPU (disk experts: a CPU share needs --expert-dma-share)"
+                       : "copied to the GPU")
+                : ("split between copies and " + cpu +
+                   (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
+                      .c_str(),
+            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the model profile"
                                                                       : "from --expert-profile")
                                     : "by the first requests");
     }
@@ -706,7 +715,7 @@ struct DeepSeekV41Core::Request {
     // vision item), encoded once when a prompt chunk first reaches the image and dropped once a
     // chunk begins past it.
     std::vector<MediaMark> media;
-    std::vector<std::vector<std::uint16_t>> image_rows;
+    std::vector<runtime::VisionEmbeddingLease> image_rows;
     double vision_seconds = 0.0;
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
@@ -740,6 +749,8 @@ struct DeepSeekV41Core::Request {
     // messages, ascending and below anchor_at: a prompt chunk ends at each, and the state there
     // goes to the store for them.
     std::vector<std::uint32_t> shared_at;
+    // Last image publication considered before the first prompt step.
+    std::uint64_t seen_publication = 0;
     // The checkpoint among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
     // Where the prompt departs from what a sequence or the store held when it was admitted (0:
@@ -834,6 +845,7 @@ struct DeepSeekV41Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     const bool holds_ready; // every slot's hold (Executor::hold) has its buffers
     const std::uint32_t drafts;       // a round's drafts at most; 0 without speculation
@@ -926,6 +938,7 @@ struct DeepSeekV41Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints && options.context_cache.enabled),
           holds_ready(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
@@ -934,8 +947,7 @@ struct DeepSeekV41Core::Impl {
           dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1446,6 +1458,7 @@ struct DeepSeekV41Core::Impl {
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
@@ -1602,7 +1615,11 @@ struct DeepSeekV41Core::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
-        Slot& slot = slots[s];
+        forget(slots[s]);
+    }
+
+    static void forget(Slot& slot) {
+        slot.hold_tokens = 0;
         slot.fed.clear();
         slot.anchor.clear();
         slot.media.clear();
@@ -1632,7 +1649,7 @@ struct DeepSeekV41Core::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(std::uint32_t s, const Request& prompt) const {
-        if (!reuse_prefixes || !same_loop_cd(s, prompt)) { return 0; }
+        if (!reuse_prefixes || !prompt.reusable || !same_loop_cd(s, prompt)) { return 0; }
         return std::max(live_reuse(s, prompt),
                         prefix_reuse(slots[s].anchor, slots[s].anchor_media, prompt));
     }
@@ -1744,6 +1761,7 @@ struct DeepSeekV41Core::Impl {
         slot.last_used   = ++use_clock;
         slot.disposable  = r.disposable;
         r.reused = r.prefilled = reused;
+        r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
@@ -1774,12 +1792,10 @@ struct DeepSeekV41Core::Impl {
     // The shortest remaining prompt first, so a short or cached request is not held behind a
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto left = [](const Request& r) {
-            const std::size_t n = r.prompt_tokens.size();
-            return n - std::min<std::size_t>(r.prefilled, n);
+        const auto priority = [](const Request& r) {
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
         };
-        if (left(a) != left(b)) { return left(a) < left(b); }
-        return a.id < b.id;
+        return priority(a) < priority(b);
     }
 
     // One prompt chunk or one decode round; false when there was nothing to run (every active
@@ -1862,11 +1878,8 @@ struct DeepSeekV41Core::Impl {
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
     // prompt is not held behind a long chunk's worth of decode rounds.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
-        const std::uint64_t chunk = std::max<std::uint32_t>(
-            instance.executor->options().prefill_chunk, 1);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * prefill_step_tokens(r) + chunk - 1) /
-                   chunk));
+        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+                             prefill_step_tokens(r));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -2101,7 +2114,8 @@ struct DeepSeekV41Core::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held   = slots.at(r.slot);
+        Slot& held = slots.at(r.slot);
+        if (reuse_prefixes && !r.reusable) { forget(held); }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2128,10 +2142,8 @@ struct DeepSeekV41Core::Impl {
         }
     }
 
-    // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
-    // prefix another request stored while it waited (the shared system prompt of requests that
-    // arrived together) and starts there. Returns the step's tokens, or nothing when the request
-    // ended (cancelled) or its step ran (a branched read's branch step).
+    // Before the first step, take a longer match a peer published since admission.
+    // Return no step if the request has ended or has run its branch step.
     std::optional<std::uint32_t> begin_prefill(const std::shared_ptr<Request>& request) {
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
@@ -2140,25 +2152,26 @@ struct DeepSeekV41Core::Impl {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
+            r.seen_publication != store.publication()) {
+            r.seen_publication = store.publication();
             const auto [image, from_store] = find_stored(r);
-            std::vector<TokenId> tokens;
-            std::vector<MediaMark> media;
-            PrefixReusePath path = PrefixReusePath::Root;
-            if (from_store > 0) {
-                tokens = store.images()[image].tokens;
-                media  = store.images()[image].media;
-                path   = store.images()[image].path;
-            }
-            if (from_store > 0 && restore_stored(r.slot, tokens, media)) {
-                slot.fed     = std::move(tokens);
-                slot.media   = std::move(media);
-                r.reuse_path = path;
-                r.reused = r.prefilled = from_store;
-                place_departure(r, from_store);
-                place_checkpoint(r, from_store);
-                std::lock_guard lock(stats_mutex);
-                stats.reused_prompt_tokens += from_store;
+            if (from_store > r.reused) {
+                const auto additional = from_store - r.reused;
+                auto tokens = store.images()[image].tokens;
+                auto media  = store.images()[image].media;
+                const auto path = store.images()[image].path;
+                if (restore_stored(r.slot, tokens, media)) {
+                    forget(slot);
+                    slot.fed     = std::move(tokens);
+                    slot.media   = std::move(media);
+                    r.reuse_path = path;
+                    r.reused = r.prefilled = from_store;
+                    place_departure(r, from_store);
+                    place_checkpoint(r, from_store);
+                    std::lock_guard lock(stats_mutex);
+                    stats.reused_prompt_tokens += additional;
+                }
             }
         }
         if (r.branches && r.prefilled == prompt_n) {
@@ -2258,13 +2271,13 @@ struct DeepSeekV41Core::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
-                return false;
-            }
-            const std::uint32_t frontier = r.shared_at.front();
+            if (!reuse_prefixes || !r.reusable) { return false; }
+            const auto frontier = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+            if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
+                return q.reusable && q.prefilled < frontier && q.loop_cd_off == r.loop_cd_off &&
+                       std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
             });
@@ -2399,20 +2412,27 @@ struct DeepSeekV41Core::Impl {
             const auto& span        = item.token_spans.front();
             const std::size_t first = std::max<std::size_t>(span.begin, begin);
             const std::size_t last  = std::min<std::size_t>(span.begin + span.count, end);
-            std::vector<std::uint16_t>& rows = r.image_rows[i];
+            runtime::VisionEmbeddingLease& rows = r.image_rows[i];
             // The rows of an image the prompt has passed are not read again.
-            if (span.begin + span.count <= begin) { std::vector<std::uint16_t>().swap(rows); }
+            if (span.begin + span.count <= begin) { rows = {}; }
             if (first >= last) { continue; }
-            if (rows.empty()) {
-                const auto start = Clock::now();
-                rows.resize(span.count * hidden);
-                instance.executor->encode_image(data.media_payloads.at(i)->span(),
-                                                item.grid.width, item.grid.height, rows);
-                r.vision_seconds += seconds(start, Clock::now());
+            if (!rows) {
+                const auto start    = Clock::now();
+                const auto& payload = *data.media_payloads.at(i);
+                bool encoded        = false;
+                rows                = runtime::cached_embeddings(
+                    encoded_media.cache, encoded_media.key(item, payload, 0, span.count, hidden),
+                    span.count * hidden,
+                    [&](std::span<std::uint16_t> out) {
+                        instance.executor->encode_image(payload.span(), item.grid.width,
+                                                                       item.grid.height, out);
+                    },
+                    encoded);
+                if (encoded) { r.vision_seconds += seconds(start, Clock::now()); }
             }
             out.push_back({.row        = static_cast<std::uint32_t>(first - begin),
-                           .embeddings = std::span<const std::uint16_t>(rows).subspan(
-                               (first - span.begin) * hidden, (last - first) * hidden)});
+                           .embeddings = rows.span().subspan((first - span.begin) * hidden,
+                                                             (last - first) * hidden)});
         }
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.row < b.row; });
         return out;
@@ -3016,6 +3036,7 @@ struct DeepSeekV41Core::Impl {
         // plain steps of that many requests commit tokens faster than rounds.
         const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
                                  speculative.size() + drafting.size() == decoding;
+        if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             batch.insert(batch.end(), drafting.begin(), drafting.end());
@@ -3527,9 +3548,6 @@ struct DeepSeekV41Core::Impl {
             ++first_target;
         }
         tokens.insert(tokens.end(), window.begin(), window.end());
-        const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t chunk = std::min<std::uint32_t>(
-            executor.options().prefill_chunk, models::deepseek_v41::Executor::kMaxLogitRows);
         executor.reset(0);
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);
@@ -3537,42 +3555,9 @@ struct DeepSeekV41Core::Impl {
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
-        std::vector<float> out;
-        out.reserve(n - first_target);
-        for (std::uint32_t at = 0; at + 1 < n; at += chunk) {
-            const std::uint32_t count = std::min(chunk, n - 1 - at);
-            // A chunk before the first target needs no logits, so its last block keeps only its
-            // window latents, unless a prefill tail shorter than the chunk would then leave rows
-            // out: scoring runs every row.
-            const std::uint32_t tail = executor.prefill_tail_rows();
-            const bool context       = first_target > at + count && (tail == 0 || tail >= count);
-            executor.forward(0, std::span<const TokenId>(tokens).subspan(at, count),
-                             context ? 0U : count);
-            const std::uint32_t first_row = first_target > at + 1 ? first_target - at - 1 : 0;
-            if (first_row >= count) { continue; }
-            const std::uint32_t rows = count - first_row;
-            std::vector<std::int32_t> targets(rows);
-            for (std::uint32_t i = 0; i < rows; ++i) {
-                targets[i] = tokens[at + 1 + first_row + i];
-            }
-            const cudaStream_t stream = executor.head_stream();
-            CUDA_CHECK(cudaMemcpyAsync(score_targets.p, targets.data(), rows * 4,
-                                       cudaMemcpyHostToDevice, stream));
-            const Tensor all = executor.logits(count);
-            const Tensor logits(static_cast<__nv_bfloat16*>(all.data) +
-                                    std::size_t(first_row) * all.ne[0],
-                                DType::BF16, {all.ne[0], static_cast<std::int32_t>(rows)});
-            const Tensor target_ids(score_targets.p, DType::I32, {static_cast<std::int32_t>(rows)});
-            Tensor result(score_out.p, DType::FP32, {static_cast<std::int32_t>(rows)});
-            ops::target_logprobs(logits, target_ids, static_cast<std::int32_t>(domain), result,
-                                 stream);
-            std::vector<float> host(rows);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), score_out.p, rows * 4, cudaMemcpyDeviceToHost,
-                                       stream));
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            instance.executor->check_experts();
-            out.insert(out.end(), host.begin(), host.end());
-        }
+        std::vector<float> out = score_window(executor, tokens, first_target,
+                                              static_cast<std::int32_t>(domain), score_targets,
+                                              score_out);
         save_expert_profile();
         return out;
     }
@@ -3699,6 +3684,11 @@ std::uint32_t DeepSeekV41Core::erase_slot(std::uint32_t slot, const std::string&
     });
 }
 
+void DeepSeekV41Core::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
+}
+
 std::vector<SlotState> DeepSeekV41Core::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;
@@ -3775,7 +3765,7 @@ DeepSeekV41Core::make_request(GroupMember& member, std::optional<std::uint32_t>&
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable    = identity.reusable;
+        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
         request->disposable  = data.tap_hints.disposable;
         request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;

@@ -1,5 +1,5 @@
 // The own families' context cache (runtime/engine/context_image_store.h): the host budget and its
-// least recently used order, the disk tier's spill, read-back and startup scan, session slot
+// retention order, the disk tier's spill, read-back and startup scan, session slot
 // records, the prefix cache file and its build identity, and where a prompt's message checkpoint
 // lies. Images here are byte patterns of a fake executor; the families' probes check real state.
 
@@ -65,7 +65,7 @@ std::byte pattern(std::uint32_t seed, std::uint64_t at) {
 // The lineage of a sequence that has saved and loaded nothing before.
 Store::Lineage& own() {
     static Store::Lineage lineage;
-    lineage.pages.clear();
+    lineage = {};
     return lineage;
 }
 
@@ -128,18 +128,92 @@ void check_host_budget() {
     Store store;
     configure(store, 8, {}, false);
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
+    const std::uint32_t cuts[] = {100, 200};
+    check(store.next_frontier(cuts, 0, 0) == 100 && store.next_frontier(cuts, 100, 100) == 200 &&
+              store.next_frontier(cuts, 101, 100) == 0 && store.next_frontier(cuts, 200, 200) == 0,
+          "only a waiting prompt can advance to an unprocessed boundary");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
           "first image stored");
+    const auto admission = store.publication();
     check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2)).has_value(),
           "second image stored");
+    const auto published = store.publication();
+    check(published != admission, "a new prefix can improve the admission match");
     check(!store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 9)).has_value(),
           "an image of a held prefix is not stored twice");
     check(loads(store, a, 100, 1), "first image reads back");
+    check(store.publication() == published, "a duplicate or read needs no new prefix search");
     check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)).has_value(),
           "third image stored");
     check(store.host_used() == 8 * kPage, "the images fill the budget");
     check(!store.index(b, {}).has_value(), "the least recently used image is dropped");
     check(loads(store, a, 100, 1) && loads(store, c, 300, 3), "the kept images read back");
+}
+
+// A forced read has to admit an image even when every resident has hits.
+void check_retention(const std::filesystem::path& root) {
+    const auto a = prompt(100), b = prompt(200, 3), c = prompt(300, 7);
+    const auto put = [](Store& store, const auto& tokens) {
+        const auto n = static_cast<std::uint32_t>(tokens.size());
+        Store::Lineage writer;
+        return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, writer, save(n, n));
+    };
+    const auto read = [](Store& store, const auto& tokens, Store::Lineage& lineage) {
+        check(store.load(tokens, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "a requested image restores");
+    };
+    for (bool branch : {false, true}) {
+        Store store;
+        configure(store, 8, root / (branch ? "branches" : "hits"), true);
+        put(store, c);
+        put(store, a);
+        put(store, b);
+        Store::Lineage first, second, other;
+        read(store, a, first);
+        read(store, a, branch ? second : first);
+        read(store, b, other);
+        if (branch) {
+            read(store, b, other);
+            read(store, b, other);
+        }
+        read(store, c, other);
+        const auto kept = store.index(a, {}), spilled = store.index(b, {});
+        check(kept && spilled && !store.images()[*kept].pages.empty() &&
+                  store.images()[*spilled].pages.empty(),
+              branch ? "two active branches beat more hits on one branch"
+                     : "more restores beat a newer single restore");
+    }
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        put(store, a);
+        Store::Lineage first, second;
+        read(store, a, first);
+        read(store, a, second);
+        check(!put(store, b) && store.index(a, {}), "a new tail cannot displace a hot fork");
+        for (int i = 0; i < 32 && !store.index(b, {}); ++i) { put(store, b); }
+        check(!store.index(a, {}) && loads(store, b, 200, 200),
+              "even live votes and repeated hits expire under new demand");
+    }
+    {
+        Store store;
+        configure(store, 8, {}, false);
+        put(store, a);
+        const auto index = store.index(a, {});
+        if (!index) { throw std::runtime_error("missing prefix"); }
+        const auto held = store.images()[*index].anchor;
+        Store::Lineage path;
+        read(store, a, path);
+        (void)store.put(prompt(120), {}, PrefixReusePath::PrivateLongAnchor, 120, path, save(120, 1));
+        (void)store.put(prompt(140), {}, PrefixReusePath::PrivateEndpoint, 140, path, save(140, 2));
+        path = {};
+        check(held && std::ranges::count_if(held->branches, [](const auto& w) {
+                  return !w.expired();
+              }) == 1, "successive checkpoints on one branch hold one vote");
+        store.drop_if([](const Store::Image& image) { return image.header.position > 100; });
+        check(std::ranges::all_of(held->branches, [](const auto& w) { return w.expired(); }),
+              "removing the last tail releases its vote");
+    }
 }
 
 void check_pin_ahead() {
@@ -186,6 +260,19 @@ void check_pin_behind() {
         check(store.host_pinned() == 10 * kPage && !store.index(a, {}).has_value() &&
                   loads(store, b, 200, 2) && loads(store, c, 300, 3),
               "a full budget reuses the pages of the images it drops");
+    }
+    {
+        Store store;
+        configure(store, 10, {}, false);
+        store.grow_reserve(8 * kPage);
+        check(store.host_pinned() == 4 * kPage, "the reserve does not grow without a pin thread");
+        store.pin_behind(bind);
+        store.grow_reserve(7 * kPage);
+        store.settle_pins();
+        check(store.host_pinned() == 7 * kPage, "a busier engine can request more free pages");
+        store.grow_reserve(12 * kPage);
+        store.settle_pins();
+        check(store.host_pinned() == 10 * kPage, "reserve growth stays within the host budget");
     }
     {
         // Gone while its thread pins: the store stops and joins it.
@@ -328,6 +415,14 @@ void check_disk_tier(const std::filesystem::path& root) {
     }
 }
 
+std::vector<std::uint8_t> flat(const ninfer::SnapshotBytes& bytes) {
+    std::vector<std::uint8_t> out;
+    for (const auto& piece : bytes.pieces()) {
+        out.insert(out.end(), piece.data.get(), piece.data.get() + piece.bytes);
+    }
+    return out;
+}
+
 void check_records(const std::filesystem::path& root) {
     const auto a = prompt(150, 7);
     const std::vector<ContextMediaMark> media{{.begin = 10, .count = 20, .key = 0x1234}};
@@ -336,7 +431,7 @@ void check_records(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, {}, false);
         (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, own(), save(150, 5));
-        record = store.record(a, media);
+        record     = flat(store.record(a, media));
         bool threw = false;
         try {
             (void)store.record(prompt(10), {});
@@ -369,7 +464,7 @@ void check_records(const std::filesystem::path& root) {
             configure(store, 8, {}, false);
             (void)store.put(shorter, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
                             save(100, 6));
-            both = store.record(shorter, {});
+            both = flat(store.record(shorter, {}));
         }
         both.insert(both.end(), record.begin(), record.end());
         Store store;
@@ -378,6 +473,27 @@ void check_records(const std::filesystem::path& root) {
         check(store.images().size() == 2 && store.images()[at].tokens == a,
               "a two-record slot file adopts both, the last returned");
         check(loads(store, shorter, 100, 6), "the checkpoint's record reads back");
+    }
+    {
+        // A record's bytes stay in the pages of its image, which nobody else gets while it lives,
+        // also once the image is gone.
+        Store store;
+        configure(store, 8, {}, false); // two images of four pages
+        (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, own(), save(150, 5));
+        const auto b = prompt(160, 900), c = prompt(170, 2000);
+        {
+            const ninfer::SnapshotBytes held = store.record(a, media);
+            for (const auto* other : {&b, &c, &b}) {
+                (void)store.put(*other, {}, PrefixReusePath::PrivateEndpoint,
+                                static_cast<std::uint32_t>(other->size()), own(),
+                                save(static_cast<std::uint32_t>(other->size()), 8));
+            }
+            check(flat(held) == record, "a record keeps its bytes while other images come");
+        }
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 160, own(), save(160, 8));
+        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 170, own(), save(170, 9));
+        check(loads(store, b, 160, 8) && loads(store, c, 170, 9),
+              "the pages of a record that is gone hold images again");
     }
     for (const auto& [name, refused] :
          {std::pair<std::string, std::vector<std::uint8_t>>{
@@ -546,7 +662,7 @@ void check_sharing(const std::filesystem::path& root) {
 
         // A sequence that loads an image shares its pages from then on.
         Chat loaded = fork;
-        loaded.lineage.pages.clear();
+        loaded.lineage = {};
         check(loaded.load(store, c, 410, fork) &&
                   loaded.save(store, prompt(450, 9), 450) == kPage / 2,
               "a loaded image's pages serve the sequence's next image");
@@ -692,6 +808,7 @@ int main() {
         check_message_checkpoint();
         check_steps();
         check_host_budget();
+        check_retention(root);
         check_pin_ahead();
         check_pin_behind();
         check_pinnable_room();

@@ -14,15 +14,18 @@
 #include "core/stage_plan.h"
 #include "core/startup.h"
 #include "core/tensor.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/dmtp_model.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "ninfer/ops/weight_input.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
+#include "ninfer/types_fwd.h"
 
 #include <array>
 #include <cstdint>
@@ -73,6 +76,11 @@ struct LatentWeights {
     std::optional<WeightId> expert_scales, column_scale;
     std::uint32_t group_begin = 0, group_end = 0;
 };
+
+// The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
+// latent MoE's (Edge0), whose experts route as they were trained for it.
+inline constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
+inline constexpr std::string_view kLatentProfileFamily = "edge0";
 
 struct MoeWeights {
     WeightId router, shared_score;
@@ -223,14 +231,22 @@ struct DFlash2Weights {
 struct LoadOptions {
     // The artifact's entry file; its part files sit next to it.
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     // Pipeline stages, one per device rank; `stage_layers` lists each one's layer count (empty:
     // balanced by the bytes each stage holds).
     std::size_t ranks = 1;
     std::vector<std::uint32_t> stage_layers;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
-    // (--expert-host-mib); unset, as many as the host can pin.
+    // (--expert-host-mib), chosen by `expert_pinning`; unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
+    ExpertPinning expert_pinning;
+    // Use the shared stream slots when a GPU-only host placement spills to files.
+    bool stream_partial = false;
     // The token embedding in pinned host memory mapped into the device (--embedding-residency
     // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
     // cache and the experts. One device: tensor parallelism keeps a replica on each.
@@ -254,6 +270,8 @@ struct LoadOptions {
     // Loads the standalone DSpine drafter artifact at this path (--draft-model) onto the device of
     // the head; empty for none. One device or tensor parallelism, as DFlash2.
     std::filesystem::path dspine;
+    // DMTP extends the artifact's MTP block with an external masked drafter.
+    std::filesystem::path dmtp;
     // Tensor parallelism (`--tensor-parallel`): each rank's relative share of every layer, one
     // positive weight per rank; empty for none. Each rank holds a run of every Gated DeltaNet
     // layer's heads, of the sparse-attention layers' KV heads (as far as the two allow) and of the
@@ -264,6 +282,8 @@ struct LoadOptions {
     std::vector<double> tensor_split;
     // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
     LoopDepthOptions loop_depth;
+    // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
+    bool ada_fp8 = false;
 };
 
 class Model {
@@ -303,6 +323,13 @@ public:
         return backing_.pinned_device_alias(data, bytes);
     }
 
+    // A CUDA host-to-device copy cannot span two registrations, even when
+    // adjacent projections have contiguous host addresses.
+    [[nodiscard]] bool same_pinned_registration(const void* a, const void* b) const {
+        const auto* region = backing_.pinned_registration(a);
+        return region && region == backing_.pinned_registration(b);
+    }
+
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 
     // The weight's one mathematical use, as a projection operand, its auxiliaries on the weight's
@@ -328,6 +355,8 @@ public:
     [[nodiscard]] const std::optional<DFlash2Weights>& dflash2_weights() const noexcept {
         return dflash2_weights_;
     }
+
+    [[nodiscard]] const DmtpModel* dmtp() const noexcept { return dmtp_.get(); }
 
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
@@ -363,7 +392,8 @@ public:
 
 private:
     friend std::unique_ptr<Model> load_model(const artifact::Reader&, const LoadOptions&,
-                                             DeviceContext&, const StartupObserver*);
+                                             DeviceContext&, const StartupObserver*,
+                                             const DiagnosticObserver*);
     Model(TextConfig config, LoadOptions options, TextWeights weights, StagePlan stages,
           std::vector<BoundWeight> bound, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing);
@@ -387,6 +417,7 @@ private:
     std::optional<DFlash2Config> dflash2_config_;
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;
+    std::unique_ptr<DmtpModel> dmtp_;
     std::vector<TensorShare> shares_; // by rank under tensor parallelism
 };
 
@@ -398,11 +429,18 @@ private:
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
-                                                const StartupObserver* observer = nullptr);
+                                                const StartupObserver* observer = nullptr,
+                                                const DiagnosticObserver* diagnostics = nullptr);
 
 // The routed experts [out[r], out[r + 1]) of `experts` each rank holds under `split`.
 [[nodiscard]] std::vector<std::uint64_t> expert_ends(std::uint32_t experts,
                                                      std::span<const double> split);
+
+// The stored bytes a load of `options` puts on one device that holds every expert: the components
+// it names and a DSpine drafter, without what it keeps in host memory (the token embedding, a
+// streamed Vision tower).
+[[nodiscard]] std::uint64_t weight_bytes(const artifact::Reader& reader,
+                                         const LoadOptions& options);
 
 // A tensor split for ranks with `free_bytes` of device memory and `speed`: in proportion to speed,
 // except that a rank takes no more of the text layers' routed experts than it has room for once

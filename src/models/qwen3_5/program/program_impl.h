@@ -619,6 +619,9 @@ struct RequestControl {
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    // The request's place in the Program's order of requests: the batch gate's identity of a lone
+    // request.
+    std::uint64_t serial = 0;
     // Adaptive MTP: how far this request's drafts survive.
     MtpAdaptiveSignal mtp_signal;
     // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
@@ -813,7 +816,8 @@ public:
     void release_seal_window() noexcept;
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing,
-                                                  std::uint32_t max_tokens = 0);
+                                                  std::uint32_t max_tokens      = 0,
+                                                  const PrefillProceed& proceed = {});
     // The sequence's share of a batched pass (advance_prefill_batch), or empty.
     [[nodiscard]] std::optional<PrefillBatchUnit>
     prefill_batch_unit(SequenceHandle sequence) const noexcept;
@@ -1082,6 +1086,7 @@ public:
     // Declared before `requests`, whose Vision sessions borrow both.
     std::optional<execution::VisionResidencyBroker> vision_broker;
     std::optional<execution::PinnedResultPool> vision_results;
+    VisionEmbeddings vision_embeddings;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
 
@@ -1112,6 +1117,8 @@ public:
     std::optional<MaskedWidthController> masked_controller;
     // Under MTP: whether a round of that many rows drafts or runs as an ordinary round.
     runtime::BatchSpeculationGate batch_gate;
+    // The serial of the last request started.
+    std::uint64_t request_serials = 0;
     TokenId* host_tokens = nullptr;
     // The round's logprob records, [row, column]; a returned round's span points here until the
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and
@@ -1633,7 +1640,7 @@ private:
     void release_materialization_staging(MaterializationTransaction& transaction) noexcept;
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing,
-                        std::uint32_t max_tokens = 0);
+                        std::uint32_t max_tokens, const PrefillProceed& proceed);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_raw(std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
                runtime::ExecutionTiming* failed_timing);
@@ -1931,7 +1938,8 @@ private:
                                     runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill(SequenceState& sequence, RequestControl& request,
-                    runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens = 0);
+                    runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens,
+                    const PrefillProceed& proceed);
     // The lane's share of one pass shared with others: the rest of its prompt, or a branched
     // read's prompt part and the branches that fit after it.
     [[nodiscard]] std::optional<PrefillBatchUnit> prefill_batch_unit(std::uint32_t lane) const;
@@ -2039,6 +2047,11 @@ private:
     void release_sequence_kv(SequenceState& sequence) noexcept;
     void commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                             std::uint32_t backend_tokens = 0);
+    // A sealed text cache: seal the page that the committed rows [begin, end) complete, from its
+    // rows in the edge store of StateImage `state_slot`. A pass of more than 64 columns sealed its
+    // own.
+    void seal_text_page(KVAddressSpaceHandle address, std::int32_t state_slot, std::uint32_t begin,
+                        std::uint32_t end);
     [[nodiscard]] qwen3_5::PagedKVCache* backend_kv_cache() noexcept;
     [[nodiscard]] const qwen3_5::PagedKVCache* backend_kv_cache() const noexcept;
     [[nodiscard]] std::uint32_t backend_kv_valid(const SequenceState& sequence) const noexcept;

@@ -42,6 +42,8 @@ if args[0] == 'api':
     elif '/releases?per_page=100' in route:
         rows = ([dict(id=1, tag_name=tag, draft=mode != 'published', target_commitish=os.environ['GITHUB_SHA'])]
                 if mode in ('draft', 'published') or created_path.exists() else [])
+        rows.append(dict(id=9, tag_name='2026-10-22.1', target_commitish='f'*40, draft=False,
+                         prerelease=False, published_at='2026-10-22T01:00:00Z'))
         print(json.dumps([rows] if '--slurp' in args else rows))
     elif '/releases/tags/' in route:
         # A draft for a tag that does not exist yet is available only by release ID.
@@ -52,10 +54,12 @@ if args[0] == 'api':
             sys.exit(0)
         assets = []
         for p in pathlib.Path('.').iterdir():
-            if '.7z.' in p.name or '.tar.gz.' in p.name or p.name.startswith('SHA256SUMS-'):
+            if '.7z.' in p.name or '.tar.zst.' in p.name or p.name.startswith('SHA256SUMS-'):
                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                 assets.append(dict(name=p.name, size=p.stat().st_size,
                                    digest='sha256:' + ('0'*64 if mode == 'bad-remote' else digest)))
+        if mode == 'changed-latest' and route.endswith('/releases/latest'):
+            assets.pop()
         print(json.dumps(dict(id=1, tag_name=tag, target_commitish=os.environ['GITHUB_SHA'], draft=False, prerelease=False, published_at='2026-10-23T12:00:00Z', assets=assets)))
     else:
         raise SystemExit('Unexpected API call: ' + route)
@@ -84,7 +88,7 @@ class NativePublicationTest(unittest.TestCase):
                         NINFER_VERSION='2026-10-23.1')
         for variant in VARIANTS:
             stem = f'ninfer-{variant}-{self.sha[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             volume = self.dist / f'{stem}.{extension}.001'
             volume.write_bytes(b'archive fixture ' + variant.encode())
             digest = hashlib.sha256(volume.read_bytes()).hexdigest()
@@ -103,6 +107,11 @@ class NativePublicationTest(unittest.TestCase):
         self.assertLess(verification, edit)
         self.assertIn('--latest', calls[edit])
         self.assertTrue(any('--method' in c and 'POST' in c and any(a.endswith('/releases') for a in c) for c in calls))
+        self.assertFalse(any('DELETE' in c or 'delete' in c for c in calls))
+
+    def test_published_inventory_must_match_the_verified_draft(self):
+        calls = self.run_publish('changed-latest', success=False)
+        self.assertTrue(any(c[:2] == ['release', 'edit'] for c in calls))
 
     def test_corrupt_archive_never_contacts_github(self):
         next(self.dist.glob('*.7z.001')).write_bytes(b'corrupt')
@@ -159,7 +168,7 @@ class NativePublicationTest(unittest.TestCase):
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
         stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'
-        part = self.dist / f'{stem}.tar.gz.002'
+        part = self.dist / f'{stem}.tar.zst.002'
         part.write_bytes(b'second volume')
         manifest = self.dist / f'SHA256SUMS-{stem}.txt'
         with manifest.open('a') as stream:
@@ -167,18 +176,20 @@ class NativePublicationTest(unittest.TestCase):
         self.run_publish()
         notes = self.notes.read_text()
         self.assertIn('Windows x64', notes)
+        for platform in ('linux', 'windows'):
+            self.assertIn(f'https://iamwavecut.github.io/ninfer-all/docs/release-archive-{platform}.html', notes)
         self.assertIn('Debian 13 x64', notes)
         tag = Path(str(self.notes) + '.created').read_text()
         self.assertEqual(tag, '2026-10-23.1')
         for variant in VARIANTS:
             name = f'ninfer-{variant}-{self.sha[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             self.assertIn(f'[{name}.{extension}.001](https://github.com/test/ninfer/releases/download/{tag}/{name}.{extension}.001)', notes)
             self.assertIn(f'[SHA256SUMS-{name}.txt]', notes)
         self.assertIn(f'[{part.name}]', notes)
         total = len(b'archive fixture linux-x64-cuda12.9-13.4') + len(b'second volume')
         self.assertIn(f'2 parts | 0.00 GiB ({total:,} bytes)', notes)
-        self.assertIn(f'cat {stem}.tar.gz.001 {stem}.tar.gz.002 | tar -xz', notes)
+        self.assertIn(f'cat {stem}.tar.zst.001 {stem}.tar.zst.002 | tar --zstd -x', notes)
         self.assertIn('7z x ninfer-windows-', notes)
         self.assertIn('glibc 2.41', notes)
         self.assertIn('--cuda-backend 12', notes)

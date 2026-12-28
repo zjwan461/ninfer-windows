@@ -157,6 +157,70 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；文本全部 Q8_0；"
                 "仅 Hugging Face，未镜像到 ModelScope",
     },
+    # Muse Glimmer 1.5 30B（Meta 的 dense 30B）：产物来自上游 WaveCut 仓库（fork 未镜像到 ModelScope）。
+    {
+        "label": "Muse Glimmer 1.5 30B NVFP4（Meta 原生 NVFP4，带视觉与 DFlash2，推荐）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer",
+        "size_gb": 19.31,  # 19 305 465 860 B
+        "preset": "Muse Glimmer 1.5 30B NVFP4（≥24 GB）",
+        "note": "Meta 的 NVFP4 权重（E2M1 + E4M3 scale + FP32 multiplier）原样保留，视觉塔与 DFlash2 草稿"
+                "在同一个文件；24 GB 卡可跑 128K 上下文；仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B Uncensored NVFP4（OpenUncensored 运行时消融）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer",
+        "size_gb": 19.31,  # 19 308 251 140 B
+        "preset": "Muse Glimmer 1.5 30B Uncensored NVFP4（≥24 GB）",
+        "note": "同一份 NVFP4 权重带 OpenUncensored 运行时消融（ablation 组件），视觉塔与 DFlash2 都在文件里；"
+                "仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits（带视觉与 DFlash2）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer",
+        "size_gb": 17.09,  # 17 089 335 552 B
+        "preset": "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits（≥24 GB）",
+        "note": "OrbitQuant STQ（每权重 4 bits，INT8 激活输入），带视觉与 DFlash2；"
+                "仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits（16 GB 档）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer",
+        "size_gb": 14.50,  # 14 497 648 896 B
+        "preset": "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits（≥16 GB）",
+        "note": "同 4-bit 构建、每权重 3.3 bits，误差约三倍、小 2.4 GiB；16 GB 卡配 embedding-residency host；"
+                "仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS（GGUF 块，带视觉与 DFlash2）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer",
+        "size_gb": 16.25,  # 16 247 476 992 B
+        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS（≥16 GB）",
+        "note": "ISTA-DASLab 的 IQ3_XXS GGUF 块原样保留（3.00 bits/权重），BF16 token 表，视觉塔；"
+                "16 GB 卡配 embedding-residency host；仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S（GGUF 块，最小档）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer",
+        "size_gb": 15.43,  # 15 425 387 776 B
+        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S（≥16 GB）",
+        "note": "IQ2_S GGUF 块（2.75 bits/权重）；32K 上下文、embedding-residency host；"
+                "仅放在 Hugging Face，未镜像到 ModelScope",
+    },
+    {
+        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS（GGUF 块，最小档）",
+        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all",
+        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer",
+        "size_gb": 14.61,  # 14 608 936 192 B
+        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS（≥16 GB）",
+        "note": "IQ2_XS GGUF 块（2.50 bits/权重）；64K 上下文、embedding-residency host；"
+                "仅放在 Hugging Face，未镜像到 ModelScope",
+    },
 )
 
 GROUPS: tuple[tuple[str, str], ...] = (
@@ -2247,6 +2311,54 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         )
     )
 
+    # Muse Glimmer 1.5 30B（Meta dense 30B，DFlash2 草稿 + 视觉塔），产物来自上游 WaveCut 仓库。
+    # 设置按上游 configs/muse-glimmer*.ini：模型别名 muse-glimmer-1.5、128K 上下文、视觉开、单请求；
+    # KV 用 int8（文档实测质量与 F16 相当、缓存小一半）。NVFP4 在非 FP4 卡上走 W4A16。
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B NVFP4",
+            "Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer",
+            min_vram_gb=24,
+            draft_tokens=7,
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=131072,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B Uncensored NVFP4",
+            "Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer",
+            min_vram_gb=24,
+            draft_tokens=7,
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=131072,
+            model_id="muse-glimmer-1.5-uncensored",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits",
+            "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer",
+            min_vram_gb=24,
+            draft_tokens=7,
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=131072,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
     presets.append(
         profile(
             "Bonsai2.5-27B VL",
@@ -2312,6 +2424,72 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             model_id="qwen3.8-27b-gsq-rco",
             prefill_chunk=768,
             spec="mtp",
+        )
+    )
+
+    # Muse Glimmer 1.5 30B 的 16 GB 档：上游配置把输入嵌入表放 pinned 主机内存（embedding-residency
+    # host），IQ2_S 用 32K 上下文、IQ2_XS 用 64K（配合视觉时上游建议 32K，16 GB 卡上 64K 可行）。
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits",
+            "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer",
+            min_vram_gb=16,
+            draft_tokens=7,
+            embedding_residency="host",
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=131072,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS",
+            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer",
+            min_vram_gb=16,
+            draft_tokens=7,
+            embedding_residency="host",
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=131072,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S",
+            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer",
+            min_vram_gb=16,
+            draft_tokens=7,
+            embedding_residency="host",
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=32768,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
+        )
+    )
+
+    presets.append(
+        profile(
+            "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS",
+            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer",
+            min_vram_gb=16,
+            draft_tokens=7,
+            embedding_residency="host",
+            kv_dtype="int8",
+            max_concurrency=1,
+            max_context=65536,
+            model_id="muse-glimmer-1.5",
+            spec="dflash2",
+            vision=True,
         )
     )
 

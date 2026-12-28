@@ -248,6 +248,60 @@ def test_dspine_is_checked_on_the_drafter_not_on_the_main_artifact(tmp_path):
     assert any("dspine" in error for error in errors)
 
 
+def test_new_upstream_specs_are_exposed_with_draft_defaults():
+    spec = config.FIELD_BY_KEY["spec"]
+    for name in ("dmtp", "dfly2", "eagle3"):
+        assert name in config.SPECS
+        assert spec.choice_info[name]["draft_tokens"] >= 1
+    for name in ("dspark", "dfly2", "eagle3"):
+        assert name in spec.choices
+    # DSpine and DMTP take their drafter from --draft-model, so the field must show for both.
+    assert set(config.FIELD_BY_KEY["draft_model"].show_if["values"]) == {"dspine", "dmtp"}
+    # The new upstream switches are reachable from the launcher.
+    for key, flag in (
+        ("fast_prefill", "--fast-prefill"),
+        ("prefill_cublas", "--prefill-cublas"),
+        ("gguf_shared_scales", "--gguf-shared-scales"),
+        ("bos_expert_guard", "--bos-expert-guard"),
+        ("draft_confidence", "--draft-confidence"),
+        ("lora", "--lora"),
+        ("lora_scaled", "--lora-scaled"),
+        ("lora_init_without_apply", "--lora-init-without-apply"),
+        ("kv_recall", "--kv-recall"),
+        ("model_io", "--model-io"),
+        ("embedding_residency", "--embedding-residency"),
+        ("reasoning_loop", "--reasoning-loop"),
+    ):
+        assert config.FIELD_BY_KEY[key].cli == flag
+
+
+def test_dmtp_is_checked_on_the_drafter_like_dspine(tmp_path):
+    main = _build_artifact(
+        tmp_path, "main.ninfer", {"text": {"config": {}, "resources": {"data": "data"}}}
+    )
+    drafter = _build_artifact(
+        tmp_path, "drafter.ninfer", {"dmtp": {"config": {}, "resources": {"data": "data"}}}
+    )
+    engine = tmp_path / "ninfer-serve.exe"
+    engine.write_bytes(b"")
+    values = config.default_values(str(engine))
+    values.update(
+        {"artifact": str(main), "spec": "dmtp", "draft_model": str(drafter), "draft_tokens": 7}
+    )
+    errors, _ = config.validate(config.normalize(values)[0])
+    assert errors == []
+
+    missing = {key: value for key, value in values.items() if key != "draft_model"}
+    errors, _ = config.validate(config.normalize(missing)[0])
+    assert any("--draft-model" in error for error in errors)
+
+    errors, _ = config.validate(config.normalize({**values, "draft_model": str(main)})[0])
+    assert any("dmtp" in error for error in errors)
+
+    errors, _ = config.validate(config.normalize({**values, "draft_tokens": 8})[0])
+    assert any("2–7" in error for error in errors)
+
+
 def _moe_info(**overrides):
     base = dict(
         path="qwen4-35b-a3b-uncensored-AD-IQ4_XS.ninfer",

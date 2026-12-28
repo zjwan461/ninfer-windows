@@ -605,10 +605,11 @@
     state.artifactInfo = info;
     const spec = document.getElementById("f-spec");
     if (spec) {
-      // DSpine is an external drafter (--draft-model), not a component of the main model, so
-      // its choice stays selectable for every readable artifact; validation checks the drafter.
+      // DSpine and DMTP are external drafters (--draft-model), not components of the main
+      // model, so their choices stay selectable for every readable artifact; validation
+      // checks the drafter.
       const allowed = info && info.ok
-        ? new Set([...info.speculative_backends, "dspine"])
+        ? new Set([...info.speculative_backends, "dspine", "dmtp"])
         : null;
       for (const option of spec.options) {
         if (!option.value) continue;

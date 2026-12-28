@@ -170,7 +170,11 @@ GROUPS: tuple[tuple[str, str], ...] = (
 
 KV_DTYPES = ("bf16", "bf16p", "fp16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4",
              "rk4v4-e8", "rk2v4-e8")
-SPECS = ("mtp", "dflash", "dflash2", "dspark", "dspine")
+#: 与引擎 `--spec` 的取值一致（none 在启动器里用留空表示）。
+SPECS = ("mtp", "dmtp", "dflash", "dflash2", "dspark", "dspine", "dfly2", "eagle3")
+#: 草稿不在主模型 artifact 里、必须由 --draft-model 指定的后端。
+EXTERNAL_DRAFTER_SPECS = ("dspine", "dmtp")
+EXTERNAL_DRAFTER_NAMES = {"dspine": "DSpine", "dmtp": "DMTP"}
 LOG_LEVELS = ("trace", "debug", "info", "warning", "error", "critical", "off")
 
 
@@ -281,6 +285,12 @@ FIELDS: tuple[Field, ...] = (
                 "note": "共享权重的单层提案头；建议草稿 2-3；可配 --lm-head-draft。",
                 "draft_tokens": 3,
             },
+            "dmtp": {
+                "label": "DMTP",
+                "note": "Qwen4-35B-A3B 的 DMTP 草稿；建议草稿 7（2–7）；"
+                        "必须用 --draft-model 指定配套的 drafter artifact。",
+                "draft_tokens": 7,
+            },
             "dflash": {
                 "label": "DFlash",
                 "note": "35B-A3B 的 DFlash 草稿；建议草稿 3-4；可配 --lm-head-draft。",
@@ -298,6 +308,18 @@ FIELDS: tuple[Field, ...] = (
                         "（不支持 --lm-head-draft）；必须用 --draft-model 指定独立的 DSpine drafter artifact。",
                 "draft_tokens": 15,
             },
+            "dfly2": {
+                "label": "DFly2",
+                "note": "Hy4.1-flash 的 DFly2 草稿（artifact 的 dfly2 组件）；"
+                        "建议草稿 7（1–7）。",
+                "draft_tokens": 7,
+            },
+            "eagle3": {
+                "label": "EAGLE-3",
+                "note": "Neutrino-2 的 EAGLE-3 草稿头（artifact 的 eagle3 组件）；"
+                        "每次一个 token；建议草稿 7（1–7）。",
+                "draft_tokens": 7,
+            },
         },
     ),
     Field(
@@ -307,8 +329,8 @@ FIELDS: tuple[Field, ...] = (
     ),
     Field(
         "draft_model", "perf", "草稿模型（--draft-model）", kind="path",
-        cli="--draft-model", show_if={"key": "spec", "values": ["dspine"]},
-        help="独立 drafter artifact；当前引擎的 DSpine 必须是单独文件",
+        cli="--draft-model", show_if={"key": "spec", "values": list(EXTERNAL_DRAFTER_SPECS)},
+        help="独立 drafter artifact：DSpine 或 DMTP 草稿必须是单独文件",
     ),
     Field(
         "lm_head_draft", "perf", "优化提案头（--lm-head-draft）", kind="bool",
@@ -560,6 +582,67 @@ FIELDS: tuple[Field, ...] = (
     Field(
         "mtp_attention_window", "perf", "MTP 注意力窗口（--mtp-attention-window）", kind="text",
         cli="--mtp-attention-window", placeholder="auto 或 N", advanced=True,
+    ),
+    # 2026-12-28 上游同步带来的新 serve 开关（类型与默认值按 docs/options.md）。
+    Field(
+        "fast_prefill", "perf", "快速预填（--fast-prefill）", kind="bool",
+        cli="--fast-prefill",
+        help="各家族默认之外的快速（有损）预填路径；解码不变",
+    ),
+    Field(
+        "prefill_cublas", "perf", "预填走 cuBLAS（--prefill-cublas）", kind="bool",
+        cli="--prefill-cublas",
+        help="宽预填 GEMM 交给 cuBLAS：预填更快、perplexity 略差；配合更大的 --prefill-chunk",
+    ),
+    Field(
+        "gguf_shared_scales", "perf", "GGUF 密集矩阵共享激活 scale（--gguf-shared-scales）",
+        kind="bool", cli="--gguf-shared-scales",
+        help="GGUF 权重密集矩阵乘的激活按每 128 值一个 scale（而非 32）；只影响超过 64 列的 pass",
+    ),
+    Field(
+        "bos_expert_guard", "perf", "BOS 专家保护（--bos-expert-guard）", kind="bool",
+        cli="--bos-expert-guard",
+        help="DeepSeek-V4.1-Flash-1214：固定首 token 的 22 个路由专家，避免短提示答坏；有损",
+    ),
+    Field(
+        "draft_confidence", "perf", "草稿置信度阈值（--draft-confidence）", kind="float",
+        cli="--draft-confidence", minimum=0.0, maximum=1.0,
+        help="DFly2 / DSpark：只验证到第一个置信度低于该值的草稿；0 = 全部验证",
+    ),
+    Field(
+        "lora", "perf", "LoRA / 方向适配器（--lora）", kind="text",
+        cli="--lora", placeholder="FNAME[,FNAME...]",
+        help="适配器文件名列表（逗号分隔）；OpenUncensored 方向适配器、Muse Glimmer / Mistral 5 LoRA",
+    ),
+    Field(
+        "lora_scaled", "perf", "带缩放的适配器（--lora-scaled）", kind="text",
+        cli="--lora-scaled", placeholder="FNAME:SCALE[,...]",
+        help="每个适配器带缩放（逗号分隔）；与 --lora 二选一",
+    ),
+    Field(
+        "lora_init_without_apply", "perf", "仅初始化适配器不应用（--lora-init-without-apply）",
+        kind="bool", cli="--lora-init-without-apply",
+    ),
+    Field(
+        "kv_recall", "capacity", "KV 召回（--kv-recall）", kind="int",
+        cli="--kv-recall", minimum=0,
+        help="Qwen3.5 核心单卡：decode 时每层读最近 4096 token + 查询最看重的 N 个更旧 token"
+             "（按 64 分页）；有损；0 = 关闭",
+    ),
+    Field(
+        "model_io", "capacity", "模型文件读取方式（--model-io）", kind="enum",
+        cli="--model-io", choices=("auto", "direct", "buffered"),
+        help="auto = 通常 direct（跳过系统文件缓存），Windows 网络共享上改走 buffered",
+    ),
+    Field(
+        "embedding_residency", "capacity", "输入嵌入驻留（--embedding-residency）", kind="enum",
+        cli="--embedding-residency", choices=("auto", "device", "host"),
+        help="输入 token 嵌入放显存（device）还是 pinned 主机内存（host，每步经总线读取）",
+    ),
+    Field(
+        "reasoning_loop", "request", "推理循环（--reasoning-loop）", kind="enum",
+        cli="--reasoning-loop", choices=("off", "stop", "conclude"),
+        help="off = 关闭；stop = 结束回答；conclude = 收尾思考后再答",
     ),
     Field(
         "extra_args", "network", "额外参数（原样追加）", kind="raw", advanced=True,
@@ -828,7 +911,9 @@ class ArtifactInfo:
     @property
     def speculative_backends(self) -> tuple[str, ...]:
         return tuple(
-            name for name in ("mtp", "dflash", "dflash2", "dspine") if name in self.components
+            name
+            for name in ("mtp", "dflash", "dflash2", "dspark", "dspine", "dfly2", "eagle3")
+            if name in self.components
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -1030,9 +1115,10 @@ def capability_errors(values: dict[str, Any], info: ArtifactInfo) -> list[str]:
         errors.append(f"该 artifact 不含 vision 组件，不能启用 --vision（组件：{available}）")
 
     spec = str(values.get("spec") or "")
-    # DSpine is not a component of the main artifact: the engine takes its drafter from
-    # --draft-model (an artifact whose only component is dspine).  validate() checks that pair.
-    if spec and spec != "dspine" and spec not in components:
+    # DSpine and DMTP are not components of the main artifact: the engine takes their drafter
+    # from --draft-model (an artifact whose only component is dspine / dmtp).  validate() checks
+    # that pair.
+    if spec and spec not in EXTERNAL_DRAFTER_SPECS and spec not in components:
         backends = info.speculative_backends
         hint = "、".join(backends) if backends else "无"
         errors.append(f"该 artifact 不含 {spec} 组件，不能使用 --spec {spec}（可用投机后端：{hint}）")
@@ -1298,24 +1384,26 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
         else:
             warnings.append(f"无法读取 artifact 组件，跳过能力校验（{info.error}）")
 
-    if str(values.get("spec") or "") == "dspine":
+    spec_name = str(values.get("spec") or "")
+    if spec_name in EXTERNAL_DRAFTER_SPECS:
+        display = EXTERNAL_DRAFTER_NAMES[spec_name]
         draft_model = str(values.get("draft_model") or "").strip()
         if not draft_model:
-            errors.append("DSpine 需要 --draft-model 指定独立的 drafter artifact")
+            errors.append(f"{display} 需要 --draft-model 指定独立的 drafter artifact")
         elif not Path(draft_model).is_file():
-            errors.append(f"DSpine 草稿模型不存在：{draft_model}")
+            errors.append(f"{display} 草稿模型不存在：{draft_model}")
         else:
             drafter = inspect_artifact(draft_model)
             if drafter.ok:
-                if "dspine" not in drafter.components:
-                    errors.append(f"DSpine 草稿模型缺少 dspine 组件：{draft_model}")
+                if spec_name not in drafter.components:
+                    errors.append(f"{display} 草稿模型缺少 {spec_name} 组件：{draft_model}")
                 if drafter.missing_parts:
                     errors.append(
-                        "DSpine 草稿模型不完整：缺少续卷 " + "、".join(drafter.missing_parts)
+                        f"{display} 草稿模型不完整：缺少续卷 " + "、".join(drafter.missing_parts)
                     )
             else:
                 warnings.append(
-                    f"无法读取 DSpine 草稿模型，跳过能力校验（{drafter.error}）"
+                    f"无法读取 {display} 草稿模型，跳过能力校验（{drafter.error}）"
                 )
 
     def as_int(key: str) -> int | None:
@@ -1379,6 +1467,10 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
     if spec:
         if draft is None:
             errors.append("使用 --spec 时必须填写 --draft-tokens")
+        elif spec == "dmtp" and not 2 <= draft <= 7:
+            errors.append("DMTP 的 --draft-tokens 合法范围是 2–7")
+        elif spec in ("dfly2", "eagle3") and not 1 <= draft <= 7:
+            errors.append(f"{spec.upper()} 的 --draft-tokens 合法范围是 1–7")
         elif spec in ("dflash2", "dspine") and not 1 <= draft <= 15:
             errors.append(f"{spec} 的 --draft-tokens 合法范围是 1–15")
         if spec == "dspine" and values.get("lm_head_draft"):

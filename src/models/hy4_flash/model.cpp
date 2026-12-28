@@ -50,6 +50,81 @@ void tail(Bindings& b, WeightId id) {
     }
 }
 
+// The tables of a Use's input basis, as bytes; empty without one.
+std::vector<std::byte> basis_tables(const artifact::Reader& reader, const std::string& parameter,
+                                    const std::string& input) {
+    std::vector<std::byte> out;
+    const auto use = reader.directory().uses.find({parameter, input});
+    if (use == reader.directory().uses.end()) { return out; }
+    for (const auto& [role, binding] : use->second.auxiliaries) {
+        for (const auto& part : binding.parts) {
+            const auto bytes = reader.read_object(part.object);
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        }
+    }
+    return out;
+}
+
+Dfly2Weights bind_dfly2(Bindings& b, const artifact::Reader& reader, const TextConfig& target,
+                        const Dfly2Config& config) {
+    const std::uint64_t h = target.hidden_size, heads = target.num_attention_heads;
+    const std::uint64_t q_lora = target.q_lora_rank, kv_lora = target.kv_lora_rank;
+    const std::uint64_t values = target.v_head_dim, width = config.intermediate_size;
+    const std::uint64_t rank = config.correction_rank, middle = config.correction_intermediate;
+    const auto matrix = [&](const std::string& name, std::uint64_t rows, std::uint64_t columns,
+                            const std::string& input) {
+        return b.parameter("dfly2/" + name, {rows, columns}, {"dfly2/" + input});
+    };
+    const auto vector = [&](const std::string& name, std::vector<std::uint64_t> shape) {
+        return b.direct("dfly2/" + name, std::move(shape), QType::FP32);
+    };
+    Dfly2Weights out;
+    out.embedding_norm = vector("fusion/embedding_norm", {h});
+    out.hidden_norm    = vector("fusion/hidden_norm", {h});
+    out.projection     = matrix("fusion/projection", h, 2 * h, "fusion/pair");
+    out.gates          = vector("fusion/gates", {kDfly2FusedRows, h});
+    for (std::size_t i = 0; i < config.target_layers.size(); ++i) {
+        const std::string p = "layers/" + std::to_string(i) + "/", a = p + "attention/";
+        Dfly2LayerWeights layer;
+        layer.input_norm          = vector(p + "input_norm", {h});
+        layer.post_attention_norm = vector(p + "post_attention_norm", {h});
+        layer.ffn_norm            = vector(p + "ffn_norm", {h});
+        layer.q_a                 = matrix(a + "q_a", q_lora, h, p + "attn_input");
+        layer.q_a_norm            = vector(a + "q_a_norm", {q_lora});
+        layer.q_b       = matrix(a + "q_b", heads * target.qk_head_dim(), q_lora, a + "q_a_out");
+        layer.kv_a_mqa  = matrix(a + "kv_a_mqa", target.kv_latent_dim(), h, p + "attn_input");
+        layer.kv_a_norm = vector(a + "kv_a_norm", {kv_lora});
+        layer.gate      = matrix(a + "gate", heads * values, h, p + "attn_input");
+        layer.output    = matrix(a + "output", h, heads * values, a + "gated_out");
+        layer.sinks     = vector(a + "sinks", {heads});
+        const std::string kv_b = "dfly2/" + a + "kv_b", latent = "dfly2/" + a + "kv_latent";
+        const std::string cached =
+            "text/layers/" + std::to_string(config.target_layers[i]) + "/attention/";
+        if (basis_tables(reader, kv_b, latent) !=
+            basis_tables(reader, cached + "kv_b", cached + "kv_latent")) {
+            throw artifact::ArtifactError(
+                kv_b + " lies in another basis than the latents that its target layer caches");
+        }
+        layer.kv_b     = b.parameter(kv_b, {heads * (target.qk_nope_head_dim + values), kv_lora});
+        layer.kv_basis = b.input_basis(kv_b, latent, kv_lora);
+        layer.mlp_gate = matrix(p + "mlp/gate", width, h, p + "mlp_input");
+        layer.mlp_up   = matrix(p + "mlp/up", width, h, p + "mlp_input");
+        layer.mlp_down = matrix(p + "mlp/down", h, width, p + "mlp_product");
+        out.layers.push_back(layer);
+    }
+    out.final_norm          = vector("final_norm", {h});
+    out.pair_hidden_norm    = vector("correction/hidden_norm", {h});
+    out.pair_embedding_norm = vector("correction/embedding_norm", {h});
+    out.correction_gate     = matrix("correction/gate", middle, 2 * h, "correction/pair");
+    out.correction_up       = matrix("correction/up", middle, 2 * h, "correction/pair");
+    out.correction_down     = matrix("correction/down", rank, middle, "correction/product");
+    out.slot_scale          = vector("correction/slot_scale", {config.drafts});
+    out.correction_output   = matrix("correction/output", target.vocab_size, rank, "correction/low");
+    out.confidence          = vector("confidence", {h + rank});
+    out.confidence_bias     = vector("confidence_bias", {1});
+    return out;
+}
+
 } // namespace
 
 Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound,
@@ -84,23 +159,26 @@ std::uint64_t Model::expert_file_bytes() const noexcept {
 }
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve,
+                                         bool host_embedding, bool dfly2) {
     return models::default_expert_split(
-        reader, [](std::string_view name) { return name.starts_with("text/"); },
-        [](std::string_view name) {
-            return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
+        reader,
+        [host_embedding, dfly2](std::string_view name) {
+            return (name.starts_with("text/") &&
+                    !(host_embedding && name == "text/token_embedding")) ||
+                   (dfly2 && name.starts_with("dfly2/"));
         },
-        free_bytes, speed);
+        [](std::string_view name) {
+            return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
+                   name.ends_with("/moe/up") || name.ends_with("/moe/down");
+        },
+        free_bytes, speed, reserve);
 }
 
 bool is_hy4_flash(const artifact::Reader& reader) {
@@ -111,6 +189,10 @@ bool is_hy4_flash(const artifact::Reader& reader) {
     return config.is_object() && config.contains("architectures") &&
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
            config.at("architectures")[0] == "HYV4FlashForCausalLM";
+}
+
+bool has_dfly2(const artifact::Reader& reader) {
+    return reader.directory().components.contains("dfly2");
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
@@ -135,21 +217,32 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     ExpertOwners owners;
     if (!options.expert_split.empty()) {
         if (offload) {
-            throw std::invalid_argument(
-                "--tensor-parallel divides Hy4-Flash's experts over devices: requires "
-                "--expert-residency device");
+            throw std::invalid_argument("Hy4-Flash: the executor divides host and disk experts");
         }
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
+        }
+        // STQ experts may differ in width, so a device's share is of each layer's bytes.
+        std::vector<std::vector<std::uint64_t>> bytes;
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.is_dense(i)) { continue; }
+            const std::string m = "text/layers/" + std::to_string(i) + "/moe/";
+            std::vector<std::string> banks{m + "down"};
+            if (split_expert_banks(binder, m)) {
+                banks.insert(banks.end(), {m + "gate", m + "up"});
+            } else {
+                banks.push_back(m + "gate_up");
+            }
+            bytes.push_back(expert_bytes(reader, banks, config.num_experts));
         }
         owners = place_experts(config.num_experts, config.moe_layer_count(),
                                split_shares(config.num_experts,
                                             unit_positions(config.num_experts, 1),
                                             options.expert_split),
-                               options.expert_counts);
+                               options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Hy4-Flash: expert placement requires --tensor-parallel");
-    } else if (device.size() != 1) {
+    } else if (device.size() != 1 && !offload) {
         throw std::invalid_argument(
             "Hy4-Flash runs on one device, or divides its experts over several with "
             "--tensor-parallel");
@@ -166,7 +259,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t v_dim   = config.v_head_dim;
 
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h}, {}, {},
+                                          options.host_embedding ? artifact::Residency::Mapped
+                                                                 : artifact::Residency::Device);
+    weights.token_basis = b.table_basis("text/token_embedding", h);
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -197,16 +293,22 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         layer.attention.q_b       = b.parameter(a + "q_b", {nh * qk_dim, q_lora}, {a + "q_a_out"});
         layer.attention.kv_a_mqa  = b.parameter(a + "kv_a_mqa", {kv_lora + qk_rope, h}, {p + "attn_input"});
         layer.attention.kv_a_norm = b.direct(a + "kv_a_norm", {kv_lora}, QType::FP32);
-        layer.attention.k_b       = b.parameter(a + "k_b", {nh * kv_lora, qk_nope});
-        layer.attention.v_b       = b.parameter(a + "v_b", {nh * v_dim, kv_lora});
+        if (reader.directory().bindings.contains(a + "kv_b")) {
+            layer.attention.kv_b     = b.parameter(a + "kv_b", {nh * (qk_nope + v_dim), kv_lora});
+            layer.attention.kv_basis = b.input_basis(a + "kv_b", a + "kv_latent", kv_lora);
+            tail(b, *layer.attention.kv_b);
+        } else {
+            layer.attention.k_b = b.parameter(a + "k_b", {nh * kv_lora, qk_nope});
+            layer.attention.v_b = b.parameter(a + "v_b", {nh * v_dim, kv_lora});
+            tail(b, *layer.attention.k_b);
+            tail(b, *layer.attention.v_b);
+        }
         layer.attention.gate      = b.parameter(a + "gate", {nh * v_dim, h}, {p + "attn_input"});
         layer.attention.output    = b.parameter(a + "output", {h, nh * v_dim}, {a + "gated_out"});
         layer.attention.sinks     = b.direct(a + "sinks", {nh}, QType::FP32);
         tail(b, layer.attention.q_a);
         tail(b, layer.attention.q_b);
         tail(b, layer.attention.kv_a_mqa);
-        tail(b, layer.attention.k_b);
-        tail(b, layer.attention.v_b);
         tail(b, layer.attention.gate);
         tail(b, layer.attention.output);
 
@@ -272,36 +374,45 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, moe.shared_gate);
             tail(b, moe.shared_up);
             tail(b, moe.shared_down);
+            // STQ banks share one form: joined [gate; up] rows, each bank with its input's basis.
+            if (!split_expert_banks(binder, m)) {
+                moe.gate_up_basis = b.input_basis(m + "gate_up", m + "routed_in", lat);
+            }
+            moe.down_basis = b.input_basis(m + "down", m + "product", w);
             if (offload) {
                 const auto residency = options.experts == ExpertResidency::Host
                                            ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-                expert_references.push_back({
-                    binder.parameter(m + "gate_up", {e * 2 * w, lat}, residency),
-                    binder.parameter(m + "down", {e * lat, w}, residency)});
-                for (const auto& use : {std::pair{m + "gate_up", m + "routed_in"},
-                                        std::pair{m + "down", m + "product"}}) {
-                    const auto& contract = binder.use(use.first, use.second);
-                    if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                        throw artifact::ArtifactError(
-                            use.first +
-                            ": streamed GGUF experts require an activation policy and no auxiliaries");
-                    }
-                }
+                expert_references.push_back(expert_bank_references(
+                    binder, m, m + "routed_in", m + "product", e, w, lat, residency));
             } else if (!owners.empty()) {
                 for (std::size_t r = 0; r < device.size(); ++r) {
                     const auto held    = owners[i - config.dense_layers][r];
-                    const auto gate_up = qwen3_5::loading::expert_rows(held, 2 * w);
                     const auto down    = qwen3_5::loading::expert_rows(held, lat);
-                    moe.gate_up_shares.push_back(
-                        b.piece(m + "gate_up", {e * 2 * w, lat}, {m + "routed_in"}, {}, r, gate_up));
+                    const auto bank    = [&](std::vector<WeightId>& shares, const char* name,
+                                          std::uint64_t rows) {
+                        shares.push_back(b.piece(m + name, {e * rows, lat}, {m + "routed_in"}, {},
+                                                    r, qwen3_5::loading::expert_rows(held, rows)));
+                        tail(b, shares.back());
+                    };
+                    if (split_expert_banks(binder, m)) {
+                        bank(moe.gate_up_shares, "gate", w);
+                        bank(moe.up_shares, "up", w);
+                    } else {
+                        bank(moe.gate_up_shares, "gate_up", 2 * w);
+                    }
                     moe.down_shares.push_back(
                         b.piece(m + "down", {e * lat, w}, {m + "product"}, {}, r, down));
-                    tail(b, moe.gate_up_shares.back());
                     tail(b, moe.down_shares.back());
                 }
             } else {
-                moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, lat}, {m + "routed_in"});
+                if (split_expert_banks(binder, m)) {
+                    moe.gate_up = b.parameter(m + "gate", {e * w, lat}, {m + "routed_in"});
+                    moe.up      = b.parameter(m + "up", {e * w, lat}, {m + "routed_in"});
+                    tail(b, *moe.up);
+                } else {
+                    moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, lat}, {m + "routed_in"});
+                }
                 moe.down    = b.parameter(m + "down", {e * lat, w}, {m + "product"});
                 tail(b, *moe.gate_up);
                 tail(b, *moe.down);
@@ -311,11 +422,23 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         weights.layers.push_back(std::move(layer));
     }
 
+    std::optional<Dfly2Config> dfly2_config;
+    std::optional<Dfly2Weights> dfly2;
+    if (options.dfly2) {
+        if (!has_dfly2(reader)) {
+            throw artifact::ArtifactError("the artifact carries no draft model (convert with "
+                                          "--components text,dfly2 and --source dfly2=PATH)");
+        }
+        dfly2_config = parse_dfly2_config(reader.directory().component("dfly2").config, config);
+        dfly2        = bind_dfly2(b, reader, config, *dfly2_config);
+    }
+
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Hy4-Flash"));
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -331,6 +454,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
          .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound = qwen3_5::loading::resolve_weights(std::move(pending), backing);
@@ -339,6 +463,18 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
+    // Every rank may serve host and disk experts, whose banks are bound to none.
+    for (std::size_t r = 1; offload && r < device.size(); ++r) {
+        for (const LayerWeights& layer : model->weights_.layers) {
+            if (!layer.moe) { continue; }
+            for (const auto& basis : {layer.moe->gate_up_basis, layer.moe->down_basis}) {
+                if (basis) { model->replicas_.add(model->bound_, *basis, r, device); }
+            }
+        }
+    }
+    model->dfly2_config_     = std::move(dfly2_config);
+    model->dfly2_            = std::move(dfly2);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

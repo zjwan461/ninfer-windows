@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Qwen3.8-Flash-Next over a loaded Model: the four-stream residual stack in
 // FP32, Gated DeltaNet and sparse-attention mixers, the PLE n-gram injection and the 512-expert
@@ -53,6 +54,7 @@ namespace ninfer::models::qwen4_exp {
 inline constexpr std::uint32_t kMaxLookupDrafts = 63;
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     std::uint32_t max_context = 32768;
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
@@ -177,7 +179,9 @@ struct ExecutorOptions {
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
-    runtime::VisionEmbeddingKey key;
+    runtime::VisionEmbeddingKey key{};
+    // Optional request-owned BF16 result of a completed Vision wave.
+    std::span<const std::uint16_t> encoded{};
 };
 
 // One media round covers both encoded and cached items. Only an encoder miss
@@ -185,6 +189,7 @@ struct MediaItem {
 struct MediaRound {
     std::size_t encoded = 0;
     std::size_t cached = 0;
+    std::size_t wave = 0;
     std::uint32_t ready = 0;
     std::uint64_t streamed_bytes = 0;
     double streamed_seconds = 0.0;
@@ -234,6 +239,9 @@ struct ExecutorMemory {
     // Device memory of the positions that no sequence had reached when startup ended, available to
     // the expert cache until one does: in neither state_bytes nor workspace_bytes.
     std::uint64_t growing_bytes = 0;
+    // A buffer for a layer's experts that prompts take from that memory while they run, where the
+    // device had no room for one beside every context.
+    std::uint64_t borrowed_pool_bytes = 0;
     // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
     // 0 without one.
     std::uint32_t context_pages = 0;
@@ -305,12 +313,18 @@ struct SequenceImage {
     bool loop_cd_off = false;
     // Process-local hints only. Records on disk always stand on their own.
     mutable KvPrefix prefix{};
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
 public:
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
@@ -440,6 +454,11 @@ public:
     // from the layer's copied experts (64 tokens without the lossy tail skip, else 8); 0 without
     // spans. A step of such chunks only copies the experts it misses.
     [[nodiscard]] std::uint32_t narrow_prompt_tokens() const noexcept;
+    // From this many tokens on a prompt step off the GPU brings every expert of a layer that the
+    // device lacks, ahead of the layer's routes, or routes to nearly all of them. A shorter one
+    // brings the experts it routes to: with the experts in the artifact's files a step of up to a
+    // chunk.
+    [[nodiscard]] std::uint32_t whole_layer_tokens() const noexcept;
     // The prompt tokens of several distinct sequences in one span (prompt_step() tokens in all,
     // at most max_logit_rows() pieces), each piece at its sequence's next positions with the
     // arithmetic forward() gives it, while each layer's uncached experts cross the bus once for
@@ -520,6 +539,10 @@ public:
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
                          runtime::VisionEmbeddingCache* cache = nullptr);
+    // Bounded lookahead into existing rank arenas; zero means serial fallback.
+    [[nodiscard]] std::size_t media_wave_workers() const noexcept;
+    std::uint64_t encode_media_wave(std::span<const MediaItem> items,
+                                    std::span<std::uint16_t> outputs);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
@@ -552,7 +575,8 @@ public:
     // the MTP block draws draft i of sequence j from its distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
-    // The DFlash2 drafter ignores `configs` and proposes greedily.
+    // The DFlash2 drafter proposes greedily, except that under --gumbel-sampling a row whose
+    // config draws by Gumbel at a positive temperature takes its selector's draws under that key.
     std::uint32_t draft(std::span<const std::uint32_t> sequences,
                         std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
@@ -626,6 +650,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::qwen4_exp

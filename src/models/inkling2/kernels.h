@@ -394,7 +394,7 @@ inline constexpr int kSortedRouteExperts = 128;
 void route(const RouteArgs& args, cudaStream_t stream);
 
 // The SiTU middles of `pairs` FP32 [gate; up] rows (2 width each, `stride` apart): out[p][r] =
-// bf16(situ(s g, s u)) with s = pair_scale[p] (models/inkling2/situ.h), width % 32 == 0: the
+// bf16(situ(s g, s u)) with s = pair_scale[p] (ops/common/situ.h), width % 32 == 0: the
 // values the CPU's expert products compute (cpu_experts.h).
 void situ_rows(const float* gu, std::int64_t stride, int pairs, int width, const float* pair_scale,
                float gate_cap, float up_cap, __nv_bfloat16* out, cudaStream_t stream);
@@ -410,10 +410,6 @@ void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
                  const float* pair_scale, float gate_cap, float up_cap,
                  const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
                  void* out, cudaStream_t stream);
-
-// Rows ids[0, rows) of a BF16 table [*][k] as FP32 rows `out_stride` apart, exactly.
-void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
-                   float* out, std::int64_t out_stride, cudaStream_t stream);
 
 // out = bf16(cap tanh(in / cap)) for `n` logits.
 void softcap_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, float cap,

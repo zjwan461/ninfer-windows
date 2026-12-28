@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Inkling 2 over a loaded Model: 48 visits of its 24 stored layers (the
 // prelude, the looped core three times, the coda), each visit with its own keys and values (with
@@ -13,20 +14,20 @@
 // several sequences at once, replayed from a CUDA graph per batch size.
 //
 // With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
-// the wider of them proposed tokens after it as decode rows, and commit() keeps the first ones. With a DSpine
-// drafter (ExecutorOptions::dspine) every pass stores the drafter's taps of the rows it computes,
-// the rows a sequence keeps go into the drafter's context ring, and draft() proposes. With the
-// model's DSpark drafter (ExecutorOptions::dspark) every pass writes the drafter's context keys and
-// values and its recurrent head's context for each row it computes from the visits the drafter taps
-// (a verification's rejected rows lie past the next anchor, where the next block overwrites them);
-// draft() runs the drafter's block (the anchor and masks, every row seeing the anchor's window and
-// the whole block), then its recurrent head row by row, a draft at a time. The model's DFlash2
-// drafter (ExecutorOptions::dflash2) runs in a DSpine drafter's runtime (models/dspine/runtime.h):
-// every pass stores its taps, the inputs of the visits it reads and the final norm's rows, and the
-// rows a sequence keeps go into its context ring; draft() runs its block of masks and candidate
-// selector.
+// the wider of them proposed tokens after it as decode rows, and commit() keeps the first ones.
+// With a DSpine drafter (ExecutorOptions::dspine) every pass stores the drafter's taps of the rows
+// it computes, the rows a sequence keeps go into the drafter's context ring, and draft() proposes.
+// With the model's DSpark drafter (ExecutorOptions::dspark) every pass writes the drafter's context
+// keys and values and its recurrent head's context for each row it computes from the visits the
+// drafter taps (a verification's rejected rows lie past the next anchor, where the next block
+// overwrites them); draft() runs the drafter's block (the anchor and masks, every row seeing the
+// anchor's window and the whole block), then its recurrent head row by row, a draft at a time. The
+// model's DFlash2 drafter (ExecutorOptions::dflash2) runs in a DSpine drafter's runtime
+// (models/dspine/runtime.h): every pass stores its taps, the inputs of the visits it reads and the
+// final norm's rows, and the rows a sequence keeps go into its context ring; draft() runs its block
+// of masks and candidate selector.
 //
-// With the model's vision tower (vision_max_patches), encode_image() turns an image's patches into
+// With the model's vision tower (image_cells), encode_image() turns an image's patches into
 // its span's rows, and a prompt chunk's image rows take the place of their tokens' embeddings.
 
 #include "core/device.h"
@@ -42,12 +43,14 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::inkling2 {
@@ -58,6 +61,7 @@ struct InsufficientMemory : DeviceMemoryExhausted {
 };
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of a state can share them (--host-cache-sharing).
     bool image_blocks = false;
@@ -70,6 +74,10 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     // A nonzero limit pools the full visits' quantized KV in groups of 64 positions.
     std::uint64_t paged_kv_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention visits' caches cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     bool cuda_graphs            = true;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
@@ -100,6 +108,9 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // Rows a round of several sequences may verify, anchors included, which the Engine divides
+    // among them by the drafts' probabilities (runtime::SharedRoundPlanner): at most 8; 0 for none.
+    std::uint32_t shared_rows = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -109,12 +120,17 @@ struct ExecutorOptions {
     // Drafts with the model's DFlash2 drafter (Model::dflash2(); draft_tokens of them at most, its
     // block less one).
     bool dflash2 = false;
+    // Drafts with the model's EAGLE-3 drafter (Model::eagle3(); draft_tokens passes at most), whose
+    // proposal ends after its first draft at or below draft_min_p.
+    bool eagle3       = false;
+    float draft_min_p = 0.0F;
     // --gumbel-sampling: draft() may take samplers, whose rows' DSpark drafter then draws its
     // drafts (runtime/contract/draft_sampling.h).
     bool sampled_drafts = false;
-    // Prompt calls may carry images (a model loaded with its vision tower): the most patches an
-    // image has, which sizes the tower's scratch. 0: text only.
-    std::uint32_t vision_max_patches = 0;
+    // Prompt calls may carry images (a model loaded with its vision tower): the most prompt
+    // positions an image takes, one a cell of 2 x 2 patches, which sizes the tower's scratch. 0:
+    // text only.
+    std::uint32_t image_cells = 0;
     std::optional<std::uint64_t> expert_cache_bytes;
     // Host or disk experts: the cache's first contents, the most routed of these counts
     // ([expert layer][expert]) once warm-up is done; none leaves the cache empty then.
@@ -138,16 +154,21 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
-    // Shared pool capacity in 64-token groups. Zero for separate sequence buffers.
+    // Shared pool capacity in 64-token groups, and in positions. Zero for separate sequence
+    // buffers.
     std::uint32_t kv_pages = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t kv_peak_bytes = 0;
     // The short convolutions' histories (and their checkpoints), inside kv_bytes.
     std::uint64_t history_bytes   = 0;
     std::uint64_t workspace_bytes = 0;
-    // The vision tower: the scratch of one encode within workspace_bytes, and the device bytes the
-    // tower's image buffers own beside the model's weights.
+    // The vision tower: the scratch of one encode within workspace_bytes, the device bytes the
+    // tower's image buffers own beside the model's weights, and of a streamed tower the device
+    // slots its layers pass through and their bytes in pinned host memory.
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_owned_bytes  = 0;
+    std::uint64_t vision_window_bytes = 0;
+    std::uint64_t vision_pinned_bytes = 0;
     // A drafter's rings, table, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
     ExpertDeliveryMemory experts;
@@ -163,6 +184,7 @@ struct SequenceSnapshot {
 // full-attention rows below `position` and a drafter's ring slots of the positions before it.
 struct SequenceImage {
     std::uint32_t position = 0;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -189,18 +211,40 @@ public:
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // The first device's memory with what the others hold, and one device's own.
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // Admission runs on the engine thread. Grant all the positions the request can
     // write, including verification, before any work on the lane. A busy pool returns false.
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     // Retain the live prefix and its checkpoint when a shorter request replaces a long one.
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention visits' caches share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention visits' caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention visits' caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] bool paged_kv() const noexcept;
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // The pool's pages, and those a sequence's first `tokens` positions take
+    // (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;
     void reset(std::uint32_t sequence, bool keep_pages = false);
@@ -208,6 +252,10 @@ public:
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::string expert_cpu_description() const;
@@ -246,9 +294,6 @@ public:
     // follows the call's width, as in a decode step of several sequences. Leaves one logit column
     // per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine or DFlash2 drafter, whose pass keeps one
-    // sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
@@ -260,25 +305,32 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    // The most rows of a round that several sequences share (ExecutorOptions::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 8;
+    // What verifying a round of (rows in all, seconds) took at startup, for the plan's first rounds
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    shared_round_seconds() const noexcept;
     // The drafter's greedy drafts of the `k` positions after each sequence's anchor and each
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
-    // that config at the key lengths[j] + i + 1 instead.
+    // that config at the key of the sequence's position + i + 1 instead. With `configs`, a DFlash2
+    // or EAGLE-3 row whose config draws by Gumbel takes the drafter's own draws under the noise of
+    // the target's decode keys at the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
-               std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths       = {});
-    // A block drafter (DSpark, DFlash2): the drafts its block proposes a round, its block less one
-    // (0 without one).
-    [[nodiscard]] std::uint32_t block_drafts() const noexcept;
+               std::span<const ops::SamplingConfig> configs = {});
+    // Whether draft() can run for the sequence now: a block drafter's (DSpark's, DFlash2's) block
+    // needs a committed token before it and room in the context.
+    [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
     // Takes the sequence back `tokens` positions: false, changing nothing, when its rings no
     // longer hold what the earlier position needs (not before its last prompt, checkpoint or
-    // image, and within the slots its rings keep past the window, the convolutions' taps and a
-    // round's drafts).
+    // image, and within the slots its rings keep past the window and the convolutions' taps, a
+    // round's rejected drafts among them).
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
     // How many positions past `position` (one the sequence has read, not before its last prompt,
     // checkpoint or image) it may read and still rewind() to it.
@@ -305,6 +357,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::inkling2

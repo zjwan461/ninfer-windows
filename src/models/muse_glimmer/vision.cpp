@@ -8,6 +8,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/linear/stq/orbit_linear.h"
 
 #include <algorithm>
 #include <cmath>
@@ -85,6 +86,19 @@ WindowLayout window_layout(int grid_h, int grid_w, int window_h, int window_w) {
     return out;
 }
 
+// Points `pointer`, which addresses the stored object `parent` in pinned host memory, at the same
+// byte of the object's copy at `target` instead; null stays null.
+template <class T>
+void relocate(T*& pointer, const WeightParent& parent, std::byte* target) {
+    if (pointer == nullptr) { return; }
+    const auto* byte  = static_cast<const std::byte*>(static_cast<const void*>(pointer));
+    const auto* begin = static_cast<const std::byte*>(static_cast<const void*>(parent.data));
+    if (byte < begin || byte >= begin + parent.geometry.bytes) {
+        throw std::logic_error("muse_glimmer vision: a block matrix addresses another object");
+    }
+    pointer = static_cast<T*>(static_cast<void*>(target + (byte - begin)));
+}
+
 } // namespace
 
 VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4,
@@ -107,20 +121,30 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
     const int patch = int(3 * config_.patch_temporal * config_.patch_size * config_.patch_size);
     const auto bf16 = [&](WeightId id, int n, int k) {
         ops::SingleProjectionWeight p = ops::prepare_linear_weight(model.input(id));
-        if (p.weight.qtype != QType::BF16 || p.weight.n != n || p.weight.k != k) {
-            throw std::invalid_argument(model.weight(id).name + ": expected BF16 [" +
+        if ((p.weight.qtype != QType::BF16 && !is_stq(p.weight.qtype)) || p.weight.n != n ||
+            p.weight.k != k) {
+            throw std::invalid_argument(model.weight(id).name + ": expected BF16 or STQ [" +
                                         std::to_string(n) + ", " + std::to_string(k) + "]");
         }
         p.policy = ops::LinearPolicy::A16Only;
         return p;
     };
-    const auto mxfp8 = [&](WeightId id, int n, int k) {
+    const auto matrix = [&](WeightId id, int n, int k) {
         const BoundWeight& bound = model.weight(id);
         const WeightRegion region = contiguous_weight_region(bound.view);
         const WeightGeometry& g   = region.parent->geometry;
+        Matrix out;
+        if (is_stq(g.format)) {
+            out.stq = ops::prepare_linear_weight(model.input(id)).weight;
+            if (out.stq->n != n || out.stq->k != k) {
+                throw std::invalid_argument(bound.name + ": expected STQ [" + std::to_string(n) +
+                                            ", " + std::to_string(k) + "]");
+            }
+            return out;
+        }
         if (g.format != QType::MXFP8 || g.layout != QuantLayout::RowSplit || g.shape.size() != 2 ||
             g.shape[1] != std::uint64_t(k) || g.padded_columns != std::uint64_t(k)) {
-            throw std::invalid_argument(bound.name + ": expected an MXFP8 RowSplit matrix of " +
+            throw std::invalid_argument(bound.name + ": expected an STQ or MXFP8 RowSplit matrix of " +
                                         std::to_string(k) + " columns");
         }
         const WeightRowPlanes planes = weight_row_planes(region);
@@ -128,14 +152,14 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
             planes.scales == nullptr) {
             throw std::invalid_argument(bound.name + ": expected " + std::to_string(n) + " rows");
         }
-        Mxfp8 m;
+        Mxfp8& m    = out.words;
         m.codes     = reinterpret_cast<const std::uint8_t*>(planes.codes);
         m.scales    = reinterpret_cast<const std::uint8_t*>(planes.scales);
         m.code_row  = std::int64_t(planes.code_row_bytes);
         m.scale_row = std::int64_t(planes.scale_row_bytes);
         m.n         = n;
         m.k         = k;
-        return m;
+        return out;
     };
     patch_embedding_ = bf16(w.patch_embedding, h, patch);
     adapter_fc1_     = bf16(w.adapter_fc1, int(config_.projector_hidden_size),
@@ -161,19 +185,25 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         const VisionLayerWeights& lw = w.layers[i];
         Layer layer;
         layer.full         = config_.full_attention.at(i);
-        layer.query        = mxfp8(lw.query, h, h);
-        layer.key          = mxfp8(lw.key, h, h);
-        layer.value        = mxfp8(lw.value, h, h);
-        layer.output       = mxfp8(lw.output, h, h);
-        layer.fc2          = mxfp8(lw.fc2, h, inner);
+        layer.query        = matrix(lw.query, h, h);
+        layer.key          = matrix(lw.key, h, h);
+        layer.value        = matrix(lw.value, h, h);
+        layer.output       = matrix(lw.output, h, h);
+        layer.fc2          = matrix(lw.fc2, h, inner);
+        if (layer.query.stq.has_value() != layer.key.stq.has_value() ||
+            layer.query.stq.has_value() != layer.value.stq.has_value()) {
+            throw std::invalid_argument(model.weight(lw.query).name +
+                                        ": STQ beside MXFP8 key or value rows");
+        }
         layer.fc1          = ops::prepare_linear_weight(model.input(lw.fc1));
-        if (layer.fc1.weight.qtype != QType::NVFP4 || layer.fc1.weight.n != inner ||
+        const bool nvfp4 = layer.fc1.weight.qtype == QType::NVFP4;
+        if ((!nvfp4 && !is_stq(layer.fc1.weight.qtype)) || layer.fc1.weight.n != inner ||
             layer.fc1.weight.k != h) {
-            throw std::invalid_argument(model.weight(lw.fc1).name + ": expected NVFP4 [" +
+            throw std::invalid_argument(model.weight(lw.fc1).name + ": expected NVFP4 or STQ [" +
                                         std::to_string(inner) + ", " + std::to_string(h) + "]");
         }
-        if (!nvfp4_a4) { layer.fc1.policy = ops::LinearPolicy::A16Only; }
-        if (nvfp4_int8 && inner % 128 == 0 && h % 64 == 0) {
+        if (nvfp4 && !nvfp4_a4) { layer.fc1.policy = ops::LinearPolicy::A16Only; }
+        if (nvfp4 && nvfp4_int8 && inner % 128 == 0 && h % 64 == 0) {
             layer.fc1.policy = ops::LinearPolicy::AllowNvfp4Int8;
         }
         layer.norm1_weight = fp32(model, lw.norm1_weight, h);
@@ -188,6 +218,65 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         layer.fc2_bias     = fp32(model, lw.fc2_bias, h);
         layers_.push_back(layer);
     }
+    if (model.vision_overlay()) {
+        // Each stored object of a block goes whole to its place in the slot, once for all the
+        // matrices it holds (the query, key and value rows share one), and the block's pointers
+        // move from the pinned copy to the slot's.
+        std::vector<std::vector<const WeightParent*>> parents(w.layers.size());
+        std::vector<std::vector<std::size_t>> places(w.layers.size());
+        copies_.resize(w.layers.size());
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            const VisionLayerWeights& lw = w.layers[i];
+            std::size_t offset           = 0;
+            for (const WeightId id : {lw.query, lw.key, lw.value, lw.output, lw.fc1, lw.fc2}) {
+                const WeightParent* parent = contiguous_weight_region(model.weight(id).view).parent;
+                const auto held = std::find(parents[i].begin(), parents[i].end(), parent);
+                const bool copied = held != parents[i].end();
+                places[i].push_back(copied ? places[i][std::size_t(held - parents[i].begin())]
+                                           : offset);
+                parents[i].push_back(parent);
+                if (copied) { continue; }
+                copies_[i].push_back({parent->data, offset, std::size_t(parent->geometry.bytes)});
+                pinned_bytes_ += std::size_t(parent->geometry.bytes);
+                offset += round_up(std::size_t(parent->geometry.bytes));
+            }
+            slot_bytes_ = std::max(slot_bytes_, offset);
+        }
+        for (DeviceBuffer& slot : slots_) { slot = DeviceBuffer(slot_bytes_); }
+        for (std::size_t i = 0; i < layers_.size(); ++i) {
+            auto* slot   = static_cast<std::byte*>(slots_[i % 2].p);
+            Layer& layer = layers_[i];
+            const auto at = [&](std::size_t m) { return slot + places[i][m]; };
+            std::size_t m = 0;
+            const auto move_weight = [&](Weight& w) {
+                for (const void** p :
+                     {&w.payload, &w.qdata, &w.qhigh, &w.scales, &w.weight_divisors}) {
+                    relocate(*p, *parents[i][m], at(m));
+                }
+            };
+            const auto move = [&](Matrix& x) {
+                relocate(x.words.codes, *parents[i][m], at(m));
+                relocate(x.words.scales, *parents[i][m], at(m));
+                if (x.stq) { move_weight(*x.stq); }
+            };
+            for (Matrix* x : {&layer.query, &layer.key, &layer.value, &layer.output}) {
+                move(*x);
+                ++m;
+            }
+            Weight& fc1 = layer.fc1.weight;
+            move_weight(fc1);
+            if (fc1.input_columns != nullptr || fc1.output_rows != nullptr) {
+                throw std::logic_error("muse_glimmer vision: fc1 carries a gather");
+            }
+            ++m;
+            move(layer.fc2);
+        }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&copied_[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&used_[s], cudaEventDisableTiming));
+        }
+    }
     text_eps_ = model.config().rms_norm_eps;
     // The axial RoPE frequencies: theta^(-2i / (D/2)), i < D/4, as the release computes them.
     const int quarter = int(config_.head_dim() / 4);
@@ -199,6 +288,25 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
     }
     inv_freq_ = DeviceBuffer(freq.size() * sizeof(float));
     inv_freq_.copy_from_host(freq.data(), freq.size() * sizeof(float));
+}
+
+VisionTower::~VisionTower() {
+    for (int s = 0; s < 2; ++s) {
+        if (copied_[s] != nullptr) { (void)cudaEventDestroy(copied_[s]); }
+        if (used_[s] != nullptr) { (void)cudaEventDestroy(used_[s]); }
+    }
+    if (copy_stream_ != nullptr) { (void)cudaStreamDestroy(copy_stream_); }
+}
+
+void VisionTower::upload(std::size_t i) const {
+    const int s = int(i % 2);
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, used_[s], 0));
+    auto* slot = static_cast<std::byte*>(slots_[s].p);
+    for (const Copy& c : copies_[i]) {
+        CUDA_CHECK(cudaMemcpyAsync(slot + c.offset, c.source, c.bytes, cudaMemcpyHostToDevice,
+                                   copy_stream_));
+    }
+    CUDA_CHECK(cudaEventRecord(copied_[s], copy_stream_));
 }
 
 std::size_t VisionTower::workspace_bytes() const {
@@ -223,17 +331,30 @@ std::size_t VisionTower::workspace_bytes() const {
     // The flash Op's tile descriptors for up to one window a row (a bound past any grid).
     const std::size_t windows = round_up(ops::packed_softmax_attention_workspace_capacity_bytes(
         {kHeadDim, kHeads, kHeads}, std::int32_t(n), std::int32_t(n), 1, std::int32_t(n)));
-    const std::size_t attention =
-        round_up(3 * h * h * 2) + round_up(n * 3 * h * 2) +
-        std::max(round_up(chunk * 3 * h * 4) + bf16_linear(3 * h, h, chunk),
-                 round_up(n * h * 2) +
-                     std::max(windows, round_up(h * h * 2) + round_up(chunk * h * 4) +
-                                           bf16_linear(h, h, chunk)));
-    std::size_t fc1 = 0;
-    for (const Layer& layer : layers_) { fc1 = std::max(fc1, linear(layer.fc1, chunk)); }
-    const std::size_t mlp = round_up(h * inner * 2) + round_up(chunk * inner * 4) +
-                            round_up(chunk * inner * 2) + round_up(chunk * h * 4) +
-                            std::max(fc1, bf16_linear(h, inner, chunk));
+    // The rows that a stack's matrices decode to, and the workspace of its product.
+    const auto decoded = [&](const Matrix& first, std::size_t rows, std::size_t columns) {
+        return first.stq ? std::size_t(0) : round_up(rows * columns * 2);
+    };
+    const auto product = [&](const Matrix& first, std::size_t rows, std::size_t columns) {
+        // An FP32 plane where a stack's matrices fill a part of the output's columns each.
+        return first.stq ? round_up(ops::detail::orbit_workspace_bytes(
+                               std::int32_t(rows), std::int32_t(columns), std::int32_t(chunk)))
+                         : bf16_linear(rows, columns, chunk);
+    };
+    std::size_t attention = 0, mlp = 0;
+    for (const Layer& layer : layers_) {
+        attention = std::max(
+            attention,
+            decoded(layer.query, 3 * h, h) + round_up(n * 3 * h * 2) +
+                std::max(round_up(chunk * 3 * h * 4) + product(layer.query, 3 * h, h),
+                         round_up(n * h * 2) +
+                             std::max(windows, decoded(layer.output, h, h) +
+                                                   round_up(chunk * h * 4) +
+                                                   product(layer.output, h, h))));
+        mlp = std::max(mlp, decoded(layer.fc2, h, inner) + round_up(chunk * inner * 4) +
+                                round_up(chunk * inner * 2) + round_up(chunk * h * 4) +
+                                std::max(linear(layer.fc1, chunk), product(layer.fc2, h, inner)));
+    }
     const std::size_t post = round_up(n * h * 4) + round_up(cells * 4 * h * 2) +
                              round_up(cells * std::max(big, text) * 4) + round_up(cells * big * 2) +
                              std::max({linear(adapter_fc1_, cells), linear(adapter_fc2_, cells),
@@ -248,8 +369,44 @@ void VisionTower::linear(const __nv_bfloat16* x, int tokens, const ops::SinglePr
     ops::linear(in, w.weight, o, w.policy, workspace, stream);
 }
 
-void VisionTower::decode(const Mxfp8& w, __nv_bfloat16* out, cudaStream_t stream) {
-    vk::decode_mxfp8(w.codes, w.code_row, w.scales, w.scale_row, w.n, w.k, out, stream);
+VisionTower::Stack VisionTower::stack(std::initializer_list<const Matrix*> parts,
+                                      WorkspaceArena& workspace, cudaStream_t stream) {
+    Stack out;
+    if ((*parts.begin())->stq) {
+        for (const Matrix* part : parts) { out.push_back(*part->stq); }
+        return out;
+    }
+    int n       = 0;
+    const int k = (*parts.begin())->words.k;
+    for (const Matrix* part : parts) { n += part->words.n; }
+    auto* rows = static_cast<__nv_bfloat16*>(
+        workspace.alloc_bytes(std::size_t(n) * std::size_t(k) * 2).data);
+    out.push_back(bf16_weight(rows, n, k));
+    for (const Matrix* part : parts) {
+        const Mxfp8& w = part->words;
+        vk::decode_mxfp8(w.codes, w.code_row, w.scales, w.scale_row, w.n, w.k, rows, stream);
+        rows += std::int64_t(w.n) * k;
+    }
+    return out;
+}
+
+void VisionTower::product(const Stack& stack, const __nv_bfloat16* x, int tokens, float* out,
+                          WorkspaceArena& workspace, cudaStream_t stream) const {
+    if (!is_stq(stack.front().qtype)) {
+        linear(x, tokens, {stack.front(), ops::LinearPolicy::A16Only}, out, workspace, stream);
+        return;
+    }
+    std::int64_t rows = 0;
+    for (const Weight& w : stack) { rows += w.n; }
+    std::vector<ops::detail::OrbitProduct> products;
+    for (const Weight& w : stack) {
+        ops::detail::OrbitProduct& product = products.emplace_back(&w);
+        product.out.f32                    = out;
+        product.out.column_stride          = rows;
+        out += w.n;
+    }
+    const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {stack.front().k, tokens});
+    ops::detail::orbit_project(in, products, workspace, stream);
 }
 
 void VisionTower::attend(const __nv_bfloat16* rotated, int n, const std::int32_t* bounds,
@@ -313,24 +470,27 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
                   stream);
     }
     const auto* inv_freq = static_cast<const float*>(inv_freq_.p);
-    for (const Layer& layer : layers_) {
+    const bool streamed  = copy_stream_ != nullptr;
+    if (streamed) { upload(0); }
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& layer = layers_[i];
+        if (streamed) {
+            // The next block goes to the other slot while this one computes.
+            if (i + 1 < layers_.size()) { upload(i + 1); }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, copied_[i % 2], 0));
+        }
         {
             auto attention_scope = workspace.scope();
             vk::layer_norm(residual, layer.norm1_weight, layer.norm1_bias, n, h, eps, x, nullptr,
                            nullptr, stream);
-            __nv_bfloat16* qkv_rows = bf16(std::size_t(3) * h * h);
-            decode(layer.query, qkv_rows, stream);
-            decode(layer.key, qkv_rows + std::int64_t(h) * h, stream);
-            decode(layer.value, qkv_rows + 2 * std::int64_t(h) * h, stream);
-            const ops::SingleProjectionWeight qkv_weight{bf16_weight(qkv_rows, 3 * h, h),
-                                                         ops::LinearPolicy::A16Only};
+            const Stack qkv = stack({&layer.query, &layer.key, &layer.value}, workspace, stream);
             __nv_bfloat16* rotated = bf16(std::size_t(n) * 3 * h);
             {
                 auto product_scope = workspace.scope();
                 float* products    = f32(std::size_t(chunk) * 3 * h);
                 for (int at = 0; at < n; at += chunk) {
                     const int m = std::min(chunk, n - at);
-                    linear(x + std::int64_t(at) * h, m, qkv_weight, products, workspace, stream);
+                    product(qkv, x + std::int64_t(at) * h, m, products, workspace, stream);
                     vk::qkv_rope(products, layer.query_bias, layer.key_bias, layer.value_bias,
                                  order, at, m, grid_w, h, d, inv_freq,
                                  rotated + std::int64_t(at) * 3 * h, stream);
@@ -339,15 +499,11 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
             __nv_bfloat16* attended = bf16(std::size_t(n) * h);
             attend(rotated, n, layer.full ? nullptr : bounds, windows, attended, workspace,
                    stream);
-            __nv_bfloat16* output_rows = bf16(std::size_t(h) * h);
-            decode(layer.output, output_rows, stream);
-            const ops::SingleProjectionWeight output_weight{bf16_weight(output_rows, h, h),
-                                                            ops::LinearPolicy::A16Only};
-            float* products = f32(std::size_t(chunk) * h);
+            const Stack output = stack({&layer.output}, workspace, stream);
+            float* products    = f32(std::size_t(chunk) * h);
             for (int at = 0; at < n; at += chunk) {
                 const int m = std::min(chunk, n - at);
-                linear(attended + std::int64_t(at) * h, m, output_weight, products, workspace,
-                       stream);
+                product(output, attended + std::int64_t(at) * h, m, products, workspace, stream);
                 vk::residual(residual + std::int64_t(at) * h, products, layer.output_bias, m, h,
                              stream);
             }
@@ -356,10 +512,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
             auto mlp_scope = workspace.scope();
             vk::layer_norm(residual, layer.norm2_weight, layer.norm2_bias, n, h, eps, x, nullptr,
                            nullptr, stream);
-            __nv_bfloat16* fc2_rows = bf16(std::size_t(h) * inner);
-            decode(layer.fc2, fc2_rows, stream);
-            const ops::SingleProjectionWeight fc2_weight{bf16_weight(fc2_rows, h, inner),
-                                                         ops::LinearPolicy::A16Only};
+            const Stack fc2    = stack({&layer.fc2}, workspace, stream);
             float* up          = f32(std::size_t(chunk) * inner);
             __nv_bfloat16* mid = bf16(std::size_t(chunk) * inner);
             float* down        = f32(std::size_t(chunk) * h);
@@ -367,10 +520,11 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
                 const int m = std::min(chunk, n - at);
                 linear(x + std::int64_t(at) * h, m, layer.fc1, up, workspace, stream);
                 vk::gelu(up, layer.fc1_bias, m, inner, mid, stream);
-                linear(mid, m, fc2_weight, down, workspace, stream);
+                product(fc2, mid, m, down, workspace, stream);
                 vk::residual(residual + std::int64_t(at) * h, down, layer.fc2_bias, m, h, stream);
             }
         }
+        if (streamed) { CUDA_CHECK(cudaEventRecord(used_[i % 2], stream)); }
     }
     // Back to raster order through the post-norm, then the pooled 2 x 2 cells, the adapter and the
     // projection with its weightless norm.

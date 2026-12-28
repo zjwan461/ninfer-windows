@@ -5,6 +5,7 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/common/blackwell_routes.h"
+#include "ops/common/e4m3_pair.cuh"
 #include "ops/common/fp8_device.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
@@ -251,14 +252,15 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
             // never runs for this format. An FP8 bank's integer_a8 is false on both routes (the A8
             // route quantizes the activation to E4M3 for the tensor-core kernel; the a16 fallback
             // keeps the BF16/FP32 activations), so q and x_scales stay unread here.
-            const auto* codes = static_cast<const unsigned char*>(w.qdata) + std::int64_t(row) * K;
+            const auto* codes =
+                static_cast<const std::uint16_t*>(w.qdata) + (std::int64_t(row) * K + column) / 2;
             const float weight_scale =
-                __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+                __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]) * kE4m3PerUnit;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __nv_fp8_e4m3 code;
-                code.__x = codes[column + i];
-                sum = fmaf(float(code) * weight_scale, value(x, column + i), sum);
+            for (int i = 0; i < 4; i += 2) {
+                const float2 pair = e4m3x2_to_float2_units(codes[i / 2]);
+                sum               = fmaf(pair.x * weight_scale, value(x, column + i), sum);
+                sum               = fmaf(pair.y * weight_scale, value(x, column + i + 1), sum);
             }
         } else {
             float weight_scale;
@@ -307,7 +309,7 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
     };
     require(role(640, 2560) || role(512, 2048),
             "expert role must be [640,2560], [2560,640], [512,2048] or [2048,512]");
-    require(valid_linear_policy(input.policy) && !input.hadamard_signs.data &&
+    require(valid_linear_policy(input.policy) && std::holds_alternative<std::monostate>(input.basis) &&
                 !input.input_columns.data, "native expert requires a valid, unrotated input use");
     require(input.weight.shape == std::vector<std::uint64_t>{std::uint64_t(rows), std::uint64_t(columns)},
             "expert projection shape differs from its registered role");

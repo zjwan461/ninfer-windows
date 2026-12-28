@@ -1,7 +1,16 @@
 #pragma once
 
 #include "models/mistral5/executor.h"
+#include "models/mistral5/pipeline_cache.h"
+#include "runtime/engine/context_image_store.h"
 #include "runtime/engine/sequence_core.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -11,8 +20,15 @@ struct Mistral5Instance {
     using Snapshot               = models::mistral5::Snapshot;
     using Image                  = Snapshot;
     using Piece                  = models::mistral5::Piece;
+    using ImageHeader            = LoraImageHeader<Image>;
 
-    std::string draft_identity() const { return model->mtp ? "mtp" : ""; }
+    // What a kept state depends on beside the target: the drafter, and the cut of a pipeline, whose
+    // stages hold the state in parts.
+    std::string draft_identity() const {
+        std::string out = model->mtp ? "mtp" : "";
+        out += models::mistral5::pipeline_cache_identity(model->stages);
+        return out;
+    }
 
     std::uint64_t draft_bytes() const { return 0; }
 
@@ -22,6 +38,10 @@ struct Mistral5Instance {
     std::uint32_t capacity         = 0;
     std::size_t free_after_weights = 0, free_after_startup = 0;
     std::filesystem::path record_profile;
+    // The scales of the LoRA adapters a request that names none runs (each adapter's default)
+    // and their cache identity: what a causal score runs.
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
 };
 
 struct ConstructedMistral5 {

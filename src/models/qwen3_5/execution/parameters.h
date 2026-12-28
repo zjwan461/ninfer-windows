@@ -1,9 +1,11 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
 #include "models/weight_read_ahead.h"
 #include "ninfer/ops/loop.h"
+#include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
@@ -15,6 +17,10 @@
 #include <stdexcept>
 #include <variant>
 #include <vector>
+
+namespace ninfer::models {
+struct StqExpertPlan; // models/stq_experts.h
+}
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -60,8 +66,24 @@ struct MoeShareParameters {
     ops::SparseMoeShare share;
 };
 
-using FfnParameters =
-    std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters, MoeShareParameters>;
+// A layer whose routed experts are STQ matrices, resident on its device
+// (ops::moe_experts_gguf); its shared expert is a dense FFN of any format.
+struct StqMoeParameters {
+    Tensor router, shared_gate; // BF16 [hidden, experts] and [hidden]
+    DenseParameters shared;
+    std::shared_ptr<const StqExpertPlan> experts;
+    std::shared_ptr<const DeviceBuffer> gate_up, down; // every expert's tiles
+    QType format             = QType::BF16;            // of expert 0
+    std::int32_t top         = 8;
+    std::int32_t trained_top = 0; // the routes that weights are normalized by, 0: `top`
+
+    [[nodiscard]] std::int32_t hidden() const { return router.ne[0]; }
+    [[nodiscard]] std::int32_t count() const { return router.ne[1]; }
+    [[nodiscard]] ops::GgufMoeWeights banks() const;
+};
+
+using FfnParameters = std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters,
+                                   MoeShareParameters, StqMoeParameters>;
 
 struct AttentionParameters {
     ops::ProjectionWeights projection;
@@ -196,7 +218,7 @@ struct TextParameters {
     Weight token_embedding;
     // A token table stored in the rotated basis (T2) is restored after the gather with the
     // hidden-width sign vector; empty for an ordinary table.
-    Tensor token_embedding_signs;
+    HadamardSigns token_embedding_signs;
     LinearParameters output_head;
     // Tensor parallelism: every rank's rows of the output head, for decode and verification.
     HeadShares output_head_shares;
@@ -217,6 +239,26 @@ struct TextParameters {
 
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }
+
+    // About how many columns a layer of a prompt chunk takes in one call where its routed experts
+    // come from host memory or files (SequencePlanImpl::prompt_piece aligns them), 0 where it takes
+    // the chunk whole. A wider chunk then brings each layer's experts in once for all its pieces
+    // (TextContext::run_stage_layers), while a layer's scratch and results stay those of a chunk of
+    // one piece.
+    [[nodiscard]] std::int32_t prompt_piece() const noexcept {
+        const bool delivered =
+            std::any_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+                return std::holds_alternative<StreamedMoeParameters>(block.ffn);
+            });
+        return delivered && !tensor_parallel() && !loop ? 4096 : 0;
+    }
+    // Whether every layer's FFN is dense: a prompt's exchanges then run in pieces (Prompt pieces in
+    // docs/maintainer/tensor-parallelism.md).
+    [[nodiscard]] bool dense_ffns() const noexcept {
+        return std::all_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+            return std::holds_alternative<DenseParameters>(block.ffn);
+        });
+    }
     [[nodiscard]] std::uint32_t stage_end(std::size_t stage) const {
         return stage + 1 < stage_begin.size() ? stage_begin[stage + 1]
                                               : static_cast<std::uint32_t>(layers.size());

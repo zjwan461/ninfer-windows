@@ -47,6 +47,21 @@ Two things it refuses rather than lets you get wrong:
 line and needs changing for `ninfer_bench`, which prints CSV. A run where any sample produced no
 number exits 1, because a comparison with a hole in it is not a comparison.
 
+## Published speed rows (`run_speed_rows.py`)
+
+`run_speed_rows.py` measures one row of the speed tables of the model pages against a running
+`ninfer-serve`: greedy requests of 1K/1K, 1K/8K, 8K/1K and 64K/1K input and output tokens, one at a
+time. Its prompts are documents and source of the checkout it runs from, so take the release's tag.
+The [methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds)
+owns the lengths, the metrics and the conditions of the host.
+
+```bash
+python3.11 tools/bench/run_speed_rows.py http://localhost:8000 my-card --output rows.json
+```
+
+It prints the input length, the time to the first token, the output length and the decode rate of each
+request. `--output` appends them with the answers as one JSON line.
+
 ## External Serve TTFT
 
 [`ttft/README.md`](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/) defines the black-box latency benchmark. The measurement runner
@@ -196,7 +211,7 @@ Use `--resume` to skip completed JSON reports in an existing `--output-dir`, and
 for a minimal script/runner check. `--no-build` uses the binary supplied by `--bench` without
 building it.
 
-Each raw report must be `ninfer_bench_report` schema v16. The flattened summary and schema-v5 matrix
+Each raw report must be `ninfer_bench_report` schema v18. The flattened summary and schema-v5 matrix
 manifest carry native facts from the report: architecture, public name, actual formats, prefill signature, artifact,
 load/read/upload/staging values, Engine memory arenas including the non-additive Vision layout
 inside the unified workspace and CUDA Graph allowance, per-test planned logical and
@@ -306,6 +321,10 @@ python3 tools/bench/run_chat_decode.py \
 The prompt file is one JSON object per line with a `prompt` string; the RTX 3090 chat measurements
 used the eight thinking-off prompts of syv-ai/qwen38-27b-rtx3090's `bench/prompts_real.jsonl`, which
 is that project's file and is not vendored here.
+
+The server drafts with `--spec mtp --draft-tokens 3 --lm-head-draft`. For a model of another family
+give its options after `--`, which replace these: `-- --spec dflash2 --draft-tokens 7`, or `--` alone
+for the server's own choice.
 
 ## Concurrent serving benchmark
 

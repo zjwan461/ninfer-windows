@@ -72,17 +72,13 @@ Model::Model(TextConfig config, TextWeights weights, std::optional<AssistantConf
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     // A DSpine drafter and its head-write table sit on rank 0 too.
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
     if (!options.dspine.empty() && !rank_free.empty()) {
@@ -100,7 +96,7 @@ std::vector<double> default_expert_split(const artifact::Reader& reader, const L
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
         },
-        rank_free, speed);
+        rank_free, speed, reserve);
 }
 
 bool is_gemma4(const artifact::Reader& reader) {
@@ -256,18 +252,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 const auto residency = options.experts == ExpertResidency::Host
                                            ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-                expert_references.push_back({
-                    binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                    binder.parameter(m + "down", {e * h, w}, residency)});
-                // Uses still belong to the family contract, even without a resident operand.
-                for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                        std::pair{m + "down", m + "product"}}) {
-                    const auto& contract = binder.use(use.first, use.second);
-                    if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                        throw artifact::ArtifactError(use.first +
-                            ": streamed GGUF experts require an activation policy and no auxiliaries");
-                    }
-                }
+                expert_references.push_back(expert_bank_references(
+                    binder, m, m + "input", m + "product", e, w, h, residency));
             } else if (!owners.empty()) {
                 for (std::size_t r = 0; r < device.size(); ++r) {
                     const auto held    = owners[i][r];
@@ -286,6 +272,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 tail(b, *moe.down);
                 tail(b, *moe.gate_up);
             }
+            moe.stq   = stq_expert_uses(b, m, m + "input", m + "product", h, w);
             layer.moe = moe;
         }
         weights.layers.push_back(std::move(layer));
@@ -339,9 +326,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                                            : artifact::Residency::Device;
         const std::uint64_t vh = vc.hidden_size, vw = vc.intermediate_size;
         const std::uint64_t d  = vc.head_dim;
+        // BF16 matrices, or STQ rows on the device; the tower checks which.
         const auto matrix = [&](const std::string& name, artifact::Shape shape,
                                 const std::string& input) {
-            return b.parameter(name, std::move(shape), {input}, QType::BF16, residency);
+            return b.parameter(name, std::move(shape), {input}, std::nullopt, residency);
         };
         const auto vector = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32, residency);
@@ -407,8 +395,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
                         {n + "target_features"});
         if (fc.markov_rank != 0) {
-            ids.markov_embedding = bf16(n + "markov/embedding", {fc.vocab_size, fc.markov_rank});
-            ids.markov_output    = bf16(n + "markov/output", {fc.vocab_size, fc.markov_rank});
+            // The selector reads the rows of a round's anchors and of its 16 candidates a column:
+            // both tables stay in mapped host memory.
+            const auto table = [&](const std::string& name) {
+                return b.direct(n + "markov/" + name, {fc.vocab_size, fc.markov_rank},
+                                QType::BF16, artifact::Residency::Mapped);
+            };
+            ids.markov_embedding = table("embedding");
+            ids.markov_output    = table("output");
         }
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
             const std::string p = n + "layers/" + std::to_string(i) + "/";
@@ -433,6 +427,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -446,6 +441,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
                               {.files_after_bytes    = options.expert_host_bytes,
+                               .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
                                .locked_after_bytes   = options.expert_locked_bytes,
                                .device_shortage_hint = qwen3_5::loading::device_experts_hint(
                                    options.experts, config.moe)});
@@ -455,6 +451,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             std::move(vision_parts), std::move(bound),
                                             std::move(resources), std::move(info),
                                             std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_ = std::move(stored_experts).resolve(reader, model->backing_);

@@ -86,8 +86,7 @@ Tensor tensor(const BoundWeight& bound) {
 }
 
 ops::WeightInput input(const BoundWeight& bound) {
-    if (bound.uses.size() != 1 || bound.uses.front().hadamard_signs ||
-        bound.uses.front().input_columns) {
+    if (bound.uses.size() != 1 || !bound.uses.front().auxiliaries().empty()) {
         throw std::invalid_argument(bound.name + ": a DSpine projection needs one plain use");
     }
     const auto& use = bound.uses.front();
@@ -115,7 +114,7 @@ std::string Model::artifact_hex() const {
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceContext& device,
                                   const StartupObserver* observer,
                                   const artifact::MaterializeOptions& materialize,
-                                  artifact::WeightValues weights) {
+                                  artifact::WeightSource weights) {
     auto reader = std::make_shared<const artifact::Reader>(
         path, std::span<const std::filesystem::path>{}, weights);
     auto model     = std::unique_ptr<Model>(new Model());

@@ -70,9 +70,9 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument(
-        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
-        "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
-        "or mxfp8 (Inkling 2)");
+        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint, Muse Glimmer), int8, fp8, "
+        "rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
+        "or mxfp8 (Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -341,7 +341,8 @@ std::string usage_text(std::string_view program) {
            "sk4v2|sk2v2|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
         << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
-        << "  --spec <mtp|dmtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
+        << "  --spec <mtp|dmtp|dflash|dflash2|dspine|dfly2|eagle3> speculative backend (default: "
+           "none)\n"
            "  --draft-model PATH          DMTP or DSpine drafter artifact\n"
         << "  --draft-tokens <n>         DMTP 2..7 (default 7), MTP, DFlash and DFlash2 1..15\n"
         << "  --adaptive-mtp              verify an adaptive 3..K drafts per MTP round\n"

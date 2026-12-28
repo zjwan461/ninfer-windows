@@ -284,6 +284,14 @@ assumption has a matching wrapper or launcher predicate and is never inferred fr
 `src/ops/common/` and category-private common code contain narrow zero-cost arithmetic, memory,
 warp, and MMA facilities. They are not a second semantic catalog and are not included by models.
 
+Exponentials, gates and reciprocals in a hot loop have forms without special cases in `math.cuh`.
+`__expf` keeps denormal results with a comparison and two more products, and `1.0f / x` checks the
+range of `x` and carries a subroutine for the values outside it. In the hyper-connections' prompt mix
+these branches took 12-30% of the kernel's time. `exp_approx`, `reciprocal_from_one` and
+`sigmoid_approx` give the same bits without them in the ranges stated beside each function. Measure
+each kernel that takes them: ggml's attention for heads of 256 values became 8% slower at 16,384
+positions, and the Q4 and Q5 expert products 2% slower.
+
 A family may share private launch or computation bodies across related Ops. Each owning Op still
 defines its output mapping, observable fusion boundary, validation, and dispatch; sharing does not
 create a model-callable private backend.
@@ -311,11 +319,11 @@ that reads no memory: a routed launch's work list, token map and expert rows are
 so such a kernel waits before it reads them. Attention over the KV cache
 stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
 
-The Gemma 4, Flint, Inkling 2 and Flash-Next kernels and the GGUF vector products are compiled for
-every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
-instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
+The Gemma 4, Flint, Inkling 2, Muse Glimmer and Flash-Next kernels and the GGUF vector products are
+compiled for every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid
+dependency instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
 attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
-`pdl::ArchScope` (`src/core/pdl_scope.h`). Those four executors open the scope around their
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those five executors open the scope around their
 decode-graph captures (Flash-Next's also runs Qwen4-35B-A3B, Edge0 and dense Qwen4); Qwen3.5-core
 and DeepSeek-V4.1 open none, and their launches stay ordinary: with a scope around its decode
 capture, Qwen3.8-27B in IQ3_S decoded at 107.4 instead of 112.5 tok/s on an RTX 5090. Short kernels
@@ -363,6 +371,47 @@ pending, so the refill can overwrite bytes a lane has not read. The helper's pro
 reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong values in one warp's
 rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
 streams of one card and compares each output with the same call run alone.
+
+#### ptxas' other schedule
+
+ptxas runs another scheduling pass over a kernel whose mangled name holds `cutlass`. The PTX and the
+bits of the results stay the same; the registers and the order of the instructions change. A kernel
+takes the pass through a last template parameter that is `ops::cutlass_schedule`
+(`src/ops/common/ptxas_schedule.h`).
+
+One name serves every architecture of a build, so a kernel takes the tag where it measured faster on
+each of them. Where the generations disagree, build both names, leave each empty on the
+architectures that do not launch it, and choose at the launch, as `mul_mat_q` does
+(`ggml_cuda_mmq_two_schedules`). Time both names in one binary, on the shapes, KV formats and tile
+loops that production launches: with the tag, Q4_K's synchronous matrix loop is 1-5% faster on an
+RTX 3090, 4090 and 5090, but the asynchronous one, which wide prompts run, is 1-4% slower.
+
+These kernels take it. The table gives the range over shapes of the change of a launch's time
+against the ordinary name: nine rounds of at least ten launches of each name in turn, at stock power,
+CUDA 13.4.
+
+| Kernel | Quadro RTX 8000 | RTX 3090 | RTX 4090 | RTX 5090 |
+|---|---:|---:|---:|---:|
+| Mistral 5, down product of the routed experts | -20.1 to -2.0% | -12.3 to -2.8% | -26.2 to -10.3% | -29.1 to -12.8% |
+| Mistral 5, attention on tensor cores, E4M3 rows | not launched | -7.6 to -2.7% | -18.5 to -11.3% | -5.7 to -3.2% |
+| The same, BF16, K8V4, NVFP4, rk8v4 and rk4v4 rows | not launched | -8.6 to +0.7% | -9.1 to +0.8% | -20.3 to -0.6% |
+| Sparse attention on tensor cores, FP16 rows | -3.8 to -0.8% | -2.1 to -0.6% | -2.1 to -0.5% | -4.8 to -2.1% |
+| The same, BF16 rows | not launched | -5.8 to -0.6% | -1.4 to -0.3% | -3.1 to -0.7% |
+| Q4_0 matrix product, 128-column tiles, asynchronous loop | ordinary name | -6.6 to -3.1% | -6.7 to -3.9% | -2.3 to +0.6% |
+
+Most kernels lose by the tag. With every kernel of the engine renamed, the kernels of a request took
+2.1% longer on an RTX 3090 with Qwen3.8-27B IQ3_S and with Mistral 5 Nano; causal attention over INT8
+rows took up to 132% longer.
+
+#### cuBLAS
+
+Take cuBLAS through `ops/common/cublas_call.h`. A process keeps one handle a device, and a handle
+runs its products on the stream it was last given, while two models on one GPU, or two ranks of one
+card, launch from threads of their own. A `CublasCall` sets the stream, the pointer mode and the
+math mode and keeps the handle locked until it goes out of scope: open one around the products it
+serves, and no second one for the same device inside it. An object that creates a handle for itself
+(Mistral 5's executor, the vision towers of DeepSeek-V4.1 and Inkling 2) needs no lock.
+`tests/ops/test_cublas_call.cpp` checks both properties with two threads.
 
 ## 5. State, workspace, naming, and dependencies
 
@@ -444,10 +493,10 @@ Enforce the boundary in code and build ownership:
 The owning family registers its implementation in `src/ops/<family>/sources.cmake`; Linear
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
 even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
-`ninfer_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
+`ninfer_ops`; the seven NVFP4 sources requiring non-RDC compilation contribute to
 `ninfer_nvfp4_non_rdc` from their owning manifests. The FP8 A8, NVFP4 W4A4/A4, fast NVFP4 prompt
-and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
-for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
+and FP16 projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
+for the architectures of their tiers alone (`ninfer_ops_route_family`), so their entry points must refuse
 other cards before a launch. Shape files retain their `.cpp` or `.cu`
 language and separate translation units. See [Build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) for the target policy.
 

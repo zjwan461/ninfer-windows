@@ -17,14 +17,15 @@
 #include <thread>
 #include <utility>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#    include <xmmintrin.h>
+#endif
+
 #ifdef _WIN32
 #    ifndef _WIN32_WINNT
 #        define _WIN32_WINNT 0x0602
 #    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
+#    include "core/windows_read.h"
 #else
 #    include <cerrno>
 #    include <fcntl.h>
@@ -39,6 +40,31 @@
 
 namespace ninfer::models::qwen4_exp {
 namespace {
+
+// Requests the cache lines of `bytes` bytes from `at` on.
+void request_lines(const std::uint8_t* at, std::size_t bytes) {
+    for (std::size_t offset = 0; offset < bytes; offset += 64) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char*>(at + offset), _MM_HINT_T2);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(at + offset, 0, 1);
+#else
+        (void)at;
+#endif
+    }
+}
+
+// A fully resident table has no misses to sort. Request the cache lines of a later row
+// while copying the current one. Every id has already passed the batch bounds check.
+void gather_resident(const std::uint8_t* base, std::size_t stride,
+                     std::span<const std::uint64_t> ids, std::uint8_t* out) {
+    constexpr std::size_t ahead = 12;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i + ahead < ids.size()) { request_lines(base + ids[i + ahead] * stride, stride); }
+        std::memcpy(out + i * stride, base + ids[i] * stride, stride);
+    }
+}
+
 
 // Direct reads cover whole 4 KiB blocks at 4 KiB-aligned file offsets into 4 KiB-aligned memory.
 constexpr std::uint64_t kAlign = 4096;
@@ -131,7 +157,7 @@ struct NgramTableReader::File {
     File(std::filesystem::path file, NgramIo mode) : io(mode), path(std::move(file)) {
 #ifdef _WIN32
         // Random access: the cache manager does not read ahead past each row.
-        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
+        DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
         if (io == NgramIo::Direct) { flags |= FILE_FLAG_NO_BUFFERING; }
         handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              flags, nullptr);
@@ -226,15 +252,9 @@ struct NgramTableReader::File {
         bytes = std::min<std::size_t>(bytes, 1U << 30U);
         for (;;) {
 #ifdef _WIN32
-            OVERLAPPED position{};
-            position.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            DWORD done          = 0;
-            if (!ReadFile(handle, destination, static_cast<DWORD>(bytes), &done, &position)) {
-                if (GetLastError() == ERROR_HANDLE_EOF) { return 0; }
-                fail_read();
-            }
-            return done;
+            const auto done = read_overlapped(handle, offset, destination, bytes);
+            if (!done) { fail_read(); }
+            return *done;
 #else
             const ssize_t done =
                 ::pread(descriptor, destination, bytes, static_cast<off_t>(offset));
@@ -424,6 +444,193 @@ private:
     bool locked_ = false;
 };
 
+// NgramRowIndex in RAM. A row's place is its group's offset and the lengths of the group's rows
+// before it.
+class NgramTableReader::RowIndex {
+    using Index = NgramRowIndex;
+
+public:
+    RowIndex(const Index& layout, std::uint64_t rows)
+        : groups_((rows + Index::kGroup - 1) / Index::kGroup),
+          memory_(groups_ * Index::kEntryBytes) {
+        for (const auto& layer : layout.layers) {
+            Layer& own = layers_.emplace_back(Layer{layer, {}});
+            for (unsigned order = 0; order < 2; ++order) {
+                for (unsigned info = 0; info < 256; ++info) {
+                    const unsigned length    = info & Index::kRaw;
+                    own.lengths[order][info] = static_cast<std::uint8_t>(
+                        length == Index::kRaw
+                            ? Index::kWidth
+                            : std::min(Index::kWidth,
+                                       length + layer.base[order * 4 + (info >> 6U)]));
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] Memory& memory() noexcept { return memory_; }
+
+    [[nodiscard]] std::uint64_t bytes() const noexcept { return memory_.bytes(); }
+
+    [[nodiscard]] std::uint64_t groups() const noexcept { return groups_; }
+
+    // Whether a layer has the row: a layer's rows start with a group, and the numbers between the
+    // end of the one before and that group are nobody's.
+    [[nodiscard]] bool holds(std::uint64_t row) const noexcept {
+        const Index::Layer& layer = layer_of(row).stored;
+        return row - layer.first_row < layer.rows;
+    }
+
+    void request(std::uint64_t row) const noexcept {
+        request_lines(memory_.data() + row / Index::kGroup * Index::kEntryBytes,
+                      Index::kEntryBytes);
+    }
+
+    [[nodiscard]] Extent extent(std::uint64_t row) const noexcept {
+        const std::uint64_t group = row / Index::kGroup;
+        const auto at             = static_cast<unsigned>(row % Index::kGroup);
+        const Layer& layer        = layer_of(row);
+        const std::uint8_t* infos = entry(group) + Index::kOffsetBytes;
+        const unsigned split      = second_order(layer, group);
+        const unsigned order      = at >= split ? 1 : 0;
+        const std::uint8_t info   = infos[at];
+        const unsigned raw = (info & Index::kRaw) == Index::kRaw ? unsigned(Index::kRawTag) : 0U;
+        return {layer.stored.first_byte + offset(group) + before(layer, infos, split, at),
+                layer.lengths[order][info],
+                static_cast<std::uint8_t>(raw | (order * 4 + (info >> 6U)))};
+    }
+
+    // Whether the groups [first, last) follow one another without gaps and end within their layer.
+    [[nodiscard]] bool consistent(std::uint64_t first, std::uint64_t last) const noexcept {
+        for (std::uint64_t group = first; group < last; ++group) {
+            const std::uint64_t row = group * Index::kGroup;
+            const Layer& layer      = layer_of(row);
+            const std::uint64_t end = layer.stored.first_row + layer.stored.rows;
+            const auto held =
+                static_cast<unsigned>(std::min<std::uint64_t>(Index::kGroup, end - row));
+            const std::uint64_t next =
+                offset(group) +
+                before(layer, entry(group) + Index::kOffsetBytes, second_order(layer, group), held);
+            if (row == layer.stored.first_row && offset(group) != 0) { return false; }
+            if (row + held == end ? next > layer.stored.bytes : next != offset(group + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    struct Layer {
+        Index::Layer stored;
+        std::array<std::array<std::uint8_t, 256>, 2> lengths; // by order and a row's index byte
+    };
+
+    [[nodiscard]] const Layer& layer_of(std::uint64_t row) const noexcept {
+        std::size_t layer = layers_.size() - 1;
+        while (layers_[layer].stored.first_row > row) { --layer; }
+        return layers_[layer];
+    }
+
+    [[nodiscard]] const std::uint8_t* entry(std::uint64_t group) const noexcept {
+        return memory_.data() + group * Index::kEntryBytes;
+    }
+
+    [[nodiscard]] std::uint64_t offset(std::uint64_t group) const noexcept {
+        const std::uint8_t* bytes = entry(group);
+        std::uint64_t value       = 0;
+        for (unsigned i = 0; i < Index::kOffsetBytes; ++i) {
+            value |= std::uint64_t(bytes[i]) << (8 * i);
+        }
+        return value;
+    }
+
+    // The first of the group's rows that is of order 1; kGroup when none is.
+    [[nodiscard]] static unsigned second_order(const Layer& layer, std::uint64_t group) noexcept {
+        const std::uint64_t first = group * Index::kGroup;
+        return static_cast<unsigned>(
+            std::clamp(layer.stored.second_order, first, first + Index::kGroup) - first);
+    }
+
+    // The bytes of the group's first `count` rows.
+    [[nodiscard]] static std::uint32_t before(const Layer& layer, const std::uint8_t* infos,
+                                              unsigned split, unsigned count) noexcept {
+        std::uint32_t bytes = 0;
+        unsigned i          = 0;
+        for (; i < std::min(split, count); ++i) { bytes += layer.lengths[0][infos[i]]; }
+        for (; i < count; ++i) { bytes += layer.lengths[1][infos[i]]; }
+        return bytes;
+    }
+
+    std::uint64_t groups_;
+    Memory memory_;
+    std::vector<Layer> layers_;
+};
+
+NgramTableReader::Extent NgramTableReader::extent(std::uint64_t row) const noexcept {
+    if (index_) { return index_->extent(row); }
+    return {layout_.position(row), layout_.row_bytes, 0};
+}
+
+void NgramTableReader::close_row(const Extent& at, std::uint8_t* destination) const noexcept {
+    if (!index_) { return; }
+    std::memset(destination + at.bytes, 0, layout_.row_bytes - at.bytes);
+    destination[NgramRowIndex::kWidth] = at.tag;
+}
+
+template <class F>
+void NgramTableReader::each_segment(std::uint64_t offset, std::uint64_t bytes, F&& piece) const {
+    auto segment = static_cast<std::size_t>(
+        std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
+    while (bytes > 0) {
+        const auto& part          = layout_.segments[segment];
+        const std::uint64_t local = offset - starts_[segment];
+        const std::uint64_t count = std::min(bytes, part.bytes - local);
+        piece(segment, part.file_offset + local, static_cast<std::size_t>(count));
+        offset += count;
+        bytes -= count;
+        ++segment;
+    }
+}
+
+void NgramTableReader::queue_row(std::uint64_t row, std::uint8_t* destination,
+                                 std::vector<QueuedFileRead>& reads) const {
+    const Extent at = extent(row);
+    close_row(at, destination);
+    each_segment(at.position, at.bytes,
+                 [&](std::size_t segment, std::uint64_t offset, std::size_t count) {
+                     reads.push_back({segment, offset, {destination, count}});
+                     destination += count;
+                 });
+}
+
+void NgramTableReader::read_row(std::uint64_t row, std::uint8_t* destination) const {
+    const Extent at = extent(row);
+    close_row(at, destination);
+    read_physical(at.position, destination, at.bytes);
+}
+
+void NgramTableReader::gather_indexed(std::span<const std::uint64_t> ids, std::uint8_t* out) const {
+    // A row's index entry is on its way 2 * kAhead rows before its copy, its bytes kAhead.
+    constexpr std::size_t kAhead = 12;
+    const std::uint8_t* base     = resident_->data();
+    std::array<Extent, kAhead> places;
+    const auto locate = [&](std::size_t i) {
+        const Extent at = index_->extent(ids[i]);
+        request_lines(base + at.position, at.bytes);
+        places[i % kAhead] = at;
+    };
+    for (std::size_t i = 0; i < std::min(2 * kAhead, ids.size()); ++i) { index_->request(ids[i]); }
+    for (std::size_t i = 0; i < std::min(kAhead, ids.size()); ++i) { locate(i); }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const Extent at = places[i % kAhead];
+        if (i + 2 * kAhead < ids.size()) { index_->request(ids[i + 2 * kAhead]); }
+        if (i + kAhead < ids.size()) { locate(i + kAhead); }
+        std::uint8_t* row = out + i * layout_.row_bytes;
+        std::memcpy(row, base + at.position, at.bytes);
+        close_row(at, row);
+    }
+}
+
 // Four-way CLOCK sets. The allocation includes tags, reference bits, hands, and row bytes;
 // unlike a table-sized index its size depends only on the budget. Only the owner accesses it.
 class NgramTableReader::RowCache {
@@ -559,23 +766,7 @@ public:
         const auto rb = owner_.layout_.row_bytes;
         if (queue_) {
             for (std::size_t i = 0; i < count; ++i) {
-                std::uint64_t offset  = owner_.layout_.position(ids_[i]);
-                std::size_t remaining = rb;
-                auto* destination = payload_.data() + i * rb;
-                auto segment = static_cast<std::size_t>(
-                    std::upper_bound(owner_.starts_.begin(), owner_.starts_.end(), offset) -
-                    owner_.starts_.begin() - 1);
-                while (remaining != 0) {
-                    const auto& part = owner_.layout_.segments[segment];
-                    const auto local = offset - owner_.starts_[segment];
-                    const auto bytes = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(remaining, part.bytes - local));
-                    reads_.push_back({segment, part.file_offset + local, {destination, bytes}});
-                    offset += bytes;
-                    destination += bytes;
-                    remaining -= bytes;
-                    ++segment;
-                }
+                owner_.queue_row(ids_[i], payload_.data() + i * rb, reads_);
             }
         }
         succeeded_ = false;
@@ -586,7 +777,7 @@ public:
                 if (queue_) { queue_->read(reads_); }
                 else {
                     for (std::size_t i = 0; i < ids_.size(); ++i) {
-                        owner_.read(ids_[i] * rb, payload_.data() + i * rb, rb);
+                        owner_.read_row(ids_[i], payload_.data() + i * rb);
                     }
                 }
                 succeeded_ = true;
@@ -792,7 +983,24 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
         throw std::invalid_argument("n-gram table: locking needs ram or ram-hot residency");
     }
     std::uint64_t table_bytes = layout_.rows * layout_.row_bytes;
-    if (const auto page = layout_.page_bytes) {
+    if (layout_.index) {
+        const auto& layers = layout_.index->layers;
+        std::uint64_t row = 0, byte = 0;
+        bool valid = !layers.empty() && layout_.row_bytes == NgramRowIndex::kStagedBytes &&
+                     layout_.page_bytes == 0 && layout_.nf4_lut.empty();
+        for (const auto& layer : layers) {
+            constexpr std::uint64_t group = NgramRowIndex::kGroup;
+            row                           = (row + group - 1) / group * group;
+            valid = valid && layer.rows > 0 && layer.first_row == row && layer.first_byte == byte &&
+                    layer.second_order >= row && layer.second_order <= row + layer.rows;
+            row += layer.rows;
+            byte += layer.bytes;
+        }
+        if (!valid || row != layout_.rows) {
+            throw std::invalid_argument("n-gram table: invalid geometry of a row index");
+        }
+        table_bytes = byte;
+    } else if (const auto page = layout_.page_bytes) {
         if (page < layout_.row_bytes || (page & (page - 1))) {
             throw std::invalid_argument("n-gram table: invalid page size");
         }
@@ -820,12 +1028,13 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
                                  " table bytes, the table needs " + std::to_string(table_bytes));
     }
     pool_ = std::make_unique<ReadPool>(options_.depth, "n-gram rows");
+    if (layout_.index) { load_index(); }
     if (options_.residency == NgramResidency::Ram) {
         load_resident();
     } else if (options_.residency == NgramResidency::RamHot) {
         load_hot();
     } else if (options_.budget_bytes != 0) {
-        cache_ = std::make_unique<RowCache>(layout_.rows, layout_.row_bytes, options_.budget_bytes);
+        cache_ = std::make_unique<RowCache>(layout_.rows, layout_.row_bytes, rows_budget());
     }
     if (options_.residency != NgramResidency::Ram && options_.io != NgramIo::Mapped) {
         std::vector<std::filesystem::path> paths;
@@ -863,7 +1072,7 @@ NgramTableReader::~NgramTableReader() {
 
 std::uint64_t NgramTableReader::resident_bytes() const noexcept {
     return layout_.nf4_lut.size() + (resident_ ? resident_->bytes() : 0) + hot_bits_.size() * 8 +
-           hot_blocks_.size() * 4 + (cache_ ? cache_->bytes() : 0);
+           hot_blocks_.size() * 4 + (cache_ ? cache_->bytes() : 0) + (index_ ? index_->bytes() : 0);
 }
 
 const char* NgramTableReader::io_backend() const noexcept {
@@ -897,19 +1106,10 @@ void NgramTableReader::read(std::uint64_t offset, std::uint8_t* destination,
 
 void NgramTableReader::read_physical(std::uint64_t offset, std::uint8_t* destination,
                                      std::size_t bytes) const {
-    auto segment = static_cast<std::size_t>(
-        std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
-    while (bytes > 0) {
-        const auto& layout        = layout_.segments[segment];
-        const std::uint64_t local = offset - starts_[segment];
-        const std::size_t count =
-            static_cast<std::size_t>(std::min<std::uint64_t>(bytes, layout.bytes - local));
-        files_[segment]->read(layout.file_offset + local, destination, count);
+    each_segment(offset, bytes, [&](std::size_t segment, std::uint64_t at, std::size_t count) {
+        files_[segment]->read(at, destination, count);
         destination += count;
-        offset += count;
-        bytes -= count;
-        ++segment;
-    }
+    });
 }
 
 void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
@@ -935,7 +1135,78 @@ static void require_host_memory(std::uint64_t bytes) {
     }
 }
 
+// What the RAM budget leaves for rows beside the index of a table of unequal rows.
+std::uint64_t NgramTableReader::rows_budget() const {
+    const std::uint64_t index = index_ ? index_->bytes() : 0;
+    if (options_.budget_bytes <= index) {
+        throw std::invalid_argument("n-gram table: a RAM budget of " + mib(options_.budget_bytes) +
+                                    " does not cover the table's row index of " + mib(index));
+    }
+    return options_.budget_bytes - index;
+}
+
+void NgramTableReader::load_index() {
+    const std::uint64_t bytes = layout_.index->bytes(layout_.rows);
+    if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
+        throw std::runtime_error("n-gram table: the row index of " + mib(bytes) + " exceeds the " +
+                                 mib(*available) + " of host memory available");
+    }
+    index_                  = std::make_unique<RowIndex>(*layout_.index, layout_.rows);
+    std::uint8_t* const out = index_->memory().data();
+    std::uint64_t start     = 0;
+    for (const auto& segment : layout_.index->segments) {
+        const File file(segment.path, options_.io);
+        if (segment.bytes == 0 || segment.bytes > index_->bytes() - start ||
+            segment.file_offset > file.bytes || segment.bytes > file.bytes - segment.file_offset) {
+            throw std::runtime_error("n-gram table: " + segment.path.string() +
+                                     " does not hold its segment of the row index");
+        }
+        pool_->run(static_cast<std::size_t>((segment.bytes + kLoadChunk - 1) / kLoadChunk),
+                   [&](std::size_t i) {
+                       const std::uint64_t at = i * kLoadChunk;
+                       file.read(
+                           segment.file_offset + at, out + start + at,
+                           static_cast<std::size_t>(std::min(kLoadChunk, segment.bytes - at)));
+                   });
+        start += segment.bytes;
+    }
+    if (start != index_->bytes()) {
+        throw std::runtime_error("n-gram table: the files hold " + std::to_string(start) +
+                                 " bytes of a row index of " + std::to_string(index_->bytes()));
+    }
+    constexpr std::uint64_t piece = 1 << 16;
+    const std::uint64_t groups    = index_->groups();
+    std::atomic<bool> consistent{true};
+    pool_->run(static_cast<std::size_t>((groups + piece - 1) / piece), [&](std::size_t i) {
+        if (!index_->consistent(i * piece, std::min(groups, (i + 1) * piece))) {
+            consistent.store(false, std::memory_order_relaxed);
+        }
+    });
+    if (!consistent) {
+        throw std::runtime_error("n-gram table: the row index does not match the table's rows");
+    }
+    if (options_.lock) { index_->memory().lock(); }
+}
+
 void NgramTableReader::load_resident() {
+    if (index_) {
+        const std::uint64_t bytes = layout_.stored_bytes();
+        require_host_memory(bytes);
+        resident_               = std::make_unique<Memory>(bytes);
+        std::uint8_t* const out = resident_->data();
+        if (!options_.zero_rows) {
+            pool_->run(static_cast<std::size_t>((bytes + kLoadChunk - 1) / kLoadChunk),
+                       [&](std::size_t i) {
+                           const std::uint64_t at = i * kLoadChunk;
+                           read_physical(
+                               at, out + at,
+                               static_cast<std::size_t>(std::min(kLoadChunk, bytes - at)));
+                       });
+        }
+        if (options_.lock) { resident_->lock(); }
+        resident_rows_ = layout_.rows;
+        return;
+    }
     require_host_memory(layout_.rows * layout_.row_bytes);
     resident_ = std::make_unique<Memory>(layout_.rows * layout_.row_bytes);
     load(0, layout_.rows, resident_->data());
@@ -949,22 +1220,23 @@ void NgramTableReader::load_hot() {
     const std::uint64_t words  = (rows + 63) / 64;
     const std::uint64_t blocks = (rows + 511) / 512;
     const std::uint64_t index  = words * 8 + blocks * 4;
-    if (options_.budget_bytes < index + rb) {
+    const std::uint64_t budget = rows_budget();
+    if (budget < index + rb) {
         throw std::invalid_argument("n-gram table: a RAM budget of " + mib(options_.budget_bytes) +
                                     " does not cover the hot rows' index of " + mib(index));
     }
     if (rows > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("n-gram table: a hot-row profile addresses 2^32 rows");
     }
-    const std::uint64_t fit = (options_.budget_bytes - index) / rb;
+    const std::uint64_t fit = (budget - index) / rb;
     const std::size_t take =
         static_cast<std::size_t>(std::min<std::uint64_t>(options_.hot_rows.size(), fit));
     hot_bits_.assign(static_cast<std::size_t>(words), 0);
     for (std::size_t i = 0; i < take; ++i) {
         const std::uint64_t row = options_.hot_rows[i];
-        if (row >= rows) {
+        if (row >= rows || (index_ && !index_->holds(row))) {
             throw std::invalid_argument("n-gram table: the hot-row profile names row " +
-                                        std::to_string(row) + " past the table");
+                                        std::to_string(row) + ", which the table does not have");
         }
         std::uint64_t& word     = hot_bits_[row >> 6U];
         const std::uint64_t bit = 1ULL << (row & 63U);
@@ -1010,16 +1282,20 @@ void NgramTableReader::load_hot() {
         if (lo == hi) { return; }
         if (std::uint64_t(hi - lo) * kSparseLoad < (end - first) * rb) {
             for (auto it = lo; it != hi; ++it) {
-                read(*it * rb, out + std::uint64_t(it - by_slot.begin()) * rb,
-                     static_cast<std::size_t>(rb));
+                read_row(*it, out + std::uint64_t(it - by_slot.begin()) * rb);
             }
             return;
         }
-        std::vector<std::uint8_t> rows_read(static_cast<std::size_t>((end - first) * rb));
-        read(first * rb, rows_read.data(), rows_read.size());
+        const Extent last         = extent(*(hi - 1));
+        const std::uint64_t begin = extent(*lo).position;
+        std::vector<std::uint8_t> rows_read(
+            static_cast<std::size_t>(last.position + last.bytes - begin));
+        read_physical(begin, rows_read.data(), rows_read.size());
         for (auto it = lo; it != hi; ++it) {
-            std::memcpy(out + std::uint64_t(it - by_slot.begin()) * rb,
-                        rows_read.data() + (*it - first) * rb, static_cast<std::size_t>(rb));
+            const Extent at   = extent(*it);
+            std::uint8_t* row = out + std::uint64_t(it - by_slot.begin()) * rb;
+            std::memcpy(row, rows_read.data() + (at.position - begin), at.bytes);
+            close_row(at, row);
         }
     });
     if (options_.lock) { resident_->lock(); }
@@ -1055,32 +1331,38 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     admissions_.clear();
     copies_.clear();
     std::uint64_t hits = 0;
-    std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
-    if (cache_) { cache_lock.lock(); }
-    for (std::size_t i = 0; i < row_ids.size(); ++i) {
-        if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
+    if (options_.residency == NgramResidency::Ram) {
+        if (index_) {
+            gather_indexed(row_ids, out.data());
+        } else {
+            gather_resident(resident_->data(), rb, row_ids, out.data());
+        }
+        hits = row_ids.size();
+    } else {
+        std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
+        if (cache_) { cache_lock.lock(); }
+        for (std::size_t i = 0; i < row_ids.size(); ++i) {
+            if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
+                ++hits;
+                continue;
+            }
+            if (lookahead_ && lookahead_->copy(row_ids[i], out.data() + i * rb)) {
+                ++hits;
+                if (cache_) { admissions_.push_back(static_cast<std::uint32_t>(i)); }
+                continue;
+            }
+            std::int64_t slot = -1;
+            if (options_.residency == NgramResidency::RamHot && resident_) {
+                slot = hot_slot(row_ids[i]);
+            }
+            if (slot < 0) {
+                misses_.push_back(static_cast<std::uint32_t>(i));
+                continue;
+            }
+            std::memcpy(out.data() + i * rb, resident_->data() + std::uint64_t(slot) * rb, rb);
             ++hits;
-            continue;
         }
-        if (lookahead_ && lookahead_->copy(row_ids[i], out.data() + i * rb)) {
-            ++hits;
-            if (cache_) { admissions_.push_back(static_cast<std::uint32_t>(i)); }
-            continue;
-        }
-        std::int64_t slot = -1;
-        if (options_.residency == NgramResidency::Ram) {
-            slot = static_cast<std::int64_t>(row_ids[i]);
-        } else if (options_.residency == NgramResidency::RamHot && resident_) {
-            slot = hot_slot(row_ids[i]);
-        }
-        if (slot < 0) {
-            misses_.push_back(static_cast<std::uint32_t>(i));
-            continue;
-        }
-        std::memcpy(out.data() + i * rb, resident_->data() + std::uint64_t(slot) * rb, rb);
-        ++hits;
     }
-    if (cache_lock.owns_lock()) { cache_lock.unlock(); }
 #ifndef _WIN32
     // A mapped read past a shortened file can return zeros in the last page or raise SIGBUS.
     // Check once per segment before dispatch. The files must stay immutable during the batch.
@@ -1134,24 +1416,7 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     }
     if (queue_) {
         reads_.clear();
-        for (const auto i : misses_) {
-            std::uint64_t offset  = layout_.position(row_ids[i]);
-            std::size_t remaining = rb;
-            auto* destination = out.data() + i * rb;
-            auto segment = static_cast<std::size_t>(
-                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
-            while (remaining != 0) {
-                const auto& part = layout_.segments[segment];
-                const auto local = offset - starts_[segment];
-                const auto count = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(remaining, part.bytes - local));
-                reads_.push_back({segment, part.file_offset + local, {destination, count}});
-                destination += count;
-                offset += count;
-                remaining -= count;
-                ++segment;
-            }
-        }
+        for (const auto i : misses_) { queue_row(row_ids[i], out.data() + i * rb, reads_); }
     }
     rows_.fetch_add(row_ids.size(), std::memory_order_relaxed);
     resident_hits_.fetch_add(hits, std::memory_order_relaxed);
@@ -1182,14 +1447,18 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         // need no hand-off to the threads, whose wake-ups would cost more than the reads.
         std::size_t kept = 0;
         for (const auto i : misses_) {
-            const std::uint64_t offset = layout_.position(row_ids[i]);
-            const auto segment         = static_cast<std::size_t>(
-                std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
-            const auto& part           = layout_.segments[segment];
-            const std::uint64_t local  = offset - starts_[segment];
-            if (local + rb > part.bytes ||
-                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb, rb)) {
+            const Extent at    = extent(row_ids[i]);
+            const auto segment = static_cast<std::size_t>(
+                std::upper_bound(starts_.begin(), starts_.end(), at.position) - starts_.begin() -
+                1);
+            const auto& part          = layout_.segments[segment];
+            const std::uint64_t local = at.position - starts_[segment];
+            if (local + at.bytes > part.bytes ||
+                !files_[segment]->read_resident(part.file_offset + local, out.data() + i * rb,
+                                                at.bytes)) {
                 misses_[kept++] = i;
+            } else {
+                close_row(at, out.data() + i * rb);
             }
         }
         misses_.resize(kept);
@@ -1208,7 +1477,7 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         const std::size_t end       = std::min(misses_.size(), (group + 1) * per);
         for (std::size_t m = group * per; m < end; ++m) {
             const std::size_t i = misses_[m];
-            read(batch_ids_[i] * row_bytes, batch_out_.data() + i * row_bytes, row_bytes);
+            read_row(batch_ids_[i], batch_out_.data() + i * row_bytes);
         }
     });
 }
@@ -1304,27 +1573,20 @@ void NgramTableReader::prefetch(std::span<const std::uint64_t> row_ids) {
     std::size_t previous = files_.size();
     std::uint64_t begin = 0, end = 0;
     for (const auto row : rows) {
-        std::uint64_t offset    = layout_.position(row);
-        std::uint64_t remaining = layout_.row_bytes;
-        auto segment = static_cast<std::size_t>(
-            std::upper_bound(starts_.begin(), starts_.end(), offset) - starts_.begin() - 1);
-        while (remaining != 0) {
-            const auto& part = layout_.segments[segment];
-            const std::uint64_t local = offset - starts_[segment];
-            const std::uint64_t count = std::min(remaining, part.bytes - local);
-            const std::uint64_t first = part.file_offset + local;
-            if (segment == previous && first / kAlign <= end / kAlign) {
-                end = std::max(end, first + count);
-            } else {
-                if (previous != files_.size()) { ranges.push_back({previous, begin, end - begin}); }
-                previous = segment;
-                begin = first;
-                end = first + count;
-            }
-            offset += count;
-            remaining -= count;
-            ++segment;
-        }
+        const Extent at = extent(row);
+        each_segment(at.position, at.bytes,
+                     [&](std::size_t segment, std::uint64_t first, std::size_t count) {
+                         if (segment == previous && first / kAlign <= end / kAlign) {
+                             end = std::max(end, first + count);
+                         } else {
+                             if (previous != files_.size()) {
+                                 ranges.push_back({previous, begin, end - begin});
+                             }
+                             previous = segment;
+                             begin    = first;
+                             end      = first + count;
+                         }
+                     });
     }
     if (previous != files_.size()) { ranges.push_back({previous, begin, end - begin}); }
     if (ranges.size() > kInlineHints) {

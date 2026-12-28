@@ -26,6 +26,9 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    // The artifact's own identity, whatever overlays are attached (artifact::Reader): the one a
+    // routing profile names, since an overlay leaves the text layers' routed experts as they are.
+    artifact::ArtifactId base_artifact_id{};
     std::vector<std::vector<std::uint64_t>> expert_counts;
 };
 
@@ -56,6 +59,15 @@ public:
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] ops::WeightInput rotated_input(WeightUseId id) const;
     [[nodiscard]] ops::WeightInput rotated_input(WeightId id) const;
+
+    // The input basis of an STQ matrix's Use in the memory of device `rank`; empty without one.
+    [[nodiscard]] RpbhInput rpbh_input(const WeightUse& use, std::size_t rank) const;
+
+    // The token table, with the basis of its rows where they are STQ.
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.text.token_embedding,
+                                    weights_.text.token_basis);
+    }
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 

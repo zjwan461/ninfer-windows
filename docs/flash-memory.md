@@ -76,20 +76,25 @@ and its own incomplete block, so most of a long context's KV sits unread at each
 with device experts on one GPU, where every position's KV would leave less than 320 MiB beside the
 sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging
 copy and the prompt span, at least 32,768, or 16,384 under the memory conditions below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
-GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
-verification window). Before each decode or verification call's attention, a kernel looks up every
+GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each query one call
+reads it with: each token of a verification window, and eight on one GPU with GGUF experts on the
+device and no loop adapter, where passes of more than eight tokens, a run of a control span's tokens
+included, keep a decode step's bits by reading it eight queries a call). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
 host copy. A prompt chunk reads its layer's whole history from a device staging copy, refreshed from
-the host copy once per span of chunks. With GGUF experts on one GPU, the expert phase can
-use the staging key plane as scratch after attention finishes. The next attention stages its
-history again. This leaves the resident pool and explicit KV limits intact. A single sequence
-without a block drafter can group small chunks into spans of up to 4,096 tokens when memory
-permits after startup. The attention reads the same bytes either way: a streamed and
-a resident sequence give the same logits. The device memory saved goes to the expert cache with host
-or disk experts, and lets a longer context fit beside device experts. The residency scheme follows
-Strata's `kv_stream` (MIT).
+the host copy once per span of chunks. The chunk appends its rows there, and block copies then bring
+exactly these rows to the host copy, since a kernel would send them over the bus a few bytes at a
+time. On an RTX 5060 Ti (180 W, PCIe 4.0 x8) with Qwen4-35B-A3B's experts in RAM this shortened
+prompts of 17,567 and 54,741 tokens from 4.51 to 4.25 s and from 12.5 to 11.7 s (2026-12-27). With
+GGUF experts on one GPU, the expert phase can use the staging key plane as scratch after attention
+finishes. The next attention stages its history again. This leaves the resident pool and explicit KV
+limits intact. A single sequence without a block drafter can group small chunks into spans of up to
+4,096 tokens when memory permits after startup. The attention reads the same bytes either way: a
+streamed and a resident sequence give the same logits. The device memory saved goes to the expert
+cache with host or disk experts, and lets a longer context fit beside device experts. The residency
+scheme follows Strata's `kv_stream` (MIT).
 
 On an RTX 4090 (450 W, CUDA 12.9.2), Qwen4-35B-A3B UD-IQ4_XS, BF16 table on disk,
 INT8 KV, one sequence at a context of 1,048,576 and Vision overlay, these are single
@@ -261,12 +266,15 @@ as `snapshots N MiB`; a `--max-concurrency` whose snapshots and holds a device l
 stops at startup and says about how many sequences fit. Qwen4-35B-A3B's take 62 MiB each: on an
 RTX 3090, GSQ-RCO IQ3_S at 64 sequences of 2,048 positions would need 7,897 MiB of them beside
 871 MiB free and stops with `about 33 sequences fit`; 33 start and decode a burst of 33 requests
-together, and 34 stop. Requests are admitted
+together, and 34 stop. `ninfer-serve --kv-page-budget N` instead gives the sequences one shared
+context store of the pages N MiB hold ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
 one chunk or, on one GPU, a span of chunks. With host or disk experts the limit is eight
-chunks, or sixteen at `--max-concurrency 1`; a long prompt with disk experts and the automatic cache
+chunks, or sixteen at `--max-concurrency 1`. With host experts a card that is short of memory takes
+sixteen only while the [buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#prompt-spans-on-small-cards) for a whole layer's experts still
+fit beside them. A long prompt with disk experts and the automatic cache
 then runs in [longer ones](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#long-prompts-with-disk-experts). With device experts, spans usually hold
 two, four or eight chunks depending on the memory left after snapshots and holds. A single
 sequence with streamed KV can group more small chunks as described above. These limits
@@ -425,6 +433,17 @@ against 21 ms resident, three images over two rounds 184 ms against 128 ms. On t
 IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 MiB with the tower
 resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
 refused.
+
+### Parallel video items
+
+With a streamed tower, `--vision-adaptive-video`, tensor parallelism, one sequence, device experts
+and `--no-vision-embedding-cache`, GPUs of one model encode consecutive complete items of a video
+at the same time. Each GPU needs a free window in its existing workspace. Items must have the same
+geometry and contiguous input slices. No item is split, so each keeps the bits of the serial
+encoder, and the text model receives them in order.
+
+Temporary BF16 outputs use up to 64 MiB from the live media budget. A shorter group or serial
+execution takes over if memory is short.
 
 ### Concurrent prefix reuse
 

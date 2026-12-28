@@ -20,6 +20,8 @@ attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
 | [Qwen4 execution](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html) | Trace weight transfers, attention kernels and streamed KV across GPUs. |
 | [Qwen4 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html) | Compare MTP, DMTP and DFlash2 at the same workload. |
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) with an unedited Qwen4-35B-A3B base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 ## Published artifacts
 
 UkisAI trained [Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) to use fewer reasoning
@@ -32,7 +34,11 @@ and the IQ2_S, IQ3_S, Q3_K and Q4_K_S builds of IST Austria DASLab's GSQ-RCO GGU
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). So is the IQ2_S of QUASAR-QAT's quantization-aware-trained GGUFs
+block drafts ([Running](#running)); the drafts read those rows from the output head, so the copy
+takes no device memory. So are Huawei Computing Systems Lab's MACaQ-R 3bit GGUF
+([huawei-csl/Qwen4-35B-A3B-MACaQ-R-3bit-GGUF](https://huggingface.co/huawei-csl/Qwen4-35B-A3B-MACaQ-R-3bit-GGUF)),
+which gives each layer's experts types of their own, and the IQ2_S of QUASAR-QAT's
+quantization-aware-trained GGUFs
 ([QUASAR-QAT/Qwen4-35B-A3B-GGUF](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF)), with a
 tuned MTP head ([QUASAR IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s)). One repository holds two conversions of NVIDIA's
 ModelOpt checkpoint
@@ -41,21 +47,25 @@ ModelOpt checkpoint
 refusals removed: [GSQ-RCO IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored), the two
 [conversions](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint, and
 DealignAI's Q4_K_M ([Uncensored DealignAI Q4_K_M](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#uncensored-dealignai-q4_k_m)), whose license reserves
-hosted inference to DealignAI. The
+hosted inference to DealignAI. Two are
+[OrbitQuant calibrations](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq) of Qwen's BF16 weights in STQ tiles. The
 models are stored without the n-gram table, which is published once, in three row formats
 ([the n-gram tables](#the-n-gram-tables)):
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-all) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
+| [MACaQ-R 3bit](https://huggingface.co/WaveCut/Qwen4-35B-A3B-MACaQ-R-3bit-NInfer-all) | 13.58 | gate and up IQ2_XS in 24 layers, IQ2_S in 16; down IQ2_S in 6, IQ3_XXS in 18, IQ3_S in 16 | attention Q6_K; Gated DeltaNet query-key-value-gate Q5_K, output Q6_K, a and b projections Q8_0; PLE projections BF16; shared expert Q8_0; head Q6_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
 | [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-all) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
 | [QUASAR IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-QUASAR-IQ2_S-NInfer-all) | 13.93 | gate IQ2_XS in 18 layers, IQ2_S in 13, IQ3_XXS in 9; up IQ2_XS in 9, IQ2_S in 21, IQ3_XXS in 10; down IQ2_S in 20, Q2_K in 7, IQ3_XXS in 13 | attention query IQ4_XS or Q5_K, its output Q5_K to Q8_0; Gated DeltaNet query-key-value-gate IQ4_XS to Q8_0 and output Q5_K to Q8_0 by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table IQ4_NL; MTP block Q4_K, fussraider's tuned head; OceanZ's DFlash2 drafter, Q8_0 projections | BF16 |
+| [OrbitQuant STQ, 3 bits](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OrbitQuant-STQ-3bit-NInfer-all) | 14.39 | STQ, a width per expert: 1.5, 2, 2.5, 3 or 4 bits | STQ of 5 bits: attention, Gated DeltaNet's query-key-value-gate and output, shared expert, head and token table; hyper-connection matrices Q8_0; Gated DeltaNet's a and b projections, the sparse-attention indexer's and PLE's small matrices BF16; MTP block STQ of 4 bits (experts) and 5, fussraider's tuned head, with a proposal head of 3 bits; Vision tower STQ of 6 bits; Prexon's DFlash2 drafter, Q4_0 | BF16 |
 | [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-all) | 16.10 | gate and up IQ1_M in 1 layer, IQ2_XXS in 5, IQ2_XS in 4, IQ2_S in 9, IQ3_XXS in 3, IQ3_S in 18; down IQ2_XXS in 1, IQ2_XS in 1, IQ2_S in 4, IQ3_XXS in 4, IQ3_S in 30 | the same layout, IQ4_XS to Q5_K by tensor; the attention and Gated DeltaNet output matrices of layers 1-39 edited, Q8_0; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [Swift IQ3_XXS](https://huggingface.co/WaveCut/Swift-Qwen4-35B-A3B-IQ3_XXS-NInfer-all) | 17.04 | gate and up IQ3_XXS in 24 layers, IQ3_S in 8 and IQ4_XS in 8. Down IQ3_S in 24 layers, IQ4_XS in 8 and Q4_K in 8 | Q8_0 shared experts, Q6_K output head, Q4_K MTP block with Q8_0 mixers | IQ4_NL |
 | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-all) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [GSQ-RCO Q3_K](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-Q3_K-NInfer-all) | 16.98 | gate and up Q2_0 in 2 layers, Q2_K in 17, Q3_K in 20, Q5_K in 1; down Q2_0 in 1, Q2_K in 8, Q3_K in 31 | attention query and output, Gated DeltaNet query-key-value-gate and output Q8_0; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q6_K; token table BF16; MTP block Q4_K, fussraider's tuned head; OceanZ's DFlash2 drafter, Q8_0 projections | BF16 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Swift IQ4_XS](https://huggingface.co/WaveCut/Swift-Qwen4-35B-A3B-IQ4_XS-NInfer-all) | 20.15 | gate and up IQ4_XS, down Q4_K | Q8_0 shared experts, Q6_K output head, Q5_K MTP block with Q8_0 mixers | IQ4_NL |
+| [OrbitQuant STQ, 4.5 bits](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OrbitQuant-STQ-4.5bit-NInfer-all) | 20.02 | STQ, a width per expert: 2.5, 3, 4 or 5 bits | as the 3-bit file | BF16 |
 | [GSQ-RCO Q4_K_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-NInfer-all) | 20.99 | gate and up Q2_K in 1 layer, Q3_K in 4, IQ4_XS in 32, Q4_K in 3; down IQ4_XS in 27, Q4_K in 13 | the layout, MTP head and drafter of GSQ-RCO Q3_K | BF16 |
 | [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
 | [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
@@ -68,10 +78,11 @@ models are stored without the n-gram table, which is published once, in three ro
 
 Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
 output matrices of GSQ-RCO IQ3_XXS Uncensored, the MTP blocks of QUASAR IQ2_S, GSQ-RCO Q3_K and
-Q4_K_S and Uncensored DealignAI Q4_K_M, and the hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
+Q4_K_S and Uncensored DealignAI Q4_K_M, and the hyper-connection matrices, which the engine reads as Q8_0 rows. Where a GGUF stores one in another
 format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
-Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
+Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; MACaQ-R's text up matrices, Q6_K, and its MTP block's
+mixers, Q4_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
 mixers, Q4_K; the DealignAI build's mixers, BF16), the converter decodes it
 and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
 and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
@@ -81,9 +92,9 @@ repository's `NOTICE` lists the sources and these changes.
 
 Qwen replaced the weights of the MTP block on 2026-12-07
 (commit `e45bb952` of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)); the rest of the model
-is unchanged. QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, Uncensored DealignAI Q4_K_M and the two NVFP4 files carry a
+is unchanged. QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, Uncensored DealignAI Q4_K_M, the two NVFP4 and the two OrbitQuant files carry a
 tuned head.
-Swift uses its own block. The other nine files use block 40 of the updated GGUFs
+Swift uses its own block, and MACaQ-R 3bit the one Qwen published first. The other nine files use block 40 of the updated GGUFs
 (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), or, for the NVFP4 Abliterated
 files, the MTP tensors of [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) at
 `aeea6b31`, whose earlier revision their checkpoint had copied. Only the bytes of the MTP block and
@@ -150,7 +161,7 @@ below direct reads alone; repeated prompts, which it serves, were not measured.
 Each model reads any of the three tables
 ([another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape)) and warns at
 startup when it is not the one it names, as with the BF16 table, which only QUASAR IQ2_S, GSQ-RCO
-Q3_K and Q4_K_S and the NVFP4 files name. The
+Q3_K and Q4_K_S, Uncensored DealignAI Q4_K_M, NVIDIA's two NVFP4 files and the two OrbitQuant files name. The
 IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0 table that
 of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. The BF16 table
 holds the 128 table shards of Qwen's checkpoint byte for byte (all 40,960,917,504 bytes compared). The
@@ -185,7 +196,9 @@ Repeated images and videos reuse the tower's
 The tokenizer at the release's root is a tiktoken vocabulary that a remote-code `Qwen4Tokenizer`
 renders in Python. The release's `tokenizer-compat` folder holds a regular tokenizer and its chat
 template; where the root has no `tokenizer.json`, the converter takes the tokenizer, its config and
-the chat template from that folder.
+the chat template from that folder. The compatibility tokenizer sets `model.ignore_merges`: a word
+that the vocabulary holds whole is that token, also where no merge makes it. The converter restores
+the flag in a `tokenizer.json` that was saved without it.
 
 ### Chat template
 
@@ -257,7 +270,8 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
 The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
 ([the n-gram tables](#the-n-gram-tables)).
 
-Serving one to 32 requests at once on one GPU with every expert, the engine drafts with the MTP
+Serving one to 32 requests at once with every expert on one GPU or
+[several](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#the-same-drafts-over-several-gpus), the engine drafts with the MTP
 block, up to six tokens a round, each round ending at the first draft at or below probability 0.9
 ([MTP with a confidence floor on one GPU](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#mtp-with-a-confidence-floor-on-one-gpu)); a step of
 several requests runs plain while plain steps of that many requests decode faster, which the engine
@@ -364,7 +378,8 @@ chunk boundaries fixed when peers share a prefix. A partial chunk runs again for
 
 With GGUF experts on one GPU, a plain decode step holds up to 64 requests where passes of up to 64
 columns keep the arithmetic of a single decode step ([Wide verifications](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#wide-verifications)), and
-up to eight elsewhere. Each request still gets one step per scheduler round.
+up to eight where they do not (NVFP4 experts, a loop adapter). With host or disk experts or several
+devices a step holds every decoding request. Each request still gets one step per scheduler round.
 This also applies to plain steps between speculative rounds. It does not change prompt
 chunking or the configured concurrency limit.
 

@@ -34,7 +34,9 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
-    DMtp, // Qwen4-35B-A3B MTP followed by a standalone DMTP block
+    DMtp,   // Qwen4-35B-A3B MTP followed by a standalone DMTP block
+    DFly2,  // the DFly2 draft model of a Hy4-Flash artifact
+    Eagle3, // the EAGLE-3 drafter of a Neutrino-2 artifact
 };
 
 // How many of its drafts an MTP round verifies: always all of them, or a width the Engine adapts
@@ -86,12 +88,10 @@ enum class ExpertResidency : std::uint8_t {
 
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
-    // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and
-    // Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1-Flash or Inkling 2 keep their routed experts in
-    // host memory or on disk: those passes run eagerly and wait for the experts on the host.
-    // Startup resolves it to On or Off (Engine::options()).
+    // Graphs. Startup resolves it to On, or to Off where the model runs none (Engine::options()).
     Auto,
-    // Graphs for every model and placement.
+    // As Auto, and Qwen4-35B-A3B's experts split between the GPU and the host keep their per-layer
+    // staging, whatever the cache holds.
     On,
     // Eager decode.
     Off,
@@ -237,9 +237,19 @@ enum class LoopCdMode : std::uint8_t {
     Adaptive,
 };
 
+// The generated tokens a loop adapter's passes apply to (--loop-scope).
+enum class LoopScope : std::uint8_t {
+    // Every token.
+    All,
+    // The tokens of the reasoning, from <think> up to the last one before </think>. The others
+    // take one pass, as the base model runs, without LoopCD. A prompt takes every pass.
+    Thinking,
+};
+
 // How a Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model with a loop adapter runs it: the
 // adapter, passes over its core layers and LoopCD's form, weight and reference. Unset values take
-// the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref).
+// the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref,
+// --loop-halt-threshold, --loop-early-exit, --loop-scope).
 // Inkling 2 takes the LoopCD values only: unset, it runs without LoopCD, and Artifact names its
 // first pass.
 struct LoopDepthOptions {
@@ -253,11 +263,22 @@ struct LoopDepthOptions {
     std::optional<float> cd_omega;
     LoopCdReference cd_reference = LoopCdReference::Artifact;
     LoopCdMode cd_mode           = LoopCdMode::Hidden;
+    // A DeepSeek-V4.1 adapter with a halting head: the probability from which a token keeps the
+    // state of the pass it reached, in (0, 1); 0 runs every pass for every token. Unset: the
+    // artifact's.
+    std::optional<float> halt_threshold;
+    // With that head: a decode or verification step whose every token has halted skips the passes
+    // left, and their attention keeps the last pass's window rows of its tokens (--loop-early-exit).
+    // Later tokens that take those passes read other rows than without it.
+    bool early_exit = false;
+    // A DeepSeek-V4.1 adapter: the tokens that take its passes.
+    LoopScope scope = LoopScope::All;
 
     bool operator==(const LoopDepthOptions&) const = default;
     [[nodiscard]] bool defaulted() const noexcept {
         return adapter.empty() && passes == 0 && !cd_omega &&
-               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden;
+               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden &&
+               !halt_threshold && !early_exit && scope == LoopScope::All;
     }
 };
 

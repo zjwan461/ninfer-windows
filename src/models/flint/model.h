@@ -9,6 +9,7 @@
 #include "core/startup.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/flint/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -44,8 +45,12 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down; // without expert parallelism
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::optional<WeightId> expert_scales; // [E][3] FP32: an expert's gate, up and down factors
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
-    std::vector<WeightId> gate_up_shares, down_shares;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
+    std::optional<StqExpertUses> stq;
 };
 
 struct LayerWeights {
@@ -57,6 +62,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of an STQ token table
     std::vector<LayerWeights> layers;
 };
 
@@ -131,6 +137,13 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.token_embedding,
+                                    weights_.token_basis);
+    }
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
@@ -149,6 +162,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
@@ -171,6 +185,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       const std::filesystem::path& dspine = {});
+                                                       const std::filesystem::path& dspine  = {},
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::flint

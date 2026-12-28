@@ -62,6 +62,7 @@ PromptLaunch prompt_launch(const Tensor& q, const Tensor& positions, float scale
     launch.out           = out.data;
     launch.tokens        = static_cast<std::int32_t>(q.ne[2]);
     launch.q_heads       = static_cast<std::int32_t>(q.ne[1]);
+    launch.kv_heads      = cache.num_kv_heads;
     launch.cache_k       = cache.k_pages.data;
     launch.cache_v       = cache.v_pages.data;
     launch.cache_k_scale = cache.k_scale_pages.data;
@@ -175,6 +176,18 @@ bool causal_attention_prompt_fast_kernel(KvCacheStorage storage, bool requested)
     return device_route_schedule("attn_prompt_fast", 1) == "on";
 }
 
+bool causal_prompt_takes_wide_rows(std::int32_t tokens, std::int32_t heads, std::int32_t narrow,
+                                   std::int32_t wide, std::int64_t percent) {
+    const auto forced = device_route_schedule("attn_prompt_rows", tokens);
+    if (!forced.empty()) { return forced == "wide"; }
+    const std::int64_t multiprocessors = current_device_multiprocessors(80);
+    const auto waves                   = [&](std::int32_t rows) {
+        const std::int64_t blocks = std::int64_t{(tokens + rows - 1) / rows} * heads;
+        return (blocks + multiprocessors - 1) / multiprocessors;
+    };
+    return waves(wide) * percent < waves(narrow) * 100;
+}
+
 CausalPromptI8FastSplitPolicy causal_attention_prompt_fast_split_policy() {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_PROMPT_SPLITS");
@@ -206,7 +219,7 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
     }
     PromptLaunch launch = prompt_launch(q, positions, scale, cache, out, stream);
     launch.tables       = static_cast<const std::int32_t*>(cache.block_table.data);
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_attention_launch_for<Geometry, PromptMetadataForm::Direct>(
             cache, launch, max_visible_keys, workspace, fast);
     });
@@ -239,7 +252,7 @@ void causal_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tens
     launch.table_rows   = static_cast<const std::int32_t*>(table_rows.data);
     launch.table_stride = cache.block_tables.ne[0];
     const auto attend   = [&]<PromptMetadataForm Form>() {
-        with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+        with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
             causal_attention_prompt_attention_launch_for<Geometry, Form>(cache, launch,
                                                                          max_visible_keys,
                                                                          workspace, fast);

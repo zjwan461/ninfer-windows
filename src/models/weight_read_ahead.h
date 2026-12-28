@@ -31,10 +31,16 @@ inline constexpr int kWeightReadAheadBlackwellColumns = 8;
 // The device spans one read-ahead launch takes, in the order their kernels read them.
 struct WeightSpans {
     std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> items{};
+    // Whether a launch whose budget ends inside the span takes its first bytes: STQ and NVFP4
+    // matrices, whose kernels start with the first rows and leave the memory to the rest. Muse
+    // Glimmer without drafts on an RTX 4090, with whole spans alone and with the first rows of its
+    // [gate; up] matrices too: 65.5 and 70.7 tok/s in STQ of 4 bits (133 MB each), 63.1 and 64.8
+    // in NVFP4. ggml blocks do without: Gemma 4 31B on an RTX 5090 went from 84.0 to 82.4 tok/s.
+    std::array<bool, ops::kWeightReadAheadSpans> divisible{};
     int count = 0;
 
     // Nothing for a null pointer, no bytes, or a full list.
-    void add(const void* data, std::int64_t bytes);
+    void add(const void* data, std::int64_t bytes, bool in_part = false);
     // A matrix's device bytes: its ggml blocks, its contiguous BF16 or FP32 values, or the codes
     // and scales of row-split Q8 storage. Nothing for another format.
     void add(const Weight& weight);
@@ -57,8 +63,14 @@ struct WeightSpans {
 class WeightReadAhead {
 public:
     // On the current device. Inactive, with no streams, where the device's budget is 0
-    // (ops::weight_read_ahead_budget).
-    WeightReadAhead();
+    // (ops::weight_read_ahead_budget). With `rejoins` the pass waits for a lane's last launch
+    // before the lane's next one, not only at its end: for a graph that waits on the device for a
+    // host service while it exchanges experts with other devices, whose open branches must leave
+    // the service's copies a work queue (ExpertParallelExchange, core/expert_parallel.h). Mistral 5
+    // Nano with host experts over two RTX PRO 4000 Blackwell, tok/s without drafts and with
+    // them: 86.9 and 128.8 joined at the end, 86.0 and 128.3 with `rejoins`, 81.5 and 122.7 without
+    // the lanes.
+    explicit WeightReadAhead(bool rejoins = false);
     ~WeightReadAhead();
     WeightReadAhead(const WeightReadAhead&)            = delete;
     WeightReadAhead& operator=(const WeightReadAhead&) = delete;
@@ -71,7 +83,8 @@ public:
     [[nodiscard]] std::int64_t budget() const noexcept { return budget_; }
 
     // Reads the prefix of `spans` that fits the device's budget on the next lane, after the work
-    // `stream` has issued. False when no span fits or the lanes are inactive.
+    // `stream` has issued; its last span may be the first rows of a divisible one. False when
+    // nothing fits or the lanes are inactive.
     bool launch(const WeightSpans& spans, cudaStream_t stream);
     // Makes `stream` wait for the lanes that launched since the last join.
     void join(cudaStream_t stream);
@@ -84,6 +97,7 @@ private:
     unsigned launches_   = 0;
     std::int64_t budget_ = 0;
     int columns_         = kWeightReadAheadColumns;
+    bool rejoins_        = false;
 };
 
 } // namespace ninfer::models

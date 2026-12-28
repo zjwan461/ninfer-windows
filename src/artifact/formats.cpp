@@ -3,7 +3,10 @@
 #include "artifact/schema.h"
 #include "core/qtype.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <string>
 
 namespace ninfer::artifact {
 namespace {
@@ -41,12 +44,35 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_Q2_0, std::string_view{"gguf_q2_0"}},
     std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
     std::pair{QType::GGUF_NVFP4, std::string_view{"gguf_nvfp4"}},
+    std::pair{QType::GGUF_TQ1_G, std::string_view{"gguf_tq1_g"}},
     std::pair{QType::GGUF_PTQ1_0, std::string_view{"gguf_ptq1_0"}},
+    std::pair{QType::GGUF_Q1_0, std::string_view{"gguf_q1_0"}},
+    std::pair{QType::GGUF_Q4_1, std::string_view{"gguf_q4_1"}},
+    std::pair{QType::GGUF_Q5_1, std::string_view{"gguf_q5_1"}},
+    std::pair{QType::GGUF_TQ2_T, std::string_view{"gguf_tq2_t"}},
+    std::pair{QType::GGUF_TQK6, std::string_view{"gguf_tqk6"}},
+    std::pair{QType::GGUF_TQK7, std::string_view{"gguf_tqk7"}},
+    std::pair{QType::GGUF_TQP5, std::string_view{"gguf_tqp5"}},
+    std::pair{QType::GGUF_TQP6, std::string_view{"gguf_tqp6"}},
+    std::pair{QType::GGUF_TQP7, std::string_view{"gguf_tqp7"}},
+    std::pair{QType::GGUF_T3_2, std::string_view{"gguf_t3_2"}},
+    std::pair{QType::GGUF_P5_1, std::string_view{"gguf_p5_1"}},
     std::pair{QType::FP16, std::string_view{"fp16"}},
     std::pair{QType::UINT16, std::string_view{"uint16"}},
     std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
     std::pair{QType::BF16_C12_G256, std::string_view{"bf16_c12_g256"}},
+    std::pair{QType::FRACTIONAL_Q4_G256_MMA, std::string_view{"fractional_q4_g256_mma"}},
+    std::pair{QType::FRACTIONAL_Q4_G256, std::string_view{"fractional_q4_g256"}},
     std::pair{QType::BF16_C12_G320, std::string_view{"bf16_c12_g320"}},
+    std::pair{QType::TCQ1_ROW_FP16, std::string_view{"tcq1_row_fp16"}},
+    std::pair{QType::TCQ1_25_ROW_FP16, std::string_view{"tcq1_25_row_fp16"}},
+    std::pair{QType::TCQ1_5_ROW_FP16, std::string_view{"tcq1_5_row_fp16"}},
+    std::pair{QType::TCQ1_75_ROW_FP16, std::string_view{"tcq1_75_row_fp16"}},
+    std::pair{QType::TCQ2_ROW_FP16, std::string_view{"tcq2_row_fp16"}},
+    std::pair{QType::NF3_G128_FP16, std::string_view{"nf3_g128_fp16"}},
+    std::pair{QType::NF4_G128_FP16, std::string_view{"nf4_g128_fp16"}},
+    std::pair{QType::NF5_G64_FP16, std::string_view{"nf5_g64_fp16"}},
+    std::pair{QType::INT8, std::string_view{"int8"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -56,6 +82,9 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
     std::pair{QuantLayout::RowBlocks, std::string_view{"row_blocks_v1"}},
+    std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
+    std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
+    std::pair{QuantLayout::CodeRows, std::string_view{"code_rows_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time
@@ -65,11 +94,32 @@ constexpr std::array kDeviceLayouts = {
     std::pair{QuantLayout::RowSplitPanel, std::string_view{"row_split_panel4_v1"}},
 };
 
+// The STQ formats by rate: the width in bits, "_" for the point, between "stq" and "_row_bf16".
+const auto& stq_names() {
+    static const auto names = [] {
+        std::array<std::string, (kStqMaxRate - kStqMinRate) / 2 + 1> out;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const int rate       = kStqMinRate + 2 * int(i);
+            std::string fraction = std::to_string(rate % 16 * 10000 / 16);
+            fraction.insert(0, 4 - fraction.size(), '0');
+            fraction.erase(fraction.find_last_not_of('0') + 1);
+            out[i] = "stq" + std::to_string(rate / 16) + (fraction.empty() ? "" : "_" + fraction) +
+                     "_row_bf16";
+        }
+        return out;
+    }();
+    return names;
+}
+
 } // namespace
 
 QType parse_format(std::string_view name) {
     for (const auto& [format, spelling] : kFormats) {
         if (spelling == name) { return format; }
+    }
+    const auto& stq = stq_names();
+    if (const auto found = std::ranges::find(stq, name); found != stq.end()) {
+        return stq_format(kStqMinRate + 2 * int(found - stq.begin()));
     }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
@@ -84,6 +134,9 @@ QuantLayout parse_layout(std::string_view name) {
 std::string_view format_name(QType format) noexcept {
     for (const auto& [value, spelling] : kFormats) {
         if (value == format) { return spelling; }
+    }
+    if (const int rate = stq_rate(format)) {
+        return stq_names()[std::size_t(rate - kStqMinRate) / 2];
     }
     return {};
 }

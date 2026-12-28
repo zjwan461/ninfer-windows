@@ -193,8 +193,20 @@ matrices took, in microseconds before and after:
 | 1,024 | 497 → 390 | 711 → 597 | 300 → 172 | 410 → 237 |
 | 2,048 | 880 → 747 | 1294 → 1089 | 663 → 408 | 888 → 571 |
 
-At dense Qwen4's hidden size of 5120 the RTX 4090 gains too (1,024 tokens: 1098 → 899), and the
-RTX 30 series keeps the cuBLAS form beyond 256 tokens, where the new one was 1-5% slower.
+The up product with its mix has a block form for each hidden size, and cards with 128 or more
+multiprocessors take another one for shorter calls. For 1,024 tokens of Q8_0 matrices it took, in
+microseconds, with one form for every size and a gate that kept denormal results, and with its own
+form and a gate without them:
+
+| Hidden size | RTX 3090 | RTX 4090 | RTX 5060 Ti | RTX 5090 |
+|---:|---:|---:|---:|---:|
+| 2048 | 103 → 57 | 55 → 40 | 156 → 92 | 40 → 23 |
+| 2560 | 183 → 133 | 78 → 55 | not measured | 62 → 46 |
+| 5120 | 778 → 614 | 387 → 301 | not measured | 286 → 258 |
+
+Dense Qwen4's hidden size of 5120 uses the same launches. On an RTX A4500 a write and read of 1,024
+tokens takes 1,979 µs with Q8_0 matrices, where the cuBLAS products take 2,064 µs, and 1,944 µs with
+BF16 ones against 1,918 µs.
 
 Prompt speed of one request with both, tokens/s, in parentheses the release of 2026-12-15:
 `ninfer-serve --kv-dtype int8 --max-context 262144 --spec mtp --draft-tokens 2`, UD-IQ4_XS on the
@@ -239,7 +251,8 @@ The wider step left 438 MiB of device memory free instead of 968, and the server
 instead of 6.6. A step of another width rounds differently, as `--prefill-chunk` does, so an answer
 can take other words.
 
-Steps stay at 1,024 tokens:
+Steps stay at 1,024 tokens in the cases below. `--tensor-parallel` takes 2,048 where every device has
+the room, and streamed KV that leaves the device too little memory takes 128 to 512.
 
 - for several sequences, since a wider one holds the decoding ones back for longer
   ([below](#prompt-steps-beside-decoding-requests));

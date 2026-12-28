@@ -6,6 +6,35 @@ function(ninfer_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# ninfer_text_literals(variable file): the file's text as the elements of a C++ string_view array,
+# for a source that configure_file() writes and that joins them once. MSVC rejects a string literal
+# over 16,380 bytes (C2026) and adjacent literals that join to over 65,535 (C1091), so each element
+# is a raw literal of at most 8 KiB that ends on a line boundary. Each is an `sv` literal, whose
+# length the compiler already knows: with libstdc++, Clang measures a plain literal's characters
+# one step at a time and exceeds its constexpr step budget over a long array.
+function(ninfer_text_literals variable file)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+  file(READ "${file}" rest)
+  set(literals "")
+  string(LENGTH "${rest}" length)
+  while(length GREATER 0)
+    set(cut ${length})
+    if(length GREATER 8192)
+      string(SUBSTRING "${rest}" 0 8192 head)
+      string(FIND "${head}" "\n" cut REVERSE)
+      if(cut LESS 0)
+        message(FATAL_ERROR "${file} has a line longer than 8 KiB")
+      endif()
+      math(EXPR cut "${cut} + 1")
+    endif()
+    string(SUBSTRING "${rest}" 0 ${cut} part)
+    string(SUBSTRING "${rest}" ${cut} -1 rest)
+    string(APPEND literals "            R\"ninfer_text(${part})ninfer_text\"sv,\n")
+    string(LENGTH "${rest}" length)
+  endwhile()
+  set(${variable} "${literals}" PARENT_SCOPE)
+endfunction()
+
 # Every translation unit under src/ compiles in exactly one target, whose component declares the
 # unit's compile settings and link requirements once; any other target links that target's
 # library. A second target that compiled a copy would have to repeat those requirements by hand,
@@ -91,6 +120,24 @@ function(ninfer_cuda_fp8_units target pattern)
   set_property(SOURCE ${units} APPEND PROPERTY COMPILE_DEFINITIONS NINFER_SM89_IMAGE=1)
 endfunction()
 
+# ninfer_cuda_threaded_units(target pattern): nvcc compiles the architectures of the target's CUDA
+# units that match the pattern side by side, on up to four threads (--threads); the objects are the
+# same. Alone on a thread such a unit of a multi-architecture build takes 5 to 35 minutes on a hosted
+# runner and ends the build after every other one. Called like ninfer_cuda_fp8_units.
+function(ninfer_cuda_threaded_units target pattern)
+  get_target_property(architectures ${target} CUDA_ARCHITECTURES)
+  list(LENGTH architectures count)
+  if(count LESS 2)
+    return()
+  endif()
+  get_target_property(units ${target} SOURCES)
+  list(FILTER units INCLUDE REGEX "${pattern}")
+  if(NOT units)
+    message(FATAL_ERROR "No source of ${target} matches ${pattern}")
+  endif()
+  set_property(SOURCE ${units} APPEND PROPERTY COMPILE_OPTIONS "--threads=4")
+endfunction()
+
 # Whole-program device code: every device symbol is defined and used in one translation unit (no
 # extern __device__ or __constant__, no cross-unit device calls), and relocatable device code made
 # ptxas assume external linkage, lower computed-lane shuffles to out-of-line calls and give up
@@ -161,7 +208,7 @@ function(ninfer_runtime_dll_list out_var)
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_ninfer_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-      "swresample-*.dll" "z.dll" "zlib1.dll" "zlib.dll")
+      "swresample-*.dll" "z.dll" "libz.dll" "zlib1.dll" "zlib.dll")
       file(GLOB _ninfer_dlls "${FFMPEG_VCPKG_TREE}/bin/${_ninfer_dll_glob}")
       list(APPEND _list ${_ninfer_dlls})
     endforeach()
@@ -201,5 +248,6 @@ function(ninfer_stage_test_runtime_dlls anchor_target)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${_ninfer_test_rt_dlls}
             "$<TARGET_FILE_DIR:${anchor_target}>"
+    DEPENDS ${anchor_target}
     COMMENT "Staging runtime DLLs (FFmpeg) next to test executables")
 endfunction()

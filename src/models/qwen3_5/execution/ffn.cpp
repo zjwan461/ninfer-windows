@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "ops/sparse_moe/streamed.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "models/stq_experts.h"
 
 #include "core/layout.h"
 #include "core/qtype.h"
@@ -9,6 +10,8 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/moe_experts.h"
+#include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/silu_mul.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -102,7 +105,102 @@ void rotated_dense_ffn(const Tensor& hidden, const DenseParameters& p, Tensor& r
                     down_input);
 }
 
+// The shared expert of a layer of STQ experts, [gate; up] or two matrices, in the calls that run it
+// apart (stq_moe_ffn).
+std::size_t shared_expert_workspace_bytes(const DenseParameters& p, std::int32_t first,
+                                          std::int32_t last) {
+    const auto& gu   = p.gate_up.weight;
+    const auto& down = p.down.weight;
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {p.up ? gu.n : gu.n / 2, last});
+    (void)layout.alloc(DType::FP32, {down.n, last});
+    (void)layout.alloc_bytes(std::max(
+        p.up ? ops::linear_swiglu_pair_workspace_capacity_bytes(
+                   gu.qtype, p.up->weight.qtype, gu.n, gu.k, p.gate_up.policy, first, last)
+             : ops::linear_swiglu_workspace_capacity_bytes(gu.qtype, gu.n, gu.k, p.gate_up.policy,
+                                                           first, last),
+        ops::linear_workspace_capacity_bytes(down.qtype, down.n, down.k, p.down.policy, first,
+                                             last)));
+    return layout.peak_bytes(1);
+}
+
+std::size_t stq_moe_workspace_bytes(const StqMoeParameters& p, std::int32_t first,
+                                    std::int32_t last) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::I32, {p.top, last});
+    (void)layout.alloc(DType::FP32, {p.top, last});
+    (void)layout.alloc(DType::FP32, {last});
+    (void)layout.alloc(DType::FP32, {p.hidden(), last});
+    (void)layout.alloc_bytes(
+        std::max({ops::moe_route_workspace_bytes(last, p.count(), p.hidden()),
+                  ops::moe_experts_stq_workspace_bytes(p.hidden(), p.count(), last, p.top,
+                                                       p.experts->weights),
+                  shared_expert_workspace_bytes(p.shared, first, last)}));
+    return layout.peak_bytes(1);
+}
+
+// residual += the routed experts' weighted sum + sigmoid(shared_gate . h) * the shared expert of h,
+// summed in FP32 and rounded to BF16 once. A decode call computes both in the same launches.
+void stq_moe_ffn(const Tensor& hidden, const StqMoeParameters& p, Tensor& residual,
+                 WorkspaceArena& workspace, cudaStream_t stream) {
+    const auto columns = hidden.ne[1];
+    Tensor ids         = workspace.alloc(DType::I32, {p.top, columns});
+    Tensor weights     = workspace.alloc(DType::FP32, {p.top, columns});
+    Tensor score       = workspace.alloc(DType::FP32, {columns});
+    Tensor sum         = workspace.alloc(DType::FP32, {p.hidden(), columns});
+    {
+        auto call = workspace.scope();
+        ops::moe_route(hidden, p.router, p.shared_gate, workspace, ids, weights, score, stream,
+                       nullptr, {}, nullptr, false, p.trained_top);
+    }
+    const ops::GgufMoeWeights banks = p.banks();
+    const bool joined               = ops::moe_experts_gguf_decode_supported(banks, columns) &&
+                        ops::moe_experts_stq_shared_supported(banks);
+    {
+        auto call = workspace.scope();
+        ops::moe_experts_gguf(hidden, ids, weights, joined ? &score : nullptr, banks, workspace,
+                              sum, stream);
+    }
+    if (!joined) {
+        auto call         = workspace.scope();
+        const auto& gu    = p.shared.gate_up;
+        const auto& down  = p.shared.down;
+        Tensor activation = workspace.alloc(
+            DType::BF16, {p.shared.up ? gu.weight.n : gu.weight.n / 2, columns});
+        Tensor expert = workspace.alloc(DType::FP32, {down.weight.n, columns});
+        {
+            auto product = workspace.scope();
+            if (p.shared.up) {
+                ops::linear_swiglu(hidden, gu.weight, p.shared.up->weight, activation, gu.policy,
+                                   workspace, stream);
+            } else {
+                ops::linear_swiglu(hidden, gu.weight, activation, gu.policy, workspace, stream);
+            }
+        }
+        {
+            auto product = workspace.scope();
+            ops::linear(activation, down.weight, expert, down.policy, workspace, stream);
+        }
+        ops::moe_experts_add_scaled(expert, score, sum, stream);
+    }
+    ops::residual_add(sum, residual, stream);
+}
+
 } // namespace
+
+ops::GgufMoeWeights StqMoeParameters::banks() const {
+    ops::GgufMoeWeights out;
+    out.gate            = {.format  = format,
+                           .experts = static_cast<const void* const*>(gate_up->p)};
+    out.up              = out.gate;
+    out.down            = {.format = format, .experts = static_cast<const void* const*>(down->p)};
+    out.experts         = count();
+    out.device_resident = true;
+    out.hidden          = hidden();
+    out.top             = top;
+    out.stq             = &experts->weights;
+    return out;
+}
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
                                 std::int32_t last, bool mtp, bool verify, bool wide_verification,
@@ -137,6 +235,9 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
             share->weights.routed_gate_up.qtype, share->weights.routed_down.qtype, first, last,
             share->weights.top);
     }
+    if (const auto* moe = std::get_if<StqMoeParameters>(&parameters)) {
+        return stq_moe_workspace_bytes(*moe, first, last);
+    }
     const auto& p    = std::get<DenseParameters>(parameters);
     const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
@@ -148,7 +249,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
     if (rotated_dense(p) && !partial) {
         return input_q8 + rotated_dense_workspace_bytes(p, first, last, wide_verification);
     }
-    if (is_gguf(gu.qtype) || partial) {
+    if (is_gguf(gu.qtype) || p.up || partial) {
         // A share rotates its input and its SwiGLU output when its parameters are rotated.
         WorkspaceLayoutBuilder layout;
         const std::int32_t rows = p.up ? gu.n : gu.n / 2;
@@ -210,7 +311,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
     return layout.peak_bytes(1);
 }
 
-const Tensor* ffn_input_signs(const FfnParameters& parameters) {
+const HadamardSigns* ffn_input_signs(const FfnParameters& parameters) {
     const auto* dense = std::get_if<DenseParameters>(&parameters);
     return dense != nullptr && rotated(dense->gate_up.hadamard_signs)
                ? &dense->gate_up.hadamard_signs
@@ -261,7 +362,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
             throw std::logic_error("a tensor-parallel FFN share is dense FFN rows or experts");
         }
         // A rotated share turns its whole input with its own copy of the signs, and its SwiGLU
-        // rows, whole 1024-blocks of the intermediate, with theirs: the blocks one device turns.
+        // rows, whole blocks of the intermediate, with theirs: the blocks one device turns.
         const auto& gu    = dense->gate_up.weight;
         Tensor activation = workspace.alloc(DType::BF16, {dense->up ? gu.n : gu.n / 2, columns});
         {
@@ -294,10 +395,12 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         delivery.check();
         // A decode or verification call (the Verify phase) of experts that can miss runs Small-T
         // up to 64 columns: its cached pairs start while the misses arrive, the CPU taking a share.
+        // So does a prompt call that narrow, where the CPU does so from host memory.
         ops::detail::sparse_moe_stream(hidden, moe->weights, residual, delivery,
                                        experts->local_layer(moe->delivery_layer), workspace, stream,
                                        mtp ? 0.0F : experts->route_bias(verify),
-                                       verify && experts->can_miss(moe->delivery_layer));
+                                       (verify || experts->shares_prompts(moe->delivery_layer)) &&
+                                           experts->can_miss(moe->delivery_layer));
         return;
     }
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {
@@ -306,6 +409,10 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         WorkspaceArena scratch(storage);
         ops::sparse_moe(hidden, *moe, ops::SparseMoeEpilogue::AddResidual, residual, hints, scratch,
                         stream);
+        return;
+    }
+    if (const auto* moe = std::get_if<StqMoeParameters>(&parameters)) {
+        stq_moe_ffn(hidden, *moe, residual, workspace, stream);
         return;
     }
     if (std::holds_alternative<MoeShareParameters>(parameters)) {
@@ -319,7 +426,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     }
     const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
-    if (is_gguf(gu.qtype)) {
+    if (is_gguf(gu.qtype) || p.up) {
         Tensor activation = workspace.alloc(DType::BF16, {p.up ? gu.n : gu.n / 2, columns});
         {
             auto call = workspace.scope();

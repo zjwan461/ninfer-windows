@@ -11,8 +11,8 @@ head's candidates into drafts.
 
 NInfer runs a DSpine drafter as its own artifact beside the model: `--spec dspine --draft-model
 PATH` (`draft-model` in a launch file). The Qwen3.5 core (dense and MoE releases), Qwen3.8-Flash-Next
-with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 take one; Hy4-Flash and Mistral 5
-Nano refuse it. A
+with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 take one; Hy4-Flash, Mistral 5
+Nano and Muse Glimmer refuse it. A
 drafter is trained for one target, and startup refuses a drafter whose hidden width, vocabulary or
 target layer count differs from the model's (Inkling 2's vocabulary: the head's 201,024 stored
 rows, of which it scores 200,058; the drafter reads zero logits in the others). Tencent publishes one drafter, for Qwen3.8-27B
@@ -28,7 +28,7 @@ defines the conditioning, verification and publication that DSpine shares, and
 | [`tools/convert/dspine.py`](../../tools/convert/dspine.py) | the checkpoint's validation and the `dspine` component |
 | [`models/dspine/config.h`](../../src/models/dspine/config.h), [`model.h`](../../src/models/dspine/model.h) | the config and the materialized drafter |
 | [`models/dspine/drafter.h`](../../src/models/dspine/drafter.h) | the context projection, the drafted block and the head-write table |
-| [`models/dspine/runtime.h`](../../src/models/dspine/runtime.h) | lanes, features and staging for Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2, and for Inkling 2's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) |
+| [`models/dspine/runtime.h`](../../src/models/dspine/runtime.h) | lanes, features and staging for Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2, and for Inkling 2's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) and Neutrino-2's [EAGLE-3 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html) |
 | [`ops/dspine.h`](../../include/ninfer/ops/dspine.h) | the bridge and refinement Ops |
 
 ## The artifact
@@ -241,12 +241,15 @@ drafter's artifact digest and ring capacity.
 
 **Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2** keep their own sequences, so
 [`dspine::Runtime`](../../src/models/dspine/runtime.h) holds the drafter's state beside them (and
-Inkling 2's [DFlash2 drafter's](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2), with a ring of its trained window): a ring
+Inkling 2's [DFlash2 drafter's](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2), with a ring of its trained window, and
+its [EAGLE-3 drafter's](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html), with a ring for each layer's window): a ring
 lane per sequence and one more per sequence with checkpoints, the head-write table, the features of
 a pass, and pinned staging. A pass stores the taps of the rows it computes. A prompt chunk commits
 its last window of rows into the sequence's lane; a decode step commits its rows with
 `commit_rows`, which is device work only, so a decode graph may capture it; a verification commits
-the rows it keeps. Branch passes commit nothing. A snapshot copies the lane with the target's state,
+the rows it keeps with `commit_round`, which computes up to eight sequences' keys and values in one
+call of the widest kept row (a sequence that keeps more than 16 rows takes a call of its own).
+Branch passes commit nothing. A snapshot copies the lane with the target's state,
 and a context-cache image carries the lane's slots of the positions it holds. A rewind leaves the
 lane's later positions in place, and the sequence writes them again before a proposal reads them.
 Only a ring that has wrapped (a context longer than its capacity) then holds keys of positions given

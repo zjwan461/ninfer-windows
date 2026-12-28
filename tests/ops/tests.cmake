@@ -10,6 +10,7 @@ set(ninfer_op_tests
   hyper_connection
   ple_inject
   ngram_rows
+  ngram_step_rows
   qsa_indexer
   sparse_attention
   kv_stream
@@ -17,6 +18,9 @@ set(ninfer_op_tests
   moe_experts
   moe_experts_gguf
   moe_latent_gguf
+  moe_stq_rows
+  moe_experts_stq
+  code_rows
   moe_experts_native
   moe_expert_prefetch
   rmsnorm
@@ -43,6 +47,7 @@ set(ninfer_op_tests
   target_logprobs
   readout_logprobs
   paged_kv_window
+  kv_recall
   logprob_topk
   position)
 foreach(op IN LISTS ninfer_op_tests)
@@ -50,6 +55,17 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+target_include_directories(ninfer_moe_experts_gguf_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# The rotations of the product's own kernels and of the vendored OrbitQuant library, bit for bit.
+ninfer_add_op_test(ninfer_hadamard_rpbh_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hadamard_rpbh.cpp"
+  LIBRARIES ninfer_ops ninfer_orbitquant_stq)
+
+ninfer_add_op_test(ninfer_cublas_call_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cublas_call.cpp"
+  LIBRARIES ninfer_ops ${NINFER_CUBLAS_TARGET})
 
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
@@ -227,6 +243,11 @@ ninfer_add_op_test(ninfer_sparse_moe_route_network_test
 # Table decode of the E8 root codec against its arithmetic reference, over every code pair.
 ninfer_add_op_test(ninfer_e8_root_decode_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_e8_root_decode.cu"
+  LIBRARIES ninfer_ops)
+
+# The exponential, reciprocal and gate without denormal branches, on every float.
+ninfer_add_op_test(ninfer_device_math_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_device_math.cu"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_fixed_point_test

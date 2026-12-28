@@ -69,6 +69,7 @@ export const sidebar = [
     ['Gemma 4', 'gemma4'],
     ['Hy4-Flash', 'hy4-flash'],
     ['Inkling 2 Mini', 'inkling2'],
+    ['Neutrino-2', 'neutrino2'],
     ['Muse Glimmer 1.5', 'muse-glimmer'],
     ['Dexter-1', 'dexter'],
     ['Qwen loop adapters', 'looped-qwen'],
@@ -135,6 +136,7 @@ export const sidebar = [
     ['Tensor parallelism', 'maintainer/tensor-parallelism'],
     ['DFlash and DFlash2', 'maintainer/dflash'],
     ['DSpine', 'maintainer/dspine'],
+    ['EAGLE-3', 'maintainer/eagle3'],
     ['ReplaySSM', 'maintainer/replayssm-gdn'],
     ['Precision tradeoffs', 'maintainer/quality-trade-experiments']
   ]),

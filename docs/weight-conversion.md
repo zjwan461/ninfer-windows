@@ -49,6 +49,9 @@ counts. An older engine still needs to support the model and its numeric formats
   `text` component; write `COMPONENT/ROLE` for another one. Every other object, including
   embedded expert counts, is copied as stored. The output gets a new artifact ID, so the engine
   refuses an `--expert-profile` file recorded on the old one.
+- Use `--expert-layout tiles` or `--expert-layout rows` on a Mistral 5 Nano artifact to store its
+  experts' `w2` [by column](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) or by row.
+  The values and the file size stay the same.
 - To test physical order, use a trace with one JSON object per line. Each record supplies
   `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
   `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
@@ -85,7 +88,7 @@ downloaded files.
 
 Source-weight conversion requires a Python 3.11 environment with PyTorch and NumPy. It uses CUDA
 by default; `--device cpu` selects CPU conversion. PyTorch runs one thread per CPU the process may
-use, capped by a container's CPU quota; `OMP_NUM_THREADS` overrides that. The input paths below are
+use, capped by the CPU quota of a container or a systemd unit; `OMP_NUM_THREADS` overrides that. The input paths below are
 placeholders for your local checkpoint directories.
 
 For Qwen3.6-27B floating-point source weights:
@@ -101,8 +104,9 @@ python3 -m tools.convert \
   --out models/qwen3_6_27b.ninfer
 ```
 
-`--components` defaults to `text` (`text,ngram` for Qwen3.8-Flash-Next). Include only the optional
-components you want to distribute.
+`--components` defaults to `text` (`text,ngram` for Qwen3.8-Flash-Next, `text,engram` for
+DeepSeek-V4.1 and Hy4-Flash). Include only the optional
+components you want to distribute, such as `dfly2`, the draft model of Hy4.1-flash.
 Flash-Next also accepts `--layers A..B` for a zero-based, half-open source layer slice with its
 embedding and head. Source indices survive in provenance; runtime blocks are renumbered from
 zero. A slice without PLE needs no n-gram table. These are qualification models, not full-model
@@ -113,7 +117,12 @@ directory when present. `--resource ngram.hot=PATH` selects a different profile 
 as `ngram.resources.hot_profile`; standalone table artifacts need no frontend resources.
 The profile changes residency selection, not table bytes or the table digest.
 `--proposal` adds the indexed proposal head used by speculative decoding; it uses the repository's
-token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained.
+token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained;
+a proposal head in that head's own GGUF blocks is read from it at run time and its copy stays in the
+file. Beside a head of [STQ tiles](#stq-matrices-from-an-orbitquant-calibration), whose sixteen rows
+cannot be taken apart, the proposal head is a matrix of its own: the converter rounds the original rows of
+the listed tokens to 3 bits a weight with OrbitQuant's search. For the 131,072 rows of Qwen4-35B-A3B that
+takes 15 seconds with `--device cuda` on an RTX 4090 and adds 101 MB.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):
@@ -130,23 +139,27 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_27b_nvfp4_nvidia` | nvidia/Qwen3.8-27B-NVFP4 (ModelOpt AutoQuant): imported NVFP4 MLP projections and per-row FP8 attention and GDN projections; FP8 embedding, and the NVFP4 output head re-quantized to FP8 | `quantized` |
 | `qwen3_8_27b_nvfp4_orcarouter` | orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors): imported NVFP4 MLP projections in layers 0-55, per-row FP8 everywhere else; FP8 embedding and output head from BF16 | `quantized` |
+| `qwen3_8_27b_orbitquant` | An [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) package of the model: every text projection's [STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) of 2, 3 or 4 bits and row norms as the package stores them, with the RPBH rotation and activation levels of their inputs; GDN A/B controls BF16, embedding and output head FP8 ([details](#orbitquant-packages)) | `quantized` |
 | `bonsai2_27b_ternary` | Ternary Bonsai 2 or 2.5: the Hadamard-rotated ternary text tower, token table and output head kept as stored (PQ2_0 as `t2_g128_fp16`, PTQ1_0 as `gguf_ptq1_0`) with the signs on their Uses; an `-mtp` GGUF's MTP head in its Q4_0 blocks | `ternary` (GGUF), `vision` (mmproj GGUF) |
-| `qwen3_8_27b_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words | `gguf` (GGUF), `vision` (mmproj GGUF) |
-| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's BF16, IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
+| `qwen3_8_27b_gguf` | A dense Qwen3.5, 3.6 or 3.8 GGUF [of any size](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b): every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words; a Hadamard-rotated ternary text tower ([Loyal 6GB](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf), [Ternary Bonsai 2 9B, 4B and 2B](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-9b-4b-and-2b)) as PTQ1_0 with the signs on its Uses | `gguf` (GGUF), `vision` (mmproj GGUF) |
+| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's rows as the GGUF stores them (BF16, IQ4_NL, Q8_0 or another block type) in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](https://iamwavecut.github.io/ninfer-all/docs/flash-next-native-dflash2.html): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) from its safetensors checkpoint: routed experts' gate and up Q4 and down Q5, the shared expert, attention and Gated DeltaNet Q8, embedding Q8, head Q6, the MTP block's routed experts Q4 and its other projections BF16; the n-gram table as FP8 rows or IQ4_NL rows | `ngram` (the checkpoint's BF16 table shards or an IQ4_NL table GGUF), `mtp` (safetensors) |
+| `qwen3_8_flash_next_hc8` | The same as `qwen3_8_flash_next` with the hyper-connection matrices as GGUF Q8_0 rows, half their BF16 bytes | as `qwen3_8_flash_next` |
 | `qwen3_8_flash_next_q8` | The same with every routed and shared expert, the MTP block's too, as GGUF Q8_0 banks, which disk residency and tensor parallelism need | as `qwen3_8_flash_next` |
 | `qwen3_8_flash_next_nvfp4` | A ModelOpt NVFP4 checkpoint of [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-a-modelopt-nvfp4-checkpoint): every routed expert's E2M1 codes and E4M3 block scales as ggml NVFP4 banks, its three matrix multipliers as FP32 expert scales, the shared experts and the MTP block's experts (per-block FP8 in the checkpoint) as GGUF Q8_0 banks, the rest as `qwen3_8_flash_next`; the n-gram table as a stock table GGUF holds it, or the checkpoint's FP8 table as Q8_0 rows | `ngram` (a Q8_0 or IQ4_NL table GGUF, or the checkpoint) |
 | `qwen3_8_flash_next_nvfp4_hc8` | The same with the hyper-connection matrices as HC8 (`gguf_q8_0`) instead of the checkpoint's BF16 | as `qwen3_8_flash_next_nvfp4` |
 | `qwen3_8_flash_next_nvfp4_hc12` | The same with the hyper-connection matrices' BF16 words in 12 bits each, bit for bit ([`bf16_c12_g256`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16)) | as `qwen3_8_flash_next_nvfp4` |
 | `edge0_pack`, `edge0_pack_q8`, `edge0_pack_q4` | Edge0-145B and Edge0-120B from an Edge0 release folder: the Flash-Next skeleton GGUF as `qwen3_8_flash_next_gguf` reads it, every latent expert row (NVFP4, Q3_K, IQ4_NL) and encoder and decoder row (Q8_0 or Q4_0: the release's choice, or the one the recipe names) byte for byte, the labels, the NVFP4 experts' FP32 multipliers or the reciprocals of the Q3_K builds' column scales; the FP8 n-gram table's codes in the artifact or in a table artifact of their own; the release's MTP block | `pack` (the release folder); `gguf`, `ngram`, `mtp` override its files |
 | `qwen4_dense` | [Dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html) from its safetensors checkpoint: Q4 MLP gate and up and mixer query and key, Q5 MLP down and the other mixer projections, HC8 (`gguf_q8_0`) hyper-connection matrices, Q8 embedding and MTP block, Q6 head | none |
+| `muse_glimmer_gguf` | Muse Glimmer text in GGUF blocks, including [scaled Hadamard projections](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) with FP32 channel scales. Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all TQ1_G with Meta DFlash2. | `gguf` (GGUF), `dflash2` (optional assistant). Use Meta's NVFP4 directory as the base. |
 | `gemma4_gguf` | Gemma 4 26B-A4B or the dense 31B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way, with `vision` the tower from the release's mmproj | `gguf`, `mtp`, `vision` (mmproj GGUF) |
 | `dexter_bf16`, `dexter_int8` | Dexter-1 from its release folder: the towers' matrices in BF16, or in INT8 with an FP16 scale per 64 columns, balanced and rounded from the second moments of their inputs (`--source moments=FILE`) ([Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#convert)) |
-| `mistral5_mxfp4` | [Mistral 5 Nano Preview](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) from Mistral’s consolidated safetensors, params.json and Tekken v15. Keeps the MXFP4 codes and scales, BF16 and FP32 tensors, Pixtral encoder and MTP block; the head, mixer, shared-expert and MLP matrices take their BF16 words in 12 bits each, bit for bit ([`bf16_c12_g256`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16)). |
+| `mistral5_mxfp4` | [Mistral 5 Nano Preview](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) from Mistral’s consolidated safetensors, params.json and Tekken v15. Keeps the MXFP4 codes and scales (Nano's `w2` experts [by column](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns)), BF16 and FP32 tensors, Pixtral encoder and MTP block; the head, mixer, shared-expert and MLP matrices take their BF16 words in 12 bits each, bit for bit ([`bf16_c12_g256`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16)). |
+| `mistral5_gguf` | Mistral 5 Nano or Flash from a [llama.cpp GGUF](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf) and the release's `params.json` and `tekken.json`: every matrix and expert bank in its block format, byte for byte, the mixers' key, value and beta rows in the release's order, the vectors as the release's BF16 values; the MTP block and the vision tower from GGUFs of their own | `gguf`, `mtp`, `mmproj` (the BF16 one) |
 | `flint_gguf` | Flint from a llama.cpp GGUF (Unsloth's UD-Q4_K_XL or another quantization): every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] rows of the dense MLP and the shared expert always, the router (BF16 in the GGUF), norms and sinks as FP32 | `gguf` |
-| `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
-| `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF) |
+| `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's rows as stored (IQ4_NL in the published ones) in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias), `edit` (replacement matrices in the release's names) |
+| `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF), `dflash2` (incoai's DFlash2 folder) |
 
 ModelOpt NVFP4 matrices can use ordinary E4M3 scales or the five CSF32 planes under
 `weight_scale.csf32_*`. The converter restores the original scale bytes in strips of up to
@@ -167,6 +180,90 @@ from a reference v3 or v4 artifact.
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
 it does not select kernels.
+
+### STQ matrices from an OrbitQuant calibration
+
+`--source orbitquant=FOLDER` works with every recipe of a language model. Each matrix in the folder replaces
+what the recipe gives that parameter: [STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+of 1 to 8 bits a weight and their row norms, copied bit for bit. Matrices that the folder lacks stay as the
+recipe makes them. The folder can hold matrices of the text model, its token table and head, routed experts,
+the vision tower and the drafters.
+
+```bash
+python3.11 -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf \
+  --source gguf=models/gemma4/gemma-4-26B_q4_0-it.gguf \
+  --source orbitquant=/path/to/calibration --out models/gemma-4-26B-A4B-stq.ninfer --device cpu
+```
+
+The folder's safetensors files name each matrix as the artifact does. List those names with
+`python3.11 -m tools.artifact.inspect ARTIFACT`.
+
+| Tensor | Type and shape | Contents |
+|---|---|---|
+| `text/layers/0/mlp/down.codes_nR` | UINT8 `[rows / 16, bytes]` | the matrix's tiles, `R` bits per 16 weights (`codes_n48`: 3 bits a weight) |
+| `text/layers/0/mlp/down.norms` | BF16 `[rows]` | the norm of each row |
+| `text/layers/3/moe.experts_nR` | INT32 `[count]` | the layer's routed experts of `R` bits per 16 weights |
+| `text/layers/3/moe.gate_up_codes_nR` | UINT8 `[count, rows / 16, bytes]` | the tiles of those experts in that order, gate rows before up rows |
+| `text/layers/3/moe.down_codes_nR` | UINT8 `[count, rows / 16, bytes]` | the same for their down matrices |
+| `text/layers/3/moe.gate_up_norms`, `.down_norms` | BF16 `[experts, rows]` | the norms of every expert, in the experts' order |
+
+- Mistral 5 names its experts `text/layers/N/experts` with the banks `w1` and `w2`.
+- Both dimensions of a matrix are multiples of 16. A token table or head may have up to 255 rows fewer than
+  the model stores; the converter adds zero rows.
+- The experts of a layer may differ in width, and so may the matrices of a block.
+- With `--layers`, the names are those of the whole model.
+- A matrix of a component or layer that the artifact does not hold stays out of it, and the converter
+  prints which. It refuses a name that begins with no component.
+- The metadata of every file names one rotation: `format` `orbitquant-stq`, `rotation` `rpbh`,
+  `rotation_seed`, `block_size`, `rotation_rounds`, `tile_order` `output_major` and `activation`
+  `absmax_int8`. Install `orbitquant` in the converter's environment, because it draws the rotation from
+  the seed.
+
+All families run such matrices through the same products, so an artifact can mix them with any other format.
+A projection whose matrices the recipe stores as one object, such as query, key and value, may take STQ for
+some of them: each of the others is then an object of its own. These limits apply:
+
+- `--tensor-parallel` cannot cut the columns of an STQ matrix, because the rotation mixes them. It
+  divides routed experts of STQ rows in Hy4-Flash, Mistral 5, Gemma 4, Flint, Inkling 2 and
+  DeepSeek-V4.1.
+- STQ experts of the Qwen3.5 MoE models (Qwen3.6-35B-A3B) stay on the GPU: `--expert-residency device`.
+  A layer of these models takes STQ for its shared expert only together with its routed experts.
+- The Qwen3.5 models keep three small matrices of a layer in BF16: the router and Gated DeltaNet's
+  `a_projection` and `b_projection`.
+- The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
+- DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
+- For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
+  In the other families with STQ experts off the device, the GPU copies all of them.
+- Gemma 4's vision tower on the CPU takes BF16 matrices only.
+
+### OrbitQuant packages
+
+`qwen3_8_27b_orbitquant` reads a package that OrbitQuant made with STQ weights
+(`weight_quantizer="stq"`) for every projection of the text layers but the GDN `in_proj_a` and
+`in_proj_b`. The two MLP projections `gate_proj` and `up_proj` of a layer need one bit width; other
+widths can differ. `--model` is the original checkpoint, which gives the unquantized tensors.
+Install `orbitquant` in the converter's environment: it computes the rotations and activation levels
+from the package's configuration.
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe qwen3_8_27b_orbitquant \
+  --source quantized=/path/to/Qwen3.8-27B-OrbitQuant \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --name qwen3.8-27b-orbitquant \
+  --out models/qwen3_8_27b_orbitquant.ninfer
+```
+
+The recipe takes one or two rotation rounds, and INT8 activations with one scale per row
+(`absmax_int8`) or Lloyd-Max levels of 2, 3, 4 or 6 bits. It refuses Lloyd-Max weights and packages
+with `outlier_channels`. Several GPUs can take whole layers of such a model (`--devices`);
+`--tensor-parallel` is refused, because the rotation mixes all columns of a matrix.
+
+`hy4_flash_gguf` takes the routed experts of an OrbitQuant calibration as the source `experts`
+([STQ experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#stq-experts)).
+`hy4_flash_orbitquant` converts a calibration of the whole text model and its Engram table without a GGUF
+([source `orbitquant`](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#a-whole-model-from-orbitquant)).
 
 `qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
 instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4
@@ -259,7 +356,11 @@ The official conversion examples select these maintained templates:
 | Model | Template | Defaults |
 |---|---|---|
 | Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
-| Qwen3.8 | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen3.8, Qwen3.8-Flash-Next, Edge0 | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+
+They derive from the templates in Qwen's repositories and also accept system and developer messages
+at any position and tool results whose user message is gone. An artifact that stores Qwen's own
+template unmodified renders [such conversations](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions) with the maintained text and all others with its own.
 
 [froggeric_v22_5.jinja](../tools/chat_templates/froggeric_v22_5.jinja) is an unmodified copy of
 the v22.5 universal Qwen3.5/3.6/3.8 template from

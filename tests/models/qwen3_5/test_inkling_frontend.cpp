@@ -432,8 +432,9 @@ const std::string kProcessorConfig =
     R"("pad_value":-1.0,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],)"
     R"("image_token":"<|unused_200054|>","image_token_id":269}})";
 
-ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision = false,
-                                                   std::uint32_t max_merged = 16384) {
+ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision              = false,
+                                                   std::uint32_t max_merged = 16384,
+                                                   std::uint32_t min_merged = 0) {
     // The resources are views the Frontend may keep.
     static const TokenizerFiles files = byte_tokenizer_files(true);
     static const std::string chat     = read_fixture("chat_template.jinja");
@@ -450,6 +451,7 @@ ninfer::models::qwen3_5::Frontend inkling_frontend(bool vision = false,
     options.architecture             = ninfer::models::Architecture::Inkling2;
     options.vision_enabled           = vision;
     options.vision_max_merged_tokens = max_merged;
+    options.vision_min_merged_tokens = min_merged;
     options.max_context              = std::numeric_limits<std::uint32_t>::max();
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
@@ -474,10 +476,14 @@ struct Turn {
 // Generates `tokens` and EOS, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens, bool streamed) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
-    tokens.push_back(kEosId);
+              std::vector<ninfer::TokenId> tokens, bool streamed, bool cut = false,
+              const std::vector<std::string>& stops = {}) {
+    ninfer::StopPolicy policy;
+    for (const std::string& text : stops) { policy.strings.push_back({.text = text}); }
+    auto session = frontend.make_output_session(prompt, policy,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
+    // `cut`: the output limit ends the output, not the model.
+    if (!cut) { tokens.push_back(kEosId); }
     Turn turn;
     const auto commit = [&] {
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
@@ -485,10 +491,10 @@ Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
                 delta.text;
         }
     };
-    const auto budget = static_cast<std::uint32_t>(tokens.size() + 8);
+    auto budget = static_cast<std::uint32_t>(tokens.size() + (cut ? 0 : 8));
     if (streamed) {
         for (const ninfer::TokenId token : tokens) {
-            (void)session.preview_model(std::span(&token, 1), budget,
+            (void)session.preview_model(std::span(&token, 1), budget--,
                                         ninfer::FinishReason::OutputLimit);
             commit();
         }
@@ -550,6 +556,18 @@ void test_reasoning_closed() {
         const std::string closed = closed_after(direct, joined({{kModelId, kTextId}, bytes("Hi")}));
         expect(closed == "0011", "an answer without thinking closes at its first byte: " + closed);
     }
+}
+
+// Whether `grammar` admits `next` after `prefix`.
+bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
+            const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
+    auto state = grammar->fork();
+    try {
+        state->accept(prefix);
+    } catch (const std::exception&) { return false; }
+    std::vector<std::uint32_t> mask((kTokens + 31) / 32);
+    state->fill_masks(mask, {});
+    return (mask[next / 32] & (1U << (next % 32))) != 0;
 }
 
 void test_prompt_and_output() {
@@ -615,6 +633,76 @@ void test_prompt_and_output() {
     }
     const std::string call = R"({"name":"get_weather","args":{"city":"Paris","days":3}})";
     {
+        // A call that a text block writes in the XML notation of agent harnesses.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools      = frontend.prepare(std::move(input));
+        const std::string xml = "<function_calls>\n<invoke name=\"get_weather\">\n<parameter "
+                                "name=\"city\">Paris</parameter>\n<parameter name=\"days\">3"
+                                "</parameter>\n</invoke>\n</function_calls>";
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(
+                frontend, tools,
+                joined({{kModelId, kTextId}, bytes("Checking.\n" + xml), {kEndId}}), streamed);
+            expect(turn.content == "Checking." && turn.calls.size() == 1 &&
+                       turn.calls[0].name == "get_weather" &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "an XML call: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            // Beside a call of its own it is text.
+            turn = generate(frontend, tools,
+                            joined({{kModelId, kTextId},
+                                    bytes(xml),
+                                    {kEndId, kModelId},
+                                    bytes("get_weather"),
+                                    {kCallId},
+                                    bytes(call),
+                                    {kEndId}}),
+                            streamed);
+            expect(turn.content == xml && turn.calls.size() == 1,
+                   "an XML call beside a JSON one: [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+    }
+    {
+        // The openers of blocks inside a call and inside inline code are text.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        for (const bool streamed : {false, true}) {
+            const Turn turn = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Use `"),
+                                               {kThinkingId},
+                                               bytes("` or `"),
+                                               {kTextId},
+                                               bytes("`."),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(R"({"name":"get_weather","args":{"city":"a)"),
+                                               {kThinkingId},
+                                               bytes("b"),
+                                               {kTextId},
+                                               bytes(R"(c"}})"),
+                                               {kEndId}}),
+                                       streamed);
+            expect(turn.reasoning.empty() &&
+                       turn.content == "Use `<|content_thinking|>` or `<|content_text|>`." &&
+                       turn.calls.size() == 1 &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "a<|content_thinking|>b<|content_text|>c"}}),
+                   "shown block openers: [" + turn.reasoning + "] [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+        const Turn plain = generate(
+            frontend, prompt,
+            joined({{kModelId, kTextId}, bytes("Use `"), {kThinkingId}, bytes("`."), {kEndId}}),
+            false);
+        expect(plain.reasoning.empty() && plain.content == "Use `<|content_thinking|>`.",
+               "a shown opener without tools: [" + plain.reasoning + "] [" + plain.content + "]");
+    }
+    {
         // Calls after the reasoning and a text block: the text, the calls structured.
         auto input = user_prompt("Weather in Paris?");
         input.options.tool_jsons.push_back(kTool);
@@ -641,6 +729,65 @@ void test_prompt_and_output() {
                            Json({{"city", "Paris"}, {"days", 3}}) &&
                        turn.calls[1].arguments_json == "{}",
                    "tool call output: [" + turn.reasoning + "] [" + turn.content + "]");
+            // Markdown code ends with its block: a fence left open there quotes no later call.
+            const Turn open = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Run:\n```\nls"),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(call),
+                                               {kEndId}}),
+                                       streamed);
+            expect(open.content == "Run:\n```\nls" && open.calls.size() == 1,
+                   "a call block after an open fence: [" + open.content + "]");
+            const Turn shown = generate(frontend, tools,
+                                        joined({{kModelId, kTextId},
+                                                bytes("```\n"),
+                                                {kCallId},
+                                                bytes(call),
+                                                {kEndId},
+                                                bytes("\n```")}),
+                                        streamed);
+            expect(shown.content == "```\n" + std::string(fi::kInklingCallOpen) + call +
+                                        std::string(fi::kInklingEnd) + "\n```" &&
+                       shown.calls.empty(),
+                   "a call that the answer only shows: [" + shown.content + "]");
+            // A call without its block's end, or the last bracket of its JSON too, ends with its
+            // message: the next one keeps its own text and call.
+            for (const std::string& body : {call, call.substr(0, call.size() - 1)}) {
+                const Turn unclosed = generate(frontend, tools,
+                                               joined({{kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(body),
+                                                       {kModelId, kTextId},
+                                                       bytes("And"),
+                                                       {kEndId, kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(call),
+                                                       {kEndId}}),
+                                               streamed);
+                expect(unclosed.content == "And" && unclosed.calls.size() == 2 &&
+                           unclosed.calls[0].arguments_json == unclosed.calls[1].arguments_json,
+                       "a call that ends with its message: [" + unclosed.content + "] " +
+                           std::to_string(unclosed.calls.size()));
+            }
+            // The output limit right behind the call, or in the next header: a call.
+            for (const std::vector<ninfer::TokenId>& rest :
+                 {std::vector<ninfer::TokenId>{}, std::vector<ninfer::TokenId>{kModelId}}) {
+                const Turn cut = generate(frontend, tools,
+                                          joined({{kModelId, kTextId},
+                                                  bytes("```\n"),
+                                                  {kCallId},
+                                                  bytes(call),
+                                                  {kEndId},
+                                                  rest}),
+                                          streamed, true);
+                expect(cut.content == "```\n" && cut.calls.size() == 1,
+                       "a call block that the output limit follows: [" + cut.content + "]");
+            }
         }
     }
     {
@@ -689,20 +836,28 @@ void test_prompt_and_output() {
                "structured output admits headers and thinking, then the JSON");
         expect(!admits({kModelId}, kCallId), "structured output without tools admits no call");
     }
+    {
+        // A prompt that ends inside a text block (a last assistant message to continue, or a
+        // template that opens the block): the response starts at once and no block follows it.
+        ninfer::PromptInput input = user_prompt("Hi");
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::Assistant,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Here: "}}});
+        input.options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        const auto grammar =
+            frontend
+                .make_output_session(frontend.prepare(std::move(input)), {}, {}, {},
+                                     ninfer::StructuredOutputOptions{
+                                         .kind = ninfer::StructuredOutputKind::JsonObject})
+                .grammar_state();
+        expect(admits(grammar, {}, '{') && !admits(grammar, {}, kModelId) &&
+                   !admits(grammar, {}, 'x') && admits(grammar, {'{', '}'}, kEosId) &&
+                   !admits(grammar, {'{', '}'}, kModelId),
+               "structured output in a block the prompt opened starts with the JSON");
+    }
     test_call_grammars(frontend);
 }
 
-// Whether `grammar` admits `next` after `prefix`.
-bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
-            const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
-    auto state = grammar->fork();
-    try {
-        state->accept(prefix);
-    } catch (const std::exception&) { return false; }
-    std::vector<std::uint32_t> mask((kTokens + 31) / 32);
-    state->fill_masks(mask, {});
-    return (mask[next / 32] & (1U << (next % 32))) != 0;
-}
 
 const std::string kStrictTool =
     R"({"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false}}})";
@@ -791,11 +946,12 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
+// `ended`: the model ended the turn, not the output limit.
 fi::InklingToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                         std::string_view forced = {}) {
+                                         std::string_view forced = {}, bool ended = true) {
     fi::InklingToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(ended);
     streamed += terminal.content;
     return terminal;
 }
@@ -853,11 +1009,26 @@ void test_tool_calls() {
                        "repaired call arguments: " + terminal.tool_calls[0].arguments_json);
             }
         }
-        // The same JSON cut off before the model closed the call stays content: generation
-        // stopped, so its arguments may be incomplete.
         std::string streamed;
+        for (const std::string bare : {R"({"name":"get_weather","args":{city":"Oslo"}})",
+                                       R"({"name":"get_weather", "args": { city":"Oslo"})"}) {
+            // The opening quote of a declared parameter is supplied as well.
+            streamed.clear();
+            const auto terminal = run(open + bare + close, streamed);
+            expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                       terminal.tool_calls[0].arguments_json == R"({"city":"Oslo"})" &&
+                       terminal.diagnostics.recovered_call_count == 1,
+                   "a call without a name's opening quote is read: " + streamed);
+        }
+        const std::string other = open + R"({"name":"get_weather","args":{town":"Oslo"}})" + close;
+        streamed.clear();
+        expect(run(other, streamed).tool_calls.empty() && streamed == other,
+               "an undeclared name stays as written: " + streamed);
+        // The same JSON cut off at the output limit stays content: its arguments may be
+        // incomplete.
+        streamed.clear();
         const std::string cut = body.substr(0, body.size() - 1);
-        const auto terminal   = run(open + cut, streamed);
+        const auto terminal   = run(open + cut, streamed, {}, false);
         expect(terminal.tool_calls.empty() && streamed == open + cut,
                "a call cut off before its close is not repaired: " + streamed);
         // A complete call reads strictly, with no recovery recorded.
@@ -1033,11 +1204,39 @@ void test_image_prompt() {
     expect(refused, "a video is refused");
 }
 
+// --vision-min-merged enlarges a small picture; at low detail it keeps the release's size.
+void test_least_image_tokens() {
+    const auto frontend = inkling_frontend(true, 16384, 100);
+    for (const auto& [detail, side] :
+         {std::pair{ninfer::ImageDetail::Auto, 20}, std::pair{ninfer::ImageDetail::Low, 4}}) {
+        const std::string header = "P6\n64 64\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 64 * 64 * 3, 128);
+        ninfer::MessagePart picture;
+        picture.kind               = ninfer::MessagePartKind::Media;
+        picture.media.kind         = ninfer::MediaKind::Image;
+        picture.media.bytes        = std::move(ppm);
+        picture.media.media_type   = "image/x-portable-pixmap";
+        picture.media.source_name  = "small.ppm";
+        picture.media.image_detail = detail;
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {std::move(picture)}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        const auto counted         = frontend.count_tokens(input);
+        const auto prompt          = frontend.prepare(std::move(input));
+        const auto& data           = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+        const auto& grid           = data.vision_items.at(0).grid;
+        expect(grid.width == side && grid.height == side && counted == data.token_ids.size(),
+               "a small picture's grid is " + std::to_string(grid.width) + " x " +
+                   std::to_string(grid.height));
+    }
+}
+
 void test_thinking_control_and_loop() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
-    // Thinking budget triggers early-close control (<guidance><|end_message|>) and suppresses
-    // re-opening <|content_thinking|> until a non-thinking block opens.
+    // Thinking budget triggers early-close control (<guidance><|end_message|><|message_model|>) and
+    // suppresses re-opening <|content_thinking|> until a non-thinking block opens.
     {
         auto session = frontend.make_output_session(
             prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
@@ -1050,23 +1249,20 @@ void test_thinking_control_and_loop() {
                    decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
                "Inkling thinking budget requests ApplyTargetControl");
         const auto pending = session.pending_control_tokens();
-        expect(!pending.empty() && pending.back() == kEndId,
-               "Inkling thinking control span ends with <|end_message|>");
+        expect(pending.size() > 2 && pending[pending.size() - 2] == kEndId &&
+                   pending.back() == kModelId,
+               "Inkling's thinking control span ends the block and opens the next message");
         if (!pending.empty()) {
             const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
             (void)session.preview_control(control, 250);
             (void)session.commit_preview();
             const auto stats = session.thinking_stats();
             expect(session.reasoning_closed() && stats.applied &&
-                       stats.model_thinking_tokens == 4 && stats.injected_tokens == control.size() &&
+                       stats.model_thinking_tokens == 4 &&
+                       stats.injected_tokens == control.size() &&
                        session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
                    "Inkling control excludes injected tokens from model_thinking_tokens and bans "
-                   "<|content_thinking|>");
-            const auto header = std::vector<ninfer::TokenId>{kModelId};
-            (void)session.preview_model(header, 200, ninfer::FinishReason::OutputLimit);
-            (void)session.commit_preview();
-            expect(session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
-                   "Inkling keeps <|content_thinking|> banned inside next header");
+                   "<|content_thinking|> in the header it opened");
             const auto answer = joined({{kTextId}, bytes("OK"), {kEndId, kEosId}});
             (void)session.preview_model(answer, 199, ninfer::FinishReason::OutputLimit);
             const auto out = session.commit_preview();
@@ -1112,7 +1308,8 @@ void test_thinking_control_and_loop() {
                "Inkling answer now did not close the open thinking block");
         const auto pending = session.pending_control_tokens();
         const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
-        expect(!control.empty() && control.back() == kEndId,
+        expect(control.size() > 2 && control[control.size() - 2] == kEndId &&
+                   control.back() == kModelId,
                "Inkling answer now control span does not end the block");
         if (!control.empty()) {
             (void)session.preview_control(control, 252);
@@ -1165,6 +1362,26 @@ void test_thinking_control_and_loop() {
     }
 }
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = inkling_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({{kModelId, kThinkingId},
+                                               bytes("ab"),
+                                               {kEndId, kModelId, kTextId},
+                                               bytes("OK"),
+                                               {kEndId}})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "abOK", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
@@ -1175,9 +1392,11 @@ int main() {
         test_chat_template();
         test_prompt_and_output();
         test_reasoning_closed();
+        test_plain_text();
         test_tool_calls();
         test_image_processing();
         test_image_prompt();
+        test_least_image_tokens();
         test_thinking_control_and_loop();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

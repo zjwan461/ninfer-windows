@@ -35,6 +35,7 @@ struct HostValues {
 
     [[nodiscard]] float scalar_f32() const;
     [[nodiscard]] std::vector<std::int32_t> integers() const;
+    [[nodiscard]] std::vector<float> floats() const;
 };
 
 // Collects selected logical demands; neither physical object IDs nor whole-artifact profiles
@@ -68,6 +69,10 @@ public:
     // The object must already have a device demand, or be a selected piece, and admit the layout
     // (a piece by its own rows), and every consumer must read QuantLayout::RowSplitPanel.
     void panel_device(ObjectHandle object);
+    // Lets the objects of `parameter` be stored in column tiles (QuantLayout::ColumnTiles), which
+    // keep no row together: a model whose products read the tiles asks before it binds or selects
+    // them. The binder refuses that layout for every other object.
+    void read_column_tiles(std::string_view parameter);
     // Moves a device object into the arena's evictable tail. Ranked objects follow every resident
     // object; ascending rank places the highest rank at the arena end, which an eviction pool
     // borrows first. A repeated request keeps the highest rank.
@@ -79,11 +84,12 @@ public:
     // so the artifact is still validated in full and every consumer keeps reading one
     // MaterializedArtifact. Rank 0 is the default and the only rank a single-device load uses.
     void device_rank(ObjectHandle object, std::size_t rank);
-    // Materializes `selection` of a stored object as a device object of its own on `rank`, and
-    // returns its handle, which lies past the artifact's objects. The stored object gets no device
-    // demand from this. A tensor-parallel rank holds its pieces of the projections this way.
+    // Materializes `selection` of a stored object as a device object of its own on `rank`, or
+    // without one on the rank that device_rank names later (rank 0 by default), and returns its
+    // handle, which lies past the artifact's objects. The stored object gets no device demand from
+    // this. A tensor-parallel rank holds its pieces of the projections this way.
     [[nodiscard]] ObjectHandle select_device(ObjectHandle source, ObjectSelection selection,
-                                             std::size_t rank);
+                                             std::optional<std::size_t> rank);
     [[nodiscard]] bool selected(ObjectHandle object) const noexcept {
         return object.index >= demands_.size();
     }
@@ -120,6 +126,7 @@ private:
         std::optional<std::uint64_t> pinned_order;
         bool pinned_required = false; // some caller requires the object pinned
         bool mapped = false;
+        bool column_tiles = false; // read_column_tiles
         std::vector<std::byte> host_data;
     };
 
@@ -127,13 +134,14 @@ private:
         ObjectHandle source;
         ObjectSelection selection;
         WeightGeometry geometry;
-        std::size_t rank        = 0;
+        std::optional<std::size_t> rank;
         std::uint64_t alignment = 256;
         std::uint64_t tail      = 0;
         bool panel              = false;
     };
 
     [[nodiscard]] Selected& selected_entry(ObjectHandle object);
+    void check_layout(ObjectHandle object, std::string_view name) const;
 
     const Reader& reader_;
     std::vector<Demand> demands_;

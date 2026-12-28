@@ -24,21 +24,25 @@ seam and of its three earliest long anchors. The continuations still resident at
 written the same way. Pages are keyed by the prefix digest at their last token and by the execution
 profile, so an identical prefix is stored once, and the files survive restarts. Each artifact (and
 each [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter beside it) gets its own subdirectory and each KV format,
-stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget, split
-65/25/10 across Main KV, Backend KV and StateImages (85/15 without a backend); the least recently
-used page goes first. The files are sparse until written, and a torn page fails its CRC and reads as
+stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget
+of the running model and profile, split 65/25/10 across Main KV, Backend KV and StateImages (85/15
+without a backend); the least recently used page goes first. The files of other models and profiles
+under `DIR` neither count toward it nor are deleted: remove those you no longer need. The files are sparse until written, and a torn page fails its CRC and reads as
 a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
 Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
-With `--disk-kv-restore`, a request with no resident prefix looks for the longest frontier `E` on
-disk whose StateImage and KV chain match its own prompt, is admitted as reusing `E`, and has `[0, E)`
-copied into its sequence before prefill starts at `E`; under MTP the StateImage's hidden state
+With `--disk-kv-restore`, a request also looks for the longest frontier `E` on disk whose StateImage
+and KV chain match its own prompt. The plan prices it as a restore of that prefix from host memory
+and compares it with the prefixes still in memory, so a short one there does not hide a much longer
+one on disk. A request admitted on `E` has `[0, E)` copied into its sequence before prefill starts
+at `E`; under MTP the StateImage's hidden state
 extends the draft KV to `E`. A restore is abandoned after 8 seconds, and any miss or failure falls
 back to recomputing the prompt, so a result never depends on the disk contents. Restores read with
 eight threads and run on the engine thread, so other lanes pause during one; media prompts are never
-restored. Without the flag the tier only writes. Writes of an evicted owner during admission proceed
-a batch at a time between decode rounds; an owner released elsewhere is written within 20 seconds,
-and shutdown writes for at most 60.
+restored. Without the flag the tier only writes, and with `--no-disk-kv-write` it only restores: its
+files stay as they are. Writes of an evicted owner during admission proceed a batch at a time between
+decode rounds; an owner released elsewhere is written within 20 seconds, and shutdown writes for at
+most 60.
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory
@@ -46,6 +50,48 @@ through a DirectStorage queue, every page of a staging batch in flight at once, 
 from the mapped files. Each page is still checked against its CRC, and a batch that fails or does
 not complete within 10 seconds falls back to the mapped reads. This path has been checked to compile
 against Windows headers but has not been run.
+
+## The tokens of earlier replies
+
+The cache holds a reply as the tokens the model sampled. The next prompt brings that reply back as
+text, and a model can spell a text in other tokens than the tokenizer does: one such place would end
+the match there. In every family the server therefore keeps the sampled tokens of recent replies
+and gives them back to the prompt where the returned text is the same:
+
+- A reply counts as returned when the rendered conversation is the same from its start to the
+  end of a run of ordinary text (the reasoning, the answer or a call's arguments between two of the
+  model's marker tokens). An edit keeps the runs before it.
+- The prompt's text never changes. Everything else takes the tokenizer's tokens: edited or trimmed
+  text, a tool call whose JSON the client wrote again in another form, a reply another server
+  wrote.
+- Only the runs that differ from the tokenizer's are kept, in up to 16 MiB of host memory, the least
+  recently used going first. A restart or `POST /v1/cache/clear` empties it, so the first turn
+  after one can still read a reply again.
+- A prompt that fits the context only in the tokenizer's tokens takes those.
+- A reply with bytes that are not UTF-8 reaches the client with replacement characters, so its text
+  cannot match.
+- With `--no-prefix-reuse` a prompt takes the tokenizer's tokens only. So do the prompts of
+  `/completion` and `/v1/completions`.
+
+`sampled_tokens` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log) counts the prompt tokens taken this way.
+
+Eight two-turn chats a model on an RTX 5090 (575 W, Linux, CUDA 13.4), one request at a time:
+temperature 1, a fixed seed a chat, replies of up to 4,000 tokens, `preserve_thinking` on, and a
+second turn that returns the reply unchanged and asks for a summary. The columns compare release
+2026-12-22.4 with these tokens kept; both wrote the same first replies.
+
+| Artifact | Replies read again | Prompt tokens read in the second turns | Longest second prompt, ms |
+| --- | ---: | ---: | ---: |
+| Mistral 5 Nano MXFP4, host experts | 3 → 0 of 8 | 12,088 → 93 | 1,397 → 64 |
+| Inkling 2 Mini UD-IQ1_M | 4 → 0 of 8 | 13,349 → 106 | 508 → 49 |
+| Ternary Bonsai 2 27B | 5 → 1 of 8 | 16,830 → 4,232 | 515 → 513 |
+| Qwen4-35B-A3B UD-IQ1_S | 8 → 4 of 8 | 32,000 → 16,137 | 288 → 289 |
+| Gemma 4 26B-A4B QAT Q4_0 | 8 → 8 of 8 | 11,001 → 11,001 | 91 → 91 |
+
+Bonsai's remaining reply was cut at the token limit after a line break and spaces, which its
+template trims. Qwen4's four held bytes that are not UTF-8. Gemma's template leaves the thought
+block out of an earlier turn, so the prompt itself differs there; with thinking on all eight were
+read again as well (11,792 tokens before and after).
 
 ## Context cache of the other families
 
@@ -80,8 +126,8 @@ prompt takes 3.1 GiB on Gemma 4 31B. Where a chat request's
 last message ends, a sequence keeps a snapshot on the device instead of an image, which a repeat of
 the prompt resumes from, and so does the next turn when the template renders what followed
 differently; it goes to an image when another request takes the sequence. A next turn that keeps
-what the template put after that message resumes past it: Gemma 4, Flint and Inkling 2 take the
-sequence back to where the new prompt departs from what it read, when their sliding-window rings
+what the template put after that message resumes past it: Gemma 4, Flint, Inkling 2 and Muse Glimmer take
+the sequence back to where the new prompt departs from what it read, when their sliding-window rings
 still hold that position's window; DeepSeek-V4.1, whose images take about 1 KB a position, keeps an
 image where the last message ends and its snapshot where the prompt ends. Beyond that:
 
@@ -123,11 +169,18 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   30,464 instead of 11,162 and took 31.9 s instead of 49.3 s; the second, which keeps the image,
   took 48.7 s against 49.0 s.
 - **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
-  in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`;
-  without it they are dropped. A clean stop writes the images still only in host memory there too.
+  in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`, which
+  counts that directory only; without it they are dropped. A clean stop writes the images still only in host memory there too.
+  The files of the images that the next one would evict are written ahead, on a thread of their own,
+  so an eviction frees their pages without a wait. When several images leave at once and a file is
+  not ready, its write goes first and the eviction waits a second for it, or a second per GiB, and
+  then drops the image. A drive that the last file showed to be slower than that is not waited for,
+  and no older file makes room for one that would come too late. In a full tier the files of images
+  that host memory still holds give way first.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
-  it the tier only writes. Inkling 2 with a 400 MiB host budget: the
-  different question read its 320 MiB image back from disk, and its prompt took about 690 ms.
+  it the tier only writes, and with `--no-disk-kv-write` it only restores and its files stay as they
+  are. Inkling 2 with a 400 MiB host budget: the different question read its 320 MiB image back from
+  disk, and its prompt took about 690 ms.
 - **Prefix cache file.** With `--prefix-cache-file PATH` the server writes every image to `PATH` at
   a clean stop, the highest priority first, and reads them back at startup while the host budget
   holds them; a file another build wrote is not read. Inkling 2 after the probe above: 29 images in
@@ -159,15 +212,23 @@ different GPU kernels, model builds or speculative decoders numerically identica
 
 ### Shared pages
 
-With `--host-cache-sharing` (the default), concurrent Qwen4 and Flash-Next text requests can
-share a prefix even inside an unmarked message. The first request saves the state at the fork.
-While those pages are live, other sequences that restore the image refer to the same complete
-64-token KV pages, their scales and the target indexer's 16 [pooled keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page. This
-works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
-keys before the sequence writes to it. The incomplete index block, the MTP index, any page that
-MTP can still update, recurrent state and streamed device replicas stay private.
+Concurrent text requests of every family but Qwen3.5's core can share a prefix even inside an
+unmarked message: two prompts that wait at the same time and part after a whole prompt chunk or
+more both get a boundary at the last chunk's end before their fork. The first request saves the
+state there and the other goes on from it. Both compute in the same chunks as they would alone, so
+the sharing changes no text.
+
+Qwen4 and Flash-Next do this with `--host-cache-sharing` (the default), from 1,024 tokens on and at
+the fork itself. The option also shares the restored pages there. While those pages are live, other
+sequences that restore the image refer to the same complete 64-token KV pages, their scales and the
+target indexer's 16 [pooled
+keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page.
+This works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
+keys before the sequence writes to it. The incomplete index block, the MTP index, any page that MTP
+can still update, recurrent state and streamed device replicas stay private.
 `RuntimeStats::shared_kv_tokens` counts the duplicate positions avoided. Startup still reserves
-enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing.
+enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing in
+these families.
 
 An image starts with the append-only KV of its whole 1,024-token blocks, block after block, and a
 later image of the same conversation takes the 8 MiB pages that such blocks fill from the earlier

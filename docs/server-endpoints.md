@@ -31,6 +31,8 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](https://iamwavecut.github.io/ninfer-all/docs/completion.html#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
+| `POST /v1/decide` | AnyJev single and batch typed decisions with shared-prefix batching (see [AnyJev compatibility](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#anyjev-compatibility)) |
+| `GET /v1/stats` | AnyJev decision escalation counters (`decisions`, `escalated`, `cot_share`; `GET /stats` unchanged) |
 | `GET /models`, `POST /models/load\|unload\|sleep`, `GET /models/sse` | llama.cpp's router API: the catalog and its lifecycle (see [Several models](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router)) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
@@ -141,11 +143,11 @@ ready rather than treating an accepted TCP connection as a signal of readiness.
 
 After startup, a worker out-of-memory failure (and, with `--recover-invariant-failures`, a broken
 internal invariant) fails only the requests that were running or being admitted, waits for the
-device, releases and if necessary rebuilds the context cache, and keeps serving the queue. A
-Flash-Next model file read that fails (disk experts or n-gram rows) likewise fails only the running
-requests, with `unavailable`. Non-finite logits (a token the sampler cannot name) end only the
-request whose row produced them, with an HTTP 500 `numerical_failure` error or an error event on a
-started stream, and the other requests continue. A NaN that reaches a MoE router first (an
+device, releases and if necessary rebuilds the context cache, and keeps serving the queue. A read of
+the model's files that fails (disk experts, n-gram or Engram rows) likewise fails only the running
+requests, with `unavailable`, in every family that reads them while it serves. Non-finite logits (a
+token the sampler cannot name) end only the request whose row produced them, with an HTTP 500
+`numerical_failure` error or an error event on a started stream, and the other requests continue. A NaN that reaches a MoE router first (an
 overflowed hidden state) still selects distinct experts in range, so it travels on to the logits
 instead of faulting the device. When non-finite logits appear at the end of a prompt, a
 Qwen3.5-core model takes the out-of-memory recovery (nothing vouches for what that pass cached), and
@@ -192,9 +194,10 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
 - `capacity` is fixed once the Engine is ready. `max_admitted_requests` is
   `max_concurrency + max_pending_requests`, the ingress bound described in
   [Execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior); `kv_capacity_tokens` is the resolved page-aligned Main
-  KV pool and `kv_page_tokens` its page size. An Engine without KV pages (Gemma 4, Flint,
-  DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next; `kv_capacity_pages` 0) gives each sequence a cache
-  of `max_context` positions, so its `kv_capacity_tokens` is `max_context` times `max_concurrency`.
+  KV pool and `kv_page_tokens` its page size. An Engine without KV pages (every family but the
+  Qwen3.5-core models; `kv_capacity_pages` 0) gives each sequence a cache of `max_context` positions,
+  so its `kv_capacity_tokens` is `max_context` times `max_concurrency`. With `--kv-page-budget` such
+  a family reports the pool's pages here, but no occupied pages or tokens under `occupancy`.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
   Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
@@ -205,10 +208,12 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   fits.
 - `occupancy` reports current Main KV pages (and tokens), Device and Host StateImage slots, and Host
   KV bytes in use. Main KV occupancy includes retained reusable prefixes, which the resource planner
-  may evict under pressure, so a full pool does not by itself mean new requests will wait. Gemma 4,
-  Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
-  (`kv_capacity_pages` 0): their `device_main_kv_tokens` is the sum of their sequences' cached
-  lengths, a retained conversation's included, and their pages and StateImage slots stay 0.
+  may evict under pressure, so a full pool does not by itself mean new requests will wait. The
+  families other than the Qwen3.5-core models have StateImage slots of 0, and their
+  `device_main_kv_tokens` is the sum of their sequences' cached lengths, a retained conversation's
+  included. They keep their device KV without pages (`kv_capacity_pages` 0) unless
+  `--kv-page-budget` gives them a pool; `device_main_kv_pages` then counts the pages their sequences
+  hold, those granted to a request and not yet written included.
 - `counters` are monotonic since startup; derive rates by differencing two polls.
   `computed_prefill_tokens` excludes prefix-reused prompt tokens (reported separately in
   `reused_prompt_tokens`). `committed_decode_tokens` counts tokens committed by decode rounds and
@@ -244,7 +249,8 @@ Graphs, block tables and Host caches stay as they are. A resume maps fresh memor
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
 management on every device and cannot be combined with `--wddm-evictable-budget`. The other
-families have no suspend and refuse the flag at startup.
+families have no suspend and refuse the flag at startup, except where a
+[router](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router) gives it to all its models.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/models/qwen3.8-27b/suspend -d '{}'
@@ -261,8 +267,10 @@ without it requests fail with `503` and `GET /health` reports the server unavail
 resume (the device no longer has the memory, say) fails the requests waiting on it, leaves the
 model suspended with its state intact and reports `last_error`; the next request or `resume`
 retries. Session save, restore and erase resume the model first, under the same rule. Stopping a
-suspended server resumes it to save the prefix cache and the disk tier when `auto_resume` is set;
-otherwise it exits without saving what only the device held.
+suspended server, or unloading a sleeping model of a [router](https://iamwavecut.github.io/ninfer-all/docs/routing.html),
+writes the prefix cache file (`--prefix-cache-file`) from host memory and leaves the GPU alone. With
+the disk tier (`--disk-kv-path`) the stop resumes the model when `auto_resume` is set; otherwise it
+exits without saving what only the device held.
 
 | Option | Effect |
 |---|---|
@@ -353,8 +361,10 @@ that saved them.
 
 Errors: `409 slot_busy` while the slot or any context-cache transaction is in use (retry),
 `409 slot_session_mismatch` for a failed `if_digest`, `400 invalid_slot`, `invalid_action`,
-`invalid_filename`, and `400 slot_save_failed`/`slot_restore_failed` for a missing, corrupt or
-incompatible file or a slot with nothing to save. A failed restore leaves the slot empty.
+`invalid_filename`, `400 slot_save_failed`/`slot_restore_failed` for a missing, corrupt or
+incompatible file or a slot with nothing to save, and `503 service_unavailable` while the server
+stops or the model is suspended, or when the driver has no memory for the session's copy (retry).
+A failed restore leaves the slot empty.
 
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
 file, on a background thread, before an involuntary eviction destroys it, whether a request or
@@ -373,7 +383,7 @@ even a short session is a few hundred MB: a 39-token Qwen3.8-27B session takes 2
 
 `POST /v1/cache/clear` makes the model forget every earlier prompt: retained sessions, checkpoints
 and cached prefixes on the GPUs, in host memory and in the disk tier (`--disk-kv-path`), prepared
-images, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
+images, the tokens of earlier replies, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
 start. Saved session files, stored Responses and the weights stay, and so does the startup's reserved
 memory. The body is empty or `{}`, and `?model=` names one of several models. The answer is
 `{"model": ID, "cleared": true}`, or `409 cache_busy` while a request runs; requests that wait in
@@ -434,7 +444,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (every family but the Qwen3.5-core models, unless `--kv-page-budget` gives it a pool) has only `device_kv_tokens` and `host_kv_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |

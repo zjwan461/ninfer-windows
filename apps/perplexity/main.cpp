@@ -16,6 +16,7 @@
 #include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/prompt_route_options.h"
 #include "product/steering_options.h"
@@ -98,9 +99,11 @@ struct Options {
     bool embedding_q4                   = false;
     bool embedding_q6                   = false;
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    ninfer::ModelIo model_io                       = ninfer::ModelIo::Automatic;
     // LoRA adapters (at their scales) and control vectors the scored model runs with.
     ninfer::product::SteeringFlags steering;
-    // --iq1m-experts (scoring computes every row, so the prefill tail does not apply).
+    // --iq1m-experts and --bos-expert-guard (scoring computes every row, so the prefill tail does
+    // not apply).
     ninfer::product::PromptRouteFlags prompt_routes;
     bool mtp_experts_q4                 = false;
     bool gdn_state_fp16                 = false;
@@ -112,6 +115,8 @@ struct Options {
     bool prefill_a8                     = true;
     bool prefill_cublas                 = false;
     bool fast_prefill                   = false;
+    bool gguf_shared_scales             = false;
+    bool int4_w4a8                      = false;
     bool prefill_cublas_projections     = true;
     bool fast_prefill_kernel            = false;
     // NVFP4 W4A8 (int8 tensor cores): the family needs the model layer's admission flag, the same
@@ -145,18 +150,20 @@ std::string usage_text() {
            "       [--ngram-table PATH] [--ngram-residency disk|ram|ram-hot] [--ngram-lock]\n"
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
-           "       [--iq1m-experts matrix|vector]\n"
+           "       [--iq1m-experts matrix|vector] [--bos-expert-guard] (DeepSeek-V4.1-Flash-1214)\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
-           "                                    (LoopCD scores every token)\n"
+           "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every "
+           "token;\n"
+           "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
-           "       [--embedding-residency device|host]\n"
+           "       [--embedding-residency device|host] [--model-io auto|direct|buffered]\n"
            "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector FNAME[,...]] [--control-vector-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector-layer-range START END]   (Qwen3.5-core models)\n"
@@ -169,10 +176,14 @@ std::string usage_text() {
            "       [--prefill-cublas [--no-prefill-cublas-projections]] [--fast-prefill-kernel]\n"
            "       [--fast-prefill]    (the lossy prompt routes past the defaults; scoring runs\n"
            "        the prompt phase, so this is how their perplexity cost is measured)\n"
+           "       [--gguf-shared-scales]  (lossy: one activation scale per 128 values in the\n"
+           "        matrix products of GGUF weights)\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
            "        instead of W4A4; wins over --nvfp4-w4a8-int)\n"
+           "       [--int4-w4a8]       (packed INT4 weights with INT8 activations, one scale a\n"
+           "        token, as the release was trained)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
@@ -283,7 +294,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                             "int8, "
                             "fp8, rk8v4, rk4v4, "
                             "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 or mxfp8 "
-                            "(Inkling 2)");
+                            "(Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
             }
         } else if (option == "--qsa-indexer-dtype") {
             const auto dtype =
@@ -300,6 +311,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.embedding_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "embedding-q6",
                                                    [&](bool on) { out.embedding_q6 = on; })) {
+        } else if (option == "--model-io") {
+            out.model_io = ninfer::product::parse_model_io(value("--model-io"));
         } else if (option == "--embedding-residency") {
             const std::string residency(value("--embedding-residency"));
             if (residency == "device") {
@@ -310,9 +323,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 throw std::invalid_argument("--embedding-residency must be device or host");
             }
         } else if (ninfer::product::switch_option(option, "mtp-experts-q4",
-                                                   [&](bool on) { out.mtp_experts_q4 = on; })) {
+                                                  [&](bool on) { out.mtp_experts_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "gdn-state-fp16",
-                                                   [&](bool on) { out.gdn_state_fp16 = on; })) {
+                                                  [&](bool on) { out.gdn_state_fp16 = on; })) {
         } else if (option == "--devices") {
             const std::string list(value("--devices"));
             std::size_t begin = 0;
@@ -323,7 +336,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 begin = end + 1;
             }
         } else if (ninfer::product::switch_option(option, "tensor-parallel",
-                                                   [&](bool on) { out.tensor_parallel = on; })) {
+                                                  [&](bool on) { out.tensor_parallel = on; })) {
         } else if (option == "--tensor-split") {
             out.tensor_split = ninfer::product::parse_tensor_split(value("--tensor-split"));
         } else if (option == "--tensor-attention") {
@@ -339,7 +352,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.tensor_parallel_prompt_partials = ninfer::product::parse_tensor_parallel_partials(
                 value("--tensor-parallel-prompt-partials"));
         } else if (ninfer::product::switch_option(option, "invariant-attention",
-                                                   [&](bool on) { out.invariant_attention = on; })) {
+                                                  [&](bool on) { out.invariant_attention = on; })) {
         } else if (option == "--expert-residency") {
             const std::string residency(value("--expert-residency"));
             if (residency == "device") {
@@ -367,12 +380,12 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_loop_kv_option(
-                       option, out.loop_kv, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_loop_depth_option(
-                       option, out.loop_depth, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_kv_option(option, out.loop_kv,
+                                                         [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_depth_option(option, out.loop_depth,
+                                                            [&] { return value(option.data()); })) {
         } else if (ninfer::product::switch_option(option, "rope-yarn",
-                                                   [&](bool on) { out.rope_yarn = on; })) {
+                                                  [&](bool on) { out.rope_yarn = on; })) {
         } else if (option == "--rope-yarn-factor") {
             out.rope_yarn_factor =
                 ninfer::product::parse_rope_yarn_factor(value("--rope-yarn-factor"));
@@ -384,15 +397,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 ninfer::product::parse_rope_scaling_original_context(
                     value("--rope-scaling-original-context"));
         } else if (ninfer::product::switch_option(option, "mlp-a8-decode",
-                                                   [&](bool on) { out.mlp_a8_decode = on; })) {
+                                                  [&](bool on) { out.mlp_a8_decode = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-a8",
-                                                   [&](bool on) { out.prefill_a8 = on; })) {
+                                                  [&](bool on) { out.prefill_a8 = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas",
-                                                   [&](bool on) { out.prefill_cublas = on; })) {
+                                                  [&](bool on) { out.prefill_cublas = on; })) {
         } else if (ninfer::product::switch_option(option, "fast-prefill",
-                                                   [&](bool on) { out.fast_prefill = on; })) {
-        } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
-                                                   [&](bool on) { out.prefill_cublas_projections = on; })) {
+                                                  [&](bool on) { out.fast_prefill = on; })) {
+        } else if (ninfer::product::switch_option(option, "int4-w4a8",
+                                                  [&](bool on) { out.int4_w4a8 = on; })) {
+        } else if (ninfer::product::switch_option(option, "gguf-shared-scales",
+                                                  [&](bool on) { out.gguf_shared_scales = on; })) {
+        } else if (ninfer::product::switch_option(
+                       option, "prefill-cublas-projections",
+                       [&](bool on) { out.prefill_cublas_projections = on; })) {
         } else if (option == "--log-level") {
             out.log_level = ninfer::product::parse_log_level(value("--log-level"));
         } else {
@@ -577,6 +595,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.embedding_q4     = options.embedding_q4;
     engine_options.embedding_q6     = options.embedding_q6;
     engine_options.embedding_residency = options.embedding_residency;
+    engine_options.model_io                          = options.model_io;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
     engine_options.mtp_experts_q4   = options.mtp_experts_q4;
@@ -589,6 +608,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_a8       = options.prefill_a8;
     engine_options.prefill_cublas   = options.prefill_cublas;
     engine_options.fast_prefill     = options.fast_prefill;
+    engine_options.gguf_shared_scales = options.gguf_shared_scales;
+    engine_options.int4_w4a8          = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
@@ -776,6 +797,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"rope_scaling_factor", options.rope_scaling_factor},
           {"rope_scaling_original_context", options.rope_scaling_original_context},
           {"fast_prefill", options.fast_prefill},
+          {"prefill_cublas", options.prefill_cublas},
+          {"prefill_cublas_projections", options.prefill_cublas_projections},
+          {"gguf_shared_scales", options.gguf_shared_scales},
+          {"int4_w4a8", options.int4_w4a8},
           {"fast_prefill_kernel", options.fast_prefill_kernel},
           {"stride_tokens", options.disjoint ? options.context : options.stride},
           {"windows", options.disjoint ? "disjoint" : "sliding"},
@@ -791,7 +816,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
                                                          : nlohmann::json("auto")},
           {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)},
-          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)}}},
+          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)},
+          {"loop_halt_threshold", options.loop_depth.halt_threshold
+                                      ? nlohmann::json(*options.loop_depth.halt_threshold)
+                                      : nlohmann::json("auto")}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},

@@ -4,15 +4,19 @@
 #include "core/tensor_parallel.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/pinned_block.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -61,14 +65,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
-        throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
-                                    "over several with --tensor-parallel");
-    }
-    if (options.tensor_parallel && (hybrid.dma_share || hybrid.cpu_threads != 0)) {
-        throw std::invalid_argument("--tensor-parallel divides Mistral 5's experts over the "
-                                    "devices, every device holding or copying its own (no "
-                                    "--expert-dma-share or --expert-cpu-threads)");
+    const bool pipeline = !options.tensor_parallel && device.size() > 1;
+    if (options.tensor_parallel ? device.size() < 2 : device.size() > 2) {
+        throw std::invalid_argument("Mistral 5 runs on one GPU, in pipeline stages on two, or "
+                                    "divides its routed experts over several with "
+                                    "--tensor-parallel");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
@@ -120,7 +121,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "a profile for --expert-placement hot");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
     const auto& proposal = reader.directory().component("text").proposal;
     const bool draft_head =
@@ -139,41 +140,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // each layer's experts by their routes.
     std::vector<double> split;
     models::ExpertRouteCounts counts;
-    if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
-        split = options.tensor_split;
-        if (split.empty()) {
-            split = models::default_expert_split(
-                reader,
-                [&](std::string_view name) {
-                    if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
-                    if (name.starts_with("mtp/")) { return mtp; }
-                    return name.starts_with("text/") &&
-                           !(host_embedding && name == "text/tok_embeddings/weight");
-                },
-                [](std::string_view name) {
-                    return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
-                },
-                rank_free_bytes(device), rank_copy_bandwidth(device));
-        }
-        if (hot) {
-            const std::string layout =
-                reader.directory().component("text").config.at("hybrid_layer_pattern");
-            const auto layers = std::size_t(std::count(layout.begin(), layout.end(), 'E'));
-            const std::vector<std::size_t> widths(layers, experts);
-            counts = models::placement_profile(hybrid.routing_profile, reader.artifact_id(),
-                                               "mistral5", widths,
-                                               reader.directory().expert_counts);
-        }
-    }
-    auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      hybrid.locked_bytes, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts);
-    device.synchronize();
-    materialize.complete();
-    const auto free_bytes = [] {
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        return free;
+    const auto loaded = [&](std::string_view name) {
+        if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
+        if (name.starts_with("mtp/")) { return mtp; }
+        return name.starts_with("text/") &&
+               !(host_embedding && name == "text/tok_embeddings/weight");
+    };
+    const auto routed = [](std::string_view name) {
+        return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
     };
     const auto cells =
         options.enable_vision
@@ -181,6 +155,122 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                   {3025U, options.max_context,
                    options.vision_max_merged_tokens ? options.vision_max_merged_tokens : 3025U})
             : 0U;
+    MatrixRanks ranks;
+    std::vector<std::uint32_t> stage_layers;
+    if (pipeline) { stage_layers = options.stage_layers; }
+    if (options.tensor_parallel ? options.expert_residency != ExpertResidency::Device
+                                : pipeline && stage_layers.empty()) {
+        const std::string layout =
+            reader.directory().component("text").config.at("hybrid_layer_pattern");
+        const auto attention = std::uint64_t(std::ranges::count(layout, '*'));
+        // A sealed cache takes less than the exact rows.
+        const int row = row_layout(form == KvForm::Index ? KvForm::Exact : form).bytes;
+        // Beside an automatic expert cache the attention caches grow with their sequences, which
+        // may share the room of one (Options::share_context). A page pool holds every layer's.
+        const std::uint64_t pool = std::uint64_t(options.kv_page_budget_mib) << 20;
+        const std::uint64_t copies =
+            pool ? 0
+            : options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes
+                ? options.max_concurrency
+                : 1;
+        const std::uint64_t drafter =
+            mtp ? copies * row_layout(KvForm::Bf16).bytes * options.max_context : 0;
+        const std::uint64_t layer = copies * row * options.max_context;
+        const std::uint64_t fixed = pool + options.expert_cache_bytes.value_or(0);
+        // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
+        // the branches' and a verification's.
+        const std::uint64_t states = options.max_concurrency * (options.structured_output ? 3 : 2) +
+                                     1 + (mtp || spec.lookup_ngram ? 15 : 0);
+        // Images: the tower's activations, every sequence's embeddings and, streamed, two blocks'
+        // matrices at a time.
+        const std::string tower = "vision/vision_encoder/transformer/layers/";
+        std::uint64_t vision    = 0;
+        if (options.enable_vision) {
+            vision =
+                vision_activation_bytes(cells) +
+                std::uint64_t(options.max_concurrency) * cells *
+                    reader.directory().component("text").config.at("dim").get<std::uint64_t>() *
+                    sizeof(std::uint16_t);
+            if (stream_vision) {
+                vision += 2 * models::stored_bytes(reader, [&](std::string_view name) {
+                              return name.starts_with(tower + "0/");
+                          });
+            }
+        }
+        const auto held = [&](std::string_view name) {
+            if (name == "proposal/head") { return mtp && draft_head; }
+            if (name.starts_with("vision/")) {
+                return options.enable_vision && !(stream_vision && name.starts_with(tower));
+            }
+            return loaded(name) && !routed(name);
+        };
+        const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
+        if (pipeline) {
+            const auto recurrent_layers = std::uint64_t(std::ranges::count(layout, 'M'));
+            stage_layers = default_stage_layers(reader, held, options.expert_residency,
+                                                {.attention_bytes = layer,
+                                                 .recurrent_bytes = recurrent / recurrent_layers,
+                                                 .first_bytes     = drafter + vision,
+                                                 .every_bytes     = fixed},
+                                                rank_free_bytes(device));
+        } else {
+            const std::vector<double>& shares = options.tensor_split;
+            const double share =
+                shares.empty() ? 1.0 / double(device.size())
+                               : shares[0] / std::accumulate(shares.begin(), shares.end(), 0.0);
+            ranks = place_matrices(reader, held, rank_free_bytes(device),
+                                   attention * layer + drafter + fixed + recurrent + vision, share);
+        }
+        // Flash's drafts do not pay where its first device is this short of memory: over two RTX
+        // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
+        // 44.6 and 76.5 s (the MTP block takes the room of their spans), those of 3,700 6.5 and
+        // 6.8 s, and replies ran at 12.0 to 12.7 and 11.5 to 13.3 tok/s. The Engine starts again
+        // without the drafts it chose.
+        if (mtp && options.speculative.automatic && ranks.moved() &&
+            reader.directory().component("text").config.at("dim") == Flash::hidden) {
+            throw DeviceMemoryExhausted("the first device lacks the memory for Flash's matrices");
+        }
+    }
+    if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
+        split = options.tensor_split;
+        if (split.empty()) {
+            split = models::default_expert_split(reader, loaded, routed, rank_free_bytes(device),
+                                                 rank_copy_bandwidth(device),
+                                                 options.first_device_reserve_bytes);
+        }
+        if (hot) {
+            const std::string layout =
+                reader.directory().component("text").config.at("hybrid_layer_pattern");
+            const auto layers = std::size_t(std::count(layout.begin(), layout.end(), 'E'));
+            const std::vector<std::size_t> widths(layers, experts);
+            counts = models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(),
+                                               "mistral5", widths,
+                                               reader.directory().expert_counts);
+        }
+    }
+    const models::ExpertPinning pinning = models::expert_pinning(options);
+    auto model =
+        load(reader, options.artifact_path, options.expert_residency,
+             {.files_after_bytes  = hybrid.host_bytes,
+              .later_pins_bytes   = pinning.later_pins_bytes,
+              .locked_after_bytes = hybrid.locked_bytes},
+             pinning, mtp, draft_head, options.enable_vision, stream_vision, host_embedding, device,
+             &options.startup_observer, split, counts, ranks, stage_layers);
+    device.synchronize();
+    materialize.complete();
+    // --lora: the adapters' directions for the executor, and what the frontend resolves a
+    // request's `lora` scales and cache identity from.
+    std::optional<models::mistral5::LoadedLora> lora;
+    std::shared_ptr<const models::qwen3_5::Steering> steering;
+    if (!options.lora_adapters.empty()) {
+        lora.emplace(models::mistral5::load_lora(options.lora_adapters, *model));
+        steering = std::make_shared<const models::qwen3_5::Steering>(lora->steering);
+    }
+    const auto free_bytes = [] {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return free;
+    };
     StartupPhaseScope front(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Mistral5Instance>(Mistral5Instance{
         .model    = nullptr,
@@ -192,7 +282,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .media_cache_bytes        = options.media_cache_bytes,
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
-                                 .vision_max_merged_tokens = cells}),
+                                 .vision_max_merged_tokens = cells,
+                                 .vision_min_merged_tokens = options.vision_min_merged_tokens,
+                                 .thinking_budget_message  = options.thinking_budget_message,
+                                 .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
         .free_after_weights = free_bytes(),
@@ -203,14 +296,33 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
+    run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                           "Mistral 5");
+    run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                      "Mistral 5")
+                            .rows;
+    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
+    // many each request's drafts are worth.
+    const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
+    run.trail_rows             = verification_rows(run.sequences, widest);
+    if (run.sequences > 1 && widest != 0) {
+        // With device experts on four RTX 3090 rounds of sixteen rows decoded file edits at 485,
+        // 513 and 547 tok/s for three, four and eight clients against 447, 456 and 458 with eight
+        // rows, code of eight at 494 against 468 and the rest within 1.3%. Host and disk experts
+        // keep eight: every row brings experts that the GPU's cache may lack.
+        run.shared_rows = model->banks.empty() ? Executor::kMaxSharedRows : 8;
+        run.trail_rows =
+            std::max(run.trail_rows, std::min(run.shared_rows - 2, run.sequences * widest));
+    }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
-    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.cuda_graphs  = resolve_cuda_graphs(options);
+    // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
+    // no memory that a prompt call takes only where it is free.
+    run.wide_spans =
+        options.first_device_reserve_bytes != std::numeric_limits<std::uint64_t>::max();
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
@@ -224,25 +336,51 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
     run.fast_prefill              = options.fast_prefill;
+    if (lora) {
+        run.lora = std::make_shared<const models::mistral5::Lora>(std::move(lora->edits));
+        instance->default_lora =
+            models::qwen3_5::resolve_lora_scales(lora->steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(lora->steering, instance->default_lora);
+    }
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
-        run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
+        run.profile = models::expert_profile(hybrid.routing_profile, reader.base_artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
-    // Experts on the GPU take chunks of up to 8192 tokens: each expert then multiplies four times
-    // the rows a launch. Host and disk experts keep 2048, whose routes size the transfer buffers
-    // that would otherwise come out of the expert cache.
-    const std::uint32_t widest = model->banks.empty() ? 8192U : 2048U;
-    const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
+    // A prompt takes chunks of up to 8192 tokens, so each expert multiplies four times the rows of a
+    // 2048-token chunk a launch, and every expert placement computes the same bits. Beside an elastic
+    // cache of host or disk experts, a chunk wider than 2048 tokens borrows its workspace from the
+    // cache while it runs. RTX 5090, host experts, no drafts, a 64,000-token prompt: the first token
+    // after 5.79 instead of 6.77 s. --prefill-chunk takes up to 8192.
+    const auto ceiling = std::min({8192U, options.prefill_chunk ? options.prefill_chunk : 8192U,
                                    std::max(256U, options.max_context)});
-    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-        run.prefill_chunk = chunk;
-        try {
-            instance->executor = std::make_unique<Executor>(*model, device, run);
-            break;
-        } catch (const DeviceMemoryExhausted&) {
-            if (chunk <= 256) { throw; }
+    // Where the sequences' growing caches do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's
+    // sequences share their sparse-attention KV: a request waits for the rows of its prompt and
+    // output. Drafts the Engine chose go first (Engine::construct). A KV page pool
+    // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (run.share_context = false;; run.share_context = true) {
+        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+            run.prefill_chunk = chunk;
+            try {
+                instance->executor = std::make_unique<Executor>(*model, device, run);
+                break;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (chunk > 256) { continue; }
+                if (run.share_context || chosen_drafts || run.sequences < 2 ||
+                    model->banks.empty() || options.expert_cache_bytes ||
+                    options.kv_page_budget_mib) {
+                    throw;
+                }
+                unshared = error.what();
+                break;
+            }
         }
+        if (instance->executor) { break; }
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -252,19 +390,39 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     instance->free_after_startup = free_bytes();
     const auto memory            = instance->executor->memory();
     const auto step              = instance->executor->prompt_step();
-    const std::string spans =
-        step > run.prefill_chunk ? " layer by layer in spans of " + std::to_string(step) : "";
+    const std::string spans = step == run.prefill_chunk ? ""
+                              : pipeline
+                                  ? " on each device at once in steps of " + std::to_string(step)
+                                  : " layer by layer in spans of " + std::to_string(step);
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
         "Mistral 5, %u sequences, %u prompt rows%s, %.0f MiB state%s, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (pipeline) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5: pipeline stages of %u and %u layers%s",
+                           model->stages.stage_layers(0), model->stages.stage_layers(1),
+                           options.stage_layers.empty() ? " (--stage-layers sets them)" : "");
+    }
+    if (run.trail_rows) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",
+                           run.trail_rows, double(memory.trail_bytes) / 1048576);
+    }
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5: %u sequences of %u positions do not fit (%s); they share "
+                           "the attention caches of %u positions, and a request waits for the rows "
+                           "of its prompt and output",
+                           run.sequences, run.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "
-                           "artifact's files%s",
-                           double(stored.pinned_bytes) / 1048576,
+                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stored.pinned_or_files_bytes) / 1048576,
                            double(stored.files_bytes) / 1048576,
                            pinned_block_end_note(stored).c_str());
     }
@@ -274,6 +432,24 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            "streamed through a %.0f MiB window",
                            double(memory.vision_pinned_bytes) / 1048576,
                            double(memory.vision_window_bytes) / 1048576);
+    }
+    if (const auto& lora = instance->executor->options().lora) {
+        for (std::uint32_t id = 0; id < lora->adapters; ++id) {
+            std::size_t directions = 0, sites = 0;
+            for (const auto& layer : lora->sites) {
+                for (const models::mistral5::LoraSite& site : layer) {
+                    const auto count = std::size_t(std::count(
+                        lora->owners.begin() + site.first,
+                        lora->owners.begin() + site.first + site.count, std::int32_t(id)));
+                    directions += count;
+                    sites += count != 0 ? 1 : 0;
+                }
+            }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: LoRA adapter %u removes %zu directions at %zu sites, "
+                               "scale %g unless a request chooses",
+                               id, directions, sites, double(instance->default_lora[id]));
+        }
     }
     if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
         std::string list;
@@ -296,6 +472,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            : hot                 ? " a layer, the most routed first, each device's "
                                                    "on that device"
                                                  : ", each device's on that device");
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            const auto mlps = std::ranges::count(ranks.mlp, int(r));
+            if (!mlps && ranks.head != int(r)) { continue; }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: device %zu holds the MLP matrices of %zu blocks%s, for "
+                               "which the first device lacks the memory",
+                               r, std::size_t(mlps),
+                               ranks.head == int(r) ? " and the output matrix" : "");
+        }
     }
     if (!model->banks.empty()) {
         const auto cpu = instance->executor->expert_cpu_description();

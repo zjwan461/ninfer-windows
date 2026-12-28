@@ -108,7 +108,22 @@ void causal_attention_prompt_fp8_attention_launch_for(const Tensor& q, const Ten
         if (taken) { return; }
     }
     with_shape_set([&]<bool TuringShapes>() {
-        using Shape       = CausalPromptFp8Shape<TuringShapes>;
+        using Shape = CausalPromptFp8Shape<TuringShapes>;
+        if constexpr (!TuringShapes) {
+            if (causal_prompt_takes_wide_rows(tokens, q.ne[1], Shape::Br, kCausalPromptQuant64Br,
+                                              kCausalPromptFp8WidePercent)) {
+                const auto kernel = causal_attention_prompt_fp8_64_kernel<Geometry, Metadata>;
+                raise_dynamic_shared_memory(kernel, kCausalPromptFp8Quant64SmemBytes);
+                const dim3 grid(static_cast<unsigned>(div_up(tokens, kCausalPromptQuant64Br)),
+                                static_cast<unsigned>(q.ne[1]), 1u);
+                kernel<<<grid, kCausalPromptQuant64Threads, kCausalPromptFp8Quant64SmemBytes,
+                         stream>>>(static_cast<const __nv_bfloat16*>(q.data), cache_k_ptr,
+                                   cache_v_ptr, k_scale_ptr, v_scale_ptr, metadata,
+                                   static_cast<const std::int32_t*>(positions.data), scale,
+                                   static_cast<__nv_bfloat16*>(out.data), tokens);
+                return;
+            }
+        }
         const auto kernel = causal_attention_prompt_fp8_kernel<Geometry, Metadata, TuringShapes>;
         raise_dynamic_shared_memory(kernel, Shape::SmemBytes);
         const dim3 grid(static_cast<unsigned>(div_up(tokens, Shape::Br)),
@@ -129,7 +144,7 @@ void causal_attention_prompt_fp8_attention_dispatch(const Tensor& q, const Tenso
                                                     std::uint32_t max_visible_keys,
                                                     WorkspaceArena& workspace, Tensor& out,
                                                     bool fast, cudaStream_t stream) {
-    with_causal_query_geometry(q.ne[1], [&]<typename Geometry>() {
+    with_causal_geometry(q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         causal_attention_prompt_fp8_attention_launch_for<Geometry>(
             q, positions, scale, cache, metadata, valid, max_visible_keys, workspace, out, fast,
             stream);

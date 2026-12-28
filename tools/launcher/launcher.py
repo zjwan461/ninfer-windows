@@ -340,8 +340,7 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             )
 
         argv = config.build_argv(values)
-        # 上游按“服务进程的工作目录”解析 ini 里的相对路径；仓库根符合它的约定。
-        # --config 本身已在 build_argv 里绝对化，两条路径都不会依赖 cwd。
+        # 服务进程的工作目录用仓库根（上游资料/相对文件按它定位）。
         engine_dir = str(config.REPO_ROOT)
         store.update_settings({"last_values": values})
         snapshot = await manager.start(argv, engine_dir, host, port)

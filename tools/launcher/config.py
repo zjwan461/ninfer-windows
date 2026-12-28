@@ -499,10 +499,6 @@ FIELDS: tuple[Field, ...] = (
         placeholder="默认 0 = 自动",
     ),
     Field(
-        "config", "model", "启动配置文件（--config）", kind="path", cli="--config",
-        help="INI/JSON；后出现的文件与命令行覆盖先前的，文件里的 model 可指定 artifact",
-    ),
-    Field(
         "kv_resident", "capacity", "稀疏注意力常驻 KV（--kv-resident）", kind="text",
         cli="--kv-resident", placeholder="N / all / auto",
         help="Qwen4/Flash-Next：每层稀疏注意力在 GPU 上保留多少位置的 KV，超出部分留 pinned RAM 给专家腾显存",
@@ -1201,22 +1197,6 @@ def normalize_custom_args(raw: Any) -> tuple[list[dict[str, str]], list[str]]:
     return rows, errors
 
 
-def resolve_config_path(path: str) -> str:
-    """``--config`` 一律给绝对路径。
-
-    launcher 用引擎二进制所在目录当工作目录起服务进程，相对路径在那边解析不到；
-    相对仓库根的写法（configs/*.ini）按仓库根解析，其余原样返回。
-    """
-
-    if not path:
-        return path
-    candidate = Path(path)
-    if candidate.is_absolute():
-        return str(candidate)
-    rooted = REPO_ROOT / candidate
-    return str(rooted) if rooted.exists() else str(candidate)
-
-
 def build_argv(values: dict[str, Any], engine_binary: str | None = None) -> list[str]:
     """参数字典 → 完整 argv（不含 shell 引号）。"""
 
@@ -1247,8 +1227,6 @@ def build_argv(values: dict[str, Any], engine_binary: str | None = None) -> list
             argv.extend([fld.cli or "", format_number(number)])
         else:
             text = str(value).strip()
-            if fld.cli == "--config":
-                text = resolve_config_path(text)
             argv.extend([fld.cli or "", text])
     # 自定义参数行：原样追加，顺序与界面一致。
     rows, _ = normalize_custom_args(values.get("custom_args"))
@@ -1416,17 +1394,6 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
             return None
 
     concurrency = as_int("max_concurrency")
-    # 引擎按行解析 ini，带 UTF-8 BOM 时会把 BOM 当成参数名并拒绝启动。
-    config_path = str(values.get("config") or "").strip()
-    if config_path:
-        candidate = Path(config_path) if Path(config_path).is_absolute() else REPO_ROOT / config_path
-        try:
-            if candidate.is_file() and candidate.read_bytes()[:3] == b"\xef\xbb\xbf":
-                errors.append(
-                    f"配置文件 {config_path} 带 UTF-8 BOM，引擎会拒绝启动；请另存为 UTF-8 without BOM"
-                )
-        except OSError:
-            pass
     # --kv-capacity auto 在 now 引擎里会把显存填到只剩 --kv-headroom-mib（默认 1 GiB）；
     # 老引擎的 auto 还会把 KV 上限卡在 max_context × max_concurrency。单并发时两者差很多。
     if str(values.get("kv_capacity") or "") == "auto" and concurrency == 1 and not is_set(
@@ -2100,7 +2067,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             "qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer",
             min_vram_gb=32,
             adaptive_mtp=True,
-            config="configs/qwen4-35b-a3b-iq4xs.ini",
             default_max_tokens=2048,
             draft_min_p=0.6,
             draft_tokens=7,
@@ -2121,7 +2087,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             "qwen4-35b-a3b-q4v-ninfer-v3.ninfer",
             min_vram_gb=32,
             adaptive_mtp=True,
-            config="configs/qwen4-35b-a3b-4080s-vision.ini",
             default_max_tokens=2048,
             draft_min_p=0.6,
             draft_tokens=7,

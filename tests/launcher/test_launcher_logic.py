@@ -106,7 +106,7 @@ def test_uncensored_presets_use_entry_paths_and_vram_tiers(presets):
         assert values["vision"] is True and values["spec"] == "mtp", name
         assert values["ngram_residency"] == "ram", name
         assert values["expert_residency"] == "device", name
-        assert not values["config"], name
+        assert "config" not in values, name
         assert values["kv_headroom_mib"] == 1024 and values["prefill_chunk"] == 1024, name
 
 
@@ -135,29 +135,23 @@ def test_suggest_preset_skips_other_architectures():
     assert config.suggest_preset(gpu(), entries) == "any"
 
 
-def test_validate_rejects_a_bom_prefixed_config(tmp_path):
-    bom_config = tmp_path / "bom.ini"
-    bom_config.write_bytes(b"\xef\xbb\xbfmodel = x.ninfer\n")
-    values = config.default_values(None)
-    values["config"] = str(bom_config)
-    errors, _ = config.validate(config.normalize(values)[0])
-    assert any("BOM" in error for error in errors)
-
-
-def test_validate_clean_config_passes(tmp_path):
-    clean = tmp_path / "clean.ini"
-    clean.write_bytes(b"model = x.ninfer\n")
+def test_launcher_no_longer_exposes_a_config_file_field(tmp_path):
+    assert "config" not in config.FIELD_BY_KEY
     model = tmp_path / "x.ninfer"
     model.write_bytes(b"")
     # The CI runner has no build tree, so default_engine_binary() finds nothing and validate()
-    # would report a missing engine. Pin one so the test only exercises the config check.
+    # would report a missing engine. Pin one so the test only exercises the minimal setup.
     engine = tmp_path / "ninfer-serve.exe"
     engine.write_bytes(b"")
     values = config.default_values(None)
     values["engine_binary"] = str(engine)
-    values["config"] = str(clean)
     values["artifact"] = str(model)
-    errors, _ = config.validate(config.normalize(values)[0])
+    # A stale "config" key from an old profile is dropped and never reaches the command line.
+    values["config"] = str(tmp_path / "ignored.ini")
+    normalized = config.normalize(values)[0]
+    assert "config" not in normalized
+    assert "--config" not in config.build_argv(normalized)
+    errors, _ = config.validate(normalized)
     assert errors == []
 
 

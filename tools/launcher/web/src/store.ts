@@ -884,12 +884,17 @@ export async function sendChat(): Promise<void> {
   chatTimer = setInterval(() => {
     state.chat.elapsed = Math.floor((Date.now() - state.chat.startedAt) / 1000);
   }, 500);
-  // Show the user's message right away; the server persists it and returns the full history.
-  state.chat.messages.push({ role: "user", content: text, pending: true });
+  // Show the user's message right away, plus a live assistant bubble that the SSE events fill in.
+  const userMsg: any = reactive({ role: "user", content: text, pending: true });
+  state.chat.messages.push(userMsg);
+  // reactive proxies, so every SSE delta re-renders the live bubble.
+  const live: any = reactive({ role: "assistant", content: "", reasoning: "", steps: [], streaming: true });
+  state.chat.messages.push(live);
   state.chat.draft = "";
   try {
-    const result = await api("/api/chat/send", {
+    const response = await fetch("/api/chat/send", {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         content: text,
         tools: state.chat.tools,
@@ -897,10 +902,68 @@ export async function sendChat(): Promise<void> {
         temperature: Number(state.chat.temperature),
       }),
     });
-    state.chat.messages = result.messages || [];
-    state.chat.status = "";
+    if (!response.ok) {
+      let detail: any = null;
+      try { detail = await response.json(); } catch { /* not JSON */ }
+      const message = detail && detail.detail && detail.detail.errors
+        ? detail.detail.errors.join("\n")
+        : `请求失败（HTTP ${response.status}）`;
+      throw new Error(message);
+    }
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finished = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        for (const line of block.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const raw = trimmed.slice(5).trim();
+          if (!raw) continue;
+          let event: any;
+          try { event = JSON.parse(raw); } catch { continue; }
+          if (userMsg.pending) userMsg.pending = false;
+          if (event.type === "reasoning") {
+            live.reasoning += String(event.delta || "");
+            if (state.chat.status !== "思考中…") state.chat.status = "思考中…";
+          } else if (event.type === "content") {
+            live.content += String(event.delta || "");
+            state.chat.status = "生成中…";
+          } else if (event.type === "round") {
+            state.chat.status = event.round > 1 ? `第 ${event.round} 轮…` : "思考中…";
+          } else if (event.type === "tool_call") {
+            live.steps.push(reactive({
+              tool: event.tool, args: event.args || {}, result_preview: "", ms: 0, running: true,
+            }));
+            state.chat.status = `调用工具 ${event.tool}…`;
+          } else if (event.type === "tool_result") {
+            const step = [...live.steps].reverse().find((s: any) => s.running && s.tool === event.tool);
+            if (step) {
+              step.result_preview = String(event.result_preview || "");
+              step.ms = event.ms || 0;
+              step.running = false;
+            }
+            state.chat.status = "生成中…";
+          } else if (event.type === "done") {
+            state.chat.messages = event.messages || [];
+            state.chat.status = "";
+            finished = true;
+          } else if (event.type === "error") {
+            throw new Error(String(event.error || "对话失败"));
+          }
+        }
+      }
+    }
+    if (!finished) throw new Error("连接提前结束");
   } catch (error: any) {
-    state.chat.messages = state.chat.messages.filter((m: any) => !m.pending);
+    state.chat.messages = state.chat.messages.filter((m: any) => m !== live && m !== userMsg);
     state.chat.draft = text;
     state.chat.status = "失败";
     state.chat.error = error.message;

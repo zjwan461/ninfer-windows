@@ -109,17 +109,28 @@ start-launcher.bat
 | 配置 | 按组生成的参数表单（常规项直出、高级项折叠）、档案管理、命令行预览、校验结果 |
 | 下载 | 从 Hugging Face（或镜像）拉取 `.ninfer` 产物：内置官方清单、自定义 `owner/name`、断点续传、进度/速度/剩余时间、完成后一键设为当前模型 |
 | 日志 | serve 实时日志（SSE）+ 启动器事件，关键词过滤、暂停、下载 |
-| 对话 | 单会话 Agent：多轮对话、思考可折叠、工具调用轨迹（只读：serve 状态、指标、日志、本地模型、下载目录）、`timings`；历史保存到 `chat/session.json`，刷新/重启后恢复；可清空 |
+| 对话 | 单会话 Agent：SSE 流式显示思考与正文、可折叠的思考过程、工具调用轨迹（只读：serve 状态、指标、日志、本地模型、下载目录）、`timings`；历史保存到 `chat/session.json`，刷新/重启后恢复；可清空 |
 
 启动前会显示**完整命令行预览**；未填写的参数不会出现在命令行里，交给 serve 用自己的缺省值。
 
 ## 对话（Agent）
 
-「对话」页把消息发给运行中的 serve（OpenAI 兼容 `/v1/chat/completions`，一次性请求），并
+「对话」页把消息发给运行中的 serve（OpenAI 兼容 `/v1/chat/completions`，`stream: true`），并
 在模型返回 `tool_calls` 时调用本进程的**只读**工具：`launcher_status`、`launcher_metrics`、
 `launcher_logs`、`launcher_models`、`launcher_catalog`，最多 6 轮；serve 不支持 `tools` 时自动
-退回普通单轮对话。单会话历史保存在 launcher 数据目录的 `chat/session.json`（原子写，保留最近
-200 条；发给模型的是最近 30 条、8 万字符以内），刷新页面或重启 launcher 后自动恢复。
+退回普通单轮对话。`POST /api/chat/send` 以 SSE（`text/event-stream`）返回：
+
+| 事件 | 含义 |
+|---|---|
+| `round` | 开始新一轮请求（`round`、`tools`） |
+| `reasoning` / `content` | 思考或正文的增量（`delta`） |
+| `tool_call` / `tool_result` | 工具调用开始（`tool`、`args`）与结束（`result_preview`、`ms`） |
+| `error` | 本轮失败（`error`） |
+| `done` | 最终历史与助手消息（`messages`、`message`，含思考、工具轨迹、`timings`） |
+
+`GET /api/chat/history` 读取历史，`POST /api/chat/clear` 清空。单会话历史保存在 launcher 数据
+目录的 `chat/session.json`（原子写，保留最近 200 条；发给模型的是最近 30 条、8 万字符以内），
+刷新页面或重启 launcher 后自动恢复。
 
 ## 下载模型
 

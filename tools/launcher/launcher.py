@@ -549,8 +549,8 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         return chat_history.public()
 
     @app.post("/api/chat/send")
-    async def chat_send(body: ChatSendBody) -> dict[str, Any]:
-        """One user turn: the agent loop runs against serve and the conversation is persisted."""
+    async def chat_send(body: ChatSendBody) -> StreamingResponse:
+        """One user turn streamed as SSE: round / reasoning / content / tool events, then done."""
 
         if not (body.content or "").strip():
             raise HTTPException(status_code=400, detail={"errors": ["消息不能为空"]})
@@ -558,29 +558,124 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             raise HTTPException(status_code=409, detail={"errors": ["serve 尚未就绪，无法对话"]})
         model_id = await _resolve_model_id(manager)
         url = f"http://{manager.host}:{manager.port}/v1/chat/completions"
+        use_tools = body.tools
 
-        async def chat(request: dict[str, Any]) -> dict[str, Any]:
+        async def chat(request: dict[str, Any], emit: Any = None) -> dict[str, Any]:
             import httpx
 
-            payload = {"model": model_id, "stream": False, **request}
+            payload = {"model": model_id, "stream": True, **request}
+            content = ""
+            reasoning = ""
+            calls: dict[int, dict[str, Any]] = {}
+            timings: Any = None
+
+            async def send(event: dict[str, Any]) -> None:
+                if emit is not None:
+                    maybe = emit(event)
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+
+            async def consume(fragment: dict[str, Any]) -> None:
+                nonlocal content, reasoning
+                text = fragment.get("content")
+                if isinstance(text, str) and text:
+                    content += text
+                    await send({"type": "content", "delta": text})
+                think = fragment.get("reasoning_content") or fragment.get("reasoning")
+                if isinstance(think, str) and think:
+                    reasoning += think
+                    await send({"type": "reasoning", "delta": think})
+                for position, part in enumerate(fragment.get("tool_calls") or []):
+                    if not isinstance(part, dict):
+                        continue
+                    raw_index = part.get("index")
+                    index = int(raw_index) if raw_index is not None else position
+                    slot = calls.setdefault(
+                        index,
+                        {"id": None, "type": "function",
+                         "function": {"name": "", "arguments": ""}},
+                    )
+                    if part.get("type"):
+                        slot["type"] = str(part["type"])
+                    if part.get("id"):
+                        slot["id"] = part["id"]
+                    function = part.get("function") or {}
+                    if function.get("name"):
+                        slot["function"]["name"] = str(function["name"])
+                    if function.get("arguments"):
+                        slot["function"]["arguments"] += str(function["arguments"])
+
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
-                    response = await client.post(url, json=payload)
+                    async with client.stream("POST", url, json=payload) as response:
+                        if response.status_code != 200:
+                            detail = (await response.aread()).decode("utf-8", "replace")[:2000]
+                            rejected = (
+                                use_tools
+                                and response.status_code in (400, 422)
+                                and "tool" in detail.lower()
+                            )
+                            raise agent.ChatError(
+                                f"HTTP {response.status_code}: {detail}", tools_rejected=rejected)
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw:
+                                continue
+                            if raw == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if chunk.get("timings") is not None:
+                                timings = chunk["timings"]
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = choices[0] or {}
+                            await consume(choice.get("delta") or {})
+                            message = choice.get("message")
+                            if isinstance(message, dict):
+                                # Some servers send the whole message in the final chunk instead of
+                                # deltas; only take the fields that were not streamed already.
+                                fallback: dict[str, Any] = {}
+                                if not content and message.get("content"):
+                                    fallback["content"] = message["content"]
+                                if not reasoning and (
+                                    message.get("reasoning_content") or message.get("reasoning")
+                                ):
+                                    fallback["reasoning_content"] = (
+                                        message.get("reasoning_content") or message.get("reasoning"))
+                                if not calls and message.get("tool_calls"):
+                                    fallback["tool_calls"] = message["tool_calls"]
+                                if fallback:
+                                    await consume(fallback)
+            except agent.ChatError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 raise agent.ChatError(f"请求失败：{exc}") from exc
-            if response.status_code != 200:
-                detail = response.text[:2000]
-                rejected = (
-                    body.tools
-                    and response.status_code in (400, 422)
-                    and "tool" in detail.lower()
-                )
-                raise agent.ChatError(
-                    f"HTTP {response.status_code}: {detail}", tools_rejected=rejected)
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise agent.ChatError(f"serve 返回了无法解析的响应：{exc}") from exc
+
+            tool_calls: list[dict[str, Any]] = []
+            for k in sorted(calls):
+                slot = calls[k]
+                if not (slot.get("function") or {}).get("name"):
+                    continue
+                # The serve requires `type: "function"` on every forwarded tool call, and the
+                # assistant message must carry matching ids for the following tool results.
+                slot["type"] = slot.get("type") or "function"
+                slot["id"] = slot.get("id") or f"call_{len(tool_calls) + 1}"
+                tool_calls.append(slot)
+            message: dict[str, Any] = {"role": "assistant", "content": content}
+            if reasoning:
+                message["reasoning_content"] = reasoning
+            if tool_calls:
+                message["tool_calls"] = tool_calls
+            result: dict[str, Any] = {"choices": [{"message": message}]}
+            if timings is not None:
+                result["timings"] = timings
+            return result
 
         context = agent.ToolContext(
             manager=manager,
@@ -588,25 +683,54 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             gpu=process.read_gpu,
             models_roots=store.settings.get("models_roots") or [],
         )
-        async with chat_lock:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        async def emit_event(event: dict[str, Any]) -> None:
+            await queue.put(event)
+
+        async def run_turn() -> None:
+            async with chat_lock:
+                try:
+                    message = await agent.run_agent(
+                        chat_history,
+                        body.content,
+                        chat=chat,
+                        ctx=context,
+                        use_tools=body.tools,
+                        max_tokens=body.max_tokens,
+                        temperature=body.temperature,
+                        max_rounds=body.max_rounds,
+                        on_event=emit_event,
+                    )
+                except agent.ChatError as exc:
+                    await queue.put({"type": "error", "error": str(exc)})
+                    return
+                except ValueError as exc:
+                    await queue.put({"type": "error", "error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    await queue.put({"type": "error", "error": f"内部错误：{exc}"})
+                    return
+                result = chat_history.public()
+                await queue.put({
+                    "type": "done", "messages": result["messages"], "message": message})
+
+        task = asyncio.create_task(run_turn())
+
+        async def relay() -> AsyncIterator[bytes]:
             try:
-                assistant_message = await agent.run_agent(
-                    chat_history,
-                    body.content,
-                    chat=chat,
-                    ctx=context,
-                    use_tools=body.tools,
-                    max_tokens=body.max_tokens,
-                    temperature=body.temperature,
-                    max_rounds=body.max_rounds,
-                )
-            except agent.ChatError as exc:
-                raise HTTPException(status_code=502, detail={"errors": [str(exc)]}) from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail={"errors": [str(exc)]}) from exc
-            result = chat_history.public()
-            result["message"] = assistant_message
-            return result
+                while True:
+                    event = await queue.get()
+                    yield _sse(event)
+                    if event.get("type") in ("done", "error"):
+                        break
+            finally:
+                # Let the turn finish so the conversation is persisted even if the browser went away.
+                if not task.done():
+                    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+        return StreamingResponse(relay(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache"})
 
     # ------------------------------------------------------------- 档案
     @app.get("/api/profiles")

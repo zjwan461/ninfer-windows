@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, nextTick, ref } from "vue";
+import { computed, onMounted, nextTick, ref } from "vue";
 import { state, sendChat, clearChat } from "../store";
 import { fmtNum } from "../api";
 import { useStickyScroll } from "../useStickyScroll";
@@ -7,8 +7,22 @@ import { useStickyScroll } from "../useStickyScroll";
 const listEl = ref<HTMLElement | null>(null);
 const openSteps = ref<Record<string, boolean>>({});
 const openThink = ref<Record<string, boolean>>({});
+// The list grows without its length changing while a message streams (deltas append to the last
+// assistant bubble), so follow on content sizes and tool-step state too.
+const followKey = computed(() => {
+  const list = state.chat.messages;
+  const last: any = list[list.length - 1];
+  return [
+    list.length,
+    state.chat.sending ? 1 : 0,
+    last ? String(last.content || "").length : 0,
+    last ? String(last.reasoning || "").length : 0,
+    last && last.steps ? last.steps.length : 0,
+    last && last.steps ? last.steps.filter((s: any) => s.running).length : 0,
+  ].join(":");
+});
 const { follow, onScroll, resume, scrollToBottom } = useStickyScroll(
-  listEl, () => state.chat.messages.length + (state.chat.sending ? 1 : 0));
+  listEl, () => followKey.value);
 
 function timingsOf(msg: any): any {
   return msg && msg.timings ? msg.timings : null;
@@ -55,7 +69,7 @@ onMounted(async () => {
                :disabled="state.chat.sending" style="width: 6em" />
       </label>
       <span class="grow"></span>
-      <span v-if="state.chat.sending" class="muted small">已等待 {{ state.chat.elapsed }} s</span>
+      <span v-if="state.chat.sending" class="muted small">{{ state.chat.status || "思考中…" }} · {{ state.chat.elapsed }} s</span>
       <span v-else-if="state.chat.status" class="muted small">{{ state.chat.status }}</span>
       <button class="btn btn-mini" :disabled="!state.chat.messages.length || state.chat.sending" @click="clearChat">清空对话</button>
     </div>
@@ -83,23 +97,28 @@ onMounted(async () => {
             <span v-if="msg.pending" class="muted small"> · 发送中…</span>
           </div>
           <template v-if="msg.role === 'assistant'">
-            <details v-if="msg.reasoning" class="chat-think" :open="openThink[msg.id]">
+            <details v-if="msg.reasoning" class="chat-think" :open="msg.streaming ? true : openThink[msg.id]">
               <summary>思考过程</summary>
               <pre class="code">{{ msg.reasoning }}</pre>
             </details>
             <div v-if="msg.steps && msg.steps.length" class="chat-steps">
-              <details v-for="(step, i) in msg.steps" :key="i" class="chat-step" :open="openSteps[msg.id + ':' + i]">
+              <details v-for="(step, i) in msg.steps" :key="i" class="chat-step" :open="msg.streaming ? true : openSteps[msg.id + ':' + i]">
                 <summary>
                   工具调用 #{{ Number(i) + 1 }}：<span class="mono">{{ step.tool }}</span>
-                  <span class="muted small">{{ step.ms }} ms</span>
+                  <span v-if="step.running" class="muted small">执行中…</span>
+                  <span v-else class="muted small">{{ step.ms }} ms</span>
                 </summary>
                 <div class="muted small">参数</div>
                 <pre class="code">{{ stepArgs(step.args) }}</pre>
-                <div class="muted small">结果（摘要）</div>
-                <pre class="code">{{ step.result_preview }}</pre>
+                <template v-if="!step.running">
+                  <div class="muted small">结果（摘要）</div>
+                  <pre class="code">{{ step.result_preview }}</pre>
+                </template>
               </details>
             </div>
-            <pre class="code chat-content">{{ msg.content || "（空回答）" }}</pre>
+            <pre v-if="msg.content" class="code chat-content">{{ msg.content }}</pre>
+            <pre v-else-if="!msg.streaming" class="code chat-content">（空回答）</pre>
+            <div v-else class="chat-pending">正在生成…</div>
             <div v-if="timingsOf(msg)" class="stat-grid chat-timings">
               <div>
                 <div class="k">prefill</div>
@@ -122,10 +141,6 @@ onMounted(async () => {
           <pre v-else class="code chat-content">{{ msg.content }}</pre>
         </div>
       </template>
-      <div v-if="state.chat.sending" class="chat-msg assistant">
-        <div class="chat-role">助手</div>
-        <div class="chat-pending">思考中… {{ state.chat.elapsed }} s（需要工具调用时会有几轮请求）</div>
-      </div>
     </div>
     <div v-if="state.chat.error" class="chat-error">{{ state.chat.error }}</div>
     <div class="chat-input">

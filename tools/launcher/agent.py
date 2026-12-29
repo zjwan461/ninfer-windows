@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import threading
@@ -347,6 +348,15 @@ async def call_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) -> A
 
 
 ChatCall = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+EventSink = Callable[[dict[str, Any]], Any]
+
+
+async def _emit(sink: EventSink | None, event: dict[str, Any]) -> None:
+    if sink is None:
+        return
+    result = sink(event)
+    if inspect.isawaitable(result):
+        await result
 
 
 async def run_agent(
@@ -359,6 +369,7 @@ async def run_agent(
     max_tokens: int = 1024,
     temperature: float | None = None,
     max_rounds: int = MAX_ROUNDS,
+    on_event: EventSink | None = None,
 ) -> dict[str, Any]:
     """Run one user turn: append it, loop through tool calls, append and return the reply."""
 
@@ -375,19 +386,21 @@ async def run_agent(
     timings: Any = None
 
     for index in range(rounds):
+        await _emit(on_event, {"type": "round", "round": index + 1, "tools": tools_enabled})
         request: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens}
         if temperature is not None and temperature >= 0:
             request["temperature"] = temperature
         if tools_enabled:
             request["tools"] = TOOL_SPECS
         try:
-            response = await chat(request)
+            response = await chat(request, on_event)
         except ChatError as exc:
             if tools_enabled and index == 0 and exc.tools_rejected:
                 # The serve build does not accept `tools`: fall back to a plain chat completion.
                 tools_enabled = False
                 try:
-                    response = await chat({k: v for k, v in request.items() if k != "tools"})
+                    response = await chat(
+                        {k: v for k, v in request.items() if k != "tools"}, on_event)
                 except ChatError as retry_exc:
                     raise retry_exc from exc
             else:
@@ -414,6 +427,7 @@ async def run_agent(
                 arguments = {}
             if not isinstance(arguments, dict):
                 arguments = {}
+            await _emit(on_event, {"type": "tool_call", "tool": name, "args": arguments})
             started = time.time()
             result = await call_tool(ctx, name, arguments)
             elapsed_ms = round((time.time() - started) * 1000, 1)
@@ -423,6 +437,10 @@ async def run_agent(
                 "args": arguments,
                 "result_preview": _truncate(payload, STEP_PREVIEW_CHARS),
                 "ms": elapsed_ms,
+            })
+            await _emit(on_event, {
+                "type": "tool_result", "tool": name,
+                "result_preview": steps[-1]["result_preview"], "ms": elapsed_ms,
             })
             messages.append({
                 "role": "tool",

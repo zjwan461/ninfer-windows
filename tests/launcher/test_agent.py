@@ -18,13 +18,15 @@ class FakeChat:
         self.responses = list(responses)
         self.requests: list[dict] = []
 
-    async def __call__(self, request):
+    async def __call__(self, request, emit=None):
         self.requests.append(request)
         if not self.responses:
             raise AssertionError("unexpected extra chat round")
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
+        if callable(item):
+            return await item(emit)
         return item
 
 
@@ -164,6 +166,36 @@ def test_run_agent_stops_at_the_round_limit(tmp_path: Path) -> None:
     assert message["content"]
 
 
+def test_run_agent_emits_round_and_stream_events(tmp_path: Path) -> None:
+    history = agent.ChatHistory(tmp_path)
+    events: list[dict] = []
+
+    async def streaming_answer(emit):
+        await emit({"type": "reasoning", "delta": "想"})
+        await emit({"type": "content", "delta": "你好"})
+        return response_with_text("你好", reasoning="想")
+
+    fake = FakeChat([
+        response_with_tool("launcher_status", {}),
+        streaming_answer,
+    ])
+
+    async def sink(event):
+        events.append(event)
+
+    async def scenario():
+        return await agent.run_agent(
+            history, "hi", chat=fake, ctx=agent.ToolContext(), on_event=sink)
+
+    message = asyncio.run(scenario())
+    types = [event["type"] for event in events]
+    assert types.count("round") == 2
+    assert "tool_call" in types and "tool_result" in types
+    assert "reasoning" in types and "content" in types
+    assert events[-1] == {"type": "content", "delta": "你好"}
+    assert message["content"] == "你好"
+
+
 def test_tools_read_the_context() -> None:
     ctx = agent.ToolContext(
         manager=SimpleNamespace(
@@ -199,6 +231,9 @@ def test_chat_endpoints_persist_history(tmp_path: Path, monkeypatch) -> None:
     app.state.manager.state = "ready"
 
     async def fake_run_agent(history, content, **kwargs):
+        sink = kwargs.get("on_event")
+        if sink is not None:
+            await sink({"type": "content", "delta": "reply:"})
         history.append({"role": "user", "content": content})
         return history.append({"role": "assistant", "content": "reply:" + content})
 
@@ -207,10 +242,106 @@ def test_chat_endpoints_persist_history(tmp_path: Path, monkeypatch) -> None:
     assert client.get("/api/chat/history").json()["messages"] == []
     result = client.post("/api/chat/send", json={"content": "hi"})
     assert result.status_code == 200, result.text
-    payload = result.json()
+    events = [json.loads(line[5:]) for line in result.text.splitlines() if line.startswith("data:")]
+    assert events[-1]["type"] == "done"
+    assert [event["type"] for event in events] == ["content", "done"]
+    payload = events[-1]
     assert [m["content"] for m in payload["messages"]] == ["hi", "reply:hi"]
     assert payload["message"]["content"] == "reply:hi"
     assert [m["content"] for m in client.get("/api/chat/history").json()["messages"]] == ["hi", "reply:hi"]
     assert agent.ChatHistory(tmp_path).messages[-1]["content"] == "reply:hi"
     assert client.post("/api/chat/clear").json()["messages"] == []
     assert client.post("/api/chat/send", json={"content": "  "}).status_code == 400
+
+
+def test_chat_send_reassembles_streamed_tool_calls(tmp_path: Path, monkeypatch) -> None:
+    """The SSE deltas rebuilt into tool_calls must be accepted on the following request round."""
+
+    import httpx
+    from fastapi.testclient import TestClient
+    from tools.launcher import launcher as launcher_app
+
+    store = config.Store(home=tmp_path)
+    app = launcher_app.build_app(store, 8199)
+    app.state.manager.state = "ready"
+    requests: list[dict] = []
+
+    class FakeResponse:
+        def __init__(self, *, lines=None, payload=None) -> None:
+            self.status_code = 200
+            self._lines = lines or []
+            self._payload = payload
+
+        async def aread(self) -> bytes:
+            return b""
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+        def json(self):
+            return self._payload
+
+    rounds = [
+        [
+            'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,'
+            '"id":"call_abc","function":{"name":"launcher_status","arguments":"{}"}}]}}]}',
+            "data: [DONE]",
+        ],
+        [
+            'data: {"choices":[{"delta":{"reasoning_content":"thinking "}}]}',
+            'data: {"choices":[{"delta":{"content":"final "}}]}',
+            'data: {"choices":[{"delta":{"content":"answer"}}],"timings":{"prompt_per_second":12.5}}',
+            "data: [DONE]",
+        ],
+    ]
+
+    class FakeStream:
+        def __init__(self, response: FakeResponse) -> None:
+            self.response = response
+
+        async def __aenter__(self) -> FakeResponse:
+            return self.response
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+        async def get(self, url: str) -> FakeResponse:
+            return FakeResponse(payload={"data": [{"id": "test-model"}]})
+
+        def stream(self, method: str, url: str, json=None) -> FakeStream:
+            requests.append(json)
+            return FakeStream(FakeResponse(lines=rounds[len(requests) - 1]))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    client = TestClient(app)
+    result = client.post("/api/chat/send", json={"content": "状态？", "tools": True})
+    assert result.status_code == 200, result.text
+    events = [json.loads(line[5:]) for line in result.text.splitlines() if line.startswith("data:")]
+    types = [event["type"] for event in events]
+    assert "tool_call" in types and "tool_result" in types
+    assert types[-2:] == ["content", "done"]
+    assert [event["type"] for event in events if event["type"] in ("reasoning", "content")] == [
+        "reasoning", "content", "content"]
+
+    first, second = requests
+    assert first["stream"] is True and first["tools"]
+    call = [m for m in second["messages"] if m.get("tool_calls")][0]["tool_calls"][0]
+    assert call["type"] == "function" and call["id"] == "call_abc"
+    assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"]
+    assert second["messages"][3]["tool_call_id"] == "call_abc"
+    done = events[-1]
+    assert done["message"]["content"] == "final answer"
+    assert done["message"]["reasoning"] == "thinking "
+    assert done["message"]["steps"][0]["tool"] == "launcher_status"
+    assert done["message"]["timings"]["prompt_per_second"] == 12.5

@@ -14,6 +14,8 @@
   --blue-soft: rgba(43, 184, 255, 0.12);
   --amber: #f0b64a;
   --amber-soft: rgba(240, 182, 74, 0.12);
+  --reasoning: #b3a9ea;
+  --reasoning-dim: #8d84c4;
   --red: #f26d6d;
   --red-soft: rgba(242, 109, 109, 0.12);
   --radius: 12px;
@@ -363,8 +365,9 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 .chat-content { white-space: pre-wrap; }
 .chat-msg.user .chat-content { background: #0f1b26; border-color: #1f3347; }
 .chat-think { border: 1px dashed var(--border); border-radius: var(--radius-sm); padding: 4px 8px; }
-.chat-think summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.chat-think summary { cursor: pointer; color: var(--reasoning-dim); font-size: 12px; }
 .chat-think pre.code { margin: 4px 0 6px; max-height: 240px; }
+.chat-think pre.chat-reasoning { color: var(--reasoning); }
 .chat-steps { display: flex; flex-direction: column; gap: 6px; }
 .chat-step {
   border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 4px 8px;

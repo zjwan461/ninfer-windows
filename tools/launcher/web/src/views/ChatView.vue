@@ -3,6 +3,7 @@ import { computed, onMounted, nextTick, ref } from "vue";
 import { state, sendChat, clearChat } from "../store";
 import { fmtNum } from "../api";
 import { useStickyScroll } from "../useStickyScroll";
+import StickyPre from "../components/StickyPre.vue";
 
 const listEl = ref<HTMLElement | null>(null);
 const openSteps = ref<Record<string, boolean>>({});
@@ -99,7 +100,7 @@ onMounted(async () => {
           <template v-if="msg.role === 'assistant'">
             <details v-if="msg.reasoning" class="chat-think" :open="msg.streaming ? true : openThink[msg.id]">
               <summary>思考过程</summary>
-              <pre class="code">{{ msg.reasoning }}</pre>
+              <StickyPre :text="msg.reasoning" class="chat-reasoning" />
             </details>
             <div v-if="msg.steps && msg.steps.length" class="chat-steps">
               <details v-for="(step, i) in msg.steps" :key="i" class="chat-step" :open="msg.streaming ? true : openSteps[msg.id + ':' + i]">

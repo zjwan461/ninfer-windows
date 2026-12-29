@@ -71,7 +71,11 @@ def test_presets_are_selected_by_architecture_and_vram_not_card_models(presets):
         for card in ("4080s", "4090", "5060ti", "4090d"):
             assert card not in lowered, f"{name!r} still names a card model"
     for preset in presets:
-        assert preset.get("min_vram_gb") in (16, 24, 32, 48, None), preset["name"]
+        # The upstream configs state their own card requirement (8 GB Neutrino-2, 12 GB Loyal 6GB,
+        # 48 GB Edge0, 96 GB Mistral 5 Flash ...); the fork's hand-written presets keep the
+        # 16/24/32/48 tiers. A positive tier is what the hardware filter and suggestion use.
+        tier = preset.get("min_vram_gb")
+        assert tier is None or (isinstance(tier, int) and tier >= 8), preset["name"]
         assert preset.get("arch") in (None, "sm89", "sm120a"), preset["name"]
         assert preset["values"].get("artifact"), preset["name"]
 
@@ -114,6 +118,36 @@ def test_every_preset_carries_its_own_engine_choice(presets):
     # Presets leave the engine empty on purpose; the launcher resolves it per architecture.
     for preset in presets:
         assert not str(preset["values"].get("engine_binary") or "").strip(), preset["name"]
+
+
+def test_upstream_catalog_covers_every_engine_model(presets):
+    from tools.launcher import upstream_catalog
+
+    by_name = {preset["name"]: preset for preset in presets}
+    models = [entry for entry in upstream_catalog.CATALOG if entry["preset"]]
+    assert len(models) == len(upstream_catalog.PRESETS) == 80
+    for entry in upstream_catalog.CATALOG:
+        assert entry["repo"] and entry["filename"] and entry["size_gb"] > 0, entry["label"]
+        if entry["preset"]:
+            preset = by_name[entry["preset"]]
+            assert Path(preset["values"]["artifact"]).name == entry["filename"], entry["label"]
+            assert preset["group"] == entry["group"], entry["label"]
+
+    qwen4 = by_name["Qwen4-35B-A3B UD-IQ4_XS（≥24 GB）"]
+    values = qwen4["values"]
+    assert qwen4["min_vram_gb"] == 24 and qwen4["group"] == "Qwen4-35B-A3B"
+    assert values["max_context"] == 262144 and values["kv_dtype"] == "int8"
+    assert values["model_id"] == "qwen4-35b-a3b"
+    assert values["ngram_table"].endswith("Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer")
+
+    nvfp4 = by_name["Qwen3.6-35B-A3B NVFP4 (sm_120a)（≥24 GB）"]
+    assert nvfp4["arch"] == "sm120a" and nvfp4["values"]["gdn_state_fp16"] is True
+
+    neutrino = by_name["Neutrino-2（≥8 GB）"]
+    assert neutrino["min_vram_gb"] == 8 and neutrino["values"]["max_context"] == 32768
+
+    for preset in presets:
+        assert config.normalize(preset["values"])[1] == [], preset["name"]
 
 
 def test_suggest_preset_prefers_the_largest_tier_that_fits():

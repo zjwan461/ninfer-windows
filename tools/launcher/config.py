@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import upstream_catalog
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 UI_PORT = 8100
@@ -157,71 +159,11 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "note": "拆分产物：入口 + .part-0001，下载时会自动把续卷一起下好；文本全部 Q8_0；"
                 "仅 Hugging Face，未镜像到 ModelScope",
     },
-    # Muse Glimmer 1.5 30B（Meta 的 dense 30B）：产物来自上游 WaveCut 仓库（fork 未镜像到 ModelScope）。
-    {
-        "label": "Muse Glimmer 1.5 30B NVFP4（Meta 原生 NVFP4，带视觉与 DFlash2，推荐）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer",
-        "size_gb": 19.31,  # 19 305 465 860 B
-        "preset": "Muse Glimmer 1.5 30B NVFP4（≥24 GB）",
-        "note": "Meta 的 NVFP4 权重（E2M1 + E4M3 scale + FP32 multiplier）原样保留，视觉塔与 DFlash2 草稿"
-                "在同一个文件；24 GB 卡可跑 128K 上下文；仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B Uncensored NVFP4（OpenUncensored 运行时消融）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer",
-        "size_gb": 19.31,  # 19 308 251 140 B
-        "preset": "Muse Glimmer 1.5 30B Uncensored NVFP4（≥24 GB）",
-        "note": "同一份 NVFP4 权重带 OpenUncensored 运行时消融（ablation 组件），视觉塔与 DFlash2 都在文件里；"
-                "仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits（带视觉与 DFlash2）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer",
-        "size_gb": 17.09,  # 17 089 335 552 B
-        "preset": "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits（≥24 GB）",
-        "note": "OrbitQuant STQ（每权重 4 bits，INT8 激活输入），带视觉与 DFlash2；"
-                "仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits（16 GB 档）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer",
-        "size_gb": 14.50,  # 14 497 648 896 B
-        "preset": "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits（≥16 GB）",
-        "note": "同 4-bit 构建、每权重 3.3 bits，误差约三倍、小 2.4 GiB；16 GB 卡配 embedding-residency host；"
-                "仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS（GGUF 块，带视觉与 DFlash2）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer",
-        "size_gb": 16.25,  # 16 247 476 992 B
-        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS（≥16 GB）",
-        "note": "ISTA-DASLab 的 IQ3_XXS GGUF 块原样保留（3.00 bits/权重），BF16 token 表，视觉塔；"
-                "16 GB 卡配 embedding-residency host；仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S（GGUF 块，最小档）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer",
-        "size_gb": 15.43,  # 15 425 387 776 B
-        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S（≥16 GB）",
-        "note": "IQ2_S GGUF 块（2.75 bits/权重）；32K 上下文、embedding-residency host；"
-                "仅放在 Hugging Face，未镜像到 ModelScope",
-    },
-    {
-        "label": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS（GGUF 块，最小档）",
-        "repo": "WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all",
-        "filename": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer",
-        "size_gb": 14.61,  # 14 608 936 192 B
-        "preset": "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS（≥16 GB）",
-        "note": "IQ2_XS GGUF 块（2.50 bits/权重）；64K 上下文、embedding-residency host；"
-                "仅放在 Hugging Face，未镜像到 ModelScope",
-    },
 )
+
+#: 上游 ``scripts/model-catalog.txt`` 里引擎支持的全部模型与配套产物（表 / drafter / 适配器），由
+#: ``tools/launcher/generate_upstream_catalog.py`` 生成；上游同步后重跑它。fork 自己的条目在前。
+MODEL_CATALOG = MODEL_CATALOG + tuple(upstream_catalog.CATALOG)
 
 GROUPS: tuple[tuple[str, str], ...] = (
     ("model", "模型"),
@@ -703,6 +645,54 @@ FIELDS: tuple[Field, ...] = (
         "reasoning_loop", "request", "推理循环（--reasoning-loop）", kind="enum",
         cli="--reasoning-loop", choices=("off", "stop", "conclude"),
         help="off = 关闭；stop = 结束回答；conclude = 收尾思考后再答",
+    ),
+    # 上游 configs/*.ini 用到的其余 serve 开关（生成 upstream_catalog.py 的预设也靠这些字段）。
+    Field(
+        "devices", "capacity", "多卡流水线设备（--devices）", kind="text", cli="--devices",
+        placeholder="0,1", advanced=True,
+        help="每张列出的 CUDA 设备一个 pipeline stage（2–8 张；Mistral 5 固定 2 张）",
+    ),
+    Field(
+        "tensor_parallel", "capacity", "张量并行（--tensor-parallel）", kind="bool",
+        cli="--tensor-parallel", advanced=True,
+        help="配合 --devices：每层按 GDN/注意力头与专家切到各卡，而不是按层分阶段",
+    ),
+    Field(
+        "disk_kv_path", "cache", "磁盘 KV 目录（--disk-kv-path）", kind="path", cli="--disk-kv-path",
+        advanced=True, help="把 KV 页放磁盘的目录；配合 --disk-kv-gib",
+    ),
+    Field(
+        "disk_kv_gib", "cache", "磁盘 KV 容量（--disk-kv-gib）", kind="int", cli="--disk-kv-gib",
+        minimum=1, placeholder="默认 64", advanced=True,
+    ),
+    Field(
+        "disk_kv_restore", "cache", "启动时恢复磁盘 KV（--disk-kv-restore）", kind="bool",
+        cli="--disk-kv-restore", advanced=True,
+    ),
+    Field(
+        "gdn_state_fp16", "capacity", "GDN 状态 FP16（--gdn-state-fp16）", kind="bool",
+        cli="--gdn-state-fp16", advanced=True,
+        help="Qwen3.5 核心 / Flash-Next / Qwen4：GDN 递归状态用 FP16 而不是 FP32",
+    ),
+    Field(
+        "loop_adapter", "model", "循环适配器（--loop-adapter）", kind="path", cli="--loop-adapter",
+        advanced=True,
+        help="叠加到 Qwen3.5 稠密 / Flash-Next / Qwen4-35B-A3B / DeepSeek-V4.1 的 loop 适配器 artifact"
+             "（或 OWNER/REPO[:FILE]）",
+    ),
+    Field(
+        "rope_yarn", "capacity", "YaRN 位置缩放（--rope-yarn）", kind="bool", cli="--rope-yarn",
+        advanced=True,
+        help="超过原生窗口时按 --max-context / 原生窗口 的 factor 用 YaRN",
+    ),
+    Field(
+        "vision_max_merged", "perf", "单条媒体合并 token 上限（--vision-max-merged）", kind="int",
+        cli="--vision-max-merged", minimum=1, advanced=True, placeholder="默认 16384",
+    ),
+    Field(
+        "vision_residency", "perf", "视觉塔驻留（--vision-residency）", kind="enum",
+        cli="--vision-residency", choices=("auto", "resident", "overlay", "cpu"), advanced=True,
+        help="auto = 专家不在显存时用 overlay，否则 resident",
     ),
     Field(
         "extra_args", "network", "额外参数（原样追加）", kind="raw", advanced=True,
@@ -2311,54 +2301,6 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         )
     )
 
-    # Muse Glimmer 1.5 30B（Meta dense 30B，DFlash2 草稿 + 视觉塔），产物来自上游 WaveCut 仓库。
-    # 设置按上游 configs/muse-glimmer*.ini：模型别名 muse-glimmer-1.5、128K 上下文、视觉开、单请求；
-    # KV 用 int8（文档实测质量与 F16 相当、缓存小一半）。NVFP4 在非 FP4 卡上走 W4A16。
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B NVFP4",
-            "Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer",
-            min_vram_gb=24,
-            draft_tokens=7,
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=131072,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B Uncensored NVFP4",
-            "Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer",
-            min_vram_gb=24,
-            draft_tokens=7,
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=131072,
-            model_id="muse-glimmer-1.5-uncensored",
-            spec="dflash2",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B OrbitQuant STQ 4 bits",
-            "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer",
-            min_vram_gb=24,
-            draft_tokens=7,
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=131072,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
-        )
-    )
-
     presets.append(
         profile(
             "Bonsai2.5-27B VL",
@@ -2427,71 +2369,25 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         )
     )
 
-    # Muse Glimmer 1.5 30B 的 16 GB 档：上游配置把输入嵌入表放 pinned 主机内存（embedding-residency
-    # host），IQ2_S 用 32K 上下文、IQ2_XS 用 64K（配合视觉时上游建议 32K，16 GB 卡上 64K 可行）。
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B OrbitQuant STQ 3.3 bits",
-            "Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer",
-            min_vram_gb=16,
-            draft_tokens=7,
-            embedding_residency="host",
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=131072,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
+    # ---- 上游 scripts/model-catalog.txt 的全部模型（由 generate_upstream_catalog.py 生成）----
+    # 设置来自上游 configs/*.ini，映射到 FIELDS；表（--ngram-table）在 models_roots 下解析。
+    # min_vram_gb / arch 来自 config 注释，沿用上面同一套「只看本机 / 推荐预设」逻辑。
+    for entry in upstream_catalog.PRESETS:
+        values = default_values(None)
+        values["engine_binary"] = ""
+        values["artifact"] = resolve_artifact(entry["artifact"], roots)
+        if entry.get("ngram_table"):
+            values["ngram_table"] = resolve_artifact(entry["ngram_table"], roots)
+        values.update(entry.get("overrides") or {})
+        presets.append(
+            {
+                "name": entry["name"],
+                "arch": entry.get("arch"),
+                "min_vram_gb": entry.get("min_vram_gb"),
+                "group": entry.get("group"),
+                "values": values,
+            }
         )
-    )
-
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS",
-            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer",
-            min_vram_gb=16,
-            draft_tokens=7,
-            embedding_residency="host",
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=131072,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B GSQ-RCO IQ2_S",
-            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer",
-            min_vram_gb=16,
-            draft_tokens=7,
-            embedding_residency="host",
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=32768,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
-        )
-    )
-
-    presets.append(
-        profile(
-            "Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS",
-            "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer",
-            min_vram_gb=16,
-            draft_tokens=7,
-            embedding_residency="host",
-            kv_dtype="int8",
-            max_concurrency=1,
-            max_context=65536,
-            model_id="muse-glimmer-1.5",
-            spec="dflash2",
-            vision=True,
-        )
-    )
 
     return presets
 
@@ -2595,6 +2491,7 @@ class Store:
                 "builtin": bool(entry.get("builtin")),
                 "arch": entry.get("arch"),
                 "min_vram_gb": entry.get("min_vram_gb"),
+                "group": entry.get("group"),
                 "updated": entry.get("updated"),
                 "errors": errors,
             })
@@ -2614,6 +2511,7 @@ class Store:
         builtin: bool = False,
         arch: str | None = None,
         min_vram_gb: int | None = None,
+        group: str | None = None,
     ) -> dict[str, Any]:
         import datetime as _dt
 
@@ -2626,6 +2524,7 @@ class Store:
             "builtin": builtin,
             "arch": arch,
             "min_vram_gb": min_vram_gb,
+            "group": group,
             "updated": _dt.datetime.now().isoformat(timespec="seconds"),
         }
         self._profiles["last"] = name
@@ -2636,6 +2535,7 @@ class Store:
             "builtin": builtin,
             "arch": arch,
             "min_vram_gb": min_vram_gb,
+            "group": group,
             "errors": errors,
         }
 
@@ -2689,6 +2589,7 @@ class Store:
                 builtin=True,
                 arch=preset.get("arch"),
                 min_vram_gb=preset.get("min_vram_gb"),
+                group=preset.get("group"),
             )
             added.append(name)
         # save_profile 会把 last 改成最后一个预设；首次导入时改为第一个，其余情况保持原值。

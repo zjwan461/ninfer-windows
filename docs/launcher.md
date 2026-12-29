@@ -98,18 +98,24 @@ start-launcher.bat
 
 ## 下载模型
 
-「下载」页把产物清单做成了下拉：**Bonsai 2.5 27B v2（推荐）**、Qwen3.8-27B int8 prefill
-（带 MTP 与 DFlash2）、Qwen3.8-27B DSpine 草稿模型、Qwen3.8-27B GSQ-RCO（IQ3_S / IQ3_XXS / IQ2_S）、
-Qwen4-35B-A3B（IQ4_XS/IQ4_NL、Q4/Q5 + Vision）、Qwen4-35B-A3B Uncensored（IQ2_XS / IQ3_S / IQ4_XS / Q6_K / Q8_0，同一仓库）；也可以选
-「自定义」填任意 `owner/name` + 仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：
-Bonsai 旧的三档（`bonsai25.ninfer` 等）已从 HF 删除，故不再列出；`jarvis-coder` /
-`jarvis-coder-min` 是 Transformers 多文件权重、不是 `.ninfer` 容器，也不在下载下拉里。
+「下载」页的下拉列出**引擎支持的全部模型**：上游 `scripts/model-catalog.txt` 里的每个模型（80 个，
+含各量化和官方产物）与 n-gram/Engram 表、drafter、loop 适配器（共 17 个配套产物），加上本 fork 自己
+的产物（Bonsai 2.5 27B v2、Qwen3.8-27B int8 + DSpine、GSQ-RCO 三档、Qwen4-35B-A3B IQ4_XS/IQ4_NL 与
+Q4/Q5 + Vision、Qwen4-35B-A3B Uncensored 五档）。上游部分由
+`tools/launcher/generate_upstream_catalog.py` 从 `scripts/model-catalog.txt` 和 `configs/*.ini` 生成到
+`tools/launcher/upstream_catalog.py`，**上游同步后要重跑它**；每个模型同时生成一个内置预设（共 80 个），
+设置逐项取自该模型的 config（字段映射按 `FIELDS` 的 `cli`），档位 `min_vram_gb` 取自 config 注释里的
+显卡要求（8/12/16/24/48/96 GB），`qwen3.6-35b-a3b-nvfp4` 标 `arch=sm120a`，所以「只看本机 / 推荐预设」
+的过滤照旧生效。每个条目带 `group`（模型族），下拉按族分组。也可以选「自定义」填任意 `owner/name` +
+仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：Bonsai 旧的三档（`bonsai25.ninfer` 等）已从 HF
+删除，故不再列出；`jarvis-coder` / `jarvis-coder-min` 是 Transformers 多文件权重、不是 `.ninfer`
+容器，也不在下载下拉里。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：
 文本、视觉塔（来自发布包的 mmproj）、MTP 草稿和 indexed proposal head 同在，所以不再有 `-mtp`
 或 `-vl` 后缀：`...-IQ3_S.ninfer`（13.67 GB，下载页默认项，带内置预设）、
-`...-IQ3_XXS.ninfer`（12.07 GB）、`...-IQ2_S.ninfer`（11.66 GB）。它们需要含 GGUF 块支持的
+`...-IQ3_XXS.ninfer`（11.09 GB）、`...-IQ2_S.ninfer`（10.26 GB）。它们需要含 GGUF 块支持的
 引擎构建（0.8.0 起合并进 `main`，此前在分支 `feat/gsq-rco`），上游构建载入即报未知格式。
 
 16 GB 卡上 IQ3_S 的实测上限（`--kv-dtype rk4v4-e8`）：加 `--spec mtp` 时 49152 token × 并发 2

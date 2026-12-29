@@ -34,6 +34,9 @@ they are redistributed under the terms of the NVIDIA CUDA Toolkit EULA (`backend
 Attachment A), for use only with the NInfer executables in this folder, and they are not covered by the
 Apache licence. The Visual C++ runtime DLLs (`msvcp140*.dll`, `vcruntime140*.dll` and the others of
 that set) are Microsoft's, redistributed under the Visual Studio licence terms.
+The launcher's bundled CPython runtime and its installed packages are redistributed under their own
+licences; their texts ship with the runtime (`tools\launcher\runtime\python\LICENSE.txt` and the
+licence files under each package's `dist-info` directory).
 
 Model artifacts are **not** included — they take from about 1 GB to over 250 GB each. The downloaders below fetch them.
 
@@ -109,10 +112,10 @@ API key blank.
 `--no-browser` work too). It configures and starts the `ninfer-serve.exe` beside it, lists every
 engine-supported model for download, streams the server log and shows live metrics. The frontend is
 the built Vue 3 bundle in `tools\launcher\static`; the app is the Python code in `tools\launcher\`.
-`bootstrap.ps1` uses an existing Python 3.10+ when one is found and otherwise downloads a private
-portable Python into `%LOCALAPPDATA%\NInfer-Launcher` on the first run (network needed;
-`NINFER_LAUNCHER_PYTHON` pins an interpreter). Node.js is not needed: the WebUI bundle is already
-built in the archive.
+The archive also carries its own prepared CPython 3.11.9 runtime in `tools\launcher\runtime\python`
+(embeddable distribution with `fastapi`, `uvicorn` and `httpx` already installed), so the launcher
+needs neither a system Python, pip, nor the network on first launch. `NINFER_LAUNCHER_PYTHON` still
+pins another interpreter. Node.js is not needed: the WebUI bundle is already built in the archive.
 
 ## What is in the archive
 
@@ -134,6 +137,7 @@ built in the archive.
 | `configs\*.ini` | [launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) of the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html): `ninfer-serve.exe --config configs\<file>.ini` |
 | `start-launcher.bat` | starts the launcher WebUI: configure, download models, start/stop the server, logs and metrics |
 | `tools\launcher\` | the launcher: the Python app (`bootstrap.ps1`, `launcher.py`, ...) and the built Vue 3 frontend in `static\` |
+| `tools\launcher\runtime\python\` | bundled embeddable CPython 3.11.9 with the launcher dependencies; used offline by `bootstrap.ps1` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `SHA256SUMS.txt` | checksums for the package files, including subdirectories |

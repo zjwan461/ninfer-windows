@@ -55,19 +55,30 @@ WebUI 的「引擎」字段即可。
 
 ## Python 从哪来
 
-启动器需要 Python 3.10+（依赖 fastapi / uvicorn / httpx）。`tools/launcher/bootstrap.ps1`
-按下面的顺序找一个可用的解释器：
+启动器需要 Python 3.10+（依赖 fastapi / uvicorn / httpx）。发布归档在
+`tools\launcher\runtime\python` 里自带已装好依赖的 CPython 3.11.9 绿色版（见下面的构建说明），
+首次启动直接使用它，不联网、不需要系统 Python。`tools/launcher/bootstrap.ps1` 按下面的顺序
+找一个可用的解释器：
 
 1. 环境变量 `NINFER_LAUNCHER_PYTHON` 指定的解释器；
-2. 之前自动下载的绿色版（`%LOCALAPPDATA%\NInfer-Launcher\runtime\python`）；
-3. Windows 的 `py` 启动器（`py -3.13 / -3.12 / -3.11 / -3.10`）；
-4. PATH 上的 `python` / `python3`；
-5. 常见安装位置（python.org 安装器、miniconda/anaconda、miniforge、scoop）；
-6. PATH 上的 `conda`（`conda info --base` 与其 env 列表）。
+2. 归档自带的绿色版（`tools\launcher\runtime\python\python.exe`，只存在于打包后的归档）；
+3. 之前自动下载的绿色版（`%LOCALAPPDATA%\NInfer-Launcher\runtime\python`）；
+4. Windows 的 `py` 启动器（`py -3.13 / -3.12 / -3.11 / -3.10`）；
+5. PATH 上的 `python` / `python3`；
+6. 常见安装位置（python.org 安装器、miniconda/anaconda、miniforge、scoop）；
+7. PATH 上的 `conda`（`conda info --base` 与其 env 列表）。
 
 **都找不到时自动下载 python.org 官方绿色版**（`python-3.11.9-embed-amd64.zip`，约 11 MB），
 解压到 launcher 私有目录、打开 `site-packages`、用 `get-pip.py` 装 pip，再把依赖装进这个私有环境。
-系统 Python 不会被改动；整个过程只发生一次，之后直接复用。
+系统 Python 不会被改动；这个过程只发生在没有归档自带运行时的源码环境里，且只发生一次。
+归档自带运行时损坏时 bootstrap 会明确报错，不会静默退回到系统 Python 或联网安装；可用
+`NINFER_LAUNCHER_PYTHON` 指定其他解释器。
+
+发布构建（`scripts/build-launcher-runtime.ps1`，由 Windows release workflow 在打包前调用）
+不依赖 CI 的 Python 环境：它下载同一份官方 embeddable Python、校验 SHA256，用这个 `python.exe`
+运行 `get-pip.py`，再按 `tools/launcher/requirements.lock.txt`（`requirements.txt` 解析出的
+cp311/win_amd64 精确版本 + SHA256 哈希）装进 `Lib\site-packages`，随后移除 pip 并写入
+`runtime-info.json`。`scripts/package-release.ps1` 要求这个运行时存在，否则拒绝打包。
 
 ## WebUI 前端（Vue 3 + Vite）
 
@@ -200,8 +211,10 @@ Bonsai 2.5 的产物来自 `zjwan461/bonsai2.5-27b-ninfer`，当前引擎用 `bo
 填了就写进 `HTTPS_PROXY`/`HTTP_PROXY`，并作为 `httpx` 的代理传给下载子进程。选择和地址记进
 `settings.json` 的 `hf_proxy`，下次打开保持。
 
-首次运行 `start-launcher.bat` 时 bootstrap 会安装 `fastapi`/`uvicorn`/`httpx`；已有环境里缺依赖时
-也会自动补装（import 探测会失败，走一次 pip install）。
+发布归档自带已经装好 `fastapi`/`uvicorn`/`httpx` 的 Python 运行时，首次运行不需要安装依赖。
+源码环境（没有 `tools\launcher\runtime\python`）仍由 bootstrap 准备 Python 与依赖：用系统
+Python 时缺依赖会自动补装（import 探测失败会走一次 pip install），没有 Python 时下载
+embeddable Python 到 `%LOCALAPPDATA%\NInfer-Launcher\runtime\python` 再安装。
 
 清单里的产物全部来自 `zjwan461/*` 这一组自建仓库，不再引用上游作者的仓库：Bonsai 2.5 / Bonsai 2 /
 Qwen3.8 int8（带 MTP 与 DFlash2）/ Qwen3.8 + DSpine / GSQ-RCO 三个量化（IQ3_S、IQ3_XXS、IQ2_S）。
@@ -361,6 +374,7 @@ STOPPED ──启动──▶ STARTING ──/health 通过──▶ READY ─�
 | `%LOCALAPPDATA%\NInfer-Launcher\downloads.json` | 下载作业表（跨重启恢复、断点续传用） |
 | `%LOCALAPPDATA%\NInfer-Launcher\logs\serve-*.log` | 每次启动的 serve 原始日志 |
 | `%LOCALAPPDATA%\NInfer-Launcher\runtime\python` | 自动下载的绿色版 Python 与依赖 |
+| `tools\launcher\runtime\python`（归档内） | 归档预装的 CPython 3.11.9 与依赖（优先使用） |
 
 ## 验证与排查
 

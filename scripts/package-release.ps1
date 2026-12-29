@@ -111,9 +111,10 @@ foreach ($script in 'run.bat', 'chat.bat', 'setup-chat.ps1', 'chat-models.txt', 
 }
   # Launch configurations for the published models (docs/recipes.md).
   Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs') -Destination $ProductRoot -Recurse
-  # The launcher WebUI: start-launcher.bat, the Python app in tools/launcher and its built Vue bundle
-  # (tools/launcher/static, produced by npm before packaging). bootstrap.ps1 finds ninfer-serve.exe
-  # beside it and fetches a private Python into %LOCALAPPDATA%\NInfer-Launcher on first run.
+    # The launcher WebUI: start-launcher.bat, the Python app in tools/launcher, its built Vue bundle
+    # (tools/launcher/static, produced by npm before packaging) and the prepared embeddable Python
+    # runtime (scripts/build-launcher-runtime.ps1, produced before packaging). bootstrap.ps1 uses
+    # that runtime first, so the archive needs neither a system Python nor the network on first run.
   $StaticIndex = Join-Path $RepoRoot 'tools\launcher\static\index.html'
   if (-not (Test-Path -LiteralPath $StaticIndex)) {
       throw 'tools/launcher/static/index.html is missing: build the WebUI (npm --prefix tools/launcher/web ci, then npm --prefix tools/launcher/web run build) before packaging'
@@ -121,11 +122,29 @@ foreach ($script in 'run.bat', 'chat.bat', 'setup-chat.ps1', 'chat-models.txt', 
   Copy-Item -LiteralPath (Join-Path $RepoRoot 'start-launcher.bat') -Destination $ProductRoot
   $LauncherRoot = Join-Path $ProductRoot 'tools\launcher'
   New-Item -ItemType Directory -Force -Path $LauncherRoot | Out-Null
-  foreach ($file in 'bootstrap.ps1', 'launcher.py', 'config.py', 'downloads.py', 'process.py',
-                    'transfer.py', 'upstream_catalog.py', 'requirements.txt', '__init__.py') {
-      Copy-Item -LiteralPath (Join-Path $RepoRoot "tools\launcher\$file") -Destination $LauncherRoot
-  }
-  Copy-Item -LiteralPath (Join-Path $RepoRoot 'tools\launcher\static') -Destination $LauncherRoot -Recurse -Force
+    foreach ($file in 'bootstrap.ps1', 'runtime-release.ps1', 'requirements.txt', 'requirements.lock.txt') {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "tools\launcher\$file") -Destination $LauncherRoot
+    }
+    # Every launcher module, so adding a module (agent.py, ...) cannot leave it out of the archive.
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'tools\launcher') -Filter '*.py' -File |
+        Copy-Item -Destination $LauncherRoot
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'tools\launcher\static') -Destination $LauncherRoot -Recurse -Force
+    $LauncherRuntime = if ($env:NINFER_LAUNCHER_RUNTIME) {
+        $env:NINFER_LAUNCHER_RUNTIME
+    } else {
+        Join-Path $RepoRoot 'build-launcher-runtime\python'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $LauncherRuntime 'python.exe'))) {
+        throw "The launcher Python runtime is missing at ${LauncherRuntime}: run scripts/build-launcher-runtime.ps1 before packaging (or set NINFER_LAUNCHER_RUNTIME)"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $LauncherRuntime 'runtime-info.json'))) {
+        throw "The launcher Python runtime at $LauncherRuntime was not built by scripts/build-launcher-runtime.ps1 (runtime-info.json is missing)"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $LauncherRuntime 'Lib\site-packages\fastapi'))) {
+        throw "The launcher Python runtime at $LauncherRuntime has no fastapi package"
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $LauncherRoot 'runtime') | Out-Null
+    Copy-Item -LiteralPath $LauncherRuntime -Destination (Join-Path $LauncherRoot 'runtime\python') -Recurse
   # Preserve dependency notices from the triplet used by the build.
 if ($VcpkgEntry.Count -eq 1) {
     $share = Join-Path $VcpkgInstalled "$(Read-Cache 'VCPKG_TARGET_TRIPLET')\share"

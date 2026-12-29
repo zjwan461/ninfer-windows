@@ -40,6 +40,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Shared Python pin and ._pth helper (also used by scripts/build-launcher-runtime.ps1).
+. (Join-Path $PSScriptRoot 'runtime-release.ps1')
+
 # Windows PowerShell 5.1 started from a PowerShell 7 shell (the .bat launched by pwsh, or a
 # Start-Process from it) inherits PowerShell 7's module directory first in PSModulePath. Cmdlet
 # auto-loading then binds the 7 build of Microsoft.PowerShell.Utility, that module has no
@@ -53,9 +56,9 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 }
 
 $MinMinor = 10
-$PinnedVersion = if ($env:NINFER_LAUNCHER_PYTHON_VERSION) { $env:NINFER_LAUNCHER_PYTHON_VERSION } else { '3.11.9' }
+$PinnedVersion = if ($env:NINFER_LAUNCHER_PYTHON_VERSION) { $env:NINFER_LAUNCHER_PYTHON_VERSION } else { $LauncherPythonVersion }
 # SHA256 of python-3.11.9-embed-amd64.zip; other versions are downloaded unverified.
-$PinnedSha256 = '009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b'
+$PinnedSha256 = $LauncherPythonSha256
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $LauncherScript = Join-Path $PSScriptRoot 'launcher.py'
@@ -71,6 +74,10 @@ $HomeDir = if ($env:NINFER_LAUNCHER_HOME) {
 $RuntimeDir = Join-Path $HomeDir 'runtime'
 $PythonDir = Join-Path $RuntimeDir 'python'
 $PortableExe = Join-Path $PythonDir 'python.exe'
+# A release archive ships its own prepared runtime beside this script; it needs no network and no
+# system Python. A source checkout has no such directory and keeps the search/download below.
+$BundledPythonDir = Join-Path $PSScriptRoot 'runtime\python'
+$BundledPython = Join-Path $BundledPythonDir 'python.exe'
 
 $EmbedUrl = if ($env:NINFER_LAUNCHER_PYTHON_URL) {
     $env:NINFER_LAUNCHER_PYTHON_URL
@@ -259,27 +266,18 @@ function Find-Python {
         if (Test-PythonUsable $env:NINFER_LAUNCHER_PYTHON) { return $env:NINFER_LAUNCHER_PYTHON }
         Write-Warning "NINFER_LAUNCHER_PYTHON=$($env:NINFER_LAUNCHER_PYTHON) is not a usable Python 3.$MinMinor+ interpreter; probing further."
     }
+    if (Test-Path -LiteralPath $BundledPython -PathType Leaf) {
+        if (-not (Test-PythonUsable $BundledPython)) {
+            throw "The Python runtime bundled with this archive is not usable: $BundledPython. Re-extract the archive or set NINFER_LAUNCHER_PYTHON."
+        }
+        return $BundledPython
+    }
     if (Test-PythonUsable $PortableExe) { return $PortableExe }
     foreach ($resolver in @('Resolve-FromPyLauncher', 'Resolve-FromPath', 'Resolve-FromKnownLocations', 'Resolve-FromConda')) {
         $found = & $resolver
         if ($found) { return $found }
     }
     return $null
-}
-
-function Enable-SitePackages([string]$Directory) {
-    $pth = Get-ChildItem -LiteralPath $Directory -Filter 'python*._pth' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $pth) { throw "Cannot find python*._pth under $Directory" }
-
-    $kept = @()
-    foreach ($line in @(Get-Content -LiteralPath $pth.FullName)) {
-        if ($line -match '^\s*#?\s*import\s+site\s*$') { continue }
-        if ($line -match 'site-packages') { continue }
-        $kept += $line
-    }
-    $kept += 'Lib\site-packages'
-    $kept += 'import site'
-    Set-Content -LiteralPath $pth.FullName -Value $kept -Encoding Ascii
 }
 
 function Install-Pip([string]$Python) {
@@ -347,7 +345,7 @@ function Install-PortablePython {
         if (Test-Path -LiteralPath $archive) { Start-Sleep -Milliseconds 300 }
     }
 
-    Enable-SitePackages $PythonDir
+    Enable-LauncherSitePackages $PythonDir
     Install-Pip $PortableExe
 
     if (-not (Test-PythonUsable $PortableExe)) {
@@ -799,10 +797,19 @@ function Invoke-EngineOnboarding {
 $python = Find-Python
 if (-not $python) {
     $python = Install-PortablePython
+} elseif ($python -eq $BundledPython) {
+    Write-Step "Using bundled Python runtime: $python"
 } else {
     Write-Step "Using Python: $python"
 }
-Ensure-Dependencies $python
+if ($python -eq $BundledPython) {
+    $check = Invoke-NativeCapture $python @('-c', 'import fastapi, uvicorn, httpx')
+    if ($check.Code -ne 0) {
+        throw "The Python runtime bundled with this archive cannot import fastapi, uvicorn and httpx: $python. Re-extract the archive or set NINFER_LAUNCHER_PYTHON."
+    }
+} else {
+    Ensure-Dependencies $python
+}
 
 if (-not (Test-Path -LiteralPath $LauncherScript)) {
     throw "Launcher entry point not found: $LauncherScript"

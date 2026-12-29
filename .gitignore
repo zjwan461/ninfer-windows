@@ -14,6 +14,9 @@ CMakeUserPresets.json
 # and by CI; only the sources are committed.
 tools/launcher/static/
 tools/launcher/web/node_modules/
+# The prepared embeddable Python runtime is a release build artifact (scripts/build-launcher-runtime.ps1
+# writes build-launcher-runtime/, which the packager copies); never commit it to the repository.
+tools/launcher/runtime/
 
 # CUDA / profiling artifacts
 *.nsys-rep

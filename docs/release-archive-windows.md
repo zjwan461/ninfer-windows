@@ -103,6 +103,17 @@ model with its file in `configs\`. A second argument names another file there, f
 The endpoint is OpenAI-compatible, so anything that speaks `/v1/chat/completions` works. Leave the
 API key blank.
 
+## Launcher (WebUI)
+
+`start-launcher.bat` opens the local launcher WebUI at http://127.0.0.1:8100 (`--port N` and
+`--no-browser` work too). It configures and starts the `ninfer-serve.exe` beside it, lists every
+engine-supported model for download, streams the server log and shows live metrics. The frontend is
+the built Vue 3 bundle in `tools\launcher\static`; the app is the Python code in `tools\launcher\`.
+`bootstrap.ps1` uses an existing Python 3.10+ when one is found and otherwise downloads a private
+portable Python into `%LOCALAPPDATA%\NInfer-Launcher` on the first run (network needed;
+`NINFER_LAUNCHER_PYTHON` pins an interpreter). Node.js is not needed: the WebUI bundle is already
+built in the archive.
+
 ## What is in the archive
 
 | file | what it is |
@@ -121,6 +132,8 @@ API key blank.
 | `chat-models.txt` | what `setup-chat.ps1` offers for each GPU memory size |
 | `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter with its repository and revision (`main` for WaveCut repositories), size, SHA-256 and launch configuration |
 | `configs\*.ini` | [launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) of the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html): `ninfer-serve.exe --config configs\<file>.ini` |
+| `start-launcher.bat` | starts the launcher WebUI: configure, download models, start/stop the server, logs and metrics |
+| `tools\launcher\` | the launcher: the Python app (`bootstrap.ps1`, `launcher.py`, ...) and the built Vue 3 frontend in `static\` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `SHA256SUMS.txt` | checksums for the package files, including subdirectories |

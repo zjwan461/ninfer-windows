@@ -109,9 +109,24 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\release-archive-windows.md') -
 foreach ($script in 'run.bat', 'chat.bat', 'setup-chat.ps1', 'chat-models.txt', 'download-model.bat', 'model-catalog.txt') {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\$script") -Destination $ProductRoot
 }
-# Launch configurations for the published models (docs/recipes.md).
-Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs') -Destination $ProductRoot -Recurse
-# Preserve dependency notices from the triplet used by the build.
+  # Launch configurations for the published models (docs/recipes.md).
+  Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs') -Destination $ProductRoot -Recurse
+  # The launcher WebUI: start-launcher.bat, the Python app in tools/launcher and its built Vue bundle
+  # (tools/launcher/static, produced by npm before packaging). bootstrap.ps1 finds ninfer-serve.exe
+  # beside it and fetches a private Python into %LOCALAPPDATA%\NInfer-Launcher on first run.
+  $StaticIndex = Join-Path $RepoRoot 'tools\launcher\static\index.html'
+  if (-not (Test-Path -LiteralPath $StaticIndex)) {
+      throw 'tools/launcher/static/index.html is missing: build the WebUI (npm --prefix tools/launcher/web ci, then npm --prefix tools/launcher/web run build) before packaging'
+  }
+  Copy-Item -LiteralPath (Join-Path $RepoRoot 'start-launcher.bat') -Destination $ProductRoot
+  $LauncherRoot = Join-Path $ProductRoot 'tools\launcher'
+  New-Item -ItemType Directory -Force -Path $LauncherRoot | Out-Null
+  foreach ($file in 'bootstrap.ps1', 'launcher.py', 'config.py', 'downloads.py', 'process.py',
+                    'transfer.py', 'upstream_catalog.py', 'requirements.txt', '__init__.py') {
+      Copy-Item -LiteralPath (Join-Path $RepoRoot "tools\launcher\$file") -Destination $LauncherRoot
+  }
+  Copy-Item -LiteralPath (Join-Path $RepoRoot 'tools\launcher\static') -Destination $LauncherRoot -Recurse -Force
+  # Preserve dependency notices from the triplet used by the build.
 if ($VcpkgEntry.Count -eq 1) {
     $share = Join-Path $VcpkgInstalled "$(Read-Cache 'VCPKG_TARGET_TRIPLET')\share"
     foreach ($notice in (Get-ChildItem -LiteralPath $share -Filter copyright -Recurse)) {

@@ -1,9 +1,10 @@
 name: Checks
 
-# Fast, GPU-free checks: the Python tooling byte-compiles, the launcher logic tests pass, and every
-# PowerShell script parses. This is the regression net for the parts the release build does not
-# exercise - the launcher's hardware detection and preset table, the packager and the start scripts.
-# The two-architecture build itself lives in `windows-release.yml`.
+# Fast, GPU-free checks: the launcher WebUI (Vue 3 + Vite in tools/launcher/web) type-checks and
+# builds, the Python tooling byte-compiles, the launcher logic tests pass, and every PowerShell
+# script parses. This is the regression net for the parts the release build does not exercise - the
+# launcher's hardware detection and preset table, the packager and the start scripts.
+# The two-architecture engine build itself lives in `windows-release.yml`.
 
 on:
   push:
@@ -31,6 +32,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tools/launcher/web/package-lock.json
+
+      - name: Build the launcher WebUI
+        run: |
+          npm --prefix tools/launcher/web ci --no-audit --no-fund
+          npm --prefix tools/launcher/web run typecheck
+          npm --prefix tools/launcher/web run build
 
       - name: Install launcher dependencies
         run: python -m pip install --disable-pip-version-check -r tools/launcher/requirements.txt pytest

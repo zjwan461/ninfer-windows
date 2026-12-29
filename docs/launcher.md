@@ -69,6 +69,23 @@ WebUI 的「引擎」字段即可。
 解压到 launcher 私有目录、打开 `site-packages`、用 `get-pip.py` 装 pip，再把依赖装进这个私有环境。
 系统 Python 不会被改动；整个过程只发生一次，之后直接复用。
 
+## WebUI 前端（Vue 3 + Vite）
+
+界面源码在 `tools/launcher/web/`（Vue 3 + TypeScript + Vite，无 UI 库），构建产物输出到
+`tools/launcher/static/`（`index.html` + `assets/`），**不提交到仓库**。首次运行
+`start-launcher.bat` 时若 `tools/launcher/static/index.html` 不存在，`bootstrap.ps1` 会用本机的
+`npm` 自动执行 `npm install` 与 `npm run build`；没有 Node.js 时 WebUI 会提示手动构建：
+
+```bat
+npm --prefix tools/launcher/web install
+npm --prefix tools/launcher/web run build
+```
+
+开发时先启动 launcher（默认 8100 端口）再 `npm --prefix tools/launcher/web run dev`（Vite 把
+`/api` 代理到 `NINFER_LAUNCHER_URL`，默认 `http://127.0.0.1:8100`）。`npm run typecheck` 做
+vue-tsc 类型检查。CI 的 `checks.yml` 与 `windows-release.yml` 都会执行 `npm ci` + `typecheck` +
+`build`（Node 22）。
+
 | 环境变量 | 作用 |
 |---|---|
 | `NINFER_LAUNCHER_PYTHON` | 强制指定解释器路径 |

@@ -10,6 +10,11 @@ compile_commands.json
 CMakeUserPresets.json
 .cache/
 
+# Launcher WebUI: the Vue 3 + Vite bundle is built by npm (tools/launcher/web → tools/launcher/static)
+# and by CI; only the sources are committed.
+tools/launcher/static/
+tools/launcher/web/node_modules/
+
 # CUDA / profiling artifacts
 *.nsys-rep
 *.ncu-rep

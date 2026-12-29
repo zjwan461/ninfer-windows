@@ -1,0 +1,928 @@
+// Central reactive store and all launcher actions (the same logic the old app.js carried).
+
+import { reactive } from "vue";
+import { api, debounce, findFlag } from "./api";
+
+export const state = reactive<any>({
+  schema: null,
+  fields: [],
+  fieldByKey: {},
+  groups: [],
+  values: {},
+  artifactInfo: null,
+  visionOptOut: new Set<string>(),
+  visionAutoArmed: false,
+  profiles: [],
+  arch: null,
+  vramGb: null,
+  archSupported: true,
+  hardwareNote: null,
+  showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
+  profileName: null,
+  profileStatus: "",
+  profileStatusWarn: false,
+  profilesShown: 0,
+  status: null,
+  monitor: null,
+  preview: null,
+  estimate: null,
+  logs: [],
+  logFilter: "",
+  autoScroll: true,
+  paused: false,
+  eventSource: null as EventSource | null,
+  busy: false,
+  downloads: null,
+  dlLoaded: false,
+  models: [],
+  tab: "overview",
+  toasts: [] as { id: number; kind: string; message: string }[],
+  dlForm: {
+    catalogKey: "",
+    customRepo: "",
+    customFile: "",
+    destRoot: "",
+    endpoint: "",
+    endpointCustom: "",
+    proxy: "",
+    proxyEnabled: false,
+    connections: 8,
+  },
+  dlQuery: "",
+  profileQuery: "",
+  test: {
+    running: false,
+    prompt: "",
+    maxTokens: 256,
+    temperature: 0.7,
+    status: "",
+    answer: "",
+    reasoning: "",
+    timings: null as any,
+  },
+});
+
+let toastId = 0;
+export function toast(message: string, kind = ""): void {
+  const id = ++toastId;
+  state.toasts.push({ id, kind, message });
+  const ms = kind === "err" ? 8000 : 3500;
+  setTimeout(() => {
+    const index = state.toasts.findIndex((t: any) => t.id === id);
+    if (index >= 0) state.toasts.splice(index, 1);
+  }, ms);
+}
+
+/* ------------------------------------------------------------ formatting UI */
+
+export const STATE_LABEL: Record<string, [string, string]> = {
+  stopped: ["已停止", "idle"],
+  starting: ["加载中…", "starting"],
+  ready: ["运行中", "ready"],
+  crashed: ["已崩溃", "crashed"],
+  external: ["外部实例", "external"],
+};
+
+export const VRAM_WARN_PCT = 75;
+export const VRAM_DANGER_PCT = 90;
+
+export function statusLabel(): [string, string] {
+  const s = state.status;
+  if (!s) return ["读取中…", "idle"];
+  return STATE_LABEL[s.state] || [s.state, "idle"];
+}
+
+export function statusDetail(): string {
+  const status = state.status;
+  if (!status) return "";
+  const detail: string[] = [];
+  if (status.pid) detail.push(`PID ${status.pid}`);
+  if (status.external_pid && status.state === "external") detail.push(`占用 PID ${status.external_pid}`);
+  if (status.state === "ready") detail.push(`就绪 ${fmtUptime(status.uptime_s)}`);
+  if (status.state === "starting") detail.push(`已等待 ${fmtUptime(status.uptime_s)}（加载权重）`);
+  if (status.exit_code !== null && status.exit_code !== undefined && status.state === "crashed") {
+    detail.push(`退出码 ${status.exit_code}`);
+  }
+  return detail.join(" · ");
+}
+
+function fmtUptime(seconds: any): string {
+  if (seconds === null || seconds === undefined) return "—";
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${sec}s` : `${sec}s`;
+}
+
+export function modelName(): string {
+  const argv = (state.status && state.status.argv) || [];
+  const artifact = argv[1] || "";
+  return findFlag(argv, "--model-id") || (artifact ? artifact.split(/[\\/]/).pop() : "—");
+}
+
+export function running(): boolean {
+  const s = state.status;
+  return !!s && (s.state === "starting" || s.state === "ready");
+}
+
+/* ------------------------------------------------------------------- init */
+
+export async function init(): Promise<void> {
+  try {
+    const [schema, settings] = await Promise.all([api("/api/schema"), api("/api/settings")]);
+    state.schema = schema;
+    state.fields = schema.fields;
+    state.fieldByKey = Object.fromEntries(schema.fields.map((f: any) => [f.key, f]));
+    state.groups = schema.groups;
+    state.values = { ...schema.defaults };
+    if (settings.last_values && Object.keys(settings.last_values).length) {
+      Object.assign(state.values, settings.last_values);
+    }
+    await refreshArtifactInfo();
+    await refreshProfiles();
+    await refreshModels();
+    await refreshStatus();
+    schedulePreview();
+    scheduleEstimate();
+    connectLogs();
+    setInterval(refreshStatus, 1000);
+    setInterval(refreshMonitor, 2000);
+    setInterval(() => { refreshDownloads(false); }, 1000);
+    refreshDownloads(true);
+    const hashTab = location.hash.slice(1);
+    if (["overview", "config", "download", "logs", "test"].includes(hashTab)) switchTab(hashTab);
+  } catch (error: any) {
+    toast("初始化失败：" + error.message, "err");
+  }
+}
+
+/* ------------------------------------------------------------------ tabs */
+
+export const TABS: { id: string; title: string }[] = [
+  { id: "overview", title: "总览" },
+  { id: "config", title: "配置" },
+  { id: "download", title: "下载" },
+  { id: "logs", title: "日志" },
+  { id: "test", title: "测试" },
+];
+
+export function switchTab(name: string): void {
+  state.tab = name;
+  if (name === "config") schedulePreview();
+  if (name === "download") refreshDownloads(true);
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
+}
+
+/* ---------------------------------------------------------------- fields */
+
+const scheduleArtifactInfo = debounce(() => { refreshArtifactInfo(); }, 350);
+const schedulePreview = debounce(() => { renderPreview(); }, 280);
+let estimateTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleEstimate = debounce(() => { refreshEstimate(); }, 500);
+
+export function valueOf(key: string): any {
+  return state.values[key];
+}
+
+export function fieldVisible(field: any): boolean {
+  const rule = field.show_if;
+  if (!rule) return true;
+  const value = state.values[rule.key];
+  if (Array.isArray(rule.values)) return rule.values.includes(value);
+  if (rule.nonempty) return value !== null && value !== undefined && String(value).trim() !== "";
+  return true;
+}
+
+export function specNote(): string {
+  const spec = String(state.values.spec || "");
+  const field = state.fieldByKey.spec;
+  const info = field && field.choice_info ? field.choice_info[spec] || null : null;
+  return (info && info.note) || "";
+}
+
+export function specChoicesDisabled(): Set<string> {
+  const info = state.artifactInfo;
+  if (!info || !info.ok) return new Set<string>();
+  const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp"]);
+  const disabled = new Set<string>();
+  for (const choice of state.fieldByKey.spec.choices || []) {
+    if (!allowed.has(choice)) disabled.add(choice);
+  }
+  return disabled;
+}
+
+export function lmHeadDraftDisabled(): { disabled: boolean; title: string } {
+  const spec = String(state.values.spec || "");
+  const artifact = state.artifactInfo;
+  const proposal = !(artifact && artifact.ok) || artifact.proposal;
+  const specAllows = spec !== "dspine";
+  return {
+    disabled: !(proposal && specAllows),
+    title: !specAllows
+      ? "DSpine 使用全词表 head，不接受 --lm-head-draft"
+      : (!proposal ? "该 artifact 不含 proposal 组件" : ""),
+  };
+}
+
+export function visionAvailable(): boolean {
+  const info = state.artifactInfo;
+  if (!info) return true;
+  return info.ok ? info.components.includes("vision") : true;
+}
+
+export function visionTitle(): string {
+  const info = state.artifactInfo;
+  return info && info.ok && !info.components.includes("vision") ? "该 artifact 不含 vision 组件" : "";
+}
+
+export function artifactSummary(): string {
+  const info = state.artifactInfo;
+  if (!state.values.artifact) return "";
+  if (!info) return "";
+  if (!info.ok) return "无法读取 artifact：" + (info.error || "未知错误");
+  const parts = ["组件：" + (info.components.join(", ") || "无")];
+  if (info.speculative_backends.length) {
+    parts.push("可用投机：" + info.speculative_backends.map((b: string) => b.toUpperCase()).join("/"));
+  } else {
+    parts.push("不支持投机解码");
+  }
+  if (!info.components.includes("vision")) parts.push("无视觉");
+  if (info.architecture) parts.push("架构 " + info.architecture);
+  if (info.max_context) parts.push("上下文上限 " + info.max_context);
+  if (info.parts && info.parts.length) {
+    parts.push(`拆分产物：入口 + ${info.parts.length} 个续卷（${info.parts.join("、")}）`);
+    if (info.missing_parts && info.missing_parts.length) {
+      parts.push(`缺少续卷：${info.missing_parts.join("、")}（入口和续卷必须放在同一目录）`);
+    }
+  }
+  if (info.name) parts.push(info.name);
+  return parts.join(" · ");
+}
+
+export function artifactOkState(): "" | "warn" {
+  const info = state.artifactInfo;
+  if (!info) return "";
+  if (!info.ok) return "warn";
+  return info.missing_parts && info.missing_parts.length ? "warn" : "";
+}
+
+export function onFieldChange(key: string): void {
+  const field = state.fieldByKey[key];
+  if (!field) return;
+  const previous = key === "spec" ? String(state.values.spec || "") : "";
+  if (key === "vision") rememberVisionChoice(Boolean(state.values.vision));
+  if (key === "spec") applySpecDefaults(previous);
+  if (key === "artifact") {
+    state.visionAutoArmed = true;
+    scheduleArtifactInfo();
+  }
+  // The lm_head_draft flag can be disabled; writing values happens in the component.
+  if (key === "lm_head_draft") {
+    const rule = lmHeadDraftDisabled();
+    if (rule.disabled && state.values.lm_head_draft) state.values.lm_head_draft = false;
+  }
+  schedulePreview();
+  scheduleEstimate();
+}
+
+function applySpecDefaults(previousSpec: string): void {
+  const spec = String(state.values.spec || "");
+  if (!spec || spec === previousSpec) return;
+  const field = state.fieldByKey.spec;
+  const info = field && field.choice_info ? field.choice_info[spec] || null : null;
+  if (info && info.draft_tokens) state.values.draft_tokens = info.draft_tokens;
+}
+
+function rememberVisionChoice(enabled: boolean): void {
+  const info = state.artifactInfo;
+  if (!info || !info.ok || !info.path) return;
+  if (enabled) state.visionOptOut.delete(info.path);
+  else state.visionOptOut.add(info.path);
+}
+
+export function applyValues(values: any): void {
+  for (const field of state.fields) {
+    if (values[field.key] === undefined) continue;
+    state.values[field.key] = values[field.key];
+  }
+  state.values.custom_args = Array.isArray(values.custom_args)
+    ? values.custom_args.map((row: any) => ({ flag: row.flag || "", value: row.value || "" }))
+    : [];
+  scheduleArtifactInfo();
+  schedulePreview();
+  scheduleEstimate();
+}
+
+export function addCustomArg(): void {
+  state.values.custom_args = [...(state.values.custom_args || []), { flag: "", value: "" }];
+  schedulePreview();
+}
+
+export function removeCustomArg(index: any): void {
+  (state.values.custom_args || []).splice(Number(index), 1);
+  schedulePreview();
+}
+
+export function onCustomArgInput(): void {
+  schedulePreview();
+}
+
+/* --------------------------------------------------- artifact & preview */
+
+export async function refreshArtifactInfo(): Promise<void> {
+  const path = state.values.artifact;
+  if (!path) {
+    state.artifactInfo = null;
+    return;
+  }
+  try {
+    const info = await api("/api/artifact?path=" + encodeURIComponent(path));
+    const previous = state.artifactInfo;
+    // Keep `path` on the info so vision-opt-out is keyed by the artifact path.
+    const withPath = { ...info, path: info.path || path };
+    state.artifactInfo = withPath;
+    applyArtifactCapabilities(withPath);
+    void previous;
+  } catch (error: any) {
+    state.artifactInfo = { ok: false, error: error.message, path };
+  }
+}
+
+function applyArtifactCapabilities(info: any): void {
+  const known = Boolean(info && info.ok);
+  // spec: keep external drafters selectable; switch an unsupported current spec to mtp (or off).
+  if (known) {
+    const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp"]);
+    const current = String(state.values.spec || "");
+    if (current && !allowed.has(current)) {
+      const fallback = allowed.has("mtp") ? "mtp" : ([...allowed][0] || "");
+      state.values.spec = fallback || null;
+      if (!fallback) state.values.draft_tokens = null;
+      toast(fallback ? `该模型不支持 --spec ${current}，已切换为 --spec ${fallback}`
+        : `该模型没有投机解码组件，已关闭 --spec ${current}`, "err");
+      schedulePreview();
+    }
+  }
+  for (const [key, supported, label] of [
+    ["vision", known ? info.components.includes("vision") : true, "vision"],
+    ["lm_head_draft", known ? info.proposal : true, "proposal"],
+  ] as [string, boolean, string][]) {
+    if (known && !supported && state.values[key]) {
+      state.values[key] = false;
+      toast(`该 artifact 不含 ${label} 组件，已关闭对应选项`, "err");
+      schedulePreview();
+    } else if (
+      key === "vision" && known && supported && !state.values.vision
+      && state.visionAutoArmed && !state.visionOptOut.has(info.path)
+    ) {
+      state.values.vision = true;
+      state.visionAutoArmed = false;
+      toast("该 artifact 含 vision 组件，已自动启用 --vision");
+      schedulePreview();
+    }
+  }
+}
+
+export async function renderPreview(): Promise<void> {
+  try {
+    const result = await api("/api/preview", {
+      method: "POST",
+      body: JSON.stringify({ values: state.values }),
+    });
+    state.preview = result;
+  } catch (error: any) {
+    state.preview = { argv: [], display: "—", errors: [error.message], warnings: [] };
+  }
+}
+
+export async function refreshEstimate(): Promise<void> {
+  if (!state.values.artifact) {
+    state.estimate = null;
+    return;
+  }
+  try {
+    state.estimate = await api("/api/estimate", {
+      method: "POST",
+      body: JSON.stringify({ values: state.values }),
+    });
+  } catch {
+    state.estimate = null;
+  }
+}
+
+export function estimateText(): string {
+  const result = state.estimate;
+  if (!result) return "";
+  if (!result.artifact_ok) return "预检不可用";
+  const need = Number(result.need_mib);
+  const free = result.free_mib;
+  if (free === null || free === undefined) return `预检 ${(need / 1024).toFixed(1)} GiB`;
+  return `预检 ${(need / 1024).toFixed(1)}/${(Number(free) / 1024).toFixed(1)} GiB`;
+}
+
+export function estimateOk(): boolean {
+  return Boolean(state.estimate && state.estimate.ok);
+}
+
+export function estimateTitle(): string {
+  const r = state.estimate;
+  if (!r) return "";
+  if (!r.artifact_ok) return "读不到 artifact 大小，无法估算权重占用";
+  if (r.free_mib === null || r.free_mib === undefined) return "读不到显卡余量，只显示估算需求";
+  if (r.ok) {
+    return `估算运行时显存够用（权重 ${(r.weights_mib / 1024).toFixed(1)} GiB，当前空闲 ${(r.free_now_mib / 1024).toFixed(1)} GiB）`;
+  }
+  return r.note || "估算显存不足";
+}
+
+export function suggestedContext(): number | null {
+  const r = state.estimate;
+  if (!r) return null;
+  const suggested = r.suggested;
+  const current = Number(state.values.max_context) || 0;
+  if (!suggested || suggested === current) return null;
+  return suggested;
+}
+
+export function applySuggestedContext(): void {
+  const suggested = state.estimate && state.estimate.suggested;
+  if (!suggested) return;
+  state.values.max_context = suggested;
+  schedulePreview();
+  scheduleEstimate();
+  toast(`已把 --max-context 设为 ${suggested}`, "ok");
+}
+
+/* -------------------------------------------------------------- status */
+
+export async function refreshStatus(): Promise<void> {
+  try {
+    state.status = await api("/api/status");
+  } catch { /* launcher restarting */ }
+}
+
+export async function refreshMonitor(): Promise<void> {
+  const status = state.status;
+  if (!status || (status.state !== "ready" && status.state !== "external")) {
+    state.monitor = null;
+    return;
+  }
+  try {
+    const data = await api("/api/monitor");
+    state.monitor = data && data.ok === false ? null : data;
+  } catch { /* transient */ }
+}
+
+export async function startServe(): Promise<void> {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    await api("/api/start", { method: "POST", body: JSON.stringify({ values: state.values }) });
+    toast("serve 启动中，正在加载权重…", "ok");
+    switchTab("overview");
+    await refreshStatus();
+  } catch (error: any) {
+    toast(error.message, "err");
+    await renderPreview();
+  } finally {
+    state.busy = false;
+    await refreshStatus();
+  }
+}
+
+export async function stopServe(): Promise<void> {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const result = await api("/api/stop", { method: "POST" });
+    if (result && result.pid !== null && result.pid !== undefined) {
+      toast(`serve 仍在运行（PID ${result.pid}），请查看日志`, "err");
+    } else {
+      toast("serve 已停止", "ok");
+    }
+  } catch (error: any) {
+    toast(error.message, "err");
+  } finally {
+    state.busy = false;
+    await refreshStatus();
+  }
+}
+
+export async function killExternal(): Promise<void> {
+  const pid = state.status && state.status.external_pid;
+  if (!pid) return;
+  if (!window.confirm(`结束占用端口的进程 PID ${pid}？`)) return;
+  try {
+    const result = await api("/api/kill-external", { method: "POST", body: JSON.stringify({ pid }) });
+    toast(result.message, "ok");
+  } catch (error: any) {
+    toast(error.message, "err");
+  }
+  await refreshStatus();
+}
+
+/* ------------------------------------------------------------- profiles */
+
+const GROUP_RULES: [RegExp, string][] = [
+  [/^Bonsai2\.5-27B VL/, "Bonsai 2.5 27B"],
+  [/^GSQ-RCO /, "Qwen3.8-27B GSQ-RCO"],
+  [/^Qwen3\.8-27B/, "Qwen3.8-27B"],
+  [/^Qwen4-35B-A3B Uncensored/, "Qwen4-35B-A3B Uncensored"],
+  [/^Qwen4-35B-A3B/, "Qwen4-35B-A3B"],
+];
+
+export function profileGroup(profile: any): string {
+  if (profile.group) return profile.group;
+  const base = String(profile.name || "").replace(/（≥\d+ GB）$/, "");
+  for (const [pattern, group] of GROUP_RULES) {
+    if (pattern.test(base)) return group;
+  }
+  return "其他";
+}
+
+export function profileFits(profile: any): boolean {
+  if (!profile.builtin) return true;
+  if (profile.arch && state.arch && profile.arch !== state.arch) return false;
+  if (profile.min_vram_gb != null && state.vramGb != null && profile.min_vram_gb > state.vramGb) return false;
+  return true;
+}
+
+export function visibleProfiles(keep = ""): any[] {
+  const knowsHardware = Boolean(state.arch || state.vramGb != null);
+  const query = state.profileQuery.trim().toLowerCase();
+  const list = state.profiles.filter((profile: any) => {
+    if (!profile.builtin) return true;
+    if (state.showAllProfiles || !knowsHardware) return true;
+    if (profile.name === keep || profile.name === state.profileName) return true;
+    return profileFits(profile);
+  });
+  if (!query) return list;
+  return list.filter((p: any) => String(p.name).toLowerCase().includes(query)
+    || profileGroup(p).toLowerCase().includes(query));
+}
+
+export function groupedProfiles(keep = ""): { group: string; items: any[] }[] {
+  const map = new Map<string, any[]>();
+  for (const profile of visibleProfiles(keep)) {
+    const group = profileGroup(profile);
+    if (!map.has(group)) map.set(group, []);
+    map.get(group)!.push(profile);
+  }
+  return [...map.entries()].map(([group, items]) => ({ group, items }))
+    .sort((a, b) => a.group.localeCompare(b.group, "en"));
+}
+
+export async function refreshProfiles(): Promise<void> {
+  try {
+    const result = await api("/api/profiles");
+    state.profiles = result.profiles;
+    state.arch = result.arch || null;
+    state.vramGb = result.vram_gb ?? null;
+    state.archSupported = result.arch_supported !== false;
+    state.hardwareNote = result.hardware_note || null;
+    const desired = result.last || result.suggested || "";
+    if (desired) state.profileName = desired;
+    if (result.auto && desired && !state.sawAutoProfile) {
+      state.sawAutoProfile = true;
+      await loadProfile(desired);
+      const card = result.gpu && result.gpu.name ? `（${result.gpu.name}）` : "";
+      state.profileStatus = `已按显卡自动选择${card}`;
+      toast(`已按显卡自动载入档案「${desired}」${card}`);
+    } else {
+      updateProfileStatus();
+    }
+  } catch (error: any) {
+    state.profileStatus = "读取档案失败：" + error.message;
+  }
+}
+
+export function updateProfileStatus(extra = ""): void {
+  const total = state.profiles.length;
+  const shown = visibleProfiles().length;
+  let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
+  if (shown < total) {
+    const hidden = state.profiles.filter((p: any) => !visibleProfiles().some((v: any) => v.name === p.name));
+    const arches = [...new Set(hidden.map((p: any) => p.arch).filter(Boolean))];
+    text += ` · 已隐藏 ${total - shown} 个不适用本机的预设`;
+    if (arches.length) text += `（${arches.join("/")}）`;
+  }
+  if (state.hardwareNote) text += ` · ${state.hardwareNote}`;
+  if (extra) text += ` · ${extra}`;
+  state.profileStatus = text;
+  state.profileStatusWarn = Boolean(state.hardwareNote);
+}
+
+export function toggleProfileScope(): void {
+  state.showAllProfiles = !state.showAllProfiles;
+  localStorage.setItem("ninfer.showAllProfiles", state.showAllProfiles ? "1" : "0");
+  updateProfileStatus();
+}
+
+export async function loadProfile(name?: string): Promise<void> {
+  const target = name !== undefined ? name : state.profileName;
+  if (!target) {
+    state.profileName = null;
+    state.profileStatus = "未载入档案";
+    return;
+  }
+  api("/api/settings", { method: "POST", body: JSON.stringify({ last_profile: target }) }).catch(() => {});
+  const profile = state.profiles.find((item: any) => item.name === target);
+  if (!profile) return;
+  state.profileName = target;
+  // The engine is machine-level: keep a usable path rather than clearing the form.
+  const values = { ...profile.values };
+  if (!values.engine_binary) delete values.engine_binary;
+  applyValues(values);
+  state.profileStatus = `已载入：${target}`;
+  toast(`已载入档案「${target}」`);
+}
+
+export async function saveProfile(name: string): Promise<void> {
+  if (!name || !name.trim()) return;
+  try {
+    await api("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify({ name: name.trim(), values: state.values }),
+    });
+    state.profileName = name.trim();
+    await refreshProfiles();
+    toast(`已保存档案「${state.profileName}」`, "ok");
+  } catch (error: any) {
+    toast("保存失败：" + error.message, "err");
+  }
+}
+
+export async function deleteProfile(name: string): Promise<void> {
+  if (!name) return;
+  if (!window.confirm(`删除档案「${name}」？`)) return;
+  try {
+    await api("/api/profiles?name=" + encodeURIComponent(name), { method: "DELETE" });
+    if (state.profileName === name) state.profileName = null;
+    await refreshProfiles();
+    toast(`已删除「${name}」`, "ok");
+  } catch (error: any) {
+    toast("删除失败：" + error.message, "err");
+  }
+}
+
+export function exportBat(): void {
+  const name = state.profileName;
+  if (!name) { toast("先选择一个档案", "err"); return; }
+  window.location.href = "/api/profiles/bat?name=" + encodeURIComponent(name);
+}
+
+export async function restorePresets(): Promise<void> {
+  if (!window.confirm("重新导入内置预设？同名档案会被覆盖。")) return;
+  try {
+    const result = await api("/api/profiles/presets?overwrite=true", { method: "POST" });
+    await refreshProfiles();
+    toast(`已恢复 ${result.added.length} 个预设`, "ok");
+  } catch (error: any) {
+    toast("恢复失败：" + error.message, "err");
+  }
+}
+
+/* --------------------------------------------------------------- models */
+
+export async function refreshModels(): Promise<void> {
+  try {
+    const result = await api("/api/models");
+    state.models = result.models || [];
+  } catch { /* optional helper */ }
+}
+
+/* ----------------------------------------------------------------- logs */
+
+export function connectLogs(): void {
+  if (state.eventSource) state.eventSource.close();
+  const source = new EventSource("/api/logs?history=400");
+  state.eventSource = source;
+  source.onmessage = (event) => {
+    let item: any;
+    try { item = JSON.parse(event.data); } catch { return; }
+    if (!item || typeof item.text !== "string") return;
+    state.logs.push(item);
+    if (state.logs.length > 3000) state.logs.splice(0, state.logs.length - 3000);
+    if (!state.paused && state.autoScroll && state.tab === "logs") {
+      requestAnimationFrame(() => {
+        const view = document.getElementById("log-view");
+        if (view) view.scrollTop = view.scrollHeight;
+      });
+    }
+  };
+}
+
+export async function clearLogs(): Promise<void> {
+  state.logs = [];
+  try { await api("/api/logs/clear", { method: "POST" }); } catch { /* ignore */ }
+}
+
+/* ------------------------------------------------------------ downloads */
+
+export async function refreshDownloads(force = false): Promise<void> {
+  const busy = state.downloads && state.downloads.jobs.some(
+    (job: any) => job.state === "running" || job.state === "queued");
+  if (!force && state.tab !== "download" && !busy) return;
+  try {
+    const data = await api("/api/downloads");
+    state.downloads = data;
+    if (!state.dlLoaded) {
+      state.dlForm.destRoot = (data.roots && data.roots[0]) || "";
+      state.dlForm.endpoint = data.endpoint || (data.mirrors && data.mirrors[0] && data.mirrors[0].value) || "";
+      state.dlForm.proxy = data.proxy || "";
+      state.dlForm.proxyEnabled = Boolean(data.proxy);
+      state.dlForm.connections = data.connections || 8;
+      state.dlLoaded = true;
+    }
+  } catch (error) {
+    // Launcher restarting; keep the previous render.
+    console.error("下载页刷新失败", error);
+  }
+}
+
+export function catalogKey(item: any): string {
+  return item.repo + "|" + item.filename;
+}
+
+export function catalogSelected(): any | null {
+  const info = state.downloads;
+  if (!info) return null;
+  return (info.catalog || []).find((entry: any) => catalogKey(entry) === state.dlForm.catalogKey) || null;
+}
+
+const CATALOG_GROUP_RULES: [RegExp, string][] = [
+  [/^Ternary Bonsai/, "Bonsai 2.5 27B"],
+  [/^Qwen3\.8-27B GSQ-RCO/, "Qwen3.8-27B GSQ-RCO"],
+  [/^Qwen3\.8-27B/, "Qwen3.8-27B"],
+  [/^Qwen4-35B-A3B Uncensored/, "Qwen4-35B-A3B Uncensored"],
+  [/^Qwen4-35B-A3B/, "Qwen4-35B-A3B"],
+];
+
+export function catalogGroupFor(item: any): string {
+  if (item.group) return item.group;
+  const label = String(item.label || "");
+  for (const [pattern, group] of CATALOG_GROUP_RULES) {
+    if (pattern.test(label)) return group;
+  }
+  return "其他";
+}
+
+export function catalogGroups(): { group: string; items: any[] }[] {
+  const info = state.downloads;
+  if (!info) return [];
+  const query = state.dlQuery.trim().toLowerCase();
+  const map = new Map<string, any[]>();
+  for (const item of info.catalog || []) {
+    if (query) {
+      const hay = `${item.label} ${item.repo} ${item.filename} ${item.note || ""} ${item.group || ""}`.toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+    const group = catalogGroupFor(item);
+    if (!map.has(group)) map.set(group, []);
+    map.get(group)!.push(item);
+  }
+  return [...map.entries()].map(([group, items]) => ({ group, items }))
+    .sort((a, b) => a.group.localeCompare(b.group, "en"));
+}
+
+export function currentEndpoint(): string {
+  return state.dlForm.endpoint === "custom" ? state.dlForm.endpointCustom.trim() : state.dlForm.endpoint;
+}
+
+export function downloadConnections(): number {
+  const max = (state.downloads && state.downloads.max_connections) || 32;
+  const value = Math.round(Number(state.dlForm.connections));
+  if (!Number.isFinite(value)) return 8;
+  return Math.min(max, Math.max(1, value));
+}
+
+export async function startDownload(): Promise<void> {
+  const info = state.downloads;
+  let repo = state.dlForm.customRepo.trim();
+  let filename = state.dlForm.customFile.trim();
+  if (state.dlForm.catalogKey && state.dlForm.catalogKey !== "custom") {
+    const item = info && (info.catalog || []).find((e: any) => catalogKey(e) === state.dlForm.catalogKey);
+    if (!item) return;
+    repo = item.repo;
+    filename = item.filename;
+  }
+  if (!repo || !filename) { toast("填写仓库 owner/name 与文件名", "err"); return; }
+  try {
+    await api("/api/downloads", {
+      method: "POST",
+      body: JSON.stringify({
+        repo,
+        filename,
+        dest_root: state.dlForm.destRoot || null,
+        endpoint: currentEndpoint() || null,
+        proxy: state.dlForm.proxyEnabled ? (state.dlForm.proxy.trim() || "") : "",
+        connections: downloadConnections(),
+      }),
+    });
+    toast(`开始下载 ${filename}`, "ok");
+    await refreshDownloads(true);
+  } catch (error: any) {
+    toast(error.message, "err");
+  }
+}
+
+export async function downloadAction(act: string, id: string): Promise<void> {
+  try {
+    if (act === "pause") {
+      await api(`/api/downloads/${id}/pause`, { method: "POST" });
+      toast("已暂停，可随时继续（断点保留）");
+    } else if (act === "resume") {
+      await api(`/api/downloads/${id}/resume`, { method: "POST" });
+      toast("继续下载，从断点续传", "ok");
+    } else if (act === "cancel") {
+      await api(`/api/downloads/${id}/cancel`, { method: "POST" });
+    } else if (act === "clear") {
+      await api(`/api/downloads/${id}/clear`, { method: "POST" });
+    } else if (act === "use") {
+      const job = (state.downloads.jobs || []).find((entry: any) => entry.id === id);
+      if (job) {
+        state.values.artifact = job.dest;
+        await refreshArtifactInfo();
+        schedulePreview();
+        switchTab("config");
+        toast(`已把 ${job.filename} 设为当前模型`);
+      }
+      return;
+    }
+    await refreshDownloads(true);
+  } catch (error: any) {
+    toast(error.message, "err");
+  }
+}
+
+/* ----------------------------------------------------------------- test */
+
+export async function sendTest(): Promise<void> {
+  const t = state.test;
+  if (t.running) return;
+  const prompt = t.prompt.trim();
+  if (!prompt) { toast("先写一句提示词", "err"); return; }
+  const maxTokens = Number(t.maxTokens) || 256;
+  const temperature = Number(t.temperature);
+  t.running = true;
+  t.status = "请求中…";
+  t.answer = "";
+  t.reasoning = "";
+  t.timings = null;
+  try {
+    const response = await fetch("/api/test/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, max_tokens: maxTokens, temperature }),
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      const list = detail.detail && detail.detail.errors ? detail.detail.errors : ["请求失败"];
+      throw new Error(list.join("\n"));
+    }
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          let object: any;
+          try { object = JSON.parse(payload); } catch { continue; }
+          if (object.error) throw new Error(String(object.error));
+          const choice = object.choices && object.choices[0];
+          if (choice && choice.delta) {
+            if (choice.delta.reasoning_content) t.reasoning += choice.delta.reasoning_content;
+            if (choice.delta.content) t.answer += choice.delta.content;
+          }
+          if (object.timings) t.timings = object.timings;
+        }
+      }
+    }
+    t.status = "完成";
+  } catch (error: any) {
+    t.status = "失败";
+    toast(error.message, "err");
+  } finally {
+    t.running = false;
+  }
+}
+
+/* -------------------------------------------------------------- overview */
+
+export function monitorTotals(): any {
+  return (state.monitor && state.monitor.totals) || {};
+}
+
+export function monitorWindow(): number {
+  return Number(state.monitor && state.monitor.window_seconds) || 2;
+}

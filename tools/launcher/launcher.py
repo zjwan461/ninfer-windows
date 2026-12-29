@@ -158,18 +158,24 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
 
     @app.get("/")
     async def index() -> HTMLResponse:
-        """index.html 里的 asset URL 附上 mtime，旧缓存不会继续生效。"""
+        """Vite 构建产物（tools/launcher/web → tools/launcher/static）；未构建时给出中文提示。"""
 
-        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        stamp = 0
-        for asset in ("app.js", "styles.css"):
-            try:
-                stamp = max(stamp, int((STATIC_DIR / asset).stat().st_mtime))
-            except OSError:
-                pass
-        html = html.replace("/static/app.js", f"/static/app.js?v={stamp}")
-        html = html.replace("/static/styles.css", f"/static/styles.css?v={stamp}")
-        return HTMLResponse(html, headers={"Cache-Control": "no-cache, must-revalidate"})
+        path = STATIC_DIR / "index.html"
+        if not path.is_file():
+            return HTMLResponse(
+                "<!doctype html><meta charset='utf-8'><title>NInfer Launcher</title>"
+                "<body style='font-family: sans-serif; padding: 2em'>"
+                "<h1>前端尚未构建</h1>"
+                "<p>在仓库根目录运行：</p>"
+                "<pre>npm --prefix tools/launcher/web install\n"
+                "npm --prefix tools/launcher/web run build</pre>"
+                "<p>（需要 Node.js 18+；start-launcher.bat 检测到缺少构建产物时也会尝试自动构建。）</p>",
+                status_code=503,
+            )
+        return HTMLResponse(
+            path.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     # ------------------------------------------------------------ 元信息
     @app.get("/api/schema")

@@ -808,10 +808,35 @@ if (-not (Test-Path -LiteralPath $LauncherScript)) {
     throw "Launcher entry point not found: $LauncherScript"
 }
 
-$engine = Invoke-EngineOnboarding
-if ($engine) {
-    $LauncherArgs = @($LauncherArgs) + @('--engine', $engine)
-}
+  $engine = Invoke-EngineOnboarding
+  if ($engine) {
+      $LauncherArgs = @($LauncherArgs) + @('--engine', $engine)
+  }
 
-& $python $LauncherScript @LauncherArgs
-exit $LASTEXITCODE
+  # The WebUI (Vue 3 + Vite, tools/launcher/web) is not committed as a bundle: build it on first run
+  # when tools/launcher/static/index.html is missing. A release checkout without Node still starts
+  # the server and explains what to run.
+  $WebRoot = Join-Path $PSScriptRoot 'web'
+  $StaticIndex = Join-Path $PSScriptRoot 'static\index.html'
+  if (-not (Test-Path -LiteralPath $StaticIndex)) {
+      $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+      if (-not $npm) { $npm = Get-Command npm -ErrorAction SilentlyContinue }
+      if ($npm) {
+          Write-Step 'Building the launcher WebUI (npm install + npm run build).'
+          Push-Location $WebRoot
+          try {
+              & $npm.Source install --no-audit --no-fund
+              if ($LASTEXITCODE -eq 0) { & $npm.Source run build }
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Host '[launcher] WebUI build failed; run npm install and npm run build in tools/launcher/web.' -ForegroundColor Yellow
+              }
+          } finally {
+              Pop-Location
+          }
+      } else {
+          Write-Host '[launcher] The WebUI bundle is missing. Install Node.js and run npm install and npm run build in tools/launcher/web.' -ForegroundColor Yellow
+      }
+  }
+
+  & $python $LauncherScript @LauncherArgs
+  exit $LASTEXITCODE

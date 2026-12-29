@@ -149,16 +149,32 @@ jobs:
             -DBUILD_TESTING=OFF -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=ON
           if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
 
-      - name: Build
-        shell: pwsh
-        run: |
-          # Every product the packager copies: the server and CLI, plus the benchmark,
-          # calibration, perplexity and n-gram profiling tools.
-          cmake --build build-${{ matrix.label }} -j 4 --target `
-            ninfer ninfer-serve ninfer_bench ninfer-calibrate ninfer-perplexity ninfer-ngram-profile
-          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+        - name: Build
+          shell: pwsh
+          run: |
+            # Every product the packager copies: the server and CLI, plus the benchmark,
+            # calibration, perplexity and n-gram profiling tools.
+            cmake --build build-${{ matrix.label }} -j 4 --target `
+              ninfer ninfer-serve ninfer_bench ninfer-calibrate ninfer-perplexity ninfer-ngram-profile
+            if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
-      - name: Package the archive
+        - uses: actions/setup-node@v4
+          with:
+            node-version: '22'
+            cache: npm
+            cache-dependency-path: tools/launcher/web/package-lock.json
+
+        - name: Build the launcher WebUI
+          shell: pwsh
+          run: |
+            # The Vue 3 + Vite bundle (tools/launcher/web) is not committed; the launcher's
+            # static directory is produced here and ships with the source tree, not the archive.
+            npm --prefix tools/launcher/web ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+            npm --prefix tools/launcher/web run build
+            if ($LASTEXITCODE -ne 0) { throw 'WebUI build failed' }
+
+        - name: Package the archive
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
         shell: pwsh
         run: |

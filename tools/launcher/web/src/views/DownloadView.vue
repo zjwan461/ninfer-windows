@@ -1,0 +1,184 @@
+<script setup lang="ts">
+import { computed, watch } from "vue";
+import {
+  state, catalogGroups, catalogSelected, catalogKey, startDownload, downloadAction,
+  catalogGroupFor, currentEndpoint, downloadConnections, refreshDownloads,
+} from "../store";
+import { fmtDuration, fmtGiB } from "../api";
+
+const info = computed(() => state.downloads);
+const groups = computed(() => catalogGroups());
+const selected = computed(() => catalogSelected());
+const custom = computed(() => state.dlForm.catalogKey === "custom");
+const notes = computed(() => {
+  const item = selected.value;
+  if (!item) return "填写 Hugging Face 仓库 owner/name 与仓库内的文件名";
+  return item.preset ? `${item.note} · 对应预设：${item.preset}` : (item.note || "");
+});
+const proxyHint = "代理留空时直连；如果启动器进程本身带着 HTTPS_PROXY 环境变量，会自动沿用。";
+const CONNECTION_NOTE = computed(() => {
+  const d = info.value || {};
+  return `每个文件同时用 N 路 HTTP Range 连接（1–${d.max_connections || 32}，默认 8；任务最多同时 ${d.job_concurrency || 2} 个）。改动只影响新任务，进行中的任务用开始时的值。`;
+});
+
+function onCatalogChange(event: Event): void {
+  state.dlForm.catalogKey = (event.target as HTMLSelectElement).value;
+}
+
+function onEndpointChange(event: Event): void {
+  state.dlForm.endpoint = (event.target as HTMLSelectElement).value;
+}
+
+const JOB_LABELS: Record<string, [string, string]> = {
+  queued: ["排队中", "idle"],
+  running: ["下载中", "starting"],
+  paused: ["已暂停", "paused"],
+  done: ["已完成", "ready"],
+  failed: ["失败", "crashed"],
+  cancelled: ["已取消", "idle"],
+};
+
+function jobLabel(stateName: string): [string, string] {
+  return JOB_LABELS[stateName] || [stateName, "idle"];
+}
+
+function jobPercent(job: any): number | null {
+  return job.percent === null || job.percent === undefined ? null : Number(job.percent);
+}
+
+function jobSize(job: any): string {
+  return job.total ? `${fmtGiB(job.done)} / ${fmtGiB(job.total)}` : fmtGiB(job.done);
+}
+
+function jobSpeed(job: any): string {
+  if (job.state !== "running" || !(job.speed_bps > 0)) return "";
+  return `${fmtGiB(job.speed_bps)}/s · 剩余 ${fmtDuration(job.eta_s)}`;
+}
+
+watch(() => state.tab, (tab) => {
+  if (tab === "download") refreshDownloads(true);
+});
+</script>
+
+<template>
+  <article class="card">
+    <div class="card-head">
+      <h3>下载模型</h3>
+      <span class="grow"></span>
+      <input
+        class="input"
+        type="search"
+        v-model="state.dlQuery"
+        placeholder="搜索模型 / 仓库 / 文件…"
+        aria-label="搜索模型"
+        style="max-width: 320px"
+      />
+    </div>
+    <div class="dl-form">
+      <div class="row">
+        <label class="inline">模型</label>
+        <select class="select grow" :value="state.dlForm.catalogKey" @change="onCatalogChange" style="min-width: 460px">
+          <option value="">（选择要下载的模型或配套产物…）</option>
+          <optgroup v-for="g in groups" :key="g.group" :label="g.group">
+            <option v-for="item in g.items" :key="catalogKey(item)" :value="catalogKey(item)">
+              {{ item.label }}（{{ item.size_gb }} GB）
+            </option>
+          </optgroup>
+          <option value="custom">自定义仓库 / 文件…</option>
+        </select>
+      </div>
+
+      <div v-if="selected" class="dl-detail">
+        <div class="label">{{ selected.label }}</div>
+        <div class="sub mono">{{ selected.repo }} / {{ selected.filename }}</div>
+        <div class="sub">{{ selected.size_gb }} GB · 模型族：{{ catalogGroupFor(selected) }}</div>
+        <div class="sub" style="margin-top: 4px">{{ selected.note }}</div>
+        <div v-if="selected.preset" class="sub">对应预设：{{ selected.preset }}</div>
+      </div>
+
+      <div v-if="custom" class="row">
+        <label class="inline">仓库 <input class="input mono" v-model="state.dlForm.customRepo" placeholder="owner/name" /></label>
+        <label class="inline">文件 <input class="input mono" v-model="state.dlForm.customFile" placeholder="model.ninfer" /></label>
+      </div>
+
+      <div class="dl-grid">
+        <div class="dl-field">
+          <span class="dl-label">保存到</span>
+          <select class="select" v-model="state.dlForm.destRoot">
+            <template v-if="info && (info.roots || []).length">
+              <option v-for="path in info.roots" :key="path" :value="path">{{ path }}</option>
+            </template>
+            <option v-else value="">（先在上方配置模型目录）</option>
+          </select>
+        </div>
+        <div class="dl-field">
+          <span class="dl-label">镜像</span>
+          <select class="select" :value="state.dlForm.endpoint" @change="onEndpointChange">
+            <option v-for="mirror in (info && info.mirrors) || []" :key="mirror.value" :value="mirror.value">{{ mirror.label }}</option>
+            <option value="custom">自定义镜像…</option>
+          </select>
+          <input v-if="state.dlForm.endpoint === 'custom'" class="input mono" v-model="state.dlForm.endpointCustom" placeholder="https://your-mirror.example" />
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="inline">
+          <input type="checkbox" v-model="state.dlForm.proxyEnabled" />
+          使用代理
+        </label>
+        <input
+          class="input mono"
+          v-model="state.dlForm.proxy"
+          :disabled="!state.dlForm.proxyEnabled"
+          placeholder="http://127.0.0.1:7897（留空=直连）"
+          style="max-width: 320px"
+        />
+        <label class="inline">下载线程
+          <input class="input num" type="number" min="1" :max="(info && info.max_connections) || 32" step="1" v-model.number="state.dlForm.connections" style="width: 5.5em" @change="state.dlForm.connections = downloadConnections()" />
+        </label>
+        <button class="btn btn-primary" @click="startDownload">开始下载</button>
+      </div>
+      <div class="muted small">{{ CONNECTION_NOTE }}</div>
+      <div class="muted small">{{ notes }}</div>
+      <div class="muted small">{{ proxyHint }}</div>
+    </div>
+  </article>
+
+  <article class="card">
+    <h3>下载任务</h3>
+    <div v-if="!(info && info.jobs && info.jobs.length)" class="muted">暂无任务</div>
+    <div v-for="job in (info && info.jobs) || []" :key="job.id" class="dl-job">
+      <div class="dl-job-head">
+        <span class="mono">{{ job.repo }}/{{ job.filename }}</span>
+        <span class="pill" :class="'pill-' + jobLabel(job.state)[1]">{{ jobLabel(job.state)[0] }}</span>
+        <span class="grow"></span>
+        <template v-if="job.state === 'running' || job.state === 'queued'">
+          <button class="btn btn-mini" @click="downloadAction('pause', job.id)">暂停</button>
+          <button class="btn btn-mini" @click="downloadAction('cancel', job.id)">取消</button>
+        </template>
+        <template v-else-if="job.state === 'paused'">
+          <button class="btn btn-mini btn-primary" @click="downloadAction('resume', job.id)">继续</button>
+          <button class="btn btn-mini" @click="downloadAction('cancel', job.id)">取消</button>
+        </template>
+        <template v-else-if="job.state === 'done'">
+          <button class="btn btn-mini btn-primary" @click="downloadAction('use', job.id)">设为当前模型</button>
+          <button class="btn btn-mini" @click="downloadAction('clear', job.id)">清除</button>
+        </template>
+        <template v-else>
+          <button class="btn btn-mini" @click="downloadAction('resume', job.id)">继续续传</button>
+          <button class="btn btn-mini" @click="downloadAction('clear', job.id)">清除</button>
+        </template>
+      </div>
+      <div class="bar">
+        <div class="bar-fill" :style="{ width: (jobPercent(job) === null ? 0 : jobPercent(job)) + '%' }"></div>
+      </div>
+      <div class="sub mono">
+        {{ jobSize(job) }}<template v-if="jobSpeed(job)"> · {{ jobSpeed(job) }}</template><template v-if="jobPercent(job) !== null"> · {{ jobPercent(job)!.toFixed(1) }}%</template><template v-if="job.state === 'paused'"> · 已暂停，点「继续」从断点续传</template>
+      </div>
+      <div class="sub mono">{{ job.dest }}</div>
+      <div v-if="job.parts && job.parts.length" class="sub mono">拆分产物：入口 + {{ job.parts.length }} 个续卷（{{ job.parts.join("、") }}）</div>
+      <div v-if="job.proxy" class="sub mono">代理 {{ job.proxy }}</div>
+      <div v-if="job.error" class="sub" style="color: var(--red)">{{ job.error }}</div>
+    </div>
+  </article>
+</template>

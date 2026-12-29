@@ -137,3 +137,113 @@ def test_stop_refuses_external_mode(tmp_path: Path) -> None:
             await manager.stop()
 
     asyncio.run(scenario())
+
+
+def test_shutdown_stops_the_owned_serve(tmp_path: Path) -> None:
+    """Closing the launcher must stop the serve it started; no orphan inference process is left."""
+
+    async def scenario() -> None:
+        bus = LogBus()
+        manager = ServeManager(bus, log_dir=tmp_path / "logs")
+        argv = [sys.executable, "-u", "-c", "import time\ntime.sleep(60)\n"]
+        await manager.start(argv, str(tmp_path), "127.0.0.1", _free_port())
+        assert manager.pid is not None
+        await manager.shutdown()
+        assert manager.pid is None, "serve must not outlive the launcher"
+        assert manager.state == "stopped"
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_leaves_an_external_serve_alone(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manager = ServeManager(LogBus())
+        manager.state = "external"
+        manager.external_pid = 12345
+        await manager.shutdown()
+        assert manager.state == "external", "an external serve is not ours to stop"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_owned_serve_runs_inside_the_kill_on_close_job(tmp_path: Path) -> None:
+    import ctypes
+
+    async def scenario() -> None:
+        manager = ServeManager(LogBus())
+        argv = [sys.executable, "-u", "-c", "import time\ntime.sleep(60)\n"]
+        await manager.start(argv, str(tmp_path), "127.0.0.1", _free_port())
+        job = process_module._create_kill_job()
+        assert job
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.IsProcessInJob.restype = ctypes.c_int
+        kernel32.IsProcessInJob.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x0400, False, manager.pid)  # PROCESS_QUERY_INFORMATION
+        assert handle
+        inside = ctypes.c_int()
+        assert kernel32.IsProcessInJob(handle, ctypes.c_void_p(job), ctypes.byref(inside))
+        assert inside.value == 1
+        kernel32.CloseHandle(handle)
+        await manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_killed_launcher_takes_its_serve_with_it(tmp_path: Path) -> None:
+    """A launcher killed abruptly (no graceful shutdown at all) must not leave its serve running."""
+
+    import ctypes
+    import subprocess
+    import time
+    from ctypes import wintypes
+
+    repo = Path(__file__).resolve().parents[2]
+    parent_script = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from tools.launcher.process import LogBus, ServeManager\n"
+        "async def main():\n"
+        "    manager = ServeManager(LogBus())\n"
+        "    snapshot = await manager.start("
+        "[sys.executable, '-u', '-c', 'import time\\ntime.sleep(60)'], sys.argv[2], '127.0.0.1', 0)\n"
+        "    print(snapshot['pid'], flush=True)\n"
+        "    await asyncio.sleep(120)\n"
+        "asyncio.run(main())\n"
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", parent_script, str(repo), str(tmp_path)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        line = parent.stdout.readline().strip()
+        assert line.isdigit(), f"launcher helper printed {line!r}"
+        child_pid = int(line)
+        parent.kill()
+        parent.wait(timeout=10)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        deadline = time.time() + 10
+        gone = False
+        while time.time() < deadline and not gone:
+            handle = kernel32.OpenProcess(0x00100000, False, child_pid)  # SYNCHRONIZE
+            if not handle:
+                gone = True
+                break
+            try:
+                gone = kernel32.WaitForSingleObject(handle, 300) == 0  # WAIT_OBJECT_0
+            finally:
+                kernel32.CloseHandle(handle)
+        assert gone, "the serve child outlived a killed launcher"
+    finally:
+        parent.kill()
+        parent.wait(timeout=10)

@@ -36,6 +36,117 @@ READY_POLL_SECONDS = 5.0
 #: 尾随线程的轮询间隔。
 TAIL_POLL_SECONDS = 0.15
 
+# --------------------------------------------------------------------- 子进程清理
+# 每个 serve 子进程都放进一个 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Job Object：launcher 进程
+# 以任何方式消失（Ctrl+C、关掉控制台窗口、taskkill /F、崩溃）时内核关闭 job 句柄并把 serve
+# 一起结束，不会留下僵尸推理进程。正常退出时 lifespan 还会先显式 stop（见 ServeManager.shutdown）。
+
+_JOB_LOCK = threading.Lock()
+_KILL_JOB_HANDLE: int | None = None
+
+
+def _create_kill_job() -> int | None:
+    """Create (once) the kill-on-close job object; None off Windows or when creation fails."""
+
+    global _KILL_JOB_HANDLE
+    if sys.platform != "win32":
+        return None
+    with _JOB_LOCK:
+        if _KILL_JOB_HANDLE is not None:
+            return _KILL_JOB_HANDLE
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(handle)
+            return None
+        _KILL_JOB_HANDLE = int(handle)
+        return _KILL_JOB_HANDLE
+
+
+def _adopt(proc: subprocess.Popen[bytes]) -> None:
+    """Assign a serve child to the kill-on-close job so it cannot outlive the launcher process.
+
+    Windows 8+ nests jobs, so this also works when the launcher itself runs inside a job (a CI
+    runner or an IDE terminal). A failure here is not fatal: the graceful shutdown still stops the
+    serve explicitly.
+    """
+
+    if sys.platform != "win32":
+        return
+    job = _create_kill_job()
+    if not job:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        process = kernel32.OpenProcess(0x0101, False, proc.pid)
+        if not process:
+            return
+        try:
+            kernel32.AssignProcessToJobObject(job, process)
+        finally:
+            kernel32.CloseHandle(process)
+    except Exception:  # noqa: BLE001 - best effort; the graceful stop still runs
+        pass
+
 
 # --------------------------------------------------------------------- 日志
 
@@ -351,6 +462,7 @@ class ServeManager:
             stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         )
+        _adopt(proc)
         if log_handle is not subprocess.DEVNULL:
             log_handle.close()  # 子进程已继承句柄，父进程不再需要
         with self._lock:
@@ -533,12 +645,19 @@ class ServeManager:
         return self.snapshot()
 
     async def shutdown(self) -> None:
-        """launcher 退出时只停探测任务；serve 子进程继续常驻。"""
+        """Stop the serve this launcher started (external instances stay) and the probe task."""
 
-        if self._health_task is not None:
-            self._health_task.cancel()
-            try:
-                await self._health_task
-            except asyncio.CancelledError:
-                pass
-            self._health_task = None
+        try:
+            if self._proc is not None:
+                try:
+                    await self.stop()
+                except Exception as exc:  # noqa: BLE001 - the exit path must not raise
+                    self.logbus.append(f"launcher 退出时停止 serve 失败：{exc}", "launcher")
+        finally:
+            if self._health_task is not None:
+                self._health_task.cancel()
+                try:
+                    await self._health_task
+                except asyncio.CancelledError:
+                    pass
+                self._health_task = None

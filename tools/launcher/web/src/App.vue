@@ -9,14 +9,14 @@ import OverviewView from "./views/OverviewView.vue";
 import ConfigView from "./views/ConfigView.vue";
 import DownloadView from "./views/DownloadView.vue";
 import LogsView from "./views/LogsView.vue";
-import TestView from "./views/TestView.vue";
+import ChatView from "./views/ChatView.vue";
 
 const ICONS: Record<string, string> = {
   overview: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   config: "M4 7h16M4 12h16M4 17h16M9 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM14 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM7 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4z",
   download: "M12 4v10M8 10l4 4 4-4M5 19h14",
   logs: "M5 5h14v14H5zM8 9h8M8 12h8M8 15h5",
-  test: "M3 12h4l2-5 3 10 2-5h7",
+  chat: "M4 5h16v11H9l-5 4z",
 };
 
 const title = computed(() => TABS.find((t) => t.id === state.tab)?.title || "");
@@ -109,7 +109,7 @@ onMounted(() => { init(); });
           <ConfigView v-else-if="state.tab === 'config'" />
           <DownloadView v-else-if="state.tab === 'download'" />
           <LogsView v-else-if="state.tab === 'logs'" />
-          <TestView v-else-if="state.tab === 'test'" />
+          <ChatView v-else-if="state.tab === 'chat'" />
         </div>
       </main>
     </div>

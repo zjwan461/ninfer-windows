@@ -55,15 +55,18 @@ export const state = reactive<any>({
     connections: 8,
   },
   dlQuery: "",
-  test: {
-    running: false,
-    prompt: "",
-    maxTokens: 256,
+  chat: {
+    loaded: false,
+    sending: false,
+    messages: [] as any[],
+    tools: true,
+    maxTokens: 1024,
     temperature: 0.7,
+    draft: "",
     status: "",
-    answer: "",
-    reasoning: "",
-    timings: null as any,
+    error: "",
+    startedAt: 0,
+    elapsed: 0,
   },
 });
 
@@ -148,6 +151,7 @@ export async function init(): Promise<void> {
     await refreshProfiles();
     await refreshModels();
     await refreshStatus();
+    await loadChatHistory();
     schedulePreview();
     scheduleEstimate();
     connectLogs();
@@ -157,7 +161,7 @@ export async function init(): Promise<void> {
     setInterval(() => { refreshDownloads(false); }, 1000);
     refreshDownloads(true);
     const hashTab = location.hash.slice(1);
-    if (["overview", "config", "download", "logs", "test"].includes(hashTab)) switchTab(hashTab);
+    if (["overview", "config", "download", "logs", "chat"].includes(hashTab)) switchTab(hashTab);
   } catch (error: any) {
     toast("初始化失败：" + error.message, "err");
   }
@@ -170,13 +174,14 @@ export const TABS: { id: string; title: string }[] = [
   { id: "config", title: "配置" },
   { id: "download", title: "下载" },
   { id: "logs", title: "日志" },
-  { id: "test", title: "对话" },
+  { id: "chat", title: "对话" },
 ];
 
 export function switchTab(name: string): void {
   state.tab = name;
   if (name === "config") schedulePreview();
   if (name === "download") refreshDownloads(true);
+  if (name === "chat" && !state.chat.loaded) void loadChatHistory();
   if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
 }
 
@@ -852,64 +857,69 @@ export async function downloadAction(act: string, id: string): Promise<void> {
   }
 }
 
-/* ----------------------------------------------------------------- test */
+/* ---------------------------------------------------------------- chat */
 
-export async function sendTest(): Promise<void> {
-  const t = state.test;
-  if (t.running) return;
-  const prompt = t.prompt.trim();
-  if (!prompt) { toast("先写一句提示词", "err"); return; }
-  const maxTokens = Number(t.maxTokens) || 256;
-  const temperature = Number(t.temperature);
-  t.running = true;
-  t.status = "请求中…";
-  t.answer = "";
-  t.reasoning = "";
-  t.timings = null;
+let chatTimer: ReturnType<typeof setInterval> | null = null;
+
+export async function loadChatHistory(): Promise<void> {
   try {
-    const response = await fetch("/api/test/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, max_tokens: maxTokens, temperature }),
-    });
-    if (!response.ok) {
-      const detail = await response.json().catch(() => ({}));
-      const list = detail.detail && detail.detail.errors ? detail.detail.errors : ["请求失败"];
-      throw new Error(list.join("\n"));
-    }
-    const reader = response.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary;
-      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-        const block = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        for (const line of block.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-          let object: any;
-          try { object = JSON.parse(payload); } catch { continue; }
-          if (object.error) throw new Error(String(object.error));
-          const choice = object.choices && object.choices[0];
-          if (choice && choice.delta) {
-            if (choice.delta.reasoning_content) t.reasoning += choice.delta.reasoning_content;
-            if (choice.delta.content) t.answer += choice.delta.content;
-          }
-          if (object.timings) t.timings = object.timings;
-        }
-      }
-    }
-    t.status = "完成";
+    const result = await api("/api/chat/history");
+    state.chat.messages = result.messages || [];
+    state.chat.loaded = true;
+    state.chat.error = "";
   } catch (error: any) {
-    t.status = "失败";
-    toast(error.message, "err");
+    state.chat.error = error.message;
+  }
+}
+
+export async function sendChat(): Promise<void> {
+  const text = String(state.chat.draft || "").trim();
+  if (!text || state.chat.sending) return;
+  state.chat.sending = true;
+  state.chat.error = "";
+  state.chat.status = "思考中…";
+  state.chat.startedAt = Date.now();
+  state.chat.elapsed = 0;
+  if (chatTimer) clearInterval(chatTimer);
+  chatTimer = setInterval(() => {
+    state.chat.elapsed = Math.floor((Date.now() - state.chat.startedAt) / 1000);
+  }, 500);
+  // Show the user's message right away; the server persists it and returns the full history.
+  state.chat.messages.push({ role: "user", content: text, pending: true });
+  state.chat.draft = "";
+  try {
+    const result = await api("/api/chat/send", {
+      method: "POST",
+      body: JSON.stringify({
+        content: text,
+        tools: state.chat.tools,
+        max_tokens: Number(state.chat.maxTokens) || 1024,
+        temperature: Number(state.chat.temperature),
+      }),
+    });
+    state.chat.messages = result.messages || [];
+    state.chat.status = "";
+  } catch (error: any) {
+    state.chat.messages = state.chat.messages.filter((m: any) => !m.pending);
+    state.chat.draft = text;
+    state.chat.status = "失败";
+    state.chat.error = error.message;
+    toast("对话失败：" + error.message, "err");
   } finally {
-    t.running = false;
+    if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+    state.chat.sending = false;
+  }
+}
+
+export async function clearChat(): Promise<void> {
+  if (!window.confirm("清空对话历史？此操作不可撤销。")) return;
+  try {
+    const result = await api("/api/chat/clear", { method: "POST" });
+    state.chat.messages = result.messages || [];
+    state.chat.error = "";
+    toast("对话已清空", "ok");
+  } catch (error: any) {
+    toast("清空失败：" + error.message, "err");
   }
 }
 

@@ -31,6 +31,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.launcher import config  # noqa: E402
+from tools.launcher import agent  # noqa: E402
 from tools.launcher.downloads import (  # noqa: E402
     MAX_CONCURRENT,
     MAX_CONNECTIONS,
@@ -73,11 +74,12 @@ class DownloadBody(BaseModel):
     connections: int | None = None
 
 
-class ChatBody(BaseModel):
-    prompt: str
-    max_tokens: int = 256
+class ChatSendBody(BaseModel):
+    content: str
+    tools: bool = True
+    max_tokens: int = 1024
     temperature: float | None = None
-    system: str | None = None
+    max_rounds: int = 6
 
 
 class KillExternalBody(BaseModel):
@@ -103,6 +105,8 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             pass
     gpu = GpuMonitor()
     downloads = DownloadManager(state_path=store.home / "downloads.json")
+    chat_history = agent.ChatHistory(store.home)
+    chat_lock = asyncio.Lock()
 
 
     @asynccontextmanager
@@ -143,6 +147,7 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     app.state.gpu = gpu
     app.state.store = store
     app.state.downloads = downloads
+    app.state.chat_history = chat_history
 
     # ------------------------------------------------------------- 静态页面
     # 本地工具：页面资源一律禁止缓存，且资源 URL 带修改时间戳，改完代码刷新即生效。
@@ -533,45 +538,75 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     async def proxy_models() -> JSONResponse:
         return await _serve_json(manager, "/v1/models")
 
-    # ------------------------------------------------------------- 测试请求
-    @app.post("/api/test/chat")
-    async def test_chat(body: ChatBody) -> StreamingResponse:
-        if manager.state != "ready":
-            raise HTTPException(status_code=409, detail={"errors": ["serve 尚未就绪，无法测试"]})
+    # --------------------------------------------------------- 对话（Agent）
+    @app.get("/api/chat/history")
+    async def chat_history_get() -> dict[str, Any]:
+        return chat_history.public()
+
+    @app.post("/api/chat/clear")
+    async def chat_clear() -> dict[str, Any]:
+        chat_history.clear()
+        return chat_history.public()
+
+    @app.post("/api/chat/send")
+    async def chat_send(body: ChatSendBody) -> dict[str, Any]:
+        """One user turn: the agent loop runs against serve and the conversation is persisted."""
+
+        if not (body.content or "").strip():
+            raise HTTPException(status_code=400, detail={"errors": ["消息不能为空"]})
+        if manager.state not in ("ready", "external"):
+            raise HTTPException(status_code=409, detail={"errors": ["serve 尚未就绪，无法对话"]})
         model_id = await _resolve_model_id(manager)
-        messages: list[dict[str, Any]] = []
-        if body.system:
-            messages.append({"role": "system", "content": body.system})
-        messages.append({"role": "user", "content": body.prompt})
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "messages": messages,
-            "stream": True,
-            "max_tokens": body.max_tokens,
-        }
-        if body.temperature is not None and body.temperature >= 0:
-            payload["temperature"] = body.temperature
         url = f"http://{manager.host}:{manager.port}/v1/chat/completions"
 
-        async def relay() -> AsyncIterator[bytes]:
+        async def chat(request: dict[str, Any]) -> dict[str, Any]:
             import httpx
 
+            payload = {"model": model_id, "stream": False, **request}
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
-                    async with client.stream("POST", url, json=payload) as response:
-                        if response.status_code != 200:
-                            detail = (await response.aread()).decode("utf-8", "replace")
-                            yield _sse({"error": f"HTTP {response.status_code}: {detail[:2000]}"})
-                            yield b"data: [DONE]\n\n"
-                            return
-                        async for chunk in response.aiter_bytes():
-                            yield chunk
+                    response = await client.post(url, json=payload)
             except Exception as exc:  # noqa: BLE001
-                yield _sse({"error": f"请求失败：{exc}"})
-                yield b"data: [DONE]\n\n"
+                raise agent.ChatError(f"请求失败：{exc}") from exc
+            if response.status_code != 200:
+                detail = response.text[:2000]
+                rejected = (
+                    body.tools
+                    and response.status_code in (400, 422)
+                    and "tool" in detail.lower()
+                )
+                raise agent.ChatError(
+                    f"HTTP {response.status_code}: {detail}", tools_rejected=rejected)
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise agent.ChatError(f"serve 返回了无法解析的响应：{exc}") from exc
 
-        return StreamingResponse(relay(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache"})
+        context = agent.ToolContext(
+            manager=manager,
+            logbus=logbus,
+            gpu=process.read_gpu,
+            models_roots=store.settings.get("models_roots") or [],
+        )
+        async with chat_lock:
+            try:
+                assistant_message = await agent.run_agent(
+                    chat_history,
+                    body.content,
+                    chat=chat,
+                    ctx=context,
+                    use_tools=body.tools,
+                    max_tokens=body.max_tokens,
+                    temperature=body.temperature,
+                    max_rounds=body.max_rounds,
+                )
+            except agent.ChatError as exc:
+                raise HTTPException(status_code=502, detail={"errors": [str(exc)]}) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail={"errors": [str(exc)]}) from exc
+            result = chat_history.public()
+            result["message"] = assistant_message
+            return result
 
     # ------------------------------------------------------------- 档案
     @app.get("/api/profiles")

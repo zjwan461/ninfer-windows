@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { state, sendTest } from "../store";
 import { fmtNum } from "../api";
+import { useStickyScroll } from "../useStickyScroll";
 
 const timings = computed(() => state.test.timings);
 const answerText = computed(() => {
   const t = state.test;
   return t.reasoning ? `⟨思考⟩\n${t.reasoning}\n\n⟨回答⟩\n${t.answer}` : t.answer;
 });
+const answerEl = ref<HTMLElement | null>(null);
+const { follow, onScroll, resume } = useStickyScroll(answerEl, () => answerText.value.length);
 </script>
 
 <template>
@@ -35,8 +38,12 @@ const answerText = computed(() => {
     </div>
   </article>
   <article class="card">
-    <h3>回答</h3>
-    <pre class="code answer test-answer">{{ answerText || "—" }}</pre>
+    <div class="card-head">
+      <h3>回答</h3>
+      <span class="grow"></span>
+      <button v-if="!follow" class="btn btn-mini btn-primary" @click="resume">回到底部 ↓</button>
+    </div>
+    <pre ref="answerEl" class="code answer test-answer" @scroll="onScroll">{{ answerText || "—" }}</pre>
     <div class="stat-grid" style="margin-top: 12px">
       <div>
         <div class="k">prefill</div>

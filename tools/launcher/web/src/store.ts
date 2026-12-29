@@ -28,8 +28,14 @@ export const state = reactive<any>({
   estimate: null,
   logs: [],
   logFilter: "",
-  autoScroll: true,
   paused: false,
+  charts: {
+    prefill: [] as (number | null)[],
+    decode: [] as (number | null)[],
+    accept: [] as (number | null)[],
+    kv: [] as (number | null)[],
+    gpu: [] as (number | null)[],
+  },
   eventSource: null as EventSource | null,
   busy: false,
   downloads: null,
@@ -49,7 +55,6 @@ export const state = reactive<any>({
     connections: 8,
   },
   dlQuery: "",
-  profileQuery: "",
   test: {
     running: false,
     prompt: "",
@@ -148,6 +153,7 @@ export async function init(): Promise<void> {
     connectLogs();
     setInterval(refreshStatus, 1000);
     setInterval(refreshMonitor, 2000);
+    setInterval(sampleCharts, 2000);
     setInterval(() => { refreshDownloads(false); }, 1000);
     refreshDownloads(true);
     const hashTab = location.hash.slice(1);
@@ -164,7 +170,7 @@ export const TABS: { id: string; title: string }[] = [
   { id: "config", title: "配置" },
   { id: "download", title: "下载" },
   { id: "logs", title: "日志" },
-  { id: "test", title: "测试" },
+  { id: "test", title: "对话" },
 ];
 
 export function switchTab(name: string): void {
@@ -550,16 +556,12 @@ export function profileFits(profile: any): boolean {
 
 export function visibleProfiles(keep = ""): any[] {
   const knowsHardware = Boolean(state.arch || state.vramGb != null);
-  const query = state.profileQuery.trim().toLowerCase();
-  const list = state.profiles.filter((profile: any) => {
+  return state.profiles.filter((profile: any) => {
     if (!profile.builtin) return true;
     if (state.showAllProfiles || !knowsHardware) return true;
     if (profile.name === keep || profile.name === state.profileName) return true;
     return profileFits(profile);
   });
-  if (!query) return list;
-  return list.filter((p: any) => String(p.name).toLowerCase().includes(query)
-    || profileGroup(p).toLowerCase().includes(query));
 }
 
 export function groupedProfiles(keep = ""): { group: string; items: any[] }[] {
@@ -704,12 +706,6 @@ export function connectLogs(): void {
     if (!item || typeof item.text !== "string") return;
     state.logs.push(item);
     if (state.logs.length > 3000) state.logs.splice(0, state.logs.length - 3000);
-    if (!state.paused && state.autoScroll && state.tab === "logs") {
-      requestAnimationFrame(() => {
-        const view = document.getElementById("log-view");
-        if (view) view.scrollTop = view.scrollHeight;
-      });
-    }
   };
 }
 
@@ -925,4 +921,35 @@ export function monitorTotals(): any {
 
 export function monitorWindow(): number {
   return Number(state.monitor && state.monitor.window_seconds) || 2;
+}
+
+/* ----------------------------------------------------------- history charts */
+
+export const CHART_SAMPLES = 120; // 2 s per sample → 4 minutes
+
+function pushChart(name: keyof typeof state.charts, value: number | null): void {
+  const series = state.charts[name] as (number | null)[];
+  series.push(value);
+  if (series.length > CHART_SAMPLES) series.splice(0, series.length - CHART_SAMPLES);
+}
+
+export function sampleCharts(): void {
+  const monitor = state.monitor;
+  const totals = (monitor && monitor.totals) || {};
+  const kv = (monitor && monitor.kv) || {};
+  const prefillSeconds = Number(totals.prefill_seconds) || 0;
+  const decodeSeconds = Number(totals.decode_seconds) || 0;
+  pushChart("prefill", monitor && prefillSeconds > 0
+    ? (Number(totals.prefill_tokens) || 0) / prefillSeconds : null);
+  pushChart("decode", monitor && decodeSeconds > 0
+    ? (Number(totals.decode_tokens) || 0) / decodeSeconds : null);
+  const drafted = Number(totals.drafted) || 0;
+  pushChart("accept", monitor && drafted > 0
+    ? (Number(totals.accepted) || 0) / drafted * 100 : null);
+  const pages = Number(kv.pages) || 0;
+  pushChart("kv", monitor && pages > 0
+    ? (Number(kv.occupied_pages) || 0) / pages * 100 : null);
+  const gpu = state.status && state.status.gpu;
+  const total = gpu && gpu.ok ? Number(gpu.total_mib) || 0 : 0;
+  pushChart("gpu", total > 0 ? (Number(gpu.used_mib) || 0) / total * 100 : null);
 }

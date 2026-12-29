@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import FieldRow from "../components/FieldRow.vue";
+import SelectField from "../components/SelectField.vue";
 import {
   state, groupedProfiles, loadProfile, saveProfile, deleteProfile, exportBat, restorePresets,
   toggleProfileScope, addCustomArg, removeCustomArg, onCustomArgInput,
@@ -25,6 +26,8 @@ const groups = computed(() => {
 });
 
 const options = computed(() => groupedProfiles(state.profileName || ""));
+const profileOptions = computed(() => options.value.flatMap((g) =>
+  g.items.map((p: any) => ({ value: p.name, label: p.name, group: g.group }))));
 const preview = computed(() => state.preview);
 const dirty = computed(() => {
   const status = state.status;
@@ -33,8 +36,7 @@ const dirty = computed(() => {
   return JSON.stringify(status.argv) !== JSON.stringify(preview.value.argv);
 });
 
-function onProfileSelect(event: Event): void {
-  const name = (event.target as HTMLSelectElement).value;
+function onProfilePick(name: string): void {
   state.profileName = name || null;
   loadProfile(name);
 }
@@ -56,19 +58,16 @@ async function removeCurrent(): Promise<void> {
   <article class="card">
     <div class="profile-bar">
       <span class="muted small">档案</span>
-      <input
-        class="input search"
-        type="search"
-        v-model="state.profileQuery"
-        placeholder="搜索模型族 / 档案名…"
-        aria-label="搜索档案"
+      <SelectField
+        class="profile-select"
+        :model-value="state.profileName || ''"
+        :options="profileOptions"
+        :allow-empty="true"
+        empty-label="（未命名配置）"
+        :searchable="true"
+        filter-placeholder="筛选模型族 / 档案名…"
+        @update:model-value="onProfilePick"
       />
-      <select class="select" :value="state.profileName || ''" @change="onProfileSelect">
-        <option value="">（未命名配置）</option>
-        <optgroup v-for="g in options" :key="g.group" :label="g.group">
-          <option v-for="p in g.items" :key="p.name" :value="p.name">{{ p.name }}</option>
-        </optgroup>
-      </select>
       <button class="btn btn-mini" :disabled="!(state.arch || state.vramGb != null)" :title="`内置预设按本机硬件过滤，自己保存的档案始终显示`" @click="toggleProfileScope">{{ state.showAllProfiles ? "只看本机" : "显示全部" }}</button>
       <button class="btn btn-mini" @click="loadProfile()">载入</button>
       <button class="btn btn-mini" @click="saveAs">另存为…</button>

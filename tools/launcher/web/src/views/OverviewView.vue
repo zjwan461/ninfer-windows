@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { state, statusLabel, modelName, switchTab, toast } from "../store";
 import {
   clock, fmtBytes, fmtDuration, fmtExact, fmtNum, fmtRate, findFlag,
 } from "../api";
+import SparkChart from "../components/SparkChart.vue";
+import { useStickyScroll } from "../useStickyScroll";
 
 const status = computed(() => state.status || {});
 const monitor = computed(() => state.monitor);
@@ -68,6 +70,17 @@ const instance = computed(() => {
 });
 
 const logTail = computed(() => state.logs.slice(-40));
+const logEl = ref<HTMLElement | null>(null);
+const { onScroll: onLogScroll } = useStickyScroll(logEl, () => state.logs.length);
+
+const prefillText = computed(() => fmtRate(totals.value.prefill_tokens, totals.value.prefill_seconds));
+const decodeText = computed(() => fmtRate(totals.value.decode_tokens, totals.value.decode_seconds));
+const acceptText = computed(() =>
+  drafted.value > 0 ? ((accepted.value / drafted.value) * 100).toFixed(1) + "%" : "—");
+const kvText = computed(() => (kv.value.pages
+  ? ((Number(kv.value.occupied_pages || 0) / Math.max(1, Number(kv.value.pages))) * 100).toFixed(1) + "%"
+  : "—"));
+const gpuMemText = computed(() => (vram.value ? vram.value.pct.toFixed(0) + "%" : "—"));
 
 async function copyCommand(): Promise<void> {
   try {
@@ -120,6 +133,50 @@ async function copyCommand(): Promise<void> {
       <div class="sub mono">{{ baseUrl }}</div>
     </article>
   </div>
+
+  <article class="card">
+    <div class="card-head">
+      <h3>趋势</h3>
+      <span class="grow"></span>
+      <span class="muted small">最近 4 分钟 · 每 2 秒采样</span>
+    </div>
+    <div class="chart-grid">
+      <div class="chart-cell">
+        <div class="chart-head">
+          <span class="k">吞吐 tok/s</span>
+          <span class="chart-legend">
+            <i class="dot" style="background: #3ddc97"></i>prefill {{ prefillText }}
+            <i class="dot" style="background: #2bb8ff; margin-left: 10px"></i>decode {{ decodeText }}
+          </span>
+        </div>
+        <SparkChart :series="[
+          { name: 'prefill', color: '#3ddc97', values: state.charts.prefill },
+          { name: 'decode', color: '#2bb8ff', values: state.charts.decode },
+        ]" />
+      </div>
+      <div class="chart-cell">
+        <div class="chart-head">
+          <span class="k">草稿接受率</span>
+          <span class="muted small">{{ acceptText }}</span>
+        </div>
+        <SparkChart :series="[{ name: 'accept', color: '#f0b64a', values: state.charts.accept }]" :max="100" />
+      </div>
+      <div class="chart-cell">
+        <div class="chart-head">
+          <span class="k">KV 页占用</span>
+          <span class="muted small">{{ kvText }}</span>
+        </div>
+        <SparkChart :series="[{ name: 'kv', color: '#8b7cff', values: state.charts.kv }]" :max="100" />
+      </div>
+      <div class="chart-cell">
+        <div class="chart-head">
+          <span class="k">显存占用</span>
+          <span class="muted small">{{ gpuMemText }}</span>
+        </div>
+        <SparkChart :series="[{ name: 'gpu', color: '#2bb8ff', values: state.charts.gpu }]" :max="100" />
+      </div>
+    </div>
+  </article>
 
   <article class="card">
     <div class="card-head">
@@ -240,7 +297,7 @@ async function copyCommand(): Promise<void> {
       <span class="grow"></span>
       <a href="#logs" class="muted small" @click.prevent="switchTab('logs')">查看全部 →</a>
     </div>
-    <pre class="code log-mini"><span
+    <pre ref="logEl" class="code log-mini" @scroll="onLogScroll"><span
       v-for="(item, index) in logTail"
       :key="index"
       class="log-line"

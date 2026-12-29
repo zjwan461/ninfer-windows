@@ -4,6 +4,7 @@ import {
   state, fieldVisible, onFieldChange, specChoicesDisabled, specNote, artifactSummary,
   artifactOkState, visionAvailable, visionTitle, lmHeadDraftDisabled,
 } from "../store";
+import SelectField from "./SelectField.vue";
 
 const props = defineProps<{ field: any }>();
 const field = computed(() => props.field);
@@ -56,6 +57,23 @@ const disabledTitle = computed(() => {
 });
 const artifactText = computed(() => (key.value === "artifact" ? artifactSummary() : ""));
 const artifactClass = computed(() => (key.value === "artifact" ? "artifact-hint " + artifactOkState() : ""));
+
+const enumOptions = computed(() => (field.value.choices || []).map((choice: string) => {
+  const info = field.value.choice_info && field.value.choice_info[choice];
+  const disabled = key.value === "spec" && disabledSpec.value.has(choice);
+  return {
+    value: choice,
+    label: (info && info.label) || choice,
+    disabled,
+    title: disabled
+      ? "该 artifact 不含此组件"
+      : ((info && info.note) || ""),
+  };
+}));
+
+function onEnumValue(next: string): void {
+  setValue(next === "" ? null : next);
+}
 </script>
 
 <template>
@@ -76,16 +94,14 @@ const artifactClass = computed(() => (key.value === "artifact" ? "artifact-hint 
       </template>
 
       <template v-else-if="field.kind === 'enum'">
-        <select class="select" :value="value === null || value === undefined ? '' : String(value)" @change="onEnum">
-          <option value="">{{ field.allow_empty ? "（默认 / 不启用）" : "（默认）" }}</option>
-          <option
-            v-for="choice in field.choices"
-            :key="choice"
-            :value="choice"
-            :disabled="key === 'spec' && disabledSpec.has(choice)"
-            :title="disabledSpec.has(choice) ? '该 artifact 不含此组件' : (field.choice_info && field.choice_info[choice] && field.choice_info[choice].note) || ''"
-          >{{ (field.choice_info && field.choice_info[choice] && field.choice_info[choice].label) || choice }}</option>
-        </select>
+        <SelectField
+          :model-value="value === null || value === undefined ? '' : String(value)"
+          :options="enumOptions"
+          :allow-empty="true"
+          :empty-label="field.allow_empty ? '（默认 / 不启用）' : '（默认）'"
+          :filter-placeholder="'筛选…'"
+          @update:model-value="onEnumValue"
+        />
         <div v-if="key === 'spec' && specNote()" class="spec-note">{{ specNote() }}</div>
       </template>
 

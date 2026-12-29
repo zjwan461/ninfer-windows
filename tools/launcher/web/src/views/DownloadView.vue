@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, watch } from "vue";
+import SelectField from "../components/SelectField.vue";
 import {
   state, catalogGroups, catalogSelected, catalogKey, startDownload, downloadAction,
   catalogGroupFor, currentEndpoint, downloadConnections, refreshDownloads,
@@ -21,12 +22,35 @@ const CONNECTION_NOTE = computed(() => {
   return `每个文件同时用 N 路 HTTP Range 连接（1–${d.max_connections || 32}，默认 8；任务最多同时 ${d.job_concurrency || 2} 个）。改动只影响新任务，进行中的任务用开始时的值。`;
 });
 
-function onCatalogChange(event: Event): void {
-  state.dlForm.catalogKey = (event.target as HTMLSelectElement).value;
+const catalogOptions = computed(() => [
+  ...groups.value.flatMap((g) => g.items.map((item: any) => ({
+    value: catalogKey(item),
+    label: `${item.label}（${item.size_gb} GB）`,
+    group: g.group,
+  }))),
+  { value: "custom", label: "自定义仓库 / 文件…" },
+]);
+
+const rootOptions = computed(() => {
+  const roots = (info.value && info.value.roots) || [];
+  return roots.length
+    ? roots.map((path: string) => ({ value: path, label: path }))
+    : [{ value: "", label: "（先在上方配置模型目录）" }];
+});
+
+const endpointOptions = computed(() => [
+  ...(((info.value && info.value.mirrors) || []).map((mirror: any) => ({
+    value: mirror.value, label: mirror.label,
+  }))),
+  { value: "custom", label: "自定义镜像…" },
+]);
+
+function onCatalogPick(value: string): void {
+  state.dlForm.catalogKey = value;
 }
 
-function onEndpointChange(event: Event): void {
-  state.dlForm.endpoint = (event.target as HTMLSelectElement).value;
+function onEndpointPick(value: string): void {
+  state.dlForm.endpoint = value;
 }
 
 const JOB_LABELS: Record<string, [string, string]> = {
@@ -77,15 +101,16 @@ watch(() => state.tab, (tab) => {
     <div class="dl-form">
       <div class="row">
         <label class="inline">模型</label>
-        <select class="select grow" :value="state.dlForm.catalogKey" @change="onCatalogChange" style="min-width: 460px">
-          <option value="">（选择要下载的模型或配套产物…）</option>
-          <optgroup v-for="g in groups" :key="g.group" :label="g.group">
-            <option v-for="item in g.items" :key="catalogKey(item)" :value="catalogKey(item)">
-              {{ item.label }}（{{ item.size_gb }} GB）
-            </option>
-          </optgroup>
-          <option value="custom">自定义仓库 / 文件…</option>
-        </select>
+        <SelectField
+          class="dl-catalog"
+          :model-value="state.dlForm.catalogKey"
+          :options="catalogOptions"
+          :allow-empty="true"
+          empty-label="（选择要下载的模型或配套产物…）"
+          :searchable="true"
+          filter-placeholder="搜索模型 / 仓库 / 文件…"
+          @update:model-value="onCatalogPick"
+        />
       </div>
 
       <div v-if="selected" class="dl-detail">
@@ -104,19 +129,21 @@ watch(() => state.tab, (tab) => {
       <div class="dl-grid">
         <div class="dl-field">
           <span class="dl-label">保存到</span>
-          <select class="select" v-model="state.dlForm.destRoot">
-            <template v-if="info && (info.roots || []).length">
-              <option v-for="path in info.roots" :key="path" :value="path">{{ path }}</option>
-            </template>
-            <option v-else value="">（先在上方配置模型目录）</option>
-          </select>
+          <SelectField
+            :model-value="state.dlForm.destRoot"
+            :options="rootOptions"
+            :searchable="false"
+            @update:model-value="(v: string) => (state.dlForm.destRoot = v)"
+          />
         </div>
         <div class="dl-field">
           <span class="dl-label">镜像</span>
-          <select class="select" :value="state.dlForm.endpoint" @change="onEndpointChange">
-            <option v-for="mirror in (info && info.mirrors) || []" :key="mirror.value" :value="mirror.value">{{ mirror.label }}</option>
-            <option value="custom">自定义镜像…</option>
-          </select>
+          <SelectField
+            :model-value="state.dlForm.endpoint"
+            :options="endpointOptions"
+            :searchable="false"
+            @update:model-value="onEndpointPick"
+          />
           <input v-if="state.dlForm.endpoint === 'custom'" class="input mono" v-model="state.dlForm.endpointCustom" placeholder="https://your-mirror.example" />
         </div>
       </div>

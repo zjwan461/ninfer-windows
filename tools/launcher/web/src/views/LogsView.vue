@@ -1,37 +1,28 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { state, clearLogs } from "../store";
 import { clock } from "../api";
+import { useStickyScroll } from "../useStickyScroll";
 
 const view = ref<HTMLElement | null>(null);
+const pausedLength = ref<number | null>(null);
 
 const filtered = computed(() => {
   const query = state.logFilter.trim().toLowerCase();
   if (!query) return state.logs;
   return state.logs.filter((item: any) => String(item.text).toLowerCase().includes(query));
 });
+const display = computed(() =>
+  pausedLength.value === null ? filtered.value : filtered.value.slice(0, pausedLength.value));
 
-function scrollToBottom(): void {
-  const el = view.value;
-  if (el) el.scrollTop = el.scrollHeight;
-}
-
-watch(() => state.logs.length, async () => {
-  if (state.tab === "logs" && state.autoScroll && !state.paused) {
-    await nextTick();
-    scrollToBottom();
-  }
+watch(() => state.paused, (paused) => {
+  pausedLength.value = paused ? filtered.value.length : null;
+});
+watch(() => state.logFilter, () => {
+  if (state.paused) pausedLength.value = filtered.value.length;
 });
 
-watch(() => state.logFilter, async () => {
-  await nextTick();
-  if (state.autoScroll) scrollToBottom();
-});
-
-onMounted(async () => {
-  await nextTick();
-  scrollToBottom();
-});
+const { follow, onScroll, resume, scrollToBottom } = useStickyScroll(view, () => display.value.length);
 
 function download(): void {
   const text = state.logs.map((item: any) => `[${clock(item.ts)}] ${item.text}`).join("\r\n");
@@ -42,20 +33,23 @@ function download(): void {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 2000);
 }
+
+void scrollToBottom;
 </script>
 
 <template>
   <article class="card">
     <div class="log-bar">
       <input class="input" type="search" v-model="state.logFilter" placeholder="过滤关键字…" />
-      <label class="inline"><input type="checkbox" v-model="state.autoScroll" /> 自动滚动</label>
       <label class="inline"><input type="checkbox" v-model="state.paused" /> 暂停</label>
       <button class="btn btn-mini" @click="clearLogs">清空</button>
       <button class="btn btn-mini" @click="download">下载</button>
-      <span class="muted small">{{ filtered.length }} / {{ state.logs.length }} 行</span>
+      <span class="grow"></span>
+      <button v-if="!follow" class="btn btn-mini btn-primary" @click="resume">回到底部 ↓</button>
+      <span class="muted small">{{ display.length }} / {{ state.logs.length }} 行</span>
     </div>
-    <pre ref="view" id="log-view" class="code log-full"><span
-      v-for="(item, index) in filtered"
+    <pre ref="view" id="log-view" class="code log-full" @scroll="onScroll"><span
+      v-for="(item, index) in display"
       :key="index"
       class="log-line"
       :class="{ launcher: item.stream === 'launcher' }"

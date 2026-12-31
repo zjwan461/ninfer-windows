@@ -1,13 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, nextTick, ref } from "vue";
-import { state, sendChat, clearChat } from "../store";
-import { fmtNum } from "../api";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { state, sendChat, clearChat, toast } from "../store";
+import { clock, fmtNum } from "../api";
 import { useStickyScroll } from "../useStickyScroll";
 import StickyPre from "../components/StickyPre.vue";
+import MarkdownContent from "../components/MarkdownContent.vue";
+import { copyToClipboard } from "../clipboard";
 
 const listEl = ref<HTMLElement | null>(null);
+const inputEl = ref<HTMLTextAreaElement | null>(null);
 const openSteps = ref<Record<string, boolean>>({});
 const openThink = ref<Record<string, boolean>>({});
+
+const SUGGESTIONS = [
+  "现在 serve 在跑什么模型？显存和吞吐怎么样？",
+  "本地有哪些 .ninfer 模型？",
+  "读一下最近的 serve 日志，有没有报错？",
+  "下载目录里有没有 Qwen4 的量化？",
+];
+
+const TOOL_LABELS: Record<string, string> = {
+  launcher_status: "运行状态",
+  launcher_metrics: "实时指标",
+  launcher_logs: "最近日志",
+  launcher_models: "本地模型",
+  launcher_catalog: "下载目录",
+};
+
 // The list grows without its length changing while a message streams (deltas append to the last
 // assistant bubble), so follow on content sizes and tool-step state too.
 const followKey = computed(() => {
@@ -40,16 +59,77 @@ function send(): void {
   void sendChat();
 }
 
+function toolLabel(name: string): string {
+  return TOOL_LABELS[name] || "工具调用";
+}
+
 function stepArgs(args: any): string {
   try {
-    return JSON.stringify(args ?? {});
+    return JSON.stringify(args ?? {}, null, 2);
   } catch {
     return String(args);
   }
 }
 
+function prettyPreview(text: any): string {
+  const raw = String(text ?? "");
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function msText(ms: any): string {
+  const value = Number(ms) || 0;
+  return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${Math.round(value)} ms`;
+}
+
+function thinkOpen(msg: any): boolean {
+  return msg.streaming ? true : Boolean(openThink.value[msg.id]);
+}
+
+function onThinkToggle(msg: any, event: Event): void {
+  if (msg.streaming) return;
+  openThink.value[msg.id] = (event.target as HTMLDetailsElement).open;
+}
+
+function stepOpen(msg: any, index: any): boolean {
+  return msg.streaming ? true : Boolean(openSteps.value[`${msg.id}:${index}`]);
+}
+
+function onStepToggle(msg: any, index: any, event: Event): void {
+  if (msg.streaming) return;
+  openSteps.value[`${msg.id}:${index}`] = (event.target as HTMLDetailsElement).open;
+}
+
+async function copyMessage(msg: any): Promise<void> {
+  const ok = await copyToClipboard(String(msg.content || ""));
+  toast(ok ? "已复制回答" : "复制失败", ok ? "ok" : "err");
+}
+
+function autoGrow(): void {
+  const el = inputEl.value;
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = Math.min(Math.max(el.scrollHeight, 62), 220) + "px";
+}
+
+function useSuggestion(text: string): void {
+  state.chat.draft = text;
+  void nextTick(() => {
+    autoGrow();
+    inputEl.value?.focus();
+  });
+}
+
+watch(() => state.chat.draft, () => {
+  void nextTick(autoGrow);
+}, { flush: "post" });
+
 onMounted(async () => {
   await nextTick();
+  autoGrow();
   void scrollToBottom();
 });
 </script>
@@ -87,39 +167,80 @@ onMounted(async () => {
     </div>
     <div ref="listEl" class="chat-list" @scroll="onScroll">
       <div v-if="!state.chat.messages.length && !state.chat.sending" class="chat-empty muted">
-        还没有对话。可以问：<br>
-        “现在 serve 在跑什么模型？显存和吞吐怎么样？”<br>
-        “本地有哪些模型？” “下载目录里有没有 Qwen4 的量化？”
+        <div class="chat-empty-title">还没有对话，可以试试：</div>
+        <div class="chat-suggestions">
+          <button
+            v-for="suggestion in SUGGESTIONS"
+            :key="suggestion"
+            type="button"
+            class="chat-suggestion"
+            @click="useSuggestion(suggestion)"
+          >{{ suggestion }}</button>
+        </div>
+        <div class="chat-empty-hint">回答按 Markdown 渲染，代码块可一键复制；历史自动保存在本机。</div>
       </div>
       <template v-for="(msg, index) in state.chat.messages" :key="msg.id || 'pending-' + index">
         <div class="chat-msg" :class="msg.role">
           <div class="chat-role">
-            {{ msg.role === "user" ? "你" : "助手" }}
-            <span v-if="msg.pending" class="muted small"> · 发送中…</span>
+            <span class="chat-who">
+              {{ msg.role === "user" ? "你" : "助手" }}
+              <span v-if="msg.created_at" class="chat-time">{{ clock(msg.created_at) }}</span>
+            </span>
+            <span class="chat-role-actions">
+              <span v-if="msg.pending" class="muted small">发送中…</span>
+              <span v-if="msg.streaming" class="chat-live"><i class="dot"></i>生成中</span>
+              <button
+                v-if="msg.role === 'assistant' && msg.content"
+                type="button"
+                class="chat-copy-msg"
+                title="复制 Markdown 原文"
+                @click="copyMessage(msg)"
+              >复制</button>
+            </span>
           </div>
           <template v-if="msg.role === 'assistant'">
-            <details v-if="msg.reasoning" class="chat-think" :open="msg.streaming ? true : openThink[msg.id]">
+            <details
+              v-if="msg.reasoning"
+              class="chat-think"
+              :open="thinkOpen(msg)"
+              @toggle="onThinkToggle(msg, $event)"
+            >
               <summary>思考过程</summary>
               <StickyPre :text="msg.reasoning" class="chat-reasoning" />
             </details>
             <div v-if="msg.steps && msg.steps.length" class="chat-steps">
-              <details v-for="(step, i) in msg.steps" :key="i" class="chat-step" :open="msg.streaming ? true : openSteps[msg.id + ':' + i]">
+              <details
+                v-for="(step, i) in msg.steps"
+                :key="i"
+                class="chat-step"
+                :open="stepOpen(msg, i)"
+                @toggle="onStepToggle(msg, i, $event)"
+              >
                 <summary>
-                  工具调用 #{{ Number(i) + 1 }}：<span class="mono">{{ step.tool }}</span>
-                  <span v-if="step.running" class="muted small">执行中…</span>
-                  <span v-else class="muted small">{{ step.ms }} ms</span>
+                  <span class="chat-step-index">#{{ Number(i) + 1 }}</span>
+                  <span class="mono">{{ step.tool }}</span>
+                  <span class="chat-step-label">{{ toolLabel(step.tool) }}</span>
+                  <span class="grow"></span>
+                  <span v-if="step.running" class="chat-step-running"><i class="dot"></i>执行中…</span>
+                  <span v-else class="muted small">{{ msText(step.ms) }}</span>
                 </summary>
                 <div class="muted small">参数</div>
                 <pre class="code">{{ stepArgs(step.args) }}</pre>
                 <template v-if="!step.running">
                   <div class="muted small">结果（摘要）</div>
-                  <pre class="code">{{ step.result_preview }}</pre>
+                  <pre class="code">{{ prettyPreview(step.result_preview) }}</pre>
                 </template>
               </details>
             </div>
-            <pre v-if="msg.content" class="code chat-content">{{ msg.content }}</pre>
+            <MarkdownContent
+              v-if="msg.content && msg.content.trim()"
+              class="chat-markdown"
+              :text="msg.content"
+            />
             <pre v-else-if="!msg.streaming" class="code chat-content">（空回答）</pre>
-            <div v-else class="chat-pending">正在生成…</div>
+            <div v-else class="chat-pending">
+              <span class="chat-typing"><i></i><i></i><i></i></span>正在生成…
+            </div>
             <div v-if="timingsOf(msg)" class="stat-grid chat-timings">
               <div>
                 <div class="k">prefill</div>
@@ -146,12 +267,14 @@ onMounted(async () => {
     <div v-if="state.chat.error" class="chat-error">{{ state.chat.error }}</div>
     <div class="chat-input">
       <textarea
-        class="input"
-        rows="3"
+        ref="inputEl"
+        class="input chat-textarea"
+        rows="2"
         v-model="state.chat.draft"
         :disabled="state.chat.sending"
-        placeholder="输入消息…（Ctrl+Enter 发送）"
+        placeholder="输入消息…（支持 Markdown；Ctrl+Enter 发送）"
         @keydown="onKeydown"
+        @input="autoGrow"
       ></textarea>
       <div class="chat-send-row">
         <button class="btn btn-primary" :disabled="state.chat.sending || !state.chat.draft.trim()" @click="send">发送</button>

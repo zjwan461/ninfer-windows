@@ -250,7 +250,10 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 
 - **稠密模型**没有路由专家，所有启用的权重都必须在显存（`text`、`--vision` 时的 `vision`、`--spec`
   对应的投机组件、`--lm-head-draft` 时的 `proposal`）；显存不够时只能缩上下文、换 KV 类型或换更小
-  的量化。`--embedding-residency host` 可按配置把输入 token embedding 移到主机内存。
+  的量化。例外是显式配置的 `--embedding-residency host`：它只把输入 token embedding 表放到
+  pinned 主机内存（GPU 按行读取），其他稠密权重仍必须驻留显存。Muse Glimmer 的若干预设就是这样
+  让 12 GB 卡跑起 IQ2_XS：文件 14.61 GB，但 2.5 GiB token 表在主机、vision 未启用，官方在
+  RTX 3060 12 GB 上实测运行 11.4 GiB 显存（65,536 token、带 DFlash2 草稿），所以预设标 ≥12 GB。
 - **MoE 模型**的 routed experts 在 `--expert-residency host` 时放 pinned 主机内存、在 `disk` 时留在
   模型文件（由 OS page cache 读取），都不再计入显存权重；设备上只留非专家权重、KV/工作区和引擎自动
   分配的专家缓存。`--embedding-residency host`、视觉塔的 `vision-residency overlay/cpu`（`auto` 在
@@ -258,6 +261,9 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 - **n-gram / Engram 表**（`ngram` 组件或独立的 `--ngram-table`）从不计显存；`--ngram-residency ram`
   会把整张表计入主机内存，`ram-hot` 只计 `--ngram-ram-mib` 预算，`disk` 不计入固定内存。独立的
   `--draft-model`（DSpine 草稿 artifact）仍不计入，按老行为忽略。
+- **投机解码**：`--spec` 留空时引擎会自动选择 artifact 自带的 drafter（例如 Muse Glimmer 的
+  DFlash2、Qwen4 的 MTP）；预检按自动选择的后端把它的权重与运行时开销计入（显式填了
+  `--draft-tokens` 时引擎不会进入自动选择，预检也不计），`--spec none` 显式关闭草稿后端。
 
 主机的账只统计**固定驻留**的数据：host experts（artifact bindings 中 `experts` 段的真实字节）、
 host embedding、overlay 视觉塔和 RAM 表；磁盘驻留的数据交给 page cache，不要求固定内存。所以内含
@@ -283,7 +289,7 @@ host embedding、overlay 视觉塔和 RAM 表；磁盘驻留的数据交给 page
 |---|---|
 | 模型 | `--model-id`、`--vision`、`--vision-max-tokens`、`--chat-template` |
 | 容量 | `--max-context`、`--kv-capacity`（auto/整数）、`--kv-dtype`、`--max-concurrency`（1–8）、`--max-pending-requests`、`--pending-timeout-ms` |
-| 性能与投机解码 | `--prefill-chunk`、`--spec mtp/dflash/dflash2/dspine`、`--draft-tokens`、`--draft-model`（DSpine）、`--lm-head-draft`、`--ngram chain`（及子参数）、`--no-cuda-graph` |
+| 性能与投机解码 | `--prefill-chunk`、`--spec mtp/dmtp/dflash/dflash2/dspark/dspine/dfly2/eagle3`（留空=自动，`none`=显式关闭）、`--draft-tokens`、`--draft-model`（DSpine/DMTP）、`--lm-head-draft`、`--ngram chain`（及子参数）、`--no-cuda-graph` |
 | KV 与会话缓存 | `--device-state-slots`、`--host-state-slots`、`--host-kv-mib`、`--no-prefix-reuse`、长锚点与 Responses 存储上限（高级） |
 | 请求默认值 | `--default-max-tokens`、`--default-thinking-budget`、`--preserve-thinking`、`--no-thinking`、采样器覆盖（高级） |
 | 网络、日志与媒体 | `--host`、`--port`、`--api-key`、`--cors`、`--log-level`、请求日志、媒体缓存上限（高级） |

@@ -76,6 +76,9 @@ async function removeCurrent(): Promise<void> {
       <button class="btn btn-mini" @click="restorePresets">恢复内置预设</button>
     </div>
     <div class="sub" :class="{ warn: state.profileStatusWarn }">{{ state.profileStatus }}</div>
+    <div class="sub muted" style="margin-top: 4px">
+      档案名里的“≥N GB”是该配置实测/标注的显卡档位，不是模型文件大小；把 input embedding 放主机（--embedding-residency host）或把 MoE 专家放主机/磁盘后，显存占用会低于下载体积。实际显存与内存看顶栏“预检”。
+    </div>
   </article>
 
   <template v-if="form">

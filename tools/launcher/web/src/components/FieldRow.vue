@@ -98,7 +98,7 @@ function onEnumValue(next: string): void {
           :model-value="value === null || value === undefined ? '' : String(value)"
           :options="enumOptions"
           :allow-empty="true"
-          :empty-label="field.allow_empty ? '（默认 / 不启用）' : '（默认）'"
+          :empty-label="key === 'spec' ? '（自动 / 由引擎选择）' : (field.allow_empty ? '（默认 / 不启用）' : '（默认）')"
           :filter-placeholder="'筛选…'"
           @update:model-value="onEnumValue"
         />

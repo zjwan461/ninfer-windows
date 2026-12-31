@@ -224,7 +224,7 @@ export function specNote(): string {
 export function specChoicesDisabled(): Set<string> {
   const info = state.artifactInfo;
   if (!info || !info.ok) return new Set<string>();
-  const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp"]);
+  const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp", "none"]);
   const disabled = new Set<string>();
   for (const choice of state.fieldByKey.spec.choices || []) {
     if (!allowed.has(choice)) disabled.add(choice);
@@ -236,11 +236,13 @@ export function lmHeadDraftDisabled(): { disabled: boolean; title: string } {
   const spec = String(state.values.spec || "");
   const artifact = state.artifactInfo;
   const proposal = !(artifact && artifact.ok) || artifact.proposal;
-  const specAllows = spec !== "dspine";
+  const specAllows = spec !== "dspine" && spec !== "none";
   return {
     disabled: !(proposal && specAllows),
-    title: !specAllows
-      ? "DSpine 使用全词表 head，不接受 --lm-head-draft"
+    title: spec === "none"
+      ? "--spec none 时不能启用 --lm-head-draft"
+      : !specAllows
+        ? "DSpine 使用全词表 head，不接受 --lm-head-draft"
       : (!proposal ? "该 artifact 不含 proposal 组件" : ""),
   };
 }
@@ -308,6 +310,11 @@ export function onFieldChange(key: string): void {
 
 function applySpecDefaults(previousSpec: string): void {
   const spec = String(state.values.spec || "");
+  if (spec === "none") {
+    state.values.draft_tokens = null;
+    state.values.lm_head_draft = false;
+    return;
+  }
   if (!spec || spec === previousSpec) return;
   const field = state.fieldByKey.spec;
   const info = field && field.choice_info ? field.choice_info[spec] || null : null;
@@ -373,7 +380,7 @@ function applyArtifactCapabilities(info: any): void {
   const known = Boolean(info && info.ok);
   // spec: keep external drafters selectable; switch an unsupported current spec to mtp (or off).
   if (known) {
-    const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp"]);
+    const allowed = new Set<string>([...(info.speculative_backends || []), "dspine", "dmtp", "none"]);
     const current = String(state.values.spec || "");
     if (current && !allowed.has(current)) {
       const fallback = allowed.has("mtp") ? "mtp" : ([...allowed][0] || "");

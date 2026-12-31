@@ -462,11 +462,15 @@ def test_device_weights_count_only_the_enabled_components():
     info = _moe_info()
     weights = config.device_weights_mib(info, {"vision": True, "spec": "mtp"})
     assert weights / 1024 == pytest.approx(20.17 + 0.83 + 0.85, abs=0.01)
+    # Blank --spec lets the engine pick the embedded MTP drafter; "none" disables it.
     assert config.device_weights_mib(info, {"vision": False, "spec": ""}) / 1024 == pytest.approx(
-        20.17, abs=0.01
+        20.17 + 0.85, abs=0.01
     )
     assert config.device_weights_mib(info, {"vision": True, "spec": ""}) / 1024 == pytest.approx(
-        20.17 + 0.83, abs=0.01
+        20.17 + 0.83 + 0.85, abs=0.01
+    )
+    assert config.device_weights_mib(info, {"vision": False, "spec": "none"}) / 1024 == pytest.approx(
+        20.17, abs=0.01
     )
 
     dense = config.ArtifactInfo(
@@ -499,21 +503,55 @@ def _memory_info():
 
 def test_device_weights_follow_expert_embedding_and_vision_residency():
     info = _memory_info()
-    assert config.device_weights_mib(info, {}) / 1024 == pytest.approx(20.0)
-    assert config.device_weights_mib(info, {"expert_residency": "host"}) / 1024 == pytest.approx(4.0)
-    assert config.device_weights_mib(info, {"expert_residency": "disk"}) / 1024 == pytest.approx(4.0)
-    assert config.device_weights_mib(info, {"embedding_residency": "host"}) / 1024 == pytest.approx(18.0)
+    # _memory_info also carries an MTP drafter, which the engine uses automatically when spec is blank.
+    assert config.device_weights_mib(info, {}) / 1024 == pytest.approx(20.5)
+    assert config.device_weights_mib(info, {"expert_residency": "host"}) / 1024 == pytest.approx(4.5)
+    assert config.device_weights_mib(info, {"expert_residency": "disk"}) / 1024 == pytest.approx(4.5)
+    assert config.device_weights_mib(info, {"embedding_residency": "host"}) / 1024 == pytest.approx(18.5)
     assert config.device_weights_mib(
         info, {"expert_residency": "host", "embedding_residency": "host"}
-    ) / 1024 == pytest.approx(2.0)
+    ) / 1024 == pytest.approx(2.5)
     # vision_residency=overlay streams the tower from host memory; auto follows offloaded experts.
-    assert config.device_weights_mib(info, {"vision": True}) / 1024 == pytest.approx(21.0)
+    assert config.device_weights_mib(info, {"vision": True}) / 1024 == pytest.approx(21.5)
     assert config.device_weights_mib(
         info, {"vision": True, "vision_residency": "overlay"}
-    ) / 1024 == pytest.approx(20.0)
+    ) / 1024 == pytest.approx(20.5)
     assert config.device_weights_mib(
         info, {"vision": True, "expert_residency": "host", "spec": "mtp"}
     ) / 1024 == pytest.approx(4.5)
+
+
+def test_auto_spec_counts_an_embedded_dense_drafter_unless_disabled():
+    gib = 2**30
+    info = config.ArtifactInfo(
+        path="muse-iq2-xs.ninfer",
+        ok=True,
+        architecture="MuseGlimmerForCausalLM",
+        embedding_bytes=round(2.5 * gib),
+        component_bytes=(
+            ("text", round(11.0 * gib)),
+            ("dflash2", round(1.7 * gib)),
+            ("vision", round(1.2 * gib)),
+        ),
+        size_bytes=round(14.6 * gib),
+    )
+    assert config.auto_spec_component(info, {}) == "dflash2"
+    assert config.effective_spec(info, {}) == "dflash2"
+    assert config.effective_spec(info, {"spec": "none"}) == ""
+    # Supplying a draft width yourself disables the engine's automatic speculation path.
+    assert config.effective_spec(info, {"draft_tokens": 4}) == ""
+    assert config.device_weights_mib(info, {}) / 1024 == pytest.approx(11.0 + 1.7)
+    assert config.device_weights_mib(info, {"embedding_residency": "host"}) / 1024 == pytest.approx(
+        8.5 + 1.7
+    )
+    assert config.device_weights_mib(
+        info, {"embedding_residency": "host", "spec": "none"}
+    ) / 1024 == pytest.approx(8.5)
+    assert config.host_need_mib(info, {"embedding_residency": "host"}) / 1024 == pytest.approx(2.5)
+    values = {"max_context": 65536, "max_concurrency": 1, "embedding_residency": "host"}
+    auto = config.estimate_fit(12288.0, values, info=info)
+    off = config.estimate_fit(12288.0, {**values, "spec": "none"}, info=info)
+    assert auto["need_mib"] - off["need_mib"] == round(config._RUNTIME_SPEC_EXTRA_MIB)
 
 
 def test_host_need_counts_host_experts_embedding_table_and_vision():

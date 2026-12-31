@@ -177,8 +177,9 @@ GROUPS: tuple[tuple[str, str], ...] = (
 
 KV_DTYPES = ("bf16", "bf16p", "fp16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4",
              "rk4v4-e8", "rk2v4-e8")
-#: 与引擎 `--spec` 的取值一致（none 在启动器里用留空表示）。
-SPECS = ("mtp", "dmtp", "dflash", "dflash2", "dspark", "dspine", "dfly2", "eagle3")
+#: 与引擎 ``--spec`` 的取值一致。留空由引擎自动选择（artifact 带 drafter 时启用），``none``
+#: 显式关闭自动投机。
+SPECS = ("mtp", "dmtp", "dflash", "dflash2", "dspark", "dspine", "dfly2", "eagle3", "none")
 #: 草稿不在主模型 artifact 里、必须由 --draft-model 指定的后端。
 EXTERNAL_DRAFTER_SPECS = ("dspine", "dmtp")
 EXTERNAL_DRAFTER_NAMES = {"dspine": "DSpine", "dmtp": "DMTP"}
@@ -285,7 +286,7 @@ FIELDS: tuple[Field, ...] = (
     ),
     Field(
         "spec", "perf", "投机解码后端（--spec）", kind="enum", cli="--spec", choices=SPECS,
-        help="启动期固定；留空 = 不加载投机后端",
+        help="启动期固定；留空 = 自动（artifact 带 drafter 时引擎自行选择），none = 显式关闭",
         choice_info={
             "mtp": {
                 "label": "MTP",
@@ -327,12 +328,16 @@ FIELDS: tuple[Field, ...] = (
                         "每次一个 token；建议草稿 7（1–7）。",
                 "draft_tokens": 7,
             },
+            "none": {
+                "label": "关闭（none）",
+                "note": "显式传入 --spec none：不加载草稿头/草稿模型，即使 artifact 自带 drafter。",
+            },
         },
     ),
     Field(
         "draft_tokens", "perf", "草稿 token 数（--draft-tokens）", kind="int",
         cli="--draft-tokens", minimum=1, maximum=15,
-        show_if={"key": "spec", "nonempty": True},
+        show_if={"key": "spec", "values": [name for name in SPECS if name != "none"]},
     ),
     Field(
         "draft_model", "perf", "草稿模型（--draft-model）", kind="path",
@@ -341,7 +346,7 @@ FIELDS: tuple[Field, ...] = (
     ),
     Field(
         "lm_head_draft", "perf", "优化提案头（--lm-head-draft）", kind="bool",
-        cli="--lm-head-draft", show_if={"key": "spec", "nonempty": True},
+        cli="--lm-head-draft", show_if={"key": "spec", "values": [name for name in SPECS if name != "none"]},
     ),
     Field(
         "no_cuda_graph", "perf", "禁用 CUDA Graph（--no-cuda-graph）", kind="bool",
@@ -1205,7 +1210,7 @@ def capability_errors(values: dict[str, Any], info: ArtifactInfo) -> list[str]:
     # DSpine and DMTP are not components of the main artifact: the engine takes their drafter
     # from --draft-model (an artifact whose only component is dspine / dmtp).  validate() checks
     # that pair.
-    if spec and spec not in EXTERNAL_DRAFTER_SPECS and spec not in components:
+    if spec and spec != "none" and spec not in EXTERNAL_DRAFTER_SPECS and spec not in components:
         backends = info.speculative_backends
         hint = "、".join(backends) if backends else "无"
         errors.append(f"该 artifact 不含 {spec} 组件，不能使用 --spec {spec}（可用投机后端：{hint}）")
@@ -1521,8 +1526,9 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
         errors.append("KV 池容量必须是正整数或 auto")
 
     spec = values.get("spec") or ""
+    active_spec = "" if spec == "none" else spec
     draft = as_int("draft_tokens")
-    if spec:
+    if active_spec:
         if draft is None:
             errors.append("使用 --spec 时必须填写 --draft-tokens")
         elif spec == "dmtp" and not 2 <= draft <= 7:
@@ -1531,11 +1537,14 @@ def validate(values: dict[str, Any]) -> tuple[list[str], list[str]]:
             errors.append(f"{spec.upper()} 的 --draft-tokens 合法范围是 1–7")
         elif spec in ("dflash2", "dspine") and not 1 <= draft <= 15:
             errors.append(f"{spec} 的 --draft-tokens 合法范围是 1–15")
-        if spec == "dspine" and values.get("lm_head_draft"):
+        if active_spec == "dspine" and values.get("lm_head_draft"):
             errors.append("DSpine 必须用全词表 head，不能配 --lm-head-draft")
     elif draft is not None:
-        warnings.append("填写了 --draft-tokens 但未选择 --spec，该参数不会生效")
-    if values.get("lm_head_draft") and not spec:
+        warnings.append(
+            "--spec none 时 --draft-tokens 不会生效" if spec == "none"
+            else "填写了 --draft-tokens 但未选择 --spec，该参数不会生效"
+        )
+    if values.get("lm_head_draft") and not active_spec:
         warnings.append("--lm-head-draft 需要配合 --spec 使用")
 
     # --expert-residency 一族只对 MoE 有意义：稠密模型没有路由专家。
@@ -1718,6 +1727,51 @@ def _component_size(info: ArtifactInfo, name: str) -> int:
     return next((int(size) for part, size in info.component_bytes if part == name), 0)
 
 
+_AUTO_SPEC_COMPONENTS = ("mtp", "dflash2", "dflash", "dspark", "eagle3", "dfly2", "dmtp")
+
+
+def auto_spec_component(info: ArtifactInfo | None, values: dict[str, Any]) -> str:
+    """The embedded drafter the engine picks when ``--spec`` is omitted.
+
+    The engine only enters automatic speculation when no draft width was given; the exact pick
+    depends on the family, the expert placement and the individual slots. This mirrors the
+    documented defaults for the families the launcher ships; the preflight is advisory, so an
+    ambiguous choice takes the larger drafter (never zero drafter bytes).
+    """
+
+    if info is None or not info.ok:
+        return ""
+    if values.get("draft_tokens") not in (None, "", 0, "0"):
+        return ""
+    present = [name for name in _AUTO_SPEC_COMPONENTS if _component_size(info, name) > 0]
+    if not present:
+        return ""
+    if len(present) == 1:
+        return present[0]
+    host_experts = _residency(values, "expert_residency") in ("host", "disk")
+    if info.architecture == "MuseGlimmerForCausalLM":
+        return "dflash2" if "dflash2" in present else present[0]
+    if info.architecture == "Qwen4ExpForCausalLM":
+        if host_experts and "dflash2" in present:
+            return "dflash2"
+        if "mtp" in present:
+            return "mtp"
+        if "dflash2" in present:
+            return "dflash2"
+    if "mtp" in present and "dflash2" in present:
+        return "dflash2" if _component_size(info, "dflash2") >= _component_size(info, "mtp") else "mtp"
+    return present[0]
+
+
+def effective_spec(info: ArtifactInfo | None, values: dict[str, Any]) -> str:
+    """The drafter this launch will actually use (empty for off), including engine auto-selection."""
+
+    spec = _residency(values, "spec")
+    if spec:
+        return "" if spec == "none" else spec
+    return auto_spec_component(info, values)
+
+
 def device_weights_mib(info: ArtifactInfo, values: dict[str, Any]) -> float:
     """这次启动会进显存的权重 MiB：只算启用且驻留显存的组件。
 
@@ -1735,7 +1789,7 @@ def device_weights_mib(info: ArtifactInfo, values: dict[str, Any]) -> float:
     wanted = {"text"}
     if values.get("vision"):
         wanted.add("vision")
-    spec = str(values.get("spec") or "").strip()
+    spec = effective_spec(info, values)
     if spec:
         wanted.add(spec)
     if values.get("lm_head_draft"):
@@ -1934,7 +1988,7 @@ def estimate_fit(
 
     context = values.get("max_context") or 0
     concurrency = values.get("max_concurrency") or 1
-    spec = bool(values.get("spec"))
+    spec = bool(effective_spec(info, values))
     kv_dtype = str(values.get("kv_dtype") or "")
     vision = bool(values.get("vision"))
     need = runtime_need_mib(

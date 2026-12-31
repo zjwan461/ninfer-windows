@@ -50,6 +50,10 @@ class ValuesBody(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
 
 
+class PlanBody(ValuesBody):
+    min_vram_gb: int | None = None
+
+
 class ProfileBody(BaseModel):
     name: str
     values: dict[str, Any] = Field(default_factory=dict)
@@ -326,6 +330,20 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         result["moe"] = info.has_experts
         result["table_mib"] = round(table_mib)
         result["host_total_mib"] = None if memory is None else round(float(memory.get("total_mib") or 0))
+        return result
+
+    @app.post("/api/plan")
+    async def plan(body: PlanBody) -> dict[str, Any]:
+        """按本机当前空闲显存/可用内存选最大上下文与专家/embedding/表的放置方式。"""
+
+        values, errors = config.normalize(body.values)
+        info = await asyncio.to_thread(config.inspect_artifact, values.get("artifact") or "")
+        gpu = app.state.gpu.snapshot() if app.state.gpu else {}
+        memory = config.host_memory()
+        result = config.optimize_plan(
+            info, values, gpu, memory, min_vram_gb=body.min_vram_gb
+        )
+        result["errors"] = errors
         return result
 
     # ------------------------------------------------------------- 进程

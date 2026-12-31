@@ -2,7 +2,7 @@
 import { computed, onMounted } from "vue";
 import {
   state, init, switchTab, TABS, statusLabel, statusDetail, estimateText, estimateOk,
-  estimateTitle, suggestedContext, applySuggestedContext, startServe, stopServe,
+  estimateTitle, autoTunePlan, startServe, stopServe,
   killExternal, running, toast,
 } from "./store";
 import OverviewView from "./views/OverviewView.vue";
@@ -23,7 +23,6 @@ const title = computed(() => TABS.find((t) => t.id === state.tab)?.title || "");
 const pill = computed(() => statusLabel());
 const detail = computed(() => statusDetail());
 const build = computed(() => state.schema && state.schema.build);
-const suggested = computed(() => suggestedContext());
 const showPreflight = computed(() => Boolean(state.values.artifact && state.estimate));
 const preflightClass = computed(() => {
   const r = state.estimate;
@@ -43,6 +42,10 @@ async function copyCommand(): Promise<void> {
   } catch {
     toast("复制失败", "err");
   }
+}
+
+async function runAutoTune(): Promise<void> {
+  await autoTunePlan();
 }
 
 onMounted(() => { init(); });
@@ -88,11 +91,11 @@ onMounted(() => { init(); });
             :title="estimateTitle()"
           >{{ estimateText() }}</span>
           <button
-            v-if="suggested"
             class="btn"
-            :title="`按当前空闲显存与并发反推：${suggested} token`"
-            @click="applySuggestedContext"
-          >推荐上下文 {{ suggested }}</button>
+            :disabled="!state.values.artifact || state.busy"
+            title="按当前空闲显存与可用内存，自动选择专家/embedding/表驻留，并把最大上下文调到最大；只在你点击时执行，可随后手动修改"
+            @click="runAutoTune"
+          >自动最佳配置</button>
           <button
             class="btn btn-primary"
             :disabled="running() || (state.status && state.status.state === 'external') || state.busy"

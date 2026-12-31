@@ -243,8 +243,8 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 都通过才显示绿色，任意一项不足显示红色（鼠标悬停给出差多少、改用 `--expert-residency disk`、
 `--ngram-residency disk` 或调小 context 的建议）；读不到 artifact 大小时显示「预检不可用」，不猜。
 
-旁边的 **推荐上下文** 按钮按同一套估算反推出「能启动且尽量大」的 `--max-context`（4096 对齐，
-上限取 artifact 声明的 `max_position_embeddings`），点一下就写进表单。
+顶栏原来的 **推荐上下文** 按钮已替换为 **自动最佳配置**：它按本机当前空闲显存与可用内存一并选择
+专家/embedding/表驻留和最大 `--max-context`，只有点击时才执行（详见下一节）。
 
 估算用的是一组实测反推的系数，不是引擎的精确规划。**模型类型和驻留方式会进入计算**：
 
@@ -282,6 +282,33 @@ host embedding、overlay 视觉塔和 RAM 表；磁盘驻留的数据交给 page
   8.7 KiB」增长（27B 混合架构 48 GDN + 16 全注意力上的三点拟合），带投机后端再加 ~0.2 GiB。
 
 换架构时估算会偏保守或偏乐观，界面始终只当提示、不阻止启动。
+
+## 自动最佳配置
+
+点击顶栏的 **自动最佳配置** 按钮时，启动器才会调用 `POST /api/plan`，按**当前空闲显存 + 当前可用
+物理内存**求一个可启动且 `max_context` 最大的方案，并写进表单。载入预设、刷新页面、下载后「设为
+当前模型」都不会自动改写任何参数——高端玩家可以完全手动控制，随时再按自己的需要调整；按钮可反复
+点击重新求解（没有模型文件时按钮禁用）。
+
+- 放置优先级：**先保留能装下预设上下文的更快专家放置**（device > host > disk），选定的放置下
+  再把 `max_context` 尽量抬高；只有当前放置装不下预设上下文时才自动改用 host/disk 专家。
+  `max_concurrency` 保持预设值（host 专家只允许 1 个并发，因此并发 > 1 的预设不会自动改用 host
+  专家）。host/disk 专家会为设备专家缓存预留空间：显式 `--expert-cache-mib` 优先，否则取
+  1 GiB–4 GiB 之间约 12.5% 的空闲显存，剩余显存才用于 KV/上下文。`max_context` 不超过 artifact 的
+  `max_position_embeddings`，也受显式 `kv_capacity` 上限约束。
+- MoE 会枚举 experts 的 device / host / disk；支持的架构（Muse Glimmer、Qwen4/Flash-Next/Edge0、
+  Hy4-Flash、Mistral 5、Qwen4 dense）还会枚举 input embedding 的 device / host。n-gram 表沿用
+  预设的驻留方式（disk / ram / ram-hot）；当 host 专家/embedding 与 RAM 表放不进可用内存时，
+  自动把表回退到 disk，确保仍能启动。
+- 若显存总容量达到预设声明的 `min_vram_gb` 档位，且原布局在当前空闲显存/内存里按估算能装下，
+  则自动方案不会把上下文降到预设值以下——例如 Muse Glimmer IQ2_XS 的 12 GB 档会保留 65,536
+  上下文（上游 RTX 3060 12 GB 实测 11.4 GiB，启动器的预检为了保守多留了余量）。换更大的卡时，
+  只要估算放得下，就会把上下文继续往上抬到 artifact 上限。只有带实测 KV 几何档案的架构
+  （Muse Glimmer 与 Qwen4-35B-A3B/Flash-Next/Edge0 系列）会自动抬高上下文；其他架构只优化
+  放置并保持预设上下文，不会用通用系数去猜一个更大的上下文。
+- 模型文件不存在或不可解析时不会改任何值；读不到 GPU 空闲显存时也不会猜。自动调整后顶栏
+  「预检」显示实际显存/内存两本账；若 12 GB 卡还被桌面占用了一部分显存，预检可能仍提示紧张，
+  这时需要减少其他显存占用或降上下文。
 
 ## 参数分组
 

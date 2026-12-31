@@ -698,6 +698,183 @@ def test_import_presets_refreshes_builtin_hardware_metadata(tmp_path):
     assert entry["values"]["max_context"] == 1234
 
 
+def _muse_info():
+    gib = 2**30
+    return config.ArtifactInfo(
+        path="Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer",
+        ok=True,
+        architecture="MuseGlimmerForCausalLM",
+        max_context=131072,
+        layers=52,
+        attention_layers=13,
+        kv_heads=2,
+        head_dim=128,
+        component_bytes=(
+            ("text", round(10.22 * gib)),
+            ("dflash2", round(1.7 * gib)),
+            ("vision", round(1.2 * gib)),
+        ),
+        embedding_bytes=round(2.5 * gib),
+        size_bytes=round(13.61 * gib),
+    )
+
+
+def test_optimize_plan_keeps_a_verified_12gb_muse_recipe():
+    info = _muse_info()
+    values = config.default_values(None)
+    values.update({
+        "artifact": info.path,
+        "embedding_residency": "host",
+        "max_context": 65536,
+        "max_concurrency": 1,
+    })
+    gpu12 = {"ok": True, "name": "RTX 5060 Ti 12GB", "compute_cap": "12.0",
+             "total_mib": 12288.0, "free_mib": 12288.0}
+    memory = {"ok": True, "total_mib": 32768.0, "available_mib": 24576.0}
+    plan = config.optimize_plan(info, values, gpu12, memory, min_vram_gb=12)
+    assert plan["artifact_ok"] is True and plan["fit"] is True
+    # The conservative preflight cannot fit 65K in its budget on a bare 12 GiB card, but the
+    # official RTX 3060 12 GB recipe is preserved (host embedding + automatic DFlash2).
+    assert plan["context"] == 65536
+    assert plan["changed"] is False
+    assert plan["values"]["embedding_residency"] == "host"
+
+
+def test_muse_runtime_estimate_uses_its_kv_geometry():
+    info = _muse_info()
+    need = config.runtime_need_mib(65536, 1, True, info=info, kv_dtype=None, vision=False)
+    # 1196 base + 64 lane + 65,536 x 13,312 bytes (13 KiB/token) = 2092 MiB.
+    assert need / 1024 == pytest.approx(2092 / 1024, abs=0.02)
+
+
+def test_optimize_plan_raises_context_when_vram_allows():
+    info = _muse_info()
+    values = config.default_values(None)
+    values.update({
+        "artifact": info.path,
+        "embedding_residency": "host",
+        "max_context": 65536,
+        "max_concurrency": 1,
+    })
+    gpu16 = {"ok": True, "name": "RTX 4060 Ti 16GB", "compute_cap": "8.9",
+             "total_mib": 16384.0, "free_mib": 16384.0}
+    memory = {"ok": True, "total_mib": 32768.0, "available_mib": 24576.0}
+    plan = config.optimize_plan(info, values, gpu16, memory, min_vram_gb=12)
+    assert plan["changed"] is True
+    assert plan["values"]["max_context"] == 131072
+    assert plan["values"]["embedding_residency"] == "host"
+    assert any(change["key"] == "max_context" for change in plan["changes"])
+
+
+def test_optimize_plan_does_not_invent_a_context_for_an_uncalibrated_architecture():
+    gib = 2**30
+    info = config.ArtifactInfo(
+        path="qwen38.ninfer",
+        ok=True,
+        architecture="Qwen3_5ForCausalLM",
+        max_context=262144,
+        layers=64,
+        attention_layers=16,
+        kv_heads=4,
+        head_dim=256,
+        component_bytes=(("text", round(8.0 * gib)),),
+        size_bytes=round(8.0 * gib),
+    )
+    values = config.default_values(None)
+    values.update({"artifact": info.path, "max_context": 65536, "max_concurrency": 1})
+    gpu = {"ok": True, "name": "x", "compute_cap": "8.9", "total_mib": 32768.0, "free_mib": 30000.0}
+    memory = {"ok": True, "total_mib": 65536.0, "available_mib": 48000.0}
+    plan = config.optimize_plan(info, values, gpu, memory, min_vram_gb=16)
+    assert plan["values"]["max_context"] == 65536
+
+
+def _plan_moe_info():
+    gib = 2**30
+    return config.ArtifactInfo(
+        path="qwen4-plan.ninfer",
+        ok=True,
+        architecture="Qwen4ExpForCausalLM",
+        experts=256,
+        layers=40,
+        attention_layers=10,
+        kv_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        max_context=262144,
+        component_bytes=(
+            ("mtp", round(0.5 * gib)),
+            ("ngram", round(10.0 * gib)),
+            ("text", round(20.0 * gib)),
+            ("vision", round(0.8 * gib)),
+        ),
+        expert_bytes=round(16.0 * gib),
+        embedding_bytes=round(0.5 * gib),
+        size_bytes=round(31.3 * gib),
+    )
+
+
+def test_optimize_plan_moves_moe_experts_and_embedding_to_host_and_falls_back_to_disk_table():
+    info = _plan_moe_info()
+    values = config.default_values(None)
+    values.update({
+        "artifact": info.path,
+        "expert_residency": "device",
+        "ngram_residency": "ram",
+        "spec": "mtp",
+        "vision": True,
+        "kv_dtype": "int8",
+        "max_context": 16384,
+        "max_concurrency": 1,
+    })
+    gpu12 = {"ok": True, "name": "RTX 5060 Ti 12GB", "compute_cap": "12.0",
+             "total_mib": 12288.0, "free_mib": 11776.0}
+    memory32 = {"ok": True, "total_mib": 32768.0, "available_mib": 24576.0}
+    plan = config.optimize_plan(info, values, gpu12, memory32, min_vram_gb=32)
+    assert plan["fit"] is True
+    tuned = plan["values"]
+    # Device experts do not fit 12 GiB; host experts do (16 GiB experts + 0.5 embedding + 0.8 vision).
+    assert tuned["expert_residency"] == "host"
+    assert tuned["embedding_residency"] == "host"
+    # 17.3 GiB of host data leaves no room for the 10 GiB table in 23 GiB of usable RAM.
+    assert tuned["ngram_residency"] == "disk"
+    assert tuned["max_context"] > 16384
+    assert {change["key"] for change in plan["changes"]} >= {
+        "expert_residency", "embedding_residency", "ngram_residency", "max_context",
+    }
+
+
+def test_optimize_plan_uses_disk_experts_when_host_memory_is_short():
+    info = _plan_moe_info()
+    values = config.default_values(None)
+    values.update({
+        "artifact": info.path,
+        "expert_residency": "host",
+        "ngram_residency": "ram",
+        "spec": "mtp",
+        "vision": True,
+        "kv_dtype": "int8",
+        "max_context": 16384,
+        "max_concurrency": 1,
+    })
+    gpu12 = {"ok": True, "name": "RTX 5060 Ti 12GB", "compute_cap": "12.0",
+             "total_mib": 12288.0, "free_mib": 11776.0}
+    memory12 = {"ok": True, "total_mib": 16384.0, "available_mib": 12000.0}
+    plan = config.optimize_plan(info, values, gpu12, memory12, min_vram_gb=32)
+    assert plan["fit"] is True
+    assert plan["values"]["expert_residency"] == "disk"
+    assert plan["values"]["ngram_residency"] == "disk"
+
+
+def test_optimize_plan_without_host_memory_keeps_host_preset_unchanged():
+    info = _muse_info()
+    values = config.default_values(None)
+    values.update({"artifact": info.path, "embedding_residency": "host", "max_context": 65536})
+    gpu = {"ok": True, "name": "x", "compute_cap": "8.9", "total_mib": 16384.0, "free_mib": 16384.0}
+    plan = config.optimize_plan(info, values, gpu, None, min_vram_gb=12)
+    assert plan["changed"] is False
+
+
 def test_host_experts_require_one_lane():
     values = config.default_values(None)
     values["expert_residency"] = "host"

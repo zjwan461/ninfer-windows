@@ -488,24 +488,6 @@ export function estimateTitle(): string {
   return lines.join("\n");
 }
 
-export function suggestedContext(): number | null {
-  const r = state.estimate;
-  if (!r) return null;
-  const suggested = r.suggested;
-  const current = Number(state.values.max_context) || 0;
-  if (!suggested || suggested === current) return null;
-  return suggested;
-}
-
-export function applySuggestedContext(): void {
-  const suggested = state.estimate && state.estimate.suggested;
-  if (!suggested) return;
-  state.values.max_context = suggested;
-  schedulePreview();
-  scheduleEstimate();
-  toast(`已把 --max-context 设为 ${suggested}`, "ok");
-}
-
 /* -------------------------------------------------------------- status */
 
 export async function refreshStatus(): Promise<void> {
@@ -699,6 +681,57 @@ export async function loadProfile(name?: string): Promise<void> {
   applyValues(values);
   state.profileStatus = `已载入：${target}`;
   toast(`已载入档案「${target}」`);
+}
+
+function planValueText(value: any): string {
+  if (value === null || value === undefined || value === "") return "默认";
+  return String(value);
+}
+
+export function describePlanChanges(changes: any[]): string {
+  return (changes || []).map((change: any) => {
+    const field = state.fieldByKey[change.key];
+    const label = (field && field.label ? field.label : change.key)
+      .replace(/\s*（--[^）]*）\s*$/, "");
+    return `${label} ${planValueText(change.from)} → ${planValueText(change.to)}`;
+  }).join("；");
+}
+
+/** Ask the backend for the best plan on this machine and adopt it.
+ *
+ * This is deliberately manual only: loading a preset, refreshing the page or applying a download
+ * never rewrites the user's values. The top-bar 自动最佳配置 button is the single entry point.
+ */
+export async function autoTunePlan(): Promise<boolean> {
+  if (!state.values.artifact) {
+    toast("先选择模型文件，才能按本机硬件自动调优", "err");
+    return false;
+  }
+  const profile = state.profiles.find((p: any) => p.name === state.profileName);
+  const minVramGb = profile && profile.builtin ? (profile.min_vram_gb ?? null) : null;
+  try {
+    const result = await api("/api/plan", {
+      method: "POST",
+      body: JSON.stringify({ values: state.values, min_vram_gb: minVramGb }),
+    });
+    if (!result || !result.artifact_ok) {
+      toast("模型文件可用后才能自动调优", "err");
+      return false;
+    }
+    if (!result.changed) {
+      toast(result.note || "当前配置已是本机最佳方案");
+      return false;
+    }
+    applyValues(result.values);
+    await refreshArtifactInfo();
+    schedulePreview();
+    scheduleEstimate();
+    toast("已按本机硬件采用最佳配置：" + describePlanChanges(result.changes), "ok");
+    return true;
+  } catch (error: any) {
+    toast("自动调优失败：" + error.message, "err");
+    return false;
+  }
 }
 
 export async function saveProfile(name: string): Promise<void> {

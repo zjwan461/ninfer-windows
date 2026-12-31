@@ -1698,6 +1698,17 @@ _RUNTIME_PROFILES: dict[str, RuntimeProfile] = {
         spec_mib_per_lane=20.0,
         indexer=True,
     ),
+    # Muse Glimmer 1.5: 13 full-attention layers x 2 KV heads x 128 dims (F16 = 13 KiB/token).
+    # The base is inferred from the published IQ2_XS 11.4 GiB point on a 12 GB RTX 3060
+    # (9.42 GiB of device weights incl. the DFlash2 drafter, 65,536-token F16 cache, no vision);
+    # the vision term is the approximate resident tower/workspace on top of that recipe.
+    "MuseGlimmerForCausalLM": RuntimeProfile(
+        base_mib=1196.0,
+        lane_mib=64.0,
+        vision_mib=1300.0,
+        spec_mib_per_lane=0.0,
+        indexer=False,
+    ),
 }
 
 
@@ -2047,6 +2058,272 @@ def estimate_fit(
         )
     if notes:
         result["note"] = "；".join(notes)
+    return result
+
+
+_HOST_EMBEDDING_ARCHITECTURES = frozenset({
+    "MuseGlimmerForCausalLM",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ForCausalLM",
+    "HYV4FlashForCausalLM",
+    "Mistral5ForCausalLM",
+})
+
+
+def _host_free_mib(memory: dict[str, Any] | None) -> float | None:
+    if not memory or memory.get("ok") is False:
+        return None
+    try:
+        available = float(memory.get("available_mib"))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, available - _FIT_HOST_SAFETY_MIB)
+
+
+def _expert_cache_reserve_mib(values: dict[str, Any], free_now_mib: float) -> float:
+    """Device expert cache to leave when experts live in host memory or on disk."""
+
+    raw = values.get("expert_cache_mib")
+    try:
+        explicit = float(raw)
+    except (TypeError, ValueError):
+        explicit = 0.0
+    if explicit > 0:
+        return explicit
+    return min(4096.0, max(1024.0, free_now_mib * 0.125))
+
+
+def optimize_plan(
+    info: ArtifactInfo,
+    values: dict[str, Any],
+    gpu: dict[str, Any] | None,
+    memory: dict[str, Any] | None = None,
+    *,
+    min_vram_gb: int | None = None,
+) -> dict[str, Any]:
+    """Choose a runnable memory plan and the largest context for this machine.
+
+    Primary objective: the largest ``max_context`` that fits the live free VRAM and available
+    host memory. MoE expert placement (device / host / disk) and, for families that support it,
+    host input embedding are enumerated; the preset's n-gram residency is kept when it fits host
+    memory and falls back to disk otherwise. A preset whose declared ``min_vram_gb`` tier is met
+    keeps at least its configured context when the original placement fits, so the conservative
+    preflight margins cannot shrink an officially verified 12 GB recipe.
+
+    Returns ``{"values", "changes", "changed", "artifact_ok", "note", ...}``.
+    """
+
+    base, _ = normalize(values)
+    original = dict(base)
+    info_ok = bool(info is not None and info.ok)
+    result: dict[str, Any] = {
+        "values": original,
+        "changes": [],
+        "changed": False,
+        "artifact_ok": info_ok,
+        "fit": None,
+        "context": original.get("max_context"),
+        "source": "none",
+        "note": None,
+    }
+    if not info_ok:
+        result["note"] = "模型文件可用后才能自动调优"
+        return result
+    if not gpu or not gpu.get("ok") or gpu.get("free_mib") is None:
+        result["note"] = "读不到 GPU 空闲显存，无法自动调优"
+        return result
+
+    free_now = float(gpu["free_mib"])
+    vram_total = gpu_vram_gb(gpu)
+    host_free = _host_free_mib(memory)
+    if host_free is None and (
+        _residency(original, "expert_residency") == "host"
+        or _residency(original, "embedding_residency") == "host"
+        or _residency(original, "ngram_residency") in ("ram", "ram-hot")
+    ):
+        result["note"] = "读不到可用主机内存，保留原配置"
+        return result
+    table_mib = ngram_table_mib(original, info)
+    limit = info.max_context or None
+    kv_cap = original.get("kv_capacity")
+    if isinstance(kv_cap, int) and kv_cap > 0:
+        limit = min(limit, kv_cap) if limit else kv_cap
+    calibrated = info.architecture in _RUNTIME_PROFILES
+    configured_context = original.get("max_context")
+    configured_context = (
+        int(configured_context)
+        if isinstance(configured_context, int) and configured_context > 0
+        else None
+    )
+    if not calibrated and configured_context is not None:
+        # Without a calibrated KV geometry, never invent a larger context than the preset's
+        # measured recipe; only placement (experts / embedding / table) may be optimized.
+        limit = configured_context
+    concurrency = max(1, int(original.get("max_concurrency") or 1))
+    moe = info.has_experts
+
+    original_expert = _residency(original, "expert_residency") or "device"
+    original_embedding = _residency(original, "embedding_residency")
+    original_embedding_effective = "host" if original_embedding == "host" else "device"
+    can_host_embedding = (
+        info.embedding_bytes > 0
+        and info.architecture in _HOST_EMBEDDING_ARCHITECTURES
+        and host_free is not None
+    )
+    expert_options = (
+        (["device", "host", "disk"] if concurrency == 1 else ["device", "disk"])
+        if moe else [original_expert]
+    )
+    embedding_options = ["device"] + (
+        ["host"] if (can_host_embedding or original_embedding == "host") else []
+    )
+
+    # An officially verified card tier keeps at least its configured context for the original
+    # placement. The estimator is intentionally conservative (1 GiB auto-KV headroom + 512 MiB
+    # safety), which would otherwise reject an 11.4 GiB recipe on a 12 GiB card.
+    floor_context = 0
+    if (
+        min_vram_gb is not None
+        and vram_total is not None
+        and vram_total >= int(min_vram_gb)
+        and isinstance(original.get("max_context"), int)
+        and original["max_context"] >= 8192
+    ):
+        original_host = host_need_mib(info, original, table_mib=table_mib)
+        if original_host == 0 or (host_free is not None and original_host <= host_free):
+            original_weights = device_weights_mib(info, original)
+            original_need = runtime_need_mib(
+                int(original["max_context"]),
+                concurrency,
+                bool(effective_spec(info, original)),
+                info=info,
+                kv_dtype=str(original.get("kv_dtype") or ""),
+                vision=bool(original.get("vision")),
+            )
+            # Allow the same 512 MiB estimator tolerance used elsewhere, but drop the floor when
+            # live free VRAM is plainly too small (another app is using the card).
+            if original_weights + original_need <= free_now + _FIT_SAFETY_MIB:
+                floor_context = int(original["max_context"])
+
+    candidates: list[tuple[tuple[int, int, int, int, int], dict[str, Any]]] = []
+    for expert in expert_options:
+        for embedding in embedding_options:
+            trial = dict(original)
+            if moe:
+                if expert == "device" and not _residency(original, "expert_residency"):
+                    trial["expert_residency"] = original.get("expert_residency")  # auto default
+                else:
+                    trial["expert_residency"] = expert
+            if embedding == "host":
+                trial["embedding_residency"] = "host"
+            elif original_embedding == "host":
+                trial["embedding_residency"] = "device"
+
+            # n-gram residency: keep the preset's choice (disk/ram/ram-hot) when it fits the
+            # available host memory; fall back to disk if the chosen host data would not fit.
+            ngram_rank = 0
+            ngram_mode = _residency(original, "ngram_residency")
+            if table_mib > 0 and ngram_mode in ("ram", "ram-hot"):
+                probe = dict(trial)
+                probe["ngram_residency"] = "disk"
+                base_host = host_need_mib(info, probe, table_mib=table_mib)
+                if host_free is None:
+                    pass
+                elif base_host > host_free:
+                    continue
+                elif ngram_mode == "ram":
+                    if base_host + table_mib > host_free:
+                        trial["ngram_residency"] = "disk"
+                    else:
+                        ngram_rank = 2
+                else:
+                    try:
+                        budget = float(original.get("ngram_ram_mib"))
+                    except (TypeError, ValueError):
+                        budget = table_mib
+                    hot = min(table_mib, max(0.0, budget))
+                    if base_host + hot > host_free:
+                        trial["ngram_residency"] = "disk"
+                    else:
+                        ngram_rank = 1
+            host_need = host_need_mib(info, trial, table_mib=table_mib)
+            if host_need > 0 and host_free is None:
+                continue
+            if host_free is not None and host_need > host_free:
+                continue
+            device_weights = device_weights_mib(info, trial)
+            free_for_kv = free_now - device_weights - _headroom_mib(trial) - _FIT_SAFETY_MIB
+            if moe and expert in ("host", "disk"):
+                # The engine fills leftover VRAM with the device expert cache; keep a useful
+                # slice for it instead of spending every last MiB on the token KV cache.
+                free_for_kv -= _expert_cache_reserve_mib(trial, free_now)
+            spec_on = bool(effective_spec(info, trial))
+            context = suggest_context(
+                free_for_kv,
+                max(1, int(trial.get("max_concurrency") or 1)),
+                limit,
+                spec_on,
+                info=info,
+                kv_dtype=str(trial.get("kv_dtype") or ""),
+                vision=bool(trial.get("vision")),
+            )
+            matched = (
+                expert == original_expert
+                and embedding == original_embedding_effective
+                and _residency(trial, "ngram_residency") == ngram_mode
+            )
+            if context is None:
+                context = 0
+            if floor_context and matched:
+                context = max(context, floor_context)
+            if not calibrated:
+                if configured_context is None or context < configured_context:
+                    continue
+                context = configured_context
+            if context <= 0:
+                continue
+            trial["max_context"] = int(context)
+            preserve = 1 if matched else 0
+            expert_rank = {"device": 3, "host": 2, "disk": 1}.get(expert, 0) if moe else 0
+            embedding_rank = 2 if embedding == "device" else 1
+            score = (int(context), preserve, expert_rank, embedding_rank, ngram_rank)
+            candidates.append((score, trial))
+
+    if not candidates:
+        result["note"] = "按当前显存/内存估算没有可启动的方案，保留原配置"
+        return result
+
+    required_context = configured_context or 8192
+    by_expert: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+    for score, trial in candidates:
+        expert_key = (
+            (_residency(trial, "expert_residency") or "device") if moe else original_expert
+        )
+        if expert_key not in by_expert or score > by_expert[expert_key][0]:
+            by_expert[expert_key] = (score, trial)
+    chosen = None
+    for expert_key in (("device", "host", "disk") if moe else (original_expert,)):
+        candidate = by_expert.get(expert_key)
+        if candidate is not None and candidate[0][0] >= required_context:
+            chosen = candidate
+            break
+    if chosen is None:
+        chosen = max(by_expert.values(), key=lambda item: item[0])
+    _, best = chosen
+    changes = [
+        {"key": fld.key, "from": original.get(fld.key), "to": best.get(fld.key)}
+        for fld in FIELDS
+        if original.get(fld.key) != best.get(fld.key)
+    ]
+    result.update({
+        "values": best,
+        "changes": changes,
+        "changed": bool(changes),
+        "fit": True,
+        "context": best.get("max_context"),
+        "source": "auto",
+        "note": None if changes else "当前配置已是本机最佳方案",
+    })
     return result
 
 

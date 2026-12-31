@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import inspect
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -30,6 +33,18 @@ MAX_ROUNDS = 6           # tool-call rounds per user turn
 TOOL_RESULT_CHARS = 4_000
 STEP_PREVIEW_CHARS = 600
 MAX_TOOL_LINES = 60
+MAX_IMAGES_PER_MESSAGE = 4
+MAX_IMAGES_PER_CONTEXT = 8
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_MESSAGE_IMAGE_BYTES = 16 * 1024 * 1024
+IMAGE_MIME_SUFFIXES = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+}
+_IMAGE_ID = re.compile(r"^[0-9a-f]{32}$")
 
 SYSTEM_PROMPT = (
     "你是 NInfer Launcher 的内置助手。你可以调用只读工具查询本机 serve 的运行状态、实时指标、"
@@ -46,6 +61,43 @@ class ChatError(RuntimeError):
         self.tools_rejected = tools_rejected
 
 
+def decode_image_data_url(data_url: str) -> tuple[str, bytes]:
+    """Validate one uploaded image data URL and return ``(mime, bytes)``."""
+
+    if not isinstance(data_url, str):
+        raise ValueError("图片必须是 base64 data URL")
+    header, separator, payload = data_url.partition(",")
+    if not separator or not header.startswith("data:") or not header.endswith(";base64"):
+        raise ValueError("图片必须是 base64 data URL")
+    mime = header[5:-7].strip().lower()
+    if mime not in IMAGE_MIME_SUFFIXES:
+        raise ValueError("不支持的图片格式（仅支持 PNG、JPEG、WebP、GIF、BMP）")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("图片 base64 数据无效") from None
+    if not raw:
+        raise ValueError("图片不能为空")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"单张图片不能超过 {MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
+    magic_ok = {
+        "image/png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg": raw.startswith(b"\xff\xd8\xff"),
+        "image/webp": len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP",
+        "image/gif": raw[:6] in (b"GIF87a", b"GIF89a"),
+        "image/bmp": raw.startswith(b"BM"),
+    }[mime]
+    if not magic_ok:
+        raise ValueError("图片内容与声明的格式不符")
+    return mime, raw
+
+
+def _image_name(name: Any) -> str:
+    text = str(name or "image").replace("\\", "/").split("/")[-1]
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    return (text or "image")[:120]
+
+
 # ---------------------------------------------------------------- history
 
 
@@ -54,6 +106,7 @@ class ChatHistory:
 
     def __init__(self, home: Path | str) -> None:
         self.path = Path(home) / "chat" / "session.json"
+        self.images_dir = self.path.parent / "images"
         self._lock = threading.Lock()
         self.messages: list[dict[str, Any]] = []
         self.updated_at: float | None = None
@@ -89,26 +142,125 @@ class ChatHistory:
         with self._lock:
             self.messages.append(item)
             if len(self.messages) > MAX_MESSAGES:
+                dropped = self.messages[: len(self.messages) - MAX_MESSAGES]
                 del self.messages[: len(self.messages) - MAX_MESSAGES]
+                self._delete_images(dropped)
             self._save_locked()
         return item
 
+    def remove(self, message_id: str) -> None:
+        """Remove one row (used to roll back a user turn that failed before any reply)."""
+
+        with self._lock:
+            for index in range(len(self.messages) - 1, -1, -1):
+                if self.messages[index].get("id") != message_id:
+                    continue
+                removed = self.messages.pop(index)
+                self._delete_images([removed])
+                self._save_locked()
+                return
+
     def clear(self) -> None:
         with self._lock:
+            removed = self.messages
             self.messages = []
             self._save_locked()
+            self._delete_images(removed)
 
     def public(self) -> dict[str, Any]:
         with self._lock:
             return {"messages": [dict(item) for item in self.messages], "updated_at": self.updated_at}
 
+    def save_images(self, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Decode and persist uploaded images, returning metadata safe for session.json."""
 
-def build_context(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """System prompt plus the newest history rows that fit the count and character budget."""
+        if len(images) > MAX_IMAGES_PER_MESSAGE:
+            raise ValueError(f"每条消息最多 {MAX_IMAGES_PER_MESSAGE} 张图片")
+        decoded: list[tuple[str, str, bytes]] = []
+        total = 0
+        for item in images:
+            if not isinstance(item, dict):
+                raise ValueError("图片项格式无效")
+            mime, raw = decode_image_data_url(str(item.get("data_url") or ""))
+            total += len(raw)
+            if total > MAX_MESSAGE_IMAGE_BYTES:
+                raise ValueError(
+                    f"单条消息的图片合计不能超过 {MAX_MESSAGE_IMAGE_BYTES // (1024 * 1024)} MiB"
+                )
+            decoded.append((_image_name(item.get("name")), mime, raw))
+        stored: list[dict[str, Any]] = []
+        with self._lock:
+            self.images_dir.mkdir(parents=True, exist_ok=True)
+            for name, mime, raw in decoded:
+                image_id = uuid.uuid4().hex
+                target = self.images_dir / f"{image_id}.{IMAGE_MIME_SUFFIXES[mime]}"
+                temporary = target.with_name(target.name + ".tmp")
+                temporary.write_bytes(raw)
+                os.replace(temporary, target)
+                stored.append({"id": image_id, "name": name, "mime": mime, "size": len(raw)})
+        return stored
 
-    context: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    selected: list[dict[str, str]] = []
+    def _image_path(self, image: dict[str, Any]) -> Path | None:
+        image_id = image.get("id") if isinstance(image, dict) else None
+        mime = str(image.get("mime") or "") if isinstance(image, dict) else ""
+        if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
+            return None
+        suffix = IMAGE_MIME_SUFFIXES.get(mime)
+        return self.images_dir / f"{image_id}.{suffix}" if suffix else None
+
+    def image_file(self, image_id: str) -> tuple[Path, str] | None:
+        if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
+            return None
+        for mime, suffix in IMAGE_MIME_SUFFIXES.items():
+            candidate = self.images_dir / f"{image_id}.{suffix}"
+            if candidate.is_file():
+                return candidate, mime
+        return None
+
+    def image_data_url(self, image: dict[str, Any]) -> str | None:
+        path = self._image_path(image)
+        if path is None:
+            return None
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        mime = str(image.get("mime") or "")
+        if mime not in IMAGE_MIME_SUFFIXES:
+            return None
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    def _delete_images(self, messages: list[dict[str, Any]]) -> None:
+        for message in messages:
+            images = message.get("images") if isinstance(message, dict) else None
+            if not isinstance(images, list):
+                continue
+            for image in images:
+                path = self._image_path(image)
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
+def build_context(
+    messages: list[dict[str, Any]],
+    *,
+    include_images: bool = True,
+    image_loader: Callable[[dict[str, Any]], str | None] | None = None,
+) -> list[dict[str, Any]]:
+    """System prompt plus the newest history rows that fit the count and character budget.
+
+    Images are loaded as data-URL ``image_url`` content parts. At most
+    ``MAX_IMAGES_PER_CONTEXT`` images from the newest rows are resent; older image
+    attachments fall back to their text so a long conversation stays bounded.
+    """
+
+    context: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    selected: list[dict[str, Any]] = []
     budget = CONTEXT_CHARS
+    image_budget = MAX_IMAGES_PER_CONTEXT
     for item in reversed(messages):
         role = item.get("role")
         if role not in ("user", "assistant"):
@@ -116,7 +268,24 @@ def build_context(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
         text = str(item.get("content") or "")
         if selected and (len(selected) >= CONTEXT_MESSAGES or len(text) > budget):
             break
-        selected.append({"role": role, "content": text})
+        image_parts: list[dict[str, Any]] = []
+        if include_images and image_loader is not None and image_budget > 0:
+            images = item.get("images")
+            if isinstance(images, list):
+                for image in images:
+                    if image_budget <= 0:
+                        break
+                    if not isinstance(image, dict):
+                        continue
+                    url = image_loader(image)
+                    if not url:
+                        continue
+                    image_parts.append({"type": "image_url", "image_url": {"url": url}})
+                    image_budget -= 1
+        content: Any = text
+        if image_parts:
+            content = ([{"type": "text", "text": text}] if text else []) + image_parts
+        selected.append({"role": role, "content": content})
         budget -= len(text)
         if budget <= 0:
             break
@@ -365,8 +534,10 @@ async def run_agent(
     *,
     chat: ChatCall,
     ctx: ToolContext,
+    images: list[dict[str, Any]] | None = None,
+    include_images: bool = True,
     use_tools: bool = True,
-    max_tokens: int = 1024,
+    max_tokens: int = 8192,
     temperature: float | None = None,
     max_rounds: int = MAX_ROUNDS,
     on_event: EventSink | None = None,
@@ -374,10 +545,15 @@ async def run_agent(
     """Run one user turn: append it, loop through tool calls, append and return the reply."""
 
     text = (content or "").strip()
-    if not text:
-        raise ValueError("消息不能为空")
-    history.append({"role": "user", "content": text})
-    messages = build_context(history.messages)
+    image_meta = [dict(image) for image in (images or []) if isinstance(image, dict)]
+    if not text and not image_meta:
+        raise ValueError("消息或图片不能为空")
+    if len(image_meta) > MAX_IMAGES_PER_MESSAGE:
+        raise ValueError(f"每条消息最多 {MAX_IMAGES_PER_MESSAGE} 张图片")
+    user_message: dict[str, Any] = {"role": "user", "content": text}
+    if image_meta:
+        user_message["images"] = image_meta
+    user_row = history.append(user_message)
     tools_enabled = bool(use_tools)
     rounds = max(1, min(int(max_rounds or MAX_ROUNDS), 10))
     steps: list[dict[str, Any]] = []
@@ -385,71 +561,84 @@ async def run_agent(
     reply_reasoning = ""
     timings: Any = None
 
-    for index in range(rounds):
-        await _emit(on_event, {"type": "round", "round": index + 1, "tools": tools_enabled})
-        request: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens}
-        if temperature is not None and temperature >= 0:
-            request["temperature"] = temperature
-        if tools_enabled:
-            request["tools"] = TOOL_SPECS
-        try:
-            response = await chat(request, on_event)
-        except ChatError as exc:
-            if tools_enabled and index == 0 and exc.tools_rejected:
-                # The serve build does not accept `tools`: fall back to a plain chat completion.
-                tools_enabled = False
-                try:
-                    response = await chat(
-                        {k: v for k, v in request.items() if k != "tools"}, on_event)
-                except ChatError as retry_exc:
-                    raise retry_exc from exc
-            else:
-                raise
-
-        choice = (response.get("choices") or [{}])[0] or {}
-        message = choice.get("message") or {}
-        reply_content = str(message.get("content") or "")
-        reply_reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
-        if response.get("timings") is not None:
-            timings = response.get("timings")
-        tool_calls = message.get("tool_calls") or []
-        if not tool_calls:
-            break
-
-        messages.append({"role": "assistant", "content": reply_content, "tool_calls": tool_calls})
-        for call in tool_calls:
-            function = call.get("function") or {}
-            name = str(function.get("name") or "")
-            raw = function.get("arguments") or "{}"
+    try:
+        messages = build_context(
+            history.messages,
+            include_images=include_images,
+            image_loader=history.image_data_url,
+        )
+        for index in range(rounds):
+            await _emit(on_event, {"type": "round", "round": index + 1, "tools": tools_enabled})
+            request: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens}
+            if temperature is not None and temperature >= 0:
+                request["temperature"] = temperature
+            if tools_enabled:
+                request["tools"] = TOOL_SPECS
             try:
-                arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
-            except Exception:  # noqa: BLE001 - malformed arguments reach the tool as empty
-                arguments = {}
-            if not isinstance(arguments, dict):
-                arguments = {}
-            await _emit(on_event, {"type": "tool_call", "tool": name, "args": arguments})
-            started = time.time()
-            result = await call_tool(ctx, name, arguments)
-            elapsed_ms = round((time.time() - started) * 1000, 1)
-            payload = _truncate(json.dumps(result, ensure_ascii=False, default=str), TOOL_RESULT_CHARS)
-            steps.append({
-                "tool": name,
-                "args": arguments,
-                "result_preview": _truncate(payload, STEP_PREVIEW_CHARS),
-                "ms": elapsed_ms,
-            })
-            await _emit(on_event, {
-                "type": "tool_result", "tool": name,
-                "result_preview": steps[-1]["result_preview"], "ms": elapsed_ms,
-            })
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call.get("id") or f"call_{len(steps)}",
-                "content": payload,
-            })
-    else:
-        if not reply_content:
-            reply_content = "（已达到工具调用轮次上限）"
+                response = await chat(request, on_event)
+            except ChatError as exc:
+                if tools_enabled and index == 0 and exc.tools_rejected:
+                    # The serve build does not accept `tools`: fall back to a plain chat completion.
+                    tools_enabled = False
+                    try:
+                        response = await chat(
+                            {k: v for k, v in request.items() if k != "tools"}, on_event)
+                    except ChatError as retry_exc:
+                        raise retry_exc from exc
+                else:
+                    raise
+
+            choice = (response.get("choices") or [{}])[0] or {}
+            message = choice.get("message") or {}
+            reply_content = str(message.get("content") or "")
+            reply_reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
+            if response.get("timings") is not None:
+                timings = response.get("timings")
+            tool_calls = message.get("tool_calls") or []
+            if not tool_calls:
+                break
+
+            messages.append({"role": "assistant", "content": reply_content, "tool_calls": tool_calls})
+            for call in tool_calls:
+                function = call.get("function") or {}
+                name = str(function.get("name") or "")
+                raw = function.get("arguments") or "{}"
+                try:
+                    arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                except Exception:  # noqa: BLE001 - malformed arguments reach the tool as empty
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                await _emit(on_event, {"type": "tool_call", "tool": name, "args": arguments})
+                started = time.time()
+                result = await call_tool(ctx, name, arguments)
+                elapsed_ms = round((time.time() - started) * 1000, 1)
+                payload = _truncate(json.dumps(result, ensure_ascii=False, default=str), TOOL_RESULT_CHARS)
+                steps.append({
+                    "tool": name,
+                    "args": arguments,
+                    "result_preview": _truncate(payload, STEP_PREVIEW_CHARS),
+                    "ms": elapsed_ms,
+                })
+                await _emit(on_event, {
+                    "type": "tool_result", "tool": name,
+                    "result_preview": steps[-1]["result_preview"], "ms": elapsed_ms,
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or f"call_{len(steps)}",
+                    "content": payload,
+                })
+        else:
+            if not reply_content:
+                reply_content = "（已达到工具调用轮次上限）"
+    except BaseException:
+        # Failed turns keep no orphaned user rows or uploaded image files.
+        try:
+            history.remove(str(user_row.get("id") or ""))
+        except Exception:  # noqa: BLE001
+            pass
+        raise
 
     reply: dict[str, Any] = {"role": "assistant", "content": reply_content, "steps": steps}
     if reply_reasoning:

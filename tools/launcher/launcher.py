@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -78,10 +78,16 @@ class DownloadBody(BaseModel):
     connections: int | None = None
 
 
+class ChatImageBody(BaseModel):
+    name: str = ""
+    data_url: str
+
+
 class ChatSendBody(BaseModel):
-    content: str
+    content: str = ""
+    images: list[ChatImageBody] = Field(default_factory=list)
     tools: bool = True
-    max_tokens: int = 1024
+    max_tokens: int = 8192
     temperature: float | None = None
     max_rounds: int = 6
 
@@ -571,6 +577,10 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         return await _serve_json(manager, "/v1/models")
 
     # --------------------------------------------------------- 对话（Agent）
+    @app.get("/api/chat/capabilities")
+    async def chat_capabilities() -> dict[str, Any]:
+        return await _chat_capabilities(manager)
+
     @app.get("/api/chat/history")
     async def chat_history_get() -> dict[str, Any]:
         return chat_history.public()
@@ -580,15 +590,43 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         chat_history.clear()
         return chat_history.public()
 
+    @app.get("/api/chat/images/{image_id}")
+    async def chat_image(image_id: str) -> FileResponse:
+        found = await asyncio.to_thread(chat_history.image_file, image_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail={"errors": ["图片不存在或已清理"]})
+        path, mime = found
+        return FileResponse(
+            path,
+            media_type=mime,
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"},
+        )
+
     @app.post("/api/chat/send")
     async def chat_send(body: ChatSendBody) -> StreamingResponse:
         """One user turn streamed as SSE: round / reasoning / content / tool events, then done."""
 
-        if not (body.content or "").strip():
-            raise HTTPException(status_code=400, detail={"errors": ["消息不能为空"]})
+        text = (body.content or "").strip()
+        if not text and not body.images:
+            raise HTTPException(status_code=400, detail={"errors": ["消息或图片不能为空"]})
+        capabilities = await _chat_capabilities(manager)
         if manager.state not in ("ready", "external"):
             raise HTTPException(status_code=409, detail={"errors": ["serve 尚未就绪，无法对话"]})
-        model_id = await _resolve_model_id(manager)
+        if body.images and not capabilities["vision"]:
+            raise HTTPException(
+                status_code=400,
+                detail={"errors": [capabilities.get("reason") or "当前模型不支持图片输入"]},
+            )
+        saved_images: list[dict[str, Any]] = []
+        if body.images:
+            try:
+                saved_images = await asyncio.to_thread(
+                    chat_history.save_images,
+                    [{"name": image.name, "data_url": image.data_url} for image in body.images],
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail={"errors": [str(exc)]}) from exc
+        model_id = capabilities.get("model_id") or "default"
         url = f"http://{manager.host}:{manager.port}/v1/chat/completions"
         use_tools = body.tools
 
@@ -725,9 +763,11 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
                 try:
                     message = await agent.run_agent(
                         chat_history,
-                        body.content,
+                        text,
                         chat=chat,
                         ctx=context,
+                        images=saved_images,
+                        include_images=bool(capabilities["vision"]),
                         use_tools=body.tools,
                         max_tokens=body.max_tokens,
                         temperature=body.temperature,
@@ -894,21 +934,94 @@ async def _serve_json(manager: ServeManager, path: str) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)})
 
 
-async def _resolve_model_id(manager: ServeManager) -> str:
-    """用 /v1/models 返回的别名；取不到时退回 artifact 名。"""
+async def _serve_model(manager: ServeManager) -> dict[str, Any] | None:
+    """The served model's `/v1/models` description, or None when it cannot be read."""
 
     import httpx
 
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             response = await client.get(f"http://{manager.host}:{manager.port}/v1/models")
-        data = response.json()
-        items = data.get("data") or []
-        if items and isinstance(items[0], dict) and items[0].get("id"):
-            return str(items[0]["id"])
+        items = (response.json() or {}).get("data") or []
+        if items and isinstance(items[0], dict):
+            return items[0]
     except Exception:  # noqa: BLE001
         pass
-    return "default"
+    return None
+
+
+def _declared_vision(model: dict[str, Any] | None) -> bool | None:
+    """Read llama.cpp's `modalities.vision` or OpenRouter's `architecture` input list."""
+
+    if not isinstance(model, dict):
+        return None
+    modalities = model.get("modalities")
+    if isinstance(modalities, dict) and isinstance(modalities.get("vision"), bool):
+        return bool(modalities["vision"])
+    architecture = model.get("architecture")
+    if isinstance(architecture, dict):
+        inputs = architecture.get("input_modalities")
+        if isinstance(inputs, list):
+            return any(str(item).lower() in ("image", "image_url") for item in inputs)
+    return None
+
+
+async def _chat_capabilities(manager: ServeManager) -> dict[str, Any]:
+    """Detect image input support from the running serve and its artifact."""
+
+    limits = {
+        "image_types": list(agent.IMAGE_MIME_SUFFIXES),
+        "max_images": agent.MAX_IMAGES_PER_MESSAGE,
+        "max_image_bytes": agent.MAX_IMAGE_BYTES,
+        "max_total_bytes": agent.MAX_MESSAGE_IMAGE_BYTES,
+    }
+    if manager.state not in ("ready", "external"):
+        return {
+            "ok": False, "serve_ready": False, "vision": False, "model_id": "",
+            "reason": "serve 未就绪，运行后自动检测图片输入能力", **limits,
+        }
+    model = await _serve_model(manager)
+    if model is None:
+        return {
+            "ok": False, "serve_ready": True, "vision": False, "model_id": "default",
+            "reason": "无法读取服务的模型信息，暂不开放图片上传", **limits,
+        }
+    model_id = str(model.get("id") or "default")
+    declared = _declared_vision(model)
+    snapshot = manager.snapshot()
+    argv = snapshot.get("argv") or []
+    # An external process keeps no launcher argv we can trust (a previous managed launch may
+    # have left one behind), so its artifact is only inspected for launcher-managed instances.
+    managed = snapshot.get("state") != "external" and len(argv) > 1
+    artifact = str(argv[1]) if managed and not str(argv[1]).startswith("-") else ""
+    artifact_info = None
+    if artifact:
+        try:
+            artifact_info = await asyncio.to_thread(config.inspect_artifact, artifact)
+        except Exception:  # noqa: BLE001 - capability detection must not fail the endpoint
+            artifact_info = None
+    has_vision_component = bool(
+        artifact_info is not None and artifact_info.ok and "vision" in artifact_info.components
+    )
+    # The server's own declaration wins. Older builds may omit it; for a launcher-managed
+    # process we can still infer from its argv and artifact.
+    vision = declared if declared is not None else (
+        managed and "--vision" in argv and has_vision_component
+    )
+    reason = ""
+    if not vision:
+        if artifact_info is not None and artifact_info.ok and not has_vision_component:
+            reason = "当前模型不含 vision 组件，不能上传图片"
+        elif artifact_info is not None and artifact_info.ok and has_vision_component:
+            reason = "当前模型含 vision 组件，但 serve 启动时未启用 --vision"
+        elif declared is False:
+            reason = "当前 serve 未启用视觉输入（启动时需加 --vision）"
+        else:
+            reason = "当前服务未声明图片输入能力，暂不开放图片上传"
+    return {
+        "ok": True, "serve_ready": True, "vision": vision, "model_id": model_id,
+        "reason": reason, **limits,
+    }
 
 
 def _safe_filename(name: str) -> str:

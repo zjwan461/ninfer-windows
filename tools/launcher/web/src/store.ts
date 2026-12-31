@@ -62,8 +62,20 @@ export const state = reactive<any>({
     loaded: false,
     sending: false,
     messages: [] as any[],
+    images: [] as any[],
+    capabilities: {
+      ok: false,
+      serve_ready: false,
+      vision: false,
+      model_id: "",
+      reason: "正在检测当前模型的图片输入能力…",
+      image_types: ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"],
+      max_images: 4,
+      max_image_bytes: 8 * 1024 * 1024,
+      max_total_bytes: 16 * 1024 * 1024,
+    },
     tools: true,
-    maxTokens: 1024,
+    maxTokens: 8192,
     temperature: 0.7,
     draft: "",
     status: "",
@@ -1118,6 +1130,94 @@ export async function downloadAction(act: string, id: string): Promise<void> {
 /* ---------------------------------------------------------------- chat */
 
 let chatTimer: ReturnType<typeof setInterval> | null = null;
+let chatImageSeq = 0;
+
+export async function loadChatCapabilities(): Promise<void> {
+  try {
+    state.chat.capabilities = await api("/api/chat/capabilities");
+  } catch (error: any) {
+    state.chat.capabilities = {
+      ...state.chat.capabilities,
+      ok: false,
+      serve_ready: false,
+      vision: false,
+      reason: "检测图片输入能力失败：" + error.message,
+    };
+  }
+}
+
+export function addChatImages(files: File[]): void {
+  const capability = state.chat.capabilities || {};
+  if (state.chat.sending) return;
+  if (!capability.vision) {
+    toast(capability.reason || "当前模型不支持图片输入", "err");
+    return;
+  }
+  const allowed: string[] = Array.isArray(capability.image_types) && capability.image_types.length
+    ? capability.image_types
+    : ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
+  const maxImages = Number(capability.max_images) || 4;
+  const maxBytes = Number(capability.max_image_bytes) || 8 * 1024 * 1024;
+  const maxTotal = Number(capability.max_total_bytes) || 16 * 1024 * 1024;
+  const next = [...(state.chat.images || [])];
+  let total = next.reduce((sum, image: any) => sum + Number(image.size || 0), 0);
+  for (const file of files) {
+    if (next.length >= maxImages) {
+      toast(`每条消息最多添加 ${maxImages} 张图片`, "err");
+      break;
+    }
+    if (!allowed.includes(file.type)) {
+      toast(`${file.name}：仅支持 PNG、JPEG、WebP、GIF、BMP 图片`, "err");
+      continue;
+    }
+    if (!file.size) {
+      toast(`${file.name} 是空文件`, "err");
+      continue;
+    }
+    if (file.size > maxBytes) {
+      toast(`${file.name} 超过 ${(maxBytes / (1024 * 1024)).toFixed(0)} MiB`, "err");
+      continue;
+    }
+    if (total + file.size > maxTotal) {
+      toast(`单条消息的图片合计不能超过 ${(maxTotal / (1024 * 1024)).toFixed(0)} MiB`, "err");
+      continue;
+    }
+    next.push({
+      id: `local-${++chatImageSeq}`,
+      file,
+      preview: URL.createObjectURL(file),
+      name: file.name || "image",
+      mime: file.type,
+      size: file.size,
+    });
+    total += file.size;
+  }
+  state.chat.images = next;
+}
+
+export function removeChatImage(id: string): void {
+  const images = state.chat.images || [];
+  const index = images.findIndex((image: any) => image.id === id);
+  if (index < 0) return;
+  const [removed] = images.splice(index, 1);
+  if (removed && removed.preview) URL.revokeObjectURL(removed.preview);
+}
+
+export function clearChatImages(): void {
+  for (const image of state.chat.images || []) {
+    if (image && image.preview) URL.revokeObjectURL(image.preview);
+  }
+  state.chat.images = [];
+}
+
+function readFileAsDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
 
 export async function loadChatHistory(): Promise<void> {
   try {
@@ -1132,31 +1232,68 @@ export async function loadChatHistory(): Promise<void> {
 
 export async function sendChat(): Promise<void> {
   const text = String(state.chat.draft || "").trim();
-  if (!text || state.chat.sending) return;
+  const pendingImages = [...(state.chat.images || [])];
+  if ((!text && !pendingImages.length) || state.chat.sending) return;
+  const vision = Boolean(state.chat.capabilities && state.chat.capabilities.vision);
+  if (pendingImages.length && !vision) {
+    toast(state.chat.capabilities?.reason || "当前模型不支持图片输入", "err");
+    return;
+  }
   state.chat.sending = true;
   state.chat.error = "";
-  state.chat.status = "思考中…";
+  state.chat.status = pendingImages.length ? "读取图片…" : "思考中…";
+  let imagesPayload: { name: string; data_url: string }[] = [];
+  if (pendingImages.length) {
+    try {
+      imagesPayload = await Promise.all(pendingImages.map(async (image: any) => ({
+        name: image.name || "image",
+        data_url: await readFileAsDataURL(image.file),
+      })));
+    } catch (error: any) {
+      state.chat.sending = false;
+      state.chat.status = "";
+      state.chat.error = error.message;
+      toast("读取图片失败：" + error.message, "err");
+      return;
+    }
+  }
   state.chat.startedAt = Date.now();
   state.chat.elapsed = 0;
   if (chatTimer) clearInterval(chatTimer);
   chatTimer = setInterval(() => {
     state.chat.elapsed = Math.floor((Date.now() - state.chat.startedAt) / 1000);
   }, 500);
+  state.chat.status = "思考中…";
   // Show the user's message right away, plus a live assistant bubble that the SSE events fill in.
-  const userMsg: any = reactive({ role: "user", content: text, pending: true });
+  const optimisticImages = pendingImages.map((image: any) => ({
+    id: image.id,
+    url: image.preview,
+    name: image.name,
+    mime: image.mime,
+    size: image.size,
+  }));
+  const userMsg: any = reactive({
+    role: "user",
+    content: text,
+    pending: true,
+    ...(optimisticImages.length ? { images: optimisticImages } : {}),
+  });
   state.chat.messages.push(userMsg);
   // reactive proxies, so every SSE delta re-renders the live bubble.
   const live: any = reactive({ role: "assistant", content: "", reasoning: "", steps: [], streaming: true });
   state.chat.messages.push(live);
   state.chat.draft = "";
+  state.chat.images = [];
+  let succeeded = false;
   try {
     const response = await fetch("/api/chat/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         content: text,
+        ...(imagesPayload.length ? { images: imagesPayload } : {}),
         tools: state.chat.tools,
-        max_tokens: Number(state.chat.maxTokens) || 1024,
+        max_tokens: Number(state.chat.maxTokens) || 8192,
         temperature: Number(state.chat.temperature),
       }),
     });
@@ -1220,15 +1357,22 @@ export async function sendChat(): Promise<void> {
       }
     }
     if (!finished) throw new Error("连接提前结束");
+    succeeded = true;
   } catch (error: any) {
     state.chat.messages = state.chat.messages.filter((m: any) => m !== live && m !== userMsg);
     state.chat.draft = text;
+    state.chat.images = pendingImages;
     state.chat.status = "失败";
     state.chat.error = error.message;
     toast("对话失败：" + error.message, "err");
   } finally {
     if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
     state.chat.sending = false;
+    if (succeeded) {
+      for (const image of pendingImages) {
+        if (image && image.preview) URL.revokeObjectURL(image.preview);
+      }
+    }
   }
 }
 
@@ -1237,6 +1381,7 @@ export async function clearChat(): Promise<void> {
   try {
     const result = await api("/api/chat/clear", { method: "POST" });
     state.chat.messages = result.messages || [];
+    clearChatImages();
     state.chat.error = "";
     toast("对话已清空", "ok");
   } catch (error: any) {

@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from types import SimpleNamespace
 from pathlib import Path
 
+import pytest
+
 from tools.launcher import agent
 from tools.launcher import config
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"test-image-body"
+
+
+def image_data_url(raw: bytes = PNG_BYTES, mime: str = "image/png") -> str:
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 class FakeChat:
@@ -88,6 +98,194 @@ def test_build_context_keeps_recent_history_within_budget() -> None:
     huge = [{"role": "user", "content": "a" * (agent.CONTEXT_CHARS + 10)}]
     context = agent.build_context(huge)
     assert context[-1]["content"].startswith("a")  # the newest message is always sent
+
+
+def test_build_context_attaches_only_recent_images() -> None:
+    messages = []
+    for turn in range(3):
+        messages.append({
+            "role": "user", "content": f"m{turn}",
+            "images": [{"id": f"{turn:032x}", "mime": "image/png"}] * 4,
+        })
+        messages.append({"role": "assistant", "content": f"a{turn}"})
+    fake_url = "data:image/png;base64,AA=="
+    loader = lambda image: fake_url  # noqa: E731
+    context = agent.build_context(messages, image_loader=loader)
+    users = [item for item in context if item["role"] == "user"]
+    parts = [
+        part for item in users if isinstance(item["content"], list)
+        for part in item["content"] if part.get("type") == "image_url"
+    ]
+    assert len(parts) == agent.MAX_IMAGES_PER_CONTEXT
+    # The oldest selected image turn keeps its text but loses the excess attachments.
+    assert users[0]["content"] == "m0"
+    assert users[-1]["content"][0] == {"type": "text", "text": "m2"}
+    assert users[-1]["content"][1] == {"type": "image_url", "image_url": {"url": fake_url}}
+
+    without_images = agent.build_context(messages, include_images=False, image_loader=loader)
+    assert all(isinstance(item["content"], str) for item in without_images[1:])
+
+
+def test_image_validation_rejects_bad_data_urls(tmp_path: Path) -> None:
+    mime, raw = agent.decode_image_data_url(image_data_url())
+    assert mime == "image/png" and raw == PNG_BYTES
+    bad_values = [
+        "not-a-data-url",
+        "data:text/plain;base64,YQ==",
+        "data:image/png;base64,***",
+        "data:image/png;base64,",
+        image_data_url(b"not a png"),
+        image_data_url(b"GIF89a-bytes", "image/png"),
+    ]
+    for value in bad_values:
+        with pytest.raises(ValueError):
+            agent.decode_image_data_url(value)
+    with pytest.raises(ValueError, match="最多"):
+        agent.ChatHistory(tmp_path).save_images(
+            [{"name": "x.png", "data_url": image_data_url()}] * (agent.MAX_IMAGES_PER_MESSAGE + 1))
+
+
+def test_history_stores_images_outside_session_json_and_clears_them(tmp_path: Path) -> None:
+    history = agent.ChatHistory(tmp_path)
+    stored = history.save_images([{"name": "../shot.png", "data_url": image_data_url()}])
+    image = stored[0]
+    path = history.images_dir / f"{image['id']}.png"
+    assert image["name"] == "shot.png" and image["mime"] == "image/png"
+    assert path.is_file()
+    assert history.image_file(image["id"]) == (path, "image/png")
+    assert history.image_data_url(image) == image_data_url()
+    history.append({"role": "user", "content": "see", "images": stored})
+    session_text = history.path.read_text(encoding="utf-8")
+    assert base64.b64encode(PNG_BYTES).decode("ascii") not in session_text
+    history.clear()
+    assert not path.exists()
+
+
+def test_run_agent_sends_image_only_turn_and_rolls_back_failures(tmp_path: Path) -> None:
+    history = agent.ChatHistory(tmp_path)
+    stored = history.save_images([{"name": "shot.png", "data_url": image_data_url()}])
+    fake = FakeChat([response_with_text("一只猫")])
+
+    async def success():
+        return await agent.run_agent(
+            history, "", images=stored, chat=fake, ctx=agent.ToolContext(), use_tools=False)
+
+    message = asyncio.run(success())
+    assert message["content"] == "一只猫"
+    assert fake.requests[0]["max_tokens"] == 8192
+    content = fake.requests[0]["messages"][-1]["content"]
+    assert content == [{
+        "type": "image_url",
+        "image_url": {"url": image_data_url()},
+    }]
+    assert history.messages[0]["images"] == stored
+
+    failed_history = agent.ChatHistory(tmp_path / "failed")
+    failed_images = failed_history.save_images(
+        [{"name": "shot.png", "data_url": image_data_url()}])
+    failed_chat = FakeChat([agent.ChatError("HTTP 400: vision_disabled")])
+    with pytest.raises(agent.ChatError):
+        asyncio.run(agent.run_agent(
+            failed_history, "看图", images=failed_images, chat=failed_chat,
+            ctx=agent.ToolContext(), use_tools=False))
+    assert failed_history.messages == []
+    assert not list(failed_history.images_dir.glob("*"))
+
+
+def test_chat_capability_endpoint_reports_vision(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from tools.launcher import launcher as launcher_app
+
+    store = config.Store(home=tmp_path)
+    app = launcher_app.build_app(store, 8199)
+    client = TestClient(app)
+    stopped = client.get("/api/chat/capabilities").json()
+    assert stopped["ok"] is False and stopped["vision"] is False
+    assert "serve 未就绪" in stopped["reason"]
+
+    app.state.manager.state = "ready"
+
+    async def vision_model(manager):
+        return {"id": "vision-model", "modalities": {"vision": True}}
+
+    monkeypatch.setattr(launcher_app, "_serve_model", vision_model)
+    capability = client.get("/api/chat/capabilities").json()
+    assert capability["ok"] is True and capability["vision"] is True
+    assert capability["model_id"] == "vision-model"
+    assert capability["max_images"] == agent.MAX_IMAGES_PER_MESSAGE
+    assert "image/png" in capability["image_types"]
+
+    async def text_model(manager):
+        return {"id": "text-model", "modalities": {"vision": False}}
+
+    monkeypatch.setattr(launcher_app, "_serve_model", text_model)
+    capability = client.get("/api/chat/capabilities").json()
+    assert capability["ok"] is True and capability["vision"] is False
+    assert "--vision" in capability["reason"]
+
+
+def test_chat_send_saves_serves_and_clears_uploaded_images(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from tools.launcher import launcher as launcher_app
+
+    store = config.Store(home=tmp_path)
+    app = launcher_app.build_app(store, 8199)
+    app.state.manager.state = "ready"
+
+    async def vision_model(manager):
+        return {"id": "vision-model", "modalities": {"vision": True}}
+
+    monkeypatch.setattr(launcher_app, "_serve_model", vision_model)
+    seen: dict = {}
+
+    async def fake_run_agent(history, content, **kwargs):
+        seen.update(kwargs)
+        history.append({"role": "user", "content": content, "images": kwargs["images"]})
+        return history.append({"role": "assistant", "content": "ok"})
+
+    monkeypatch.setattr(launcher_app.agent, "run_agent", fake_run_agent)
+    client = TestClient(app)
+    result = client.post("/api/chat/send", json={
+        "content": "看图",
+        "images": [{"name": "shot.png", "data_url": image_data_url()}],
+    })
+    assert result.status_code == 200, result.text
+    events = [json.loads(line[5:]) for line in result.text.splitlines() if line.startswith("data:")]
+    assert events[-1]["type"] == "done"
+    assert seen["images"][0]["mime"] == "image/png" and seen["include_images"] is True
+    assert seen["max_tokens"] == 8192
+    image = events[-1]["messages"][0]["images"][0]
+    assert image["name"] == "shot.png"
+    response = client.get(f"/api/chat/images/{image['id']}")
+    assert response.status_code == 200
+    assert response.content == PNG_BYTES and response.headers["content-type"].startswith("image/png")
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert client.get("/api/chat/images/not-an-image-id").status_code == 404
+    path = tmp_path / "chat" / "images" / f"{image['id']}.png"
+    assert path.is_file()
+    assert client.post("/api/chat/clear").status_code == 200
+    assert not path.exists()
+
+
+def test_chat_send_rejects_images_when_vision_is_disabled(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from tools.launcher import launcher as launcher_app
+
+    store = config.Store(home=tmp_path)
+    app = launcher_app.build_app(store, 8199)
+    app.state.manager.state = "ready"
+
+    async def text_model(manager):
+        return {"id": "text-model", "modalities": {"vision": False}}
+
+    monkeypatch.setattr(launcher_app, "_serve_model", text_model)
+    client = TestClient(app)
+    result = client.post("/api/chat/send", json={
+        "content": "看图", "images": [{"name": "shot.png", "data_url": image_data_url()}],
+    })
+    assert result.status_code == 400
+    assert "--vision" in result.json()["detail"]["errors"][0]
+    assert not (tmp_path / "chat" / "images").exists()
 
 
 def test_run_agent_calls_a_tool_then_answers(tmp_path: Path) -> None:
@@ -335,7 +533,7 @@ def test_chat_send_reassembles_streamed_tool_calls(tmp_path: Path, monkeypatch) 
         "reasoning", "content", "content"]
 
     first, second = requests
-    assert first["stream"] is True and first["tools"]
+    assert first["stream"] is True and first["tools"] and first["max_tokens"] == 8192
     call = [m for m in second["messages"] if m.get("tool_calls")][0]["tool_calls"][0]
     assert call["type"] == "function" and call["id"] == "call_abc"
     assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"]

@@ -120,7 +120,7 @@ start-launcher.bat
 | 配置 | 按组生成的参数表单（常规项直出、高级项折叠）、档案管理、命令行预览、校验结果 |
 | 下载 | 从 Hugging Face（或镜像）拉取 `.ninfer` 产物：内置官方清单、自定义 `owner/name`、断点续传、进度/速度/剩余时间、完成后一键设为当前模型 |
 | 日志 | serve 实时日志（SSE）+ 启动器事件，关键词过滤、暂停、下载 |
-| 对话 | 单会话 Agent：SSE 流式显示思考与正文（正文按 Markdown 渲染：标题、列表、表格、引用、代码块、链接）、可折叠的思考过程、工具调用参数/结果摘要（只读：serve 状态、指标、日志、本地模型、下载目录）、`timings`；消息时间与回答/代码一键复制；历史保存到 `chat/session.json`，刷新/重启后恢复；可清空 |
+| 对话 | 单会话 Agent：SSE 流式显示思考与正文（正文按 Markdown 渲染：标题、列表、表格、引用、代码块、链接）、可折叠的思考过程、工具调用参数/结果摘要（只读：serve 状态、指标、日志、本地模型、下载目录）、`timings`；消息时间与回答/代码一键复制；模型支持视觉时可上传图片；历史保存到 `chat/session.json`，刷新/重启后恢复；可清空 |
 
 启动前会显示**完整命令行预览**；未填写的参数不会出现在命令行里，交给 serve 用自己的缺省值。
 
@@ -143,6 +143,21 @@ start-launcher.bat
 目录的 `chat/session.json`（原子写，保留最近 200 条；发给模型的是最近 30 条、8 万字符以内），
 刷新页面或重启 launcher 后自动恢复。
 
+### 图片输入
+
+图片能力自动检测：`GET /api/chat/capabilities` 读取运行中 serve 的 `/v1/models`
+（`modalities.vision` 或 `architecture.input_modalities`）；对 launcher 自己启动的旧版 serve，
+还会结合启动参数里的 `--vision` 与 artifact 是否包含 `vision` 组件判断。只有实际可用时才开放
+上传按钮；不支持时按钮禁用并显示原因（例如模型无 vision 组件，或启动时没有启用 `--vision`）。
+
+上传通过 `POST /api/chat/send` 的 `images: [{"name": "...", "data_url": "data:image/png;base64,..."}]`
+提交；也可以只发图片、不带文字。支持 PNG、JPEG、WebP、GIF、BMP，单条消息最多 4 张、每张 ≤ 8 MiB、
+合计 ≤ 16 MiB，服务端会重新校验 base64 与文件头。图片保存在 launcher 数据目录的
+`chat/images/<id>.<ext>`，`session.json` 只保存 id/名称/类型/大小；`GET /api/chat/images/{id}`
+供界面显示，清空对话、历史裁剪或失败回滚时会删除对应文件。发给 serve 时用户消息转为 OpenAI
+兼容的 `text` + `image_url`（base64 data URL）content parts，最多重发最近 8 张历史图片；当前
+模型未启用视觉时，历史里的图片附件不会发给模型（文字仍保留）。
+
 界面细节：
 
 - 助手回答用 `marked`（GFM + 换行）渲染，再经 `DOMPurify` 清理后才插入页面：脚本、事件属性和
@@ -154,6 +169,9 @@ start-launcher.bat
   时回退到隐藏文本框的 `execCommand("copy")`。
 - 空会话提供可直接填入输入框的快捷问题；输入框随内容自动增高（最多 220 px）；发送中的计时和
   「回到底部」按钮沿用流式自动跟随逻辑（用户上滚后不再抢滚动）。
+- `max_tokens` 默认 8192（可在对话页自行调整）；所有数字输入框不显示浏览器自带的上下箭头。
+  输入框下方提供「＋ 图片」按钮、待发送缩略图与移除按钮，用户消息中显示已上传图片的缩略图，
+  点击可在新标签页打开原图。
 
 ## 下载模型
 

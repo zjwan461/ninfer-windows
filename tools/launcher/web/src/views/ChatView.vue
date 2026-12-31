@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { state, sendChat, clearChat, toast } from "../store";
+import {
+  state, sendChat, clearChat, toast,
+  loadChatCapabilities, addChatImages, removeChatImage,
+} from "../store";
 import { clock, fmtNum } from "../api";
 import { useStickyScroll } from "../useStickyScroll";
 import StickyPre from "../components/StickyPre.vue";
@@ -9,8 +12,30 @@ import { copyToClipboard } from "../clipboard";
 
 const listEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
+const fileEl = ref<HTMLInputElement | null>(null);
 const openSteps = ref<Record<string, boolean>>({});
 const openThink = ref<Record<string, boolean>>({});
+const capabilities = computed(() => state.chat.capabilities || {});
+const visionReady = computed(() => Boolean(capabilities.value.ok && capabilities.value.vision));
+const pendingImages = computed(() => state.chat.images || []);
+const imageAccept = computed(() => {
+  const types = capabilities.value.image_types;
+  return Array.isArray(types) && types.length
+    ? types.join(",")
+    : "image/png,image/jpeg,image/webp,image/gif,image/bmp";
+});
+const attachTitle = computed(() => {
+  if (!visionReady.value) return capabilities.value.reason || "当前模型不支持图片输入";
+  const maxImages = Number(capabilities.value.max_images) || 4;
+  const maxMb = Math.round((Number(capabilities.value.max_image_bytes) || 8 * 1024 * 1024) / (1024 * 1024));
+  const totalMb = Math.round((Number(capabilities.value.max_total_bytes) || 16 * 1024 * 1024) / (1024 * 1024));
+  return `添加图片（PNG / JPEG / WebP / GIF / BMP，最多 ${maxImages} 张，单张 ≤ ${maxMb} MiB，合计 ≤ ${totalMb} MiB）`;
+});
+const canSend = computed(() => {
+  if (state.chat.sending) return false;
+  if (!state.chat.draft.trim() && !pendingImages.value.length) return false;
+  return !pendingImages.value.length || visionReady.value;
+});
 
 const SUGGESTIONS = [
   "现在 serve 在跑什么模型？显存和吞吐怎么样？",
@@ -44,6 +69,15 @@ const followKey = computed(() => {
 const { follow, onScroll, resume, scrollToBottom } = useStickyScroll(
   listEl, () => followKey.value);
 
+const statusKey = computed(() => {
+  const status = state.status || {};
+  return [
+    status.state, status.pid, status.external_pid, status.host, status.port,
+    status.ready_at, status.argv && status.argv[1],
+  ].join("|");
+});
+watch(statusKey, () => { void loadChatCapabilities(); }, { immediate: true });
+
 function timingsOf(msg: any): any {
   return msg && msg.timings ? msg.timings : null;
 }
@@ -57,6 +91,30 @@ function onKeydown(event: KeyboardEvent): void {
 
 function send(): void {
   void sendChat();
+}
+
+function pickImages(): void {
+  if (state.chat.sending || !visionReady.value) return;
+  fileEl.value?.click();
+}
+
+function onPickImages(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  if (input.files && input.files.length) addChatImages(Array.from(input.files));
+  input.value = "";
+  inputEl.value?.focus();
+}
+
+function removePendingImage(id: string): void {
+  if (state.chat.sending) return;
+  removeChatImage(id);
+}
+
+function imageSrc(image: any): string {
+  if (!image) return "";
+  if (image.url) return String(image.url);
+  if (image.id) return `/api/chat/images/${encodeURIComponent(image.id)}`;
+  return "";
 }
 
 function toolLabel(name: string): string {
@@ -260,7 +318,26 @@ onMounted(async () => {
               </div>
             </div>
           </template>
-          <pre v-else class="code chat-content">{{ msg.content }}</pre>
+          <template v-else>
+            <div v-if="msg.images && msg.images.length" class="chat-msg-images">
+              <a
+                v-for="(image, imageIndex) in msg.images"
+                :key="image.id || image.url || imageIndex"
+                :href="imageSrc(image)"
+                target="_blank"
+                rel="noopener noreferrer"
+                :title="image.name || '图片'"
+              >
+                <img
+                  :src="imageSrc(image)"
+                  :alt="image.name || '上传的图片'"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </a>
+            </div>
+            <pre v-if="msg.content" class="code chat-content">{{ msg.content }}</pre>
+          </template>
         </div>
       </template>
     </div>
@@ -276,8 +353,44 @@ onMounted(async () => {
         @keydown="onKeydown"
         @input="autoGrow"
       ></textarea>
+      <div v-if="pendingImages.length" class="chat-pending-images">
+        <div
+          v-for="image in pendingImages"
+          :key="image.id"
+          class="chat-pending-image"
+          :title="`${image.name} · ${(Number(image.size || 0) / (1024 * 1024)).toFixed(2)} MiB`"
+        >
+          <img :src="image.preview" :alt="image.name" loading="lazy" decoding="async" />
+          <button
+            type="button"
+            class="chat-pending-remove"
+            :disabled="state.chat.sending"
+            :aria-label="`移除 ${image.name}`"
+            title="移除图片"
+            @click="removePendingImage(image.id)"
+          >×</button>
+        </div>
+      </div>
       <div class="chat-send-row">
-        <button class="btn btn-primary" :disabled="state.chat.sending || !state.chat.draft.trim()" @click="send">发送</button>
+        <button class="btn btn-primary" :disabled="!canSend" @click="send">发送</button>
+        <button
+          class="btn btn-mini chat-attach-btn"
+          type="button"
+          :disabled="state.chat.sending || !visionReady || pendingImages.length >= (Number(capabilities.max_images) || 4)"
+          :title="attachTitle"
+          @click="pickImages"
+        >＋ 图片</button>
+        <input
+          ref="fileEl"
+          class="chat-file-input"
+          type="file"
+          :accept="imageAccept"
+          multiple
+          @change="onPickImages"
+        />
+        <span v-if="!visionReady" class="muted small chat-vision-hint">{{ attachTitle }}</span>
+        <span v-else class="muted small chat-vision-ok">图片输入可用</span>
+        <span class="grow"></span>
         <span class="muted small">Ctrl+Enter 发送 · 单会话历史自动保存</span>
       </div>
     </div>

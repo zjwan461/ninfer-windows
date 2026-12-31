@@ -48,8 +48,23 @@ def test_hardware_info_flags_an_architecture_without_a_build():
 
 
 def test_hardware_info_is_quiet_for_a_supported_card():
-    info = config.hardware_info(gpu())
-    assert info == {"arch": "sm89", "vram_gb": 32, "supported": True, "note": None}
+    memory = {"ok": True, "total_mib": 65536.0, "available_mib": 32768.0}
+    info = config.hardware_info(gpu(), memory)
+    assert info == {
+        "arch": "sm89",
+        "vram_gb": 32,
+        "ram_gb": 64,
+        "ram_available_gb": 32.0,
+        "supported": True,
+        "note": None,
+    }
+
+
+def test_host_memory_reports_total_and_available():
+    assert config.host_ram_gb({"total_mib": 65536.0}) == 64
+    assert config.host_ram_available_gb({"available_mib": 24576.0}) == 24.0
+    assert config.host_ram_gb(None) is None
+    assert config.host_ram_available_gb(None) is None
 
 
 def test_hardware_info_survives_a_missing_gpu():
@@ -150,6 +165,38 @@ def test_upstream_catalog_covers_every_engine_model(presets):
         assert config.normalize(preset["values"])[1] == [], preset["name"]
 
 
+def test_upstream_catalog_bundles_required_ngram_tables():
+    from tools.launcher import upstream_catalog
+
+    by_key = {entry["key"]: entry for entry in upstream_catalog.CATALOG}
+    assert len(by_key) == len(upstream_catalog.CATALOG)
+    with_requires = [entry for entry in upstream_catalog.CATALOG if entry.get("requires")]
+    assert len(with_requires) == 37
+    for entry in with_requires:
+        assert entry["kind"] == "model", entry["label"]
+        assert entry["requires"], entry["label"]
+        for key in entry["requires"]:
+            target = by_key[key]
+            assert target["kind"] == "table", key
+    qwen = by_key["qwen4-35b-a3b-ud-iq1_s"]
+    assert qwen["requires"] == ["qwen4-35b-a3b-ngram-bf16"]
+    table = by_key["qwen4-35b-a3b-ngram-bf16"]
+    assert table["repo"] == "WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all"
+    assert table["size_gb"] == 40.96
+    # The downloadable companions are excluded from the main model list by the UI.
+    assert not any(entry.get("requires") for entry in upstream_catalog.CATALOG if entry["kind"] != "model")
+
+
+def test_host_expert_presets_declare_host_memory(presets):
+    by_name = {preset["name"]: preset for preset in presets}
+    deepseek = by_name["DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ2_XXS（≥24 GB）"]
+    assert deepseek["values"]["expert_residency"] == "host"
+    assert deepseek["min_ram_gb"] >= 123
+    # A MoE whose whole model fits the card has no advisory host-memory floor.
+    neutrino = by_name["Neutrino-2（≥8 GB）"]
+    assert neutrino.get("min_ram_gb") is None
+
+
 def test_suggest_preset_prefers_the_largest_tier_that_fits():
     entries = [
         {"name": "small", "builtin": True, "arch": None, "min_vram_gb": 16},
@@ -167,6 +214,27 @@ def test_suggest_preset_skips_other_architectures():
         {"name": "any", "builtin": True, "arch": None, "min_vram_gb": 16},
     ]
     assert config.suggest_preset(gpu(), entries) == "any"
+
+
+def test_suggest_preset_respects_host_memory():
+    entries = [
+        {"name": "needs-ram", "builtin": True, "arch": None, "min_vram_gb": 24, "min_ram_gb": 128},
+        {"name": "fits-ram", "builtin": True, "arch": None, "min_vram_gb": 24, "min_ram_gb": 32},
+    ]
+    memory = {"ok": True, "total_mib": 64 * 1024.0, "available_mib": 32 * 1024.0}
+    assert config.suggest_preset(gpu(), entries, memory) == "fits-ram"
+
+
+def test_suggest_preset_prefers_an_installed_artifact(tmp_path):
+    installed = tmp_path / "installed.ninfer"
+    installed.write_bytes(b"x")
+    entries = [
+        {"name": "not-downloaded", "builtin": True, "arch": None, "min_vram_gb": 48,
+         "values": {"artifact": str(tmp_path / "missing.ninfer")}},
+        {"name": "downloaded", "builtin": True, "arch": None, "min_vram_gb": 24,
+         "values": {"artifact": str(installed)}},
+    ]
+    assert config.suggest_preset(gpu(), entries, {"total_mib": 64 * 1024.0}) == "downloaded"
 
 
 def test_launcher_no_longer_exposes_a_config_file_field(tmp_path):
@@ -410,6 +478,96 @@ def test_device_weights_count_only_the_enabled_components():
     assert config.device_weights_mib(dense, {}) / 1024 == pytest.approx(4.0)
 
 
+def _memory_info():
+    gib = 2**30
+    return config.ArtifactInfo(
+        path="memory.ninfer",
+        ok=True,
+        architecture="Qwen4ExpForCausalLM",
+        experts=8,
+        component_bytes=(
+            ("mtp", round(0.5 * gib)),
+            ("ngram", round(10 * gib)),
+            ("text", round(20 * gib)),
+            ("vision", round(1 * gib)),
+        ),
+        expert_bytes=round(16 * gib),
+        embedding_bytes=round(2 * gib),
+        size_bytes=31 * gib,
+    )
+
+
+def test_device_weights_follow_expert_embedding_and_vision_residency():
+    info = _memory_info()
+    assert config.device_weights_mib(info, {}) / 1024 == pytest.approx(20.0)
+    assert config.device_weights_mib(info, {"expert_residency": "host"}) / 1024 == pytest.approx(4.0)
+    assert config.device_weights_mib(info, {"expert_residency": "disk"}) / 1024 == pytest.approx(4.0)
+    assert config.device_weights_mib(info, {"embedding_residency": "host"}) / 1024 == pytest.approx(18.0)
+    assert config.device_weights_mib(
+        info, {"expert_residency": "host", "embedding_residency": "host"}
+    ) / 1024 == pytest.approx(2.0)
+    # vision_residency=overlay streams the tower from host memory; auto follows offloaded experts.
+    assert config.device_weights_mib(info, {"vision": True}) / 1024 == pytest.approx(21.0)
+    assert config.device_weights_mib(
+        info, {"vision": True, "vision_residency": "overlay"}
+    ) / 1024 == pytest.approx(20.0)
+    assert config.device_weights_mib(
+        info, {"vision": True, "expert_residency": "host", "spec": "mtp"}
+    ) / 1024 == pytest.approx(4.5)
+
+
+def test_host_need_counts_host_experts_embedding_table_and_vision():
+    info = _memory_info()
+    assert config.host_need_mib(info, {"expert_residency": "host"}) / 1024 == pytest.approx(16.0)
+    assert config.host_need_mib(
+        info,
+        {"expert_residency": "host", "embedding_residency": "host", "ngram_residency": "ram"},
+    ) / 1024 == pytest.approx(28.0)
+    assert config.host_need_mib(
+        info,
+        {"vision": True, "vision_residency": "overlay", "ngram_residency": "ram"},
+        table_mib=8 * 1024,
+    ) / 1024 == pytest.approx(9.0)
+    # Disk residency is page-cached by the OS and is not a hard allocation.
+    assert config.host_need_mib(
+        info, {"expert_residency": "disk", "ngram_residency": "disk"}
+    ) == 0.0
+    assert config.host_need_mib(
+        info, {"ngram_residency": "ram-hot", "ngram_ram_mib": 2048}
+    ) / 1024 == pytest.approx(2.0)
+
+
+def test_ngram_table_size_uses_external_artifact_when_present(monkeypatch):
+    info = _memory_info()
+    assert config.ngram_table_mib({}, info) / 1024 == pytest.approx(10.0)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        config, "inspect_artifact", lambda path: SimpleNamespace(ok=True, size_bytes=5 * 2**30)
+    )
+    assert config.ngram_table_mib({"ngram_table": "table.ninfer"}, info) / 1024 == pytest.approx(5.0)
+
+
+def test_selected_binding_bytes_separates_experts_and_embedding():
+    from types import SimpleNamespace
+
+    directory = SimpleNamespace(
+        objects=[
+            SimpleNamespace(id="expert", bytes=100),
+            SimpleNamespace(id="attn", bytes=50),
+            SimpleNamespace(id="embed", bytes=25),
+        ],
+        bindings={
+            "text/layers/0/moe/experts/0/gate": {"object": "expert"},
+            "text/layers/0/attention/query": {"object": "attn"},
+            "text/token_embedding": {"object": "embed"},
+            "vision/patch_embedding": {"object": "embed"},
+        },
+    )
+    assert config._selected_binding_bytes(directory, config._is_expert_binding) == 100
+    assert config._selected_binding_bytes(directory, config._is_embedding_binding) == 25
+
+
 def test_component_weight_bytes_dedupes_shared_objects():
     from types import SimpleNamespace
 
@@ -453,6 +611,53 @@ def test_estimate_fit_and_suggestion_use_the_moe_geometry():
     # free = 8036 - 1024 (auto headroom) - 512 (safety) = 6500 MiB;
     # after base/lane/vision/spec: 6500 - 2050 - 128 - 890 - 40 = 3392 MiB for KV.
     assert result["suggested"] == 147456
+
+
+def test_estimate_fit_reports_host_memory_pressure():
+    info = _moe_info()
+    values = {
+        "max_context": 16384,
+        "max_concurrency": 1,
+        "kv_dtype": "int8",
+        "kv_capacity": "auto",
+    }
+    short = config.estimate_fit(
+        8192.0, values, info=info, host_need_mib=16 * 1024, host_available_mib=8 * 1024
+    )
+    assert short["vram_ok"] is True
+    assert short["host_ok"] is False
+    assert short["ok"] is False
+    assert "主机内存不足" in short["note"] and "--expert-residency disk" in short["note"]
+
+    enough = config.estimate_fit(
+        8192.0, values, info=info, host_need_mib=16 * 1024, host_available_mib=64 * 1024
+    )
+    assert enough["vram_ok"] is True and enough["host_ok"] is True and enough["ok"] is True
+    assert enough["host_free_mib"] == 63 * 1024
+
+
+def test_profile_store_keeps_min_ram_gb(tmp_path):
+    store = config.Store(home=tmp_path)
+    store.save_profile("host-plan", {"artifact": "m.ninfer"}, builtin=False, min_ram_gb=48)
+    listed = {profile["name"]: profile for profile in store.list_profiles()}
+    assert listed["host-plan"]["min_ram_gb"] == 48
+
+
+def test_import_presets_refreshes_builtin_hardware_metadata(tmp_path):
+    preset = next(p for p in config.builtin_presets([]) if p.get("min_ram_gb"))
+    store = config.Store(home=tmp_path)
+    custom = {**preset["values"], "max_context": 1234}
+    store.save_profile(
+        preset["name"], custom, builtin=True, arch=None, min_vram_gb=preset["min_vram_gb"],
+        group=None,
+    )
+    store.import_presets()
+    listed = {profile["name"]: profile for profile in store.list_profiles()}
+    entry = listed[preset["name"]]
+    # Metadata follows the code; the user's saved values are preserved.
+    assert entry["min_ram_gb"] == preset["min_ram_gb"]
+    assert entry["group"] == preset.get("group")
+    assert entry["values"]["max_context"] == 1234
 
 
 def test_host_experts_require_one_lane():

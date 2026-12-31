@@ -68,7 +68,7 @@ async function removeCurrent(): Promise<void> {
         filter-placeholder="筛选模型族 / 档案名…"
         @update:model-value="onProfilePick"
       />
-      <button class="btn btn-mini" :disabled="!(state.arch || state.vramGb != null)" :title="`内置预设按本机硬件过滤，自己保存的档案始终显示`" @click="toggleProfileScope">{{ state.showAllProfiles ? "只看本机" : "显示全部" }}</button>
+      <button class="btn btn-mini" :disabled="!(state.arch || state.vramGb != null || state.ramGb != null)" :title="`内置预设按本机硬件（架构 / 显存 / 内存）过滤，自己保存的档案始终显示`" @click="toggleProfileScope">{{ state.showAllProfiles ? "只看本机" : "显示全部" }}</button>
       <button class="btn btn-mini" @click="loadProfile()">载入</button>
       <button class="btn btn-mini" @click="saveAs">另存为…</button>
       <button class="btn btn-mini" :disabled="!state.profileName" @click="removeCurrent">删除</button>

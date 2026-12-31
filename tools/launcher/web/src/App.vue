@@ -29,8 +29,9 @@ const preflightClass = computed(() => {
   const r = state.estimate;
   if (!r) return "preflight";
   if (!r.artifact_ok) return "preflight warn";
+  if (r.ok === false) return "preflight bad";
   if (r.free_mib === null || r.free_mib === undefined) return "preflight";
-  return r.ok ? "preflight ok" : "preflight bad";
+  return r.ok ? "preflight ok" : "preflight";
 });
 const externalPid = computed(() => state.status && state.status.state === "external" && state.status.external_pid);
 

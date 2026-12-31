@@ -2,19 +2,25 @@
 import { computed, watch } from "vue";
 import SelectField from "../components/SelectField.vue";
 import {
-  state, catalogGroups, catalogSelected, catalogKey, startDownload, downloadAction,
-  catalogGroupFor, currentEndpoint, downloadConnections, refreshDownloads,
+  state, catalogGroups, catalogKitGroups, catalogSelected, catalogKitSelected, catalogKey,
+  catalogItemKey, catalogRequires, catalogSizeLabel, catalogKitLabel, catalogGroupFor,
+  startDownload, startKitDownload, downloadAction, downloadIsModel, currentEndpoint,
+  downloadConnections, refreshDownloads,
 } from "../store";
 import { fmtDuration, fmtGiB } from "../api";
 
 const info = computed(() => state.downloads);
 const groups = computed(() => catalogGroups());
+const kitGroups = computed(() => catalogKitGroups());
 const selected = computed(() => catalogSelected());
+const kitSelected = computed(() => catalogKitSelected());
 const custom = computed(() => state.dlForm.catalogKey === "custom");
 const notes = computed(() => {
   const item = selected.value;
   if (!item) return "填写 Hugging Face 仓库 owner/name 与仓库内的文件名";
-  return item.preset ? `${item.note} · 对应预设：${item.preset}` : (item.note || "");
+  const deps = catalogRequires(item);
+  const extra = deps.length ? " · 必需的配套表/组件会随模型一起下载，已完整存在的文件不会重复传输" : "";
+  return (item.preset ? `${item.note} · 对应预设：${item.preset}` : (item.note || "")) + extra;
 });
 const proxyHint = "代理留空时直连；如果启动器进程本身带着 HTTPS_PROXY 环境变量，会自动沿用。";
 const CONNECTION_NOTE = computed(() => {
@@ -25,10 +31,18 @@ const CONNECTION_NOTE = computed(() => {
 const catalogOptions = computed(() => [
   ...groups.value.flatMap((g) => g.items.map((item: any) => ({
     value: catalogKey(item),
-    label: `${item.label}（${item.size_gb} GB）`,
+    label: `${item.label}（${catalogSizeLabel(item)}）`,
     group: g.group,
   }))),
   { value: "custom", label: "自定义仓库 / 文件…" },
+]);
+
+const kitOptions = computed(() => [
+  ...kitGroups.value.flatMap((g) => g.items.map((item: any) => ({
+    value: catalogItemKey(item),
+    label: `${item.label}（${item.size_gb} GB）`,
+    group: g.group,
+  }))),
 ]);
 
 const rootOptions = computed(() => {
@@ -47,6 +61,12 @@ const endpointOptions = computed(() => [
 
 function onCatalogPick(value: string): void {
   state.dlForm.catalogKey = value;
+  state.dlForm.kitKey = "";
+}
+
+function onKitPick(value: string): void {
+  state.dlForm.kitKey = value;
+  if (value) state.dlForm.catalogKey = "";
 }
 
 function onEndpointPick(value: string): void {
@@ -106,7 +126,7 @@ watch(() => state.tab, (tab) => {
           :model-value="state.dlForm.catalogKey"
           :options="catalogOptions"
           :allow-empty="true"
-          empty-label="（选择要下载的模型或配套产物…）"
+          empty-label="（选择要下载的模型…）"
           :searchable="true"
           filter-placeholder="搜索模型 / 仓库 / 文件…"
           @update:model-value="onCatalogPick"
@@ -116,7 +136,13 @@ watch(() => state.tab, (tab) => {
       <div v-if="selected" class="dl-detail">
         <div class="label">{{ selected.label }}</div>
         <div class="sub mono">{{ selected.repo }} / {{ selected.filename }}</div>
-        <div class="sub">{{ selected.size_gb }} GB · 模型族：{{ catalogGroupFor(selected) }}</div>
+        <div class="sub">{{ catalogSizeLabel(selected) }} · 模型族：{{ catalogGroupFor(selected) }}</div>
+        <template v-if="catalogRequires(selected).length">
+          <div class="sub" style="margin-top: 6px"><strong>必需配套（随模型一起下载）：</strong></div>
+          <div v-for="dep in catalogRequires(selected)" :key="catalogItemKey(dep)" class="sub mono">
+            + {{ dep.label }}（{{ dep.size_gb }} GB） · {{ dep.repo }} / {{ dep.filename }}
+          </div>
+        </template>
         <div class="sub" style="margin-top: 4px">{{ selected.note }}</div>
         <div v-if="selected.preset" class="sub">对应预设：{{ selected.preset }}</div>
       </div>
@@ -125,6 +151,30 @@ watch(() => state.tab, (tab) => {
         <label class="inline">仓库 <input class="input mono" v-model="state.dlForm.customRepo" placeholder="owner/name" /></label>
         <label class="inline">文件 <input class="input mono" v-model="state.dlForm.customFile" placeholder="model.ninfer" /></label>
       </div>
+
+      <details class="advanced-box" :open="Boolean(state.dlForm.kitKey)">
+        <summary>单独下载配套组件（n-gram / Engram 表、drafter、适配器）</summary>
+        <div class="row" style="margin-top: 8px">
+          <label class="inline">组件</label>
+          <SelectField
+            class="dl-catalog"
+            :model-value="state.dlForm.kitKey"
+            :options="kitOptions"
+            :allow-empty="true"
+            empty-label="（选择要单独下载的组件…）"
+            :searchable="true"
+            filter-placeholder="搜索组件 / 仓库 / 文件…"
+            @update:model-value="onKitPick"
+          />
+          <button class="btn" :disabled="!kitSelected" @click="startKitDownload">下载组件</button>
+        </div>
+        <div v-if="kitSelected" class="dl-detail">
+          <div class="label">{{ kitSelected.label }}</div>
+          <div class="sub mono">{{ kitSelected.repo }} / {{ kitSelected.filename }}</div>
+          <div class="sub">{{ kitSelected.size_gb }} GB · 类型：{{ catalogKitLabel(kitSelected) }}</div>
+          <div class="sub" style="margin-top: 4px">{{ kitSelected.note }}</div>
+        </div>
+      </details>
 
       <div class="dl-grid">
         <div class="dl-field">
@@ -163,7 +213,7 @@ watch(() => state.tab, (tab) => {
         <label class="inline">下载线程
           <input class="input num" type="number" min="1" :max="(info && info.max_connections) || 32" step="1" v-model.number="state.dlForm.connections" style="width: 5.5em" @change="state.dlForm.connections = downloadConnections()" />
         </label>
-        <button class="btn btn-primary" @click="startDownload">开始下载</button>
+        <button class="btn btn-primary" :disabled="!selected && !custom" @click="startDownload">开始下载</button>
       </div>
       <div class="muted small">{{ CONNECTION_NOTE }}</div>
       <div class="muted small">{{ notes }}</div>
@@ -188,7 +238,7 @@ watch(() => state.tab, (tab) => {
           <button class="btn btn-mini" @click="downloadAction('cancel', job.id)">取消</button>
         </template>
         <template v-else-if="job.state === 'done'">
-          <button class="btn btn-mini btn-primary" @click="downloadAction('use', job.id)">设为当前模型</button>
+          <button v-if="downloadIsModel(job)" class="btn btn-mini btn-primary" @click="downloadAction('use', job.id)">设为当前模型</button>
           <button class="btn btn-mini" @click="downloadAction('clear', job.id)">清除</button>
         </template>
         <template v-else>

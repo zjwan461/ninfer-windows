@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -951,6 +952,10 @@ class ArtifactInfo:
     indexer_compress_ratio: int = 0
     #: 各组件绑定的权重字节（按 bindings 的组件前缀汇总、对象去重）；显存按启用组件累加。
     component_bytes: tuple[tuple[str, int], ...] = ()
+    #: 路由专家权重字节（text 内路径含 experts 段的 bindings）：--expert-residency host/disk 时不进显存。
+    expert_bytes: int = 0
+    #: 输入 token 嵌入权重字节：--embedding-residency host 时放 pinned 主机内存。
+    embedding_bytes: int = 0
     error: str = ""
 
     @property
@@ -980,6 +985,8 @@ class ArtifactInfo:
             "parts": list(self.parts),
             "missing_parts": list(self.missing_parts),
             "proposal": self.proposal,
+            "expert_bytes": self.expert_bytes,
+            "embedding_bytes": self.embedding_bytes,
             "error": self.error,
         }
 
@@ -1032,6 +1039,32 @@ def _component_weight_bytes(directory: Any) -> tuple[tuple[str, int], ...]:
     return tuple(
         (component, sum(objects.get(object_id, 0) for object_id in ids))
         for component, ids in sorted(per_component.items())
+    )
+
+
+def _selected_binding_bytes(directory: Any, select: Any) -> int:
+    """Sum the unique objects referenced by bindings whose key ``select`` accepts."""
+
+    objects = {str(obj.id): int(obj.bytes) for obj in directory.objects}
+    refs: set[str] = set()
+    for key, binding in directory.bindings.items():
+        if not select(str(key)) or not isinstance(binding, dict):
+            continue
+        if binding.get("object"):
+            refs.add(str(binding["object"]))
+        for part in binding.get("parts") or []:
+            if isinstance(part, dict) and part.get("object"):
+                refs.add(str(part["object"]))
+    return sum(objects.get(object_id, 0) for object_id in refs)
+
+
+def _is_expert_binding(key: str) -> bool:
+    return key.startswith("text/") and "experts" in key.split("/")
+
+
+def _is_embedding_binding(key: str) -> bool:
+    return key.startswith("text/") and any(
+        part in ("token_embedding", "tok_embeddings", "embed_tokens") for part in key.split("/")
     )
 
 
@@ -1105,6 +1138,8 @@ def inspect_artifact(path: str) -> ArtifactInfo:
             int(raw_indexer_ratio) if isinstance(raw_indexer_ratio, (int, float)) else 0
         )
         component_bytes = _component_weight_bytes(artifact.directory)
+        expert_bytes = _selected_binding_bytes(artifact.directory, _is_expert_binding)
+        embedding_bytes = _selected_binding_bytes(artifact.directory, _is_embedding_binding)
         files = artifact.directory.files
         parts = tuple(str(file.path) for file in files[1:])
         missing: list[str] = []
@@ -1141,6 +1176,8 @@ def inspect_artifact(path: str) -> ArtifactInfo:
         indexer_head_dim=indexer_head_dim,
         indexer_compress_ratio=indexer_compress_ratio,
         component_bytes=component_bytes,
+        expert_bytes=expert_bytes,
+        embedding_bytes=embedding_bytes,
         size_bytes=total_bytes,
         parts=parts,
         missing_parts=tuple(missing),
@@ -1589,6 +1626,8 @@ SHIPPED_ARCHS = ("sm86", "sm89", "sm120a")
 
 #: 估算「可用」时留给驱动/碎片的安全余量。
 _FIT_SAFETY_MIB = 512.0
+#: 主机内存估算留给操作系统与其他程序的余量。
+_FIT_HOST_SAFETY_MIB = 1024.0
 #: ``--kv-capacity auto``（预设默认）会自己再留 1 GiB 余量，估算时必须扣掉，否则会高估。
 _AUTO_HEADROOM_MIB = 1024.0
 _MIB = 1024.0 * 1024.0
@@ -1658,11 +1697,35 @@ def _headroom_mib(values: dict[str, Any]) -> float:
     return 0.0 if capacity not in (None, "", "auto") else _AUTO_HEADROOM_MIB
 
 
+def _residency(values: dict[str, Any], key: str) -> str:
+    return str(values.get(key) or "").strip().lower()
+
+
+def _vision_on_host(info: ArtifactInfo, values: dict[str, Any]) -> bool:
+    """Whether the vision tower is streamed from pinned host memory for this launch."""
+
+    if not values.get("vision") or not info.ok:
+        return False
+    residency = _residency(values, "vision_residency")
+    if residency in ("overlay", "cpu"):
+        return True
+    if residency in ("", "auto") and info.has_experts:
+        return _residency(values, "expert_residency") in ("host", "disk")
+    return False
+
+
+def _component_size(info: ArtifactInfo, name: str) -> int:
+    return next((int(size) for part, size in info.component_bytes if part == name), 0)
+
+
 def device_weights_mib(info: ArtifactInfo, values: dict[str, Any]) -> float:
-    """这次启动会进显存的权重 MiB：只算启用的组件。
+    """这次启动会进显存的权重 MiB：只算启用且驻留显存的组件。
 
     PLE / n-gram 表（ngram 组件）常驻 RAM 或磁盘，从不进显存；没开的视觉塔、没用到的
     投机后端（例如 27B 产物里自带的 dflash2）、没开的 proposal head 也不算。
+    MoE 的 routed experts 在 ``--expert-residency host|disk`` 时不进显存；输入 embedding
+    在 ``--embedding-residency host`` 时也不进显存；视觉塔在 overlay/cpu（或 auto 且专家不在
+    显存）时同样不算。
     组件字节取自 bindings 前缀；没有组件信息的产物退回整个文件大小（老行为）。
     """
 
@@ -1678,7 +1741,71 @@ def device_weights_mib(info: ArtifactInfo, values: dict[str, Any]) -> float:
     if values.get("lm_head_draft"):
         wanted.add("proposal")  # 文本组件里单列的 indexed proposal head
     total = sum(size for name, size in info.component_bytes if name in wanted)
-    return (total / _MIB) if total > 0 else fallback
+    if _vision_on_host(info, values):
+        total -= _component_size(info, "vision")
+    if info.has_experts and _residency(values, "expert_residency") in ("host", "disk"):
+        total -= info.expert_bytes
+    if _residency(values, "embedding_residency") == "host":
+        total -= info.embedding_bytes
+    total = max(0, total)
+    return total / _MIB
+
+
+def ngram_table_mib(values: dict[str, Any], info: ArtifactInfo | None = None) -> float:
+    """Bytes (MiB) of the n-gram / Engram table this launch uses.
+
+    An explicit ``--ngram-table`` artifact wins; otherwise the table embedded in the main
+    artifact (the ``ngram`` component) is used. Missing files return 0 rather than guessing.
+    """
+
+    path = str(values.get("ngram_table") or "").strip()
+    if path:
+        table = inspect_artifact(path)
+        if table.ok and table.size_bytes > 0:
+            return table.size_bytes / _MIB
+    if info is not None and info.ok:
+        return _component_size(info, "ngram") / _MIB
+    return 0.0
+
+
+def host_need_mib(
+    info: ArtifactInfo,
+    values: dict[str, Any],
+    table_mib: float | None = None,
+) -> float:
+    """Host memory (MiB) this launch pins for host-resident model data.
+
+    Routed experts with ``--expert-residency host``, a host input embedding, an overlayed
+    vision tower, and a table loaded with ``--ngram-residency ram`` (or the configured
+    ``ram-hot`` budget) are counted. Disk-resident experts and tables are page-cached by the OS
+    and are not a hard allocation, so they add nothing here.
+    """
+
+    if not info.ok:
+        return 0.0
+    need = 0.0
+    if info.has_experts and _residency(values, "expert_residency") == "host":
+        need += info.expert_bytes / _MIB
+    if _residency(values, "embedding_residency") == "host":
+        need += info.embedding_bytes / _MIB
+    if _vision_on_host(info, values):
+        need += _component_size(info, "vision") / _MIB
+    ngram_mode = _residency(values, "ngram_residency")
+    if ngram_mode in ("ram", "ram-hot"):
+        table = (
+            float(table_mib)
+            if table_mib is not None
+            else _component_size(info, "ngram") / _MIB
+        )
+        if ngram_mode == "ram":
+            need += table
+        else:
+            try:
+                budget = float(values.get("ngram_ram_mib"))
+            except (TypeError, ValueError):
+                budget = table
+            need += max(0.0, min(table, budget))
+    return need
 
 
 def _runtime_profile(info: "ArtifactInfo | None") -> RuntimeProfile | None:
@@ -1795,11 +1922,14 @@ def estimate_fit(
     limit: int | None = None,
     *,
     info: "ArtifactInfo | None" = None,
+    host_need_mib: float = 0.0,
+    host_available_mib: float | None = None,
 ) -> dict[str, Any]:
-    """给界面用的预检：这次启动大概要多少运行时显存、现在够不够。
+    """给界面用的预检：这次启动大概要多少运行时显存与主机内存、现在够不够。
 
     ``free_mib`` 传权重加载之后剩下的显存；这里会再扣掉 ``--kv-capacity auto`` 的余量与
-    安全余量，然后与运行时预留比较。
+    安全余量，然后与运行时预留比较。``host_need_mib`` 是 pin 在主机内存里的 experts /
+    host embedding / RAM 表；``host_available_mib`` 是当前可用物理内存。
     """
 
     context = values.get("max_context") or 0
@@ -1813,10 +1943,31 @@ def estimate_fit(
     free = None
     if free_mib is not None:
         free = max(0.0, float(free_mib) - _headroom_mib(values) - _FIT_SAFETY_MIB)
+    host_free = None
+    host_ok: bool | None = None
+    if host_available_mib is not None:
+        host_free = max(0.0, float(host_available_mib) - _FIT_HOST_SAFETY_MIB)
+        host_ok = host_need_mib <= host_free
+    elif host_need_mib > 0:
+        host_ok = None
+    else:
+        host_ok = True
+    vram_ok = None if free is None else need <= free
+    if vram_ok is False or host_ok is False:
+        overall_ok = False
+    elif vram_ok is None:
+        overall_ok = None
+    else:
+        overall_ok = bool(vram_ok)
     result: dict[str, Any] = {
         "need_mib": round(need),
         "free_mib": None if free is None else round(free),
-        "ok": None,
+        "ok": overall_ok,
+        "vram_ok": vram_ok,
+        "host_need_mib": round(host_need_mib),
+        "host_available_mib": None if host_available_mib is None else round(float(host_available_mib)),
+        "host_free_mib": None if host_free is None else round(host_free),
+        "host_ok": host_ok,
         "context": int(context),
         "concurrency": int(concurrency),
         "suggested": suggest_context(
@@ -1824,15 +1975,24 @@ def estimate_fit(
         ),
         "note": None,
     }
-    if free is not None:
-        result["ok"] = need <= free
-        if not result["ok"]:
-            short = need - free
-            result["note"] = (
-                f"估算需要 {need / 1024:.1f} GiB 运行时显存，当前只剩 {free / 1024:.1f} GiB"
-                f"（差 {short / 1024:.1f} GiB）；调小 --max-context / --max-concurrency，"
-                "或换更小的 KV 类型"
-            )
+    notes: list[str] = []
+    if free is not None and not vram_ok:
+        short = need - free
+        notes.append(
+            f"估算需要 {need / 1024:.1f} GiB 运行时显存，当前只剩 {free / 1024:.1f} GiB"
+            f"（差 {short / 1024:.1f} GiB）；调小 --max-context / --max-concurrency、"
+            "换更小的 KV 类型，MoE 可改用 --expert-residency host/disk 或 --ngram-residency disk，"
+            "否则换更小的量化"
+        )
+    if host_ok is False:
+        assert host_free is not None
+        notes.append(
+            f"主机内存不足：常驻内存的数据需要 {host_need_mib / 1024:.1f} GiB，"
+            f"可用 {host_free / 1024:.1f} GiB（已留 1 GiB 系统余量）；"
+            "专家改用 --expert-residency disk，表改用 --ngram-residency disk，或缩小 --max-context"
+        )
+    if notes:
+        result["note"] = "；".join(notes)
     return result
 
 
@@ -1916,14 +2076,97 @@ def gpu_vram_gb(gpu: dict[str, Any] | None) -> int | None:
     return int(round(total / 1024)) if total > 0 else None
 
 
-def hardware_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
+_HOST_MEMORY_CACHE: dict[str, Any] = {"ts": 0.0, "value": None}
+
+
+def host_memory(ttl: float = 15.0) -> dict[str, Any] | None:
+    """Read total and available physical host memory (MiB), cached briefly.
+
+    ``None`` means the value is unavailable; callers keep RAM checks unset instead of guessing.
+    Windows uses GlobalMemoryStatusEx so the estimation works in the frozen launcher runtime
+    without spawning PowerShell.
+    """
+
+    import time
+
+    now = time.time()
+    cached = _HOST_MEMORY_CACHE.get("value")
+    if cached is not None and now - float(_HOST_MEMORY_CACHE.get("ts") or 0.0) < ttl:
+        return cached
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                value = None
+            else:
+                value = {
+                    "ok": True,
+                    "total_mib": float(status.ullTotalPhys) / _MIB,
+                    "available_mib": float(status.ullAvailPhys) / _MIB,
+                }
+        else:
+            page = os.sysconf("SC_PAGE_SIZE")
+            total = page * os.sysconf("SC_PHYS_PAGES")
+            available = page * os.sysconf("SC_AVPHYS_PAGES")
+            value = {
+                "ok": True,
+                "total_mib": float(total) / _MIB,
+                "available_mib": float(available) / _MIB,
+            }
+    except Exception:  # noqa: BLE001 - an unavailable figure disables RAM checks
+        value = None
+    _HOST_MEMORY_CACHE.update({"ts": now, "value": value})
+    return value
+
+
+def host_ram_gb(memory: dict[str, Any] | None) -> int | None:
+    """Total physical RAM in GiB (rounded to the nearest GiB, like the GPU total)."""
+
+    try:
+        total = float((memory or {}).get("total_mib"))
+    except (TypeError, ValueError):
+        return None
+    return int(round(total / 1024)) if total > 0 else None
+
+
+def host_ram_available_gb(memory: dict[str, Any] | None) -> float | None:
+    try:
+        available = float((memory or {}).get("available_mib"))
+    except (TypeError, ValueError):
+        return None
+    return round(available / 1024, 1) if available >= 0 else None
+
+
+def hardware_info(
+    gpu: dict[str, Any] | None, memory: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """把「架构 + 显存」交给界面：内置预设按这两条过滤，不再按显卡型号。"""
 
     arch = gpu_arch(gpu)
     vram = gpu_vram_gb(gpu)
+    mem = memory if memory is not None else host_memory()
     info: dict[str, Any] = {
         "arch": arch,
         "vram_gb": vram,
+        "ram_gb": host_ram_gb(mem),
+        "ram_available_gb": host_ram_available_gb(mem),
         "supported": arch in SHIPPED_ARCHS,
         "note": None,
     }
@@ -1947,13 +2190,22 @@ def hardware_info(gpu: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def suggest_preset(
-    gpu: dict[str, Any] | None, profiles: Iterable[dict[str, Any]]
+    gpu: dict[str, Any] | None,
+    profiles: Iterable[dict[str, Any]],
+    memory: dict[str, Any] | None = None,
 ) -> str | None:
-    """按架构与显存挑一个内置预设：能装下的最大显存档，同档取名字最小的一个。"""
+    """按架构、显存与主机内存挑一个内置预设。
+
+    先只考虑模型文件已经在本地的预设，没有本地模型时才退回全部候选；再按档位降序、名字降序
+    取第一个。MoE 的 host 专家预设还要求主机内存达到 ``min_ram_gb``。
+    """
 
     arch = gpu_arch(gpu)
     vram = gpu_vram_gb(gpu)
+    mem = memory if memory is not None else host_memory()
+    ram = host_ram_gb(mem)
     best: tuple[int, str] | None = None
+    best_installed: tuple[int, str] | None = None
     for profile in profiles:
         if not profile.get("builtin"):
             continue
@@ -1963,11 +2215,19 @@ def suggest_preset(
         floor = profile.get("min_vram_gb")
         if floor is not None and vram is not None and floor > vram:
             continue
+        ram_floor = profile.get("min_ram_gb")
+        if ram_floor is not None and ram is not None and ram_floor > ram:
+            continue
         score = int(floor or 0)
         name = str(profile.get("name") or "")
         if best is None or (score, name) > (best[0], best[1]):
             best = (score, name)
-    return best[1] if best else None
+        artifact = str((profile.get("values") or {}).get("artifact") or "").strip()
+        if artifact and Path(artifact).is_file():
+            if best_installed is None or (score, name) > (best_installed[0], best_installed[1]):
+                best_installed = (score, name)
+    chosen = best_installed or best
+    return chosen[1] if chosen else None
 
 
 def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
@@ -1990,6 +2250,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         artifact: str,
         *,
         min_vram_gb: int | None = None,
+        min_ram_gb: int | None = None,
         arch: str | None = None,
         **overrides: Any,
     ) -> dict[str, Any]:
@@ -2001,6 +2262,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
         values.update(overrides)
         tier = f"（≥{min_vram_gb} GB）" if min_vram_gb else ""
         return {"name": f"{label}{tier}", "arch": arch, "min_vram_gb": min_vram_gb,
+                "min_ram_gb": min_ram_gb,
                 "values": values}
 
     presets: list[dict[str, Any]] = []
@@ -2120,6 +2382,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             "Qwen4-35B-A3B IQ4_XS/IQ4_NL",
             "qwen4-35b-a3b-iq4xs-ninfer-v3.ninfer",
             min_vram_gb=32,
+            min_ram_gb=15,
             adaptive_mtp=True,
             default_max_tokens=2048,
             draft_min_p=0.6,
@@ -2140,6 +2403,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
             "Qwen4-35B-A3B Q4/Q5 + Vision",
             "qwen4-35b-a3b-q4v-ninfer-v3.ninfer",
             min_vram_gb=32,
+            min_ram_gb=24,
             adaptive_mtp=True,
             default_max_tokens=2048,
             draft_min_p=0.6,
@@ -2171,6 +2435,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 label,
                 artifact_name,
                 min_vram_gb=tier,
+                min_ram_gb=24,
                 adaptive_mtp=True,
                 default_max_tokens=2048,
                 draft_min_p=0.6,
@@ -2384,6 +2649,7 @@ def builtin_presets(roots: Iterable[str] | None = None) -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "arch": entry.get("arch"),
                 "min_vram_gb": entry.get("min_vram_gb"),
+                "min_ram_gb": entry.get("min_ram_gb"),
                 "group": entry.get("group"),
                 "values": values,
             }
@@ -2491,6 +2757,7 @@ class Store:
                 "builtin": bool(entry.get("builtin")),
                 "arch": entry.get("arch"),
                 "min_vram_gb": entry.get("min_vram_gb"),
+                "min_ram_gb": entry.get("min_ram_gb"),
                 "group": entry.get("group"),
                 "updated": entry.get("updated"),
                 "errors": errors,
@@ -2511,6 +2778,7 @@ class Store:
         builtin: bool = False,
         arch: str | None = None,
         min_vram_gb: int | None = None,
+        min_ram_gb: int | None = None,
         group: str | None = None,
     ) -> dict[str, Any]:
         import datetime as _dt
@@ -2524,6 +2792,7 @@ class Store:
             "builtin": builtin,
             "arch": arch,
             "min_vram_gb": min_vram_gb,
+            "min_ram_gb": min_ram_gb,
             "group": group,
             "updated": _dt.datetime.now().isoformat(timespec="seconds"),
         }
@@ -2535,6 +2804,7 @@ class Store:
             "builtin": builtin,
             "arch": arch,
             "min_vram_gb": min_vram_gb,
+            "min_ram_gb": min_ram_gb,
             "group": group,
             "errors": errors,
         }
@@ -2574,14 +2844,23 @@ class Store:
         return removed
 
     def import_presets(self, overwrite: bool = False) -> list[str]:
-        """导入内置预设；默认只补缺失的。返回新增的名字。"""
+        """导入内置预设；默认只补缺失的，并刷新已有内置档案的硬件元数据。返回新增的名字。"""
 
         added: list[str] = []
+        metadata_changed = False
         previous_last = self._profiles.get("last")
         settings_roots = [str(path) for path in (self.settings.get("models_roots") or []) if str(path).strip()]
         for preset in builtin_presets(settings_roots or None):
             name = preset["name"]
             if name in self._profiles["profiles"] and not overwrite:
+                entry = self._profiles["profiles"][name]
+                if isinstance(entry, dict) and entry.get("builtin"):
+                    # The model choices stay as the user saved them, but hardware metadata follows
+                    # the current code so an upgraded launcher filters by RAM without a reset.
+                    for key in ("arch", "min_vram_gb", "min_ram_gb", "group"):
+                        if entry.get(key) != preset.get(key):
+                            entry[key] = preset.get(key)
+                            metadata_changed = True
                 continue
             self.save_profile(
                 name,
@@ -2589,6 +2868,7 @@ class Store:
                 builtin=True,
                 arch=preset.get("arch"),
                 min_vram_gb=preset.get("min_vram_gb"),
+                min_ram_gb=preset.get("min_ram_gb"),
                 group=preset.get("group"),
             )
             added.append(name)
@@ -2597,5 +2877,6 @@ class Store:
             self._profiles["last"] = previous_last
         elif added:
             self._profiles["last"] = added[0]
-        self._write_json(self.profiles_path, self._profiles)
+        if added or metadata_changed:
+            self._write_json(self.profiles_path, self._profiles)
         return added

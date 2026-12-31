@@ -15,6 +15,8 @@ export const state = reactive<any>({
   profiles: [],
   arch: null,
   vramGb: null,
+  ramGb: null,
+  ramAvailableGb: null,
   archSupported: true,
   hardwareNote: null,
   showAllProfiles: localStorage.getItem("ninfer.showAllProfiles") === "1",
@@ -45,6 +47,7 @@ export const state = reactive<any>({
   toasts: [] as { id: number; kind: string; message: string }[],
   dlForm: {
     catalogKey: "",
+    kitKey: "",
     customRepo: "",
     customFile: "",
     destRoot: "",
@@ -149,6 +152,12 @@ export async function init(): Promise<void> {
     }
     await refreshArtifactInfo();
     await refreshProfiles();
+    // The first visit without a saved "last profile" auto-loads one; on later visits the profile
+    // name is restored, but its values only live in settings.last_values (saved on start/stop).
+    // Load it explicitly when the form is still empty so a reload does not show a stale half-form.
+    if (state.profileName && !state.values.artifact) {
+      await loadProfile(state.profileName);
+    }
     await refreshModels();
     await refreshStatus();
     await loadChatHistory();
@@ -428,8 +437,17 @@ export function estimateText(): string {
   if (!result.artifact_ok) return "预检不可用";
   const need = Number(result.need_mib);
   const free = result.free_mib;
-  if (free === null || free === undefined) return `预检 ${(need / 1024).toFixed(1)} GiB`;
-  return `预检 ${(need / 1024).toFixed(1)}/${(Number(free) / 1024).toFixed(1)} GiB`;
+  let text = (free === null || free === undefined)
+    ? `预检 ${(need / 1024).toFixed(1)} GiB`
+    : `预检 ${(need / 1024).toFixed(1)}/${(Number(free) / 1024).toFixed(1)} GiB`;
+  const hostNeed = Number(result.host_need_mib) || 0;
+  if (hostNeed > 0) {
+    const hostFree = result.host_free_mib;
+    text += (hostFree === null || hostFree === undefined)
+      ? ` · 内存 ${(hostNeed / 1024).toFixed(1)} GiB`
+      : ` · 内存 ${(hostNeed / 1024).toFixed(1)}/${(Number(hostFree) / 1024).toFixed(1)} GiB`;
+  }
+  return text;
 }
 
 export function estimateOk(): boolean {
@@ -440,11 +458,27 @@ export function estimateTitle(): string {
   const r = state.estimate;
   if (!r) return "";
   if (!r.artifact_ok) return "读不到 artifact 大小，无法估算权重占用";
-  if (r.free_mib === null || r.free_mib === undefined) return "读不到显卡余量，只显示估算需求";
-  if (r.ok) {
-    return `估算运行时显存够用（权重 ${(r.weights_mib / 1024).toFixed(1)} GiB，当前空闲 ${(r.free_now_mib / 1024).toFixed(1)} GiB）`;
+  const lines: string[] = [];
+  const weights = Number(r.weights_mib) || 0;
+  const hostNeed = Number(r.host_need_mib) || 0;
+  lines.push(
+    `常驻显存权重 ${(weights / 1024).toFixed(1)} GiB（${r.moe ? "MoE" : "稠密模型"}）`
+    + (Number(r.table_mib) > 0 ? `；n-gram 表 ${(Number(r.table_mib) / 1024).toFixed(1)} GiB` : ""),
+  );
+  if (r.free_mib === null || r.free_mib === undefined) {
+    lines.push("读不到显卡余量，只显示估算需求");
+  } else if (r.ok) {
+    lines.push(`估算显存够用（当前空闲 ${(r.free_now_mib / 1024).toFixed(1)} GiB）`);
   }
-  return r.note || "估算显存不足";
+  if (hostNeed > 0) {
+    const avail = (r.host_available_mib === null || r.host_available_mib === undefined)
+      ? "未知"
+      : `${(Number(r.host_available_mib) / 1024).toFixed(1)} GiB`;
+    lines.push(`主机内存常驻数据 ${(hostNeed / 1024).toFixed(1)} GiB，当前可用 ${avail}`);
+  }
+  if (r.ok === false && r.note) lines.push(r.note);
+  else if (r.ok === false) lines.push("估算显存或内存不足");
+  return lines.join("\n");
 }
 
 export function suggestedContext(): number | null {
@@ -556,11 +590,12 @@ export function profileFits(profile: any): boolean {
   if (!profile.builtin) return true;
   if (profile.arch && state.arch && profile.arch !== state.arch) return false;
   if (profile.min_vram_gb != null && state.vramGb != null && profile.min_vram_gb > state.vramGb) return false;
+  if (profile.min_ram_gb != null && state.ramGb != null && profile.min_ram_gb > state.ramGb) return false;
   return true;
 }
 
 export function visibleProfiles(keep = ""): any[] {
-  const knowsHardware = Boolean(state.arch || state.vramGb != null);
+  const knowsHardware = Boolean(state.arch || state.vramGb != null || state.ramGb != null);
   return state.profiles.filter((profile: any) => {
     if (!profile.builtin) return true;
     if (state.showAllProfiles || !knowsHardware) return true;
@@ -586,6 +621,8 @@ export async function refreshProfiles(): Promise<void> {
     state.profiles = result.profiles;
     state.arch = result.arch || null;
     state.vramGb = result.vram_gb ?? null;
+    state.ramGb = result.ram_gb ?? null;
+    state.ramAvailableGb = result.ram_available_gb ?? null;
     state.archSupported = result.arch_supported !== false;
     state.hardwareNote = result.hardware_note || null;
     const desired = result.last || result.suggested || "";
@@ -610,10 +647,22 @@ export function updateProfileStatus(extra = ""): void {
   let text = shown < total ? `${shown}/${total} 个档案` : `${total} 个档案`;
   if (shown < total) {
     const hidden = state.profiles.filter((p: any) => !visibleProfiles().some((v: any) => v.name === p.name));
-    const arches = [...new Set(hidden.map((p: any) => p.arch).filter(Boolean))];
+    const archHidden = hidden.filter((p: any) => p.arch && state.arch && p.arch !== state.arch).length;
+    const vramHidden = hidden.filter((p: any) =>
+      p.min_vram_gb != null && state.vramGb != null && p.min_vram_gb > state.vramGb).length;
+    const ramHidden = hidden.filter((p: any) =>
+      p.min_ram_gb != null && state.ramGb != null && p.min_ram_gb > state.ramGb).length;
+    const reasons: string[] = [];
+    if (vramHidden) reasons.push(`显存不足 ${vramHidden}`);
+    if (ramHidden) reasons.push(`内存不足 ${ramHidden}`);
+    if (archHidden) reasons.push(`架构不符 ${archHidden}`);
     text += ` · 已隐藏 ${total - shown} 个不适用本机的预设`;
-    if (arches.length) text += `（${arches.join("/")}）`;
+    if (reasons.length) text += `（${reasons.join("、")}）`;
   }
+  const hw: string[] = [];
+  if (state.vramGb != null) hw.push(`显存 ${state.vramGb} GB`);
+  if (state.ramGb != null) hw.push(`内存 ${state.ramGb} GB`);
+  if (hw.length) text += ` · 本机 ${hw.join(" / ")}`;
   if (state.hardwareNote) text += ` · ${state.hardwareNote}`;
   if (extra) text += ` · ${extra}`;
   state.profileStatus = text;
@@ -752,6 +801,66 @@ export function catalogSelected(): any | null {
   return (info.catalog || []).find((entry: any) => catalogKey(entry) === state.dlForm.catalogKey) || null;
 }
 
+export function catalogIsModel(item: any): boolean {
+  return !item || !item.kind || item.kind === "model";
+}
+
+export function catalogKitLabel(item: any): string {
+  const labels: Record<string, string> = {
+    table: "n-gram / Engram 表",
+    drafter: "drafter 草稿模型",
+    adapter: "loop 适配器",
+  };
+  return labels[item && item.kind] || "配套组件";
+}
+
+export function catalogItemKey(item: any): string {
+  return item && item.key ? String(item.key) : catalogKey(item);
+}
+
+export function catalogKitSelected(): any | null {
+  const info = state.downloads;
+  if (!info || !state.dlForm.kitKey) return null;
+  return (info.catalog || []).find((entry: any) => catalogItemKey(entry) === state.dlForm.kitKey) || null;
+}
+
+/** Required companion artifacts of a catalog entry (resolved recursively, deduplicated). */
+export function catalogRequires(item: any): any[] {
+  const info = state.downloads;
+  if (!info || !item) return [];
+  const out: any[] = [];
+  const seen = new Set<string>();
+  const visit = (entry: any, depth: number): void => {
+    for (const ref of entry.requires || []) {
+      const dep = typeof ref === "string"
+        ? (info.catalog || []).find((e: any) => e.key === ref)
+        : ref;
+      if (!dep || depth > 4) continue;
+      const key = catalogItemKey(dep);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(dep);
+      visit(dep, depth + 1);
+    }
+  };
+  visit(item, 0);
+  return out;
+}
+
+export function catalogBundleSize(item: any): number {
+  if (!item) return 0;
+  return Number(item.size_gb || 0)
+    + catalogRequires(item).reduce((sum, dep) => sum + Number(dep.size_gb || 0), 0);
+}
+
+export function catalogSizeLabel(item: any): string {
+  if (!item) return "";
+  const deps = catalogRequires(item);
+  if (!deps.length) return `${item.size_gb} GB`;
+  const depSize = deps.reduce((sum, dep) => sum + Number(dep.size_gb || 0), 0);
+  return `模型 ${item.size_gb} GB + 配套 ${depSize.toFixed(2)} GB = ${(Number(item.size_gb) + depSize).toFixed(2)} GB`;
+}
+
 const CATALOG_GROUP_RULES: [RegExp, string][] = [
   [/^Ternary Bonsai/, "Bonsai 2.5 27B"],
   [/^Qwen3\.8-27B GSQ-RCO/, "Qwen3.8-27B GSQ-RCO"],
@@ -769,22 +878,40 @@ export function catalogGroupFor(item: any): string {
   return "其他";
 }
 
-export function catalogGroups(): { group: string; items: any[] }[] {
+function catalogGrouped(mode: "models" | "kits"): { group: string; items: any[] }[] {
   const info = state.downloads;
   if (!info) return [];
   const query = state.dlQuery.trim().toLowerCase();
   const map = new Map<string, any[]>();
   for (const item of info.catalog || []) {
+    const isModel = catalogIsModel(item);
+    if (mode === "models" && !isModel) continue;
+    if (mode === "kits" && isModel) continue;
     if (query) {
-      const hay = `${item.label} ${item.repo} ${item.filename} ${item.note || ""} ${item.group || ""}`.toLowerCase();
+      const deps = catalogRequires(item).map((dep: any) => `${dep.label} ${dep.filename}`).join(" ");
+      const hay = `${item.label} ${item.repo} ${item.filename} ${item.note || ""} ${item.group || ""} ${deps}`.toLowerCase();
       if (!hay.includes(query)) continue;
     }
-    const group = catalogGroupFor(item);
+    const group = mode === "kits" ? catalogKitLabel(item) : catalogGroupFor(item);
     if (!map.has(group)) map.set(group, []);
     map.get(group)!.push(item);
   }
   return [...map.entries()].map(([group, items]) => ({ group, items }))
-    .sort((a, b) => a.group.localeCompare(b.group, "en"));
+    .sort((a, b) => {
+      if (mode === "kits") {
+        const order = ["n-gram / Engram 表", "drafter 草稿模型", "loop 适配器", "配套组件"];
+        return order.indexOf(a.group) - order.indexOf(b.group);
+      }
+      return a.group.localeCompare(b.group, "en");
+    });
+}
+
+export function catalogGroups(): { group: string; items: any[] }[] {
+  return catalogGrouped("models");
+}
+
+export function catalogKitGroups(): { group: string; items: any[] }[] {
+  return catalogGrouped("kits");
 }
 
 export function currentEndpoint(): string {
@@ -798,33 +925,89 @@ export function downloadConnections(): number {
   return Math.min(max, Math.max(1, value));
 }
 
+async function requestDownload(entry: any): Promise<void> {
+  await api("/api/downloads", {
+    method: "POST",
+    body: JSON.stringify({
+      repo: entry.repo,
+      filename: entry.filename,
+      dest_root: state.dlForm.destRoot || null,
+      endpoint: currentEndpoint() || null,
+      proxy: state.dlForm.proxyEnabled ? (state.dlForm.proxy.trim() || "") : "",
+      connections: downloadConnections(),
+    }),
+  });
+}
+
+function parentDir(path: string): string {
+  return String(path || "")
+    .replace(/[\\/][^\\/]*$/, "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+/** True for a model artifact (or a custom file); false for a companion-only catalog entry. */
+export function downloadIsModel(job: any): boolean {
+  const info = state.downloads;
+  const item = ((info && info.catalog) || []).find(
+    (e: any) => e.repo === job.repo && e.filename === job.filename);
+  return catalogIsModel(item);
+}
+
 export async function startDownload(): Promise<void> {
   const info = state.downloads;
-  let repo = state.dlForm.customRepo.trim();
-  let filename = state.dlForm.customFile.trim();
+  let entries: any[] = [];
   if (state.dlForm.catalogKey && state.dlForm.catalogKey !== "custom") {
     const item = info && (info.catalog || []).find((e: any) => catalogKey(e) === state.dlForm.catalogKey);
     if (!item) return;
-    repo = item.repo;
-    filename = item.filename;
+    entries = [item, ...catalogRequires(item)];
+  } else {
+    const repo = state.dlForm.customRepo.trim();
+    const filename = state.dlForm.customFile.trim();
+    if (!repo || !filename) { toast("填写仓库 owner/name 与文件名", "err"); return; }
+    entries = [{ repo, filename }];
   }
-  if (!repo || !filename) { toast("填写仓库 owner/name 与文件名", "err"); return; }
   try {
-    await api("/api/downloads", {
-      method: "POST",
-      body: JSON.stringify({
-        repo,
-        filename,
-        dest_root: state.dlForm.destRoot || null,
-        endpoint: currentEndpoint() || null,
-        proxy: state.dlForm.proxyEnabled ? (state.dlForm.proxy.trim() || "") : "",
-        connections: downloadConnections(),
-      }),
-    });
-    toast(`开始下载 ${filename}`, "ok");
+    const jobs = (info && info.jobs) || [];
+    const skipped: string[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (i > 0) {
+        const expectedDir = parentDir(`${state.dlForm.destRoot || ""}\\${entry.filename}`);
+        const existing = jobs.find((j: any) =>
+          j.repo === entry.repo && j.filename === entry.filename
+          && parentDir(j.dest) === expectedDir
+          && !["failed", "cancelled"].includes(j.state));
+        if (existing) {
+          skipped.push(entry.filename);
+          continue;  // the shared table already has a job (queued/running/paused/done)
+        }
+      }
+      await requestDownload(entry);
+    }
+    const label = entries[0].label || entries[0].filename;
+    toast(entries.length > 1
+      ? `已开始下载 ${label}（含 ${entries.length - 1 - skipped.length} 个必需配套产物`
+        + (skipped.length ? `，${skipped.length} 个已有任务，未重复创建` : "") + "）"
+      : `开始下载 ${entries[0].filename}`, "ok");
     await refreshDownloads(true);
   } catch (error: any) {
     toast(error.message, "err");
+    await refreshDownloads(true);
+  }
+}
+
+export async function startKitDownload(): Promise<void> {
+  const entry = catalogKitSelected();
+  if (!entry) { toast("先选择要单独下载的配套组件", "err"); return; }
+  try {
+    await requestDownload(entry);
+    toast(`开始下载 ${entry.filename}`, "ok");
+    await refreshDownloads(true);
+  } catch (error: any) {
+    toast(error.message, "err");
+    await refreshDownloads(true);
   }
 }
 
@@ -843,9 +1026,44 @@ export async function downloadAction(act: string, id: string): Promise<void> {
     } else if (act === "use") {
       const job = (state.downloads.jobs || []).find((entry: any) => entry.id === id);
       if (job) {
+        const info = state.downloads;
+        const item = ((info && info.catalog) || []).find(
+          (e: any) => e.repo === job.repo && e.filename === job.filename);
+        if (item && !catalogIsModel(item)) {
+          toast("这是配套组件，不能设为当前模型", "err");
+          return;
+        }
+        const deps = item ? catalogRequires(item) : [];
+        const jobs = (info && info.jobs) || [];
+        const root = parentDir(job.dest);
+        const depRows = deps.map((dep: any) => {
+          const matches = jobs.filter((j: any) =>
+            j.repo === dep.repo && j.filename === dep.filename && parentDir(j.dest) === root);
+          return {
+            dep,
+            done: matches.find((j: any) => j.state === "done") || null,
+            pending: matches.length > 0 && !matches.some((j: any) => j.state === "done"),
+          };
+        });
+        const pending = depRows.filter((row: any) => !row.done && row.pending);
+        if (pending.length) {
+          toast(`配套产物尚未下载完成（${pending.map((row: any) => row.dep.filename).join("、")}），完成后才能设为当前模型`, "err");
+          return;
+        }
+        if (item && item.preset && state.profiles.some((p: any) => p.name === item.preset)) {
+          await loadProfile(item.preset);
+          toast(`已应用预设「${item.preset}」`, "ok");
+        }
         state.values.artifact = job.dest;
+        for (const row of depRows) {
+          if (!row.done) continue;
+          if (row.dep.kind === "table") state.values.ngram_table = row.done.dest;
+          else if (row.dep.kind === "drafter" && "draft_model" in state.values) state.values.draft_model = row.done.dest;
+          else if (row.dep.kind === "adapter" && "loop_adapter" in state.values) state.values.loop_adapter = row.done.dest;
+        }
         await refreshArtifactInfo();
         schedulePreview();
+        scheduleEstimate();
         switchTab("config");
         toast(`已把 ${job.filename} 设为当前模型`);
       }

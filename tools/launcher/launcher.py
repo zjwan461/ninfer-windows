@@ -300,18 +300,32 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
 
     @app.post("/api/estimate")
     async def estimate(body: ValuesBody) -> dict[str, Any]:
-        """启动前预检：按当前空闲显存估算运行时预留够不够，并给出可用的上下文上限。"""
+        """启动前预检：按当前空闲显存与主机内存估算够不够，并给出可用的上下文上限。"""
 
         values, _ = config.normalize(body.values)
         gpu = app.state.gpu.snapshot() if app.state.gpu else {}
+        memory = config.host_memory()
         info = await asyncio.to_thread(config.inspect_artifact, values.get("artifact") or "")
+        table_mib = await asyncio.to_thread(config.ngram_table_mib, values, info)
         free_now = gpu.get("free_mib") if gpu.get("ok") else None
         weights_mib = config.device_weights_mib(info, values)
+        host_need = config.host_need_mib(info, values, table_mib=table_mib)
         free_after = None if free_now is None else float(free_now) - weights_mib
-        result = config.estimate_fit(free_after, values, limit=info.max_context, info=info)
+        host_available = memory.get("available_mib") if memory else None
+        result = config.estimate_fit(
+            free_after,
+            values,
+            limit=info.max_context,
+            info=info,
+            host_need_mib=host_need,
+            host_available_mib=host_available,
+        )
         result["weights_mib"] = round(weights_mib)
         result["free_now_mib"] = None if free_now is None else round(float(free_now))
         result["artifact_ok"] = info.ok
+        result["moe"] = info.has_experts
+        result["table_mib"] = round(table_mib)
+        result["host_total_mib"] = None if memory is None else round(float(memory.get("total_mib") or 0))
         return result
 
     # ------------------------------------------------------------- 进程
@@ -738,8 +752,9 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         entries = store.list_profiles()
         # 首次运行（还没有「上次使用」）时按显卡推荐一个已导入的预设；用户选过之后就不再干预。
         gpu = await asyncio.to_thread(process.read_gpu)
-        suggested = config.suggest_preset(gpu, entries)
-        hardware = config.hardware_info(gpu)
+        memory = config.host_memory()
+        suggested = config.suggest_preset(gpu, entries, memory)
+        hardware = config.hardware_info(gpu, memory)
         # 上次「载入」过的档案优先；没有记录时退回按硬件推荐的预设，再退回内置导入时的默认项。
         last_used = store.settings.get("last_profile") or None
         auto = False
@@ -760,6 +775,9 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             "arch": hardware.get("arch"),
             #: 显存 GiB：预设按 min_vram_gb 过滤。
             "vram_gb": hardware.get("vram_gb"),
+            #: 物理内存 GiB（总量 / 当前可用）：host 专家与 RAM 表按 min_ram_gb 过滤。
+            "ram_gb": hardware.get("ram_gb"),
+            "ram_available_gb": hardware.get("ram_available_gb"),
             #: 本机架构是否有官方构建（只发布 sm89 与 sm120a）。
             "arch_supported": hardware.get("supported"),
             "hardware_note": hardware.get("note"),

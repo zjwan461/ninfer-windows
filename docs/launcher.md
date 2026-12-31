@@ -145,18 +145,29 @@ start-launcher.bat
 
 ## 下载模型
 
-「下载」页的下拉列出**引擎支持的全部模型**：上游 `scripts/model-catalog.txt` 里的每个模型（80 个，
-含各量化和官方产物）与 n-gram/Engram 表、drafter、loop 适配器（共 17 个配套产物），加上本 fork 自己
-的产物（Bonsai 2.5 27B v2、Qwen3.8-27B int8 + DSpine、GSQ-RCO 三档、Qwen4-35B-A3B IQ4_XS/IQ4_NL 与
-Q4/Q5 + Vision、Qwen4-35B-A3B Uncensored 五档）。上游部分由
-`tools/launcher/generate_upstream_catalog.py` 从 `scripts/model-catalog.txt` 和 `configs/*.ini` 生成到
-`tools/launcher/upstream_catalog.py`，**上游同步后要重跑它**；每个模型同时生成一个内置预设（共 80 个），
-设置逐项取自该模型的 config（字段映射按 `FIELDS` 的 `cli`），档位 `min_vram_gb` 取自 config 注释里的
-显卡要求（8/12/16/24/48/96 GB），`qwen3.6-35b-a3b-nvfp4` 标 `arch=sm120a`，所以「只看本机 / 推荐预设」
-的过滤照旧生效。每个条目带 `group`（模型族），下拉按族分组。也可以选「自定义」填任意 `owner/name` +
-仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：Bonsai 旧的三档（`bonsai25.ninfer` 等）已从 HF
-删除，故不再列出；`jarvis-coder` / `jarvis-coder-min` 是 Transformers 多文件权重、不是 `.ninfer`
-容器，也不在下载下拉里。
+「下载」页的主下拉只列出**可运行的模型**：上游 `scripts/model-catalog.txt` 里的 80 个模型（含各量化和
+官方产物）加上本 fork 自己的 13 个产物（Bonsai 2.5 27B v2、Qwen3.8-27B int8 + DSpine、GSQ-RCO 三档、
+Qwen4-35B-A3B IQ4_XS/IQ4_NL 与 Q4/Q5 + Vision、Qwen4-35B-A3B Uncensored 五档）。n-gram/Engram 表、
+drafter、loop 适配器（共 17 个上游配套组件）放在下方折叠的「单独下载配套组件」区域，不再和模型并列，
+只在需要单独补文件或下载可选组件时使用。
+
+上游部分由 `tools/launcher/generate_upstream_catalog.py` 从 `scripts/model-catalog.txt` 和
+`configs/*.ini` 生成到 `tools/launcher/upstream_catalog.py`，**上游同步后要重跑它**；每个模型同时生成
+一个内置预设（共 80 个），设置逐项取自该模型的 config（字段映射按 `FIELDS` 的 `cli`），档位
+`min_vram_gb` 取自 config 注释里的显卡要求（8/12/16/24/48/96 GB），`qwen3.6-35b-a3b-nvfp4` 标
+`arch=sm120a`；需要 host 专家的预设还带 `min_ram_gb`（config 注释里的 pinned 内存，同一模板用于多个
+量化时按模型文件大小比例换算，并留 4 GB 系统余量）。每个条目带 `group`（模型族），下拉按族分组；
+也可以选「自定义」填任意 `owner/name` + 仓库内文件名。清单与 HF 上各仓库当前的文件一一对应：Bonsai
+旧的三档（`bonsai25.ninfer` 等）已从 HF 删除，故不再列出；`jarvis-coder` / `jarvis-coder-min` 是
+Transformers 多文件权重、不是 `.ninfer` 容器，也不在下载下拉里。
+
+**必需配套会自动随模型下载**：80 个上游模型中有 37 个需要独立的 n-gram/Engram 表（表大小
+24.98–110.94 GB，由 `scripts/model-catalog.txt` 的 `needs` 列生成 `requires`）。模型下拉的标签和详情
+会显示「模型 X GB + 配套 Y GB = 总大小 Z GB」，例如 `Qwen4-35B-A3B UD-IQ1_S` 是
+10.85 + 40.96 = 51.81 GB。点击「开始下载」会为模型和全部必需配套各建一个任务（写入同一个保存目录），
+同一个表被多个模型共用时不会重复下载，已完整存在的文件由传输层校验后跳过。配套任务未完成时不能把
+主模型「设为当前模型」；完成后点击该按钮会载入同名预设、写入 `artifact`、`ngram_table`（以及所需的
+`draft_model` / `loop_adapter`）并刷新预检。配套组件区域仍可单独下载表、drafter、适配器。
 
 GSQ-RCO 的三个产物来自 `zjwan461/Qwen3.8-27B-GSQ-RCO-NInfer`，保留 llama.cpp 的 ggml 块
 （IQ3_S/IQ4_XS/IQ3_XXS 混合，3.5 bpw 一档，其余两档更小）。每一档都是**一个全功能文件**：
@@ -226,18 +237,31 @@ Swift 微调、Qwen3.6-35B-A3B（MoE）以及需要 BF16 prefill 的官方产物
 ## 启动前预检
 
 顶栏「启动」左边会显示一条估算：`预检 5.6/6.6 GiB` —— 左边是这次启动大概要预留的**运行时**显存
-（不含权重），右边是扣掉权重、`--kv-capacity auto` 的 1 GiB 余量和 512 MiB 安全余量之后还剩多少。
-绿色表示够、红色表示不够（鼠标悬停给出差多少以及调小哪些参数的建议）；读不到 artifact 大小时显示
-「预检不可用」，不猜。
+（不含权重），右边是扣掉常驻显存权重、`--kv-capacity auto` 的 1 GiB 余量和 512 MiB 安全余量之后还
+剩多少。若本次启动需要主机内存（host 专家、host embedding、overlay 视觉塔、RAM 驻留的表），后面会再
+加一段 `· 内存 X/Y GiB`：X 是常驻主机内存的数据，Y 是当前可用物理内存扣掉 1 GiB 系统余量；两次判定
+都通过才显示绿色，任意一项不足显示红色（鼠标悬停给出差多少、改用 `--expert-residency disk`、
+`--ngram-residency disk` 或调小 context 的建议）；读不到 artifact 大小时显示「预检不可用」，不猜。
 
 旁边的 **推荐上下文** 按钮按同一套估算反推出「能启动且尽量大」的 `--max-context`（4096 对齐，
 上限取 artifact 声明的 `max_position_embeddings`），点一下就写进表单。
 
-估算用的是一组实测反推的系数，不是引擎的精确规划。**权重**按 artifact 的 bindings 组件分开算，
-只计这次启动启用的组件（`text`、`--vision` 时的 `vision`、`--spec` 对应的投机组件、`--lm-head-draft`
-时的 `proposal`）；常驻 RAM/磁盘的 PLE n-gram 表（`ngram` 组件）和不用的投机/视觉组件不算进显存。
-所以内含 20 GiB n-gram 表的 Qwen4 MoE 产物不会再被按整文件大小当成权重。独立的 `--draft-model`
-（DSpine 草稿 artifact）仍不计入，按老行为忽略。
+估算用的是一组实测反推的系数，不是引擎的精确规划。**模型类型和驻留方式会进入计算**：
+
+- **稠密模型**没有路由专家，所有启用的权重都必须在显存（`text`、`--vision` 时的 `vision`、`--spec`
+  对应的投机组件、`--lm-head-draft` 时的 `proposal`）；显存不够时只能缩上下文、换 KV 类型或换更小
+  的量化。`--embedding-residency host` 可按配置把输入 token embedding 移到主机内存。
+- **MoE 模型**的 routed experts 在 `--expert-residency host` 时放 pinned 主机内存、在 `disk` 时留在
+  模型文件（由 OS page cache 读取），都不再计入显存权重；设备上只留非专家权重、KV/工作区和引擎自动
+  分配的专家缓存。`--embedding-residency host`、视觉塔的 `vision-residency overlay/cpu`（`auto` 在
+  专家不驻留显存时按 overlay 处理）也不计显存。
+- **n-gram / Engram 表**（`ngram` 组件或独立的 `--ngram-table`）从不计显存；`--ngram-residency ram`
+  会把整张表计入主机内存，`ram-hot` 只计 `--ngram-ram-mib` 预算，`disk` 不计入固定内存。独立的
+  `--draft-model`（DSpine 草稿 artifact）仍不计入，按老行为忽略。
+
+主机的账只统计**固定驻留**的数据：host experts（artifact bindings 中 `experts` 段的真实字节）、
+host embedding、overlay 视觉塔和 RAM 表；磁盘驻留的数据交给 page cache，不要求固定内存。所以内含
+20 GiB n-gram 表的 Qwen4 MoE 产物即使专家在主机内存，也不会按整文件大小算成显存权重。
 
 **运行时**分两种：
 
@@ -327,22 +351,19 @@ DSpine 是外挂草稿：`qwen3_8_27b_a8.ninfer` 本身只有 `mtp`/`dflash2`，
   （DSpine 的两个预设只在装了对应 artifact 时出现）；
 - 无审查 Qwen4-35B-A3B 另有五档内置预设：AD-IQ2_XS ≥24 GB，AD-IQ3_S / AD-IQ4_XS ≥32 GB，
   AD-Q6_K / AD-Q8_0 ≥48 GB；Q6_K/Q8_0 是拆分产物，预设只写入口；
-- **按卡型过滤预设**：下拉里默认只列本机卡型的内置预设（名字里 `·` 后面那段与
-  `/api/profiles` 返回的 `card` 比对），旁边的 **显示全部 / 只看本机** 按钮切换；选择记在浏览器
-  localStorage。**自己保存的档案永远显示**，当前选中的档案即使属于别的卡型也会保留（标注「其他卡」）；
-  识别不出显卡时按钮禁用、预设全列；状态行会写 `7/19 个档案 · 已隐藏 12 个其他卡型的预设（4090/5060Ti）`；
-- **默认有选择**：从没手动选过时，按显卡推荐一个预设并顺手载入（状态行注明「已按显卡自动选择」）；
-  之后每次「载入」都会把选择写进 `settings.json` 的 `last_profile`，下次打开界面自动选回同一个档案——
-  即使它属于别的卡型，也会作为「其他卡」留在列表里被选中，不会退化成一个空的「（未命名配置）」；
-- **卡不在覆盖范围内**：型号没认出来时按显存归到**最接近且更保守**的一档（≤20 GiB → 16 GB 档、
-  20–40 GiB → 24 GB 档、≥40 GiB → 32 GB 档；往上归类只会在启动时报显存不足），状态行用琥珀色提示
-  「已按显存归到 X 档，启动前建议核对」；显存低于 12 GiB 时改为提示「低于预设覆盖范围」并且
-  **不自动套用**预设（那套上下文/并发是按 16 GB 卡算的），由用户自己调 `--max-context` /
-  `--max-concurrency`；`nvidia-smi` 读不到时不猜、预设全列、过滤按钮禁用；
-- **按显卡自动选预设**：第一次打开（还没有「上次使用」）时读 `nvidia-smi`，先按型号认
-  （4080/4090/5060），认不出再按显存分档（≤20 GiB → 16 GB 档，≥40 GiB → 旗舰档，其余按 24 GiB 档），
-  然后载入对应的 2.5 预设并提示原因。型号与显存都读不到时不猜，保持原样；用户手动选过之后
-  就不再自动切换。
+- **按硬件过滤预设**：内置预设同时声明 `arch`（`sm89` / `sm120a` / 通用）、`min_vram_gb` 与可选的
+  `min_ram_gb`。下拉默认只列三项都满足本机的内置预设；旁边的 **显示全部 / 只看本机** 按钮切换，选择
+  记在浏览器 localStorage。**自己保存的档案永远显示**。识别不出显卡或内存对应项时不按该项过滤；
+  状态行会列出 `显存不足 / 内存不足 / 架构不符` 各隐藏了多少个，并显示本机显存与内存。
+- `min_vram_gb` 来自 config 注释的实测卡档（8/12/16/24/48/96 GB），是**该配置的推荐卡档**而不是精确
+  的显存需求；精确的显存/内存两本账看顶栏「预检」。因此 host 专家预设可能标 ≥24 GB 但主机内存需要
+  100+ GB（有 `min_ram_gb` 的预设会按主机内存过滤）；显存不够时请选 host/disk 配置或手动设置
+  `--expert-residency`，仅靠主机内存不会让 device 模式的预设自动变成 host 模式。
+- **默认与记忆**：第一次打开且没有「上次使用」时，`suggest_preset` 在满足架构/显存/内存且模型文件
+  已在本地的预设里挑档位最高、名字最大的一个（一个本地模型都没有时退回全部候选），自动载入并在
+  状态行注明「已按显卡自动选择」。之后每次载入都会写入 `settings.json` 的 `last_profile`，下次打开
+  恢复同一个档案；刷新页面时若表单里还没有 artifact，会重新载入该档案的值。
+- `nvidia-smi` 读不到时不猜、预设全列、过滤按钮禁用；内存读不到时只跳过内存过滤。
 - 支持另存为、删除、恢复内置预设；「导出 .bat」会生成与 `start-*.bat` 同形的脚本，
   可继续用 `NINFER_SERVER` / `%*` 覆盖；
 - `start-*.bat` **仍然是独立可用的**：不装 Python、不开 launcher 也能直接起 serve。为了不让

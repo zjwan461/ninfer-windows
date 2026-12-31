@@ -10,14 +10,18 @@ so a fork sync only has to rerun it::
 
 Every model row becomes a download-catalog entry and a preset in ``builtin_presets``. The preset's
 overrides come from the row's config file (option names map to the launcher's field definitions),
-its ``min_vram_gb`` tier is read from the card requirement the config's comment states, and its
-``arch`` is set where the config asks for a particular build. Non-model rows (n-gram/Engram tables,
-drafters, loop adapters) become download entries without a preset.
+its ``min_vram_gb`` tier is read from the card requirement the config's comment states, its
+``min_ram_gb`` is derived from the pinned host memory stated for host-expert configs (plus system
+headroom), and its ``arch`` is set where the config asks for a particular build. A model whose
+``needs`` column names a table carries that table in ``requires`` so the launcher downloads the
+model and its required companion together. Non-model rows (n-gram/Engram tables, drafters, loop
+adapters) become companion download entries without a preset.
 """
 
 from __future__ import annotations
 
 import pathlib
+import math
 import pprint
 import sys
 
@@ -77,6 +81,34 @@ TIER_BY_CONFIG = {
     "loyal-puli.ini": 24,
     "loyal-puli-tq1-g.ini": 16,
 }
+
+#: Host memory (GiB, as stated in the config comments) for configs whose routed experts live in
+#: pinned host memory. The preset's ``min_ram_gb`` adds a small system headroom and, when one config
+#: template serves several quantizations, scales the stated amount by the artifact size ratio.
+RAM_BY_CONFIG = {
+    "deepseek-v4.1-flash-1214-host.ini": 123.0,
+    "deepseek-v4.1-flash-1214-iq1_m-host.ini": 107.0,
+    "deepseek-v4.1-flash-1214-uncensored-host.ini": 123.0,
+    "deepseek-v4.1-flash-coder-host.ini": 61.5,
+    "deepseek-v4.1-flash-host.ini": 106.7,
+    "edge0-145b-q3k-host.ini": 40.1,
+    "flint-host.ini": 21.5,
+    "gemma4-26b-a4b-host.ini": 13.0,
+    "hy4.1-flash-2.4bit-host.ini": 41.2,
+    "hy4.1-flash-2.4bit-two-gpus.ini": 41.2,
+    "hy4.1-flash-host.ini": 34.8,
+    "inkling2-mini-host.ini": 13.1,
+    "nemochonk-flash-uncensored-host.ini": 210.0,
+    "nemochonk-nano-host.ini": 44.6,
+    "nemochonk-nano-stq-3bit-host.ini": 31.6,
+    "nemochonk-nano-stq-host.ini": 26.4,
+    "nemochonk-nano-uncensored-host.ini": 44.6,
+    "qwen3.8-flash-next-host.ini": 34.0,
+    "qwen4-35b-a3b-host.ini": 34.0,
+}
+
+#: Free host memory left for Windows and other applications on top of the pinned experts.
+RAM_HEADROOM_GB = 4.0
 
 #: Configs whose weights need a particular build; the preset hides itself on other architectures.
 ARCH_BY_CONFIG = {
@@ -180,6 +212,8 @@ def build() -> tuple[list[dict], list[dict]]:
     for key, kind, repo, _revision, filename, size, _sha, needs, cfg, title in rows:
         group = group_for(key)
         entry: dict = {
+            "key": key,
+            "kind": kind,
             "label": title,
             "repo": repo,
             "filename": filename,
@@ -197,8 +231,10 @@ def build() -> tuple[list[dict], list[dict]]:
 
         preset_name = ""
         table = None
+        config_model = ""
         if cfg != "-":
             ini = parse_ini(CONFIG_DIR / cfg)
+            config_model = pathlib.PurePosixPath(str(ini.get("model") or "").replace("\\", "/")).name
             overrides: dict = {}
             for opt, raw in ini.items():
                 if opt == "model":
@@ -225,6 +261,29 @@ def build() -> tuple[list[dict], list[dict]]:
                 table = by_key[needs][4]
 
         tier = TIER_BY_CONFIG.get(cfg) if cfg != "-" else NO_CONFIG[key].get("min_vram_gb")
+        min_ram_gb = None
+        if str(overrides.get("expert_residency") or "") == "host":
+            if cfg in RAM_BY_CONFIG:
+                # Configs such as qwen4-35b-a3b-host.ini are shared by several quantizations; the
+                # comment states the pinned size for the config's own model. Scale by the catalog
+                # weight ratio when the row names a different artifact (same architecture).
+                target_model = next(
+                    (row for row in rows if row[1] == "model" and row[4] == config_model),
+                    None,
+                )
+                if target_model is None:
+                    target_model = next(
+                        (row for row in rows if row[1] == "model" and row[8] == cfg),
+                        None,
+                    )
+                ratio = 1.0
+                if target_model is not None and int(target_model[5]) > 0:
+                    ratio = int(size) / int(target_model[5])
+                min_ram_gb = math.ceil(RAM_BY_CONFIG[cfg] * ratio + RAM_HEADROOM_GB)
+            else:
+                # No reviewed figure for this host config: its full artifact size is a safe
+                # (conservative) upper bound for the pinned expert bytes.
+                min_ram_gb = math.ceil(int(size) / 1e9 + RAM_HEADROOM_GB)
         label = preset_label(title) or title
         name = f"{label}（≥{tier} GB）" if tier else label
         if name in names:
@@ -239,11 +298,16 @@ def build() -> tuple[list[dict], list[dict]]:
             "group": group,
             "arch": ARCH_BY_CONFIG.get(cfg) if cfg != "-" else None,
             "min_vram_gb": tier,
+            "min_ram_gb": min_ram_gb,
             "artifact": filename,
             "ngram_table": table,
             "overrides": overrides,
         }
         presets.append(preset)
+        if kind == "model" and needs != "-":
+            target = by_key.get(needs)
+            if target is not None and target[1] == "table":
+                entry["requires"] = [needs]
         entry["preset"] = name
         note = f"上游目录 {key}"
         if cfg != "-":

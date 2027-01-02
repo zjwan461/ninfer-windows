@@ -3,6 +3,15 @@
 import { reactive } from "vue";
 import { api, debounce, findFlag } from "./api";
 
+function readTableChoice(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("ninfer.downloadTableChoice") || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export const state = reactive<any>({
   schema: null,
   fields: [],
@@ -56,6 +65,7 @@ export const state = reactive<any>({
     proxy: "",
     proxyEnabled: false,
     connections: 8,
+    tableChoice: readTableChoice(),
   },
   dlQuery: "",
   chat: {
@@ -899,18 +909,94 @@ export function catalogRequires(item: any): any[] {
   return out;
 }
 
-export function catalogBundleSize(item: any): number {
-  if (!item) return 0;
-  return Number(item.size_gb || 0)
-    + catalogRequires(item).reduce((sum, dep) => sum + Number(dep.size_gb || 0), 0);
+/** Tables of one table family are row-format alternatives for the same required weight table. */
+export function catalogTableAlternatives(baseDep: any): any[] {
+  if (!baseDep) return [];
+  if (baseDep.kind !== "table" || !baseDep.table_family) return [baseDep];
+  const info = state.downloads;
+  const matching = ((info && info.catalog) || []).filter(
+    (entry: any) => entry.kind === "table" && entry.table_family === baseDep.table_family);
+  return matching.length ? matching : [baseDep];
 }
 
-export function catalogSizeLabel(item: any): string {
-  if (!item) return "";
-  const deps = catalogRequires(item);
-  if (!deps.length) return `${item.size_gb} GB`;
-  const depSize = deps.reduce((sum, dep) => sum + Number(dep.size_gb || 0), 0);
-  return `模型 ${item.size_gb} GB + 配套 ${depSize.toFixed(2)} GB = ${(Number(item.size_gb) + depSize).toFixed(2)} GB`;
+/** Some builds cannot use a lower-bit table even though its geometry matches. */
+export function catalogTableCompatible(item: any, table: any): boolean {
+  if (!table) return false;
+  const tags = Array.isArray(table.incompatible_tags) ? table.incompatible_tags : [];
+  if (!tags.length) return true;
+  const haystack = `${(item && item.key) || ""} ${(item && item.label) || ""}`.toLowerCase();
+  return !tags.some((tag: any) => haystack.includes(String(tag).toLowerCase()));
+}
+
+export function catalogTableChoice(item: any, baseDep: any, alternatives?: any[]): any {
+  const options = alternatives || catalogTableAlternatives(baseDep);
+  const key = state.dlForm.tableChoice && state.dlForm.tableChoice[catalogItemKey(baseDep)];
+  const chosen = options.find((alt: any) => catalogItemKey(alt) === key);
+  return chosen && catalogTableCompatible(item, chosen) ? chosen : baseDep;
+}
+
+/** Required artifacts resolved to the row format the user selected for this model. */
+export function catalogRequirementSlots(item: any): any[] {
+  if (!item) return [];
+  return catalogRequires(item).map((base: any) => {
+    if (base.kind !== "table") {
+      return { base, selected: base, alternatives: [base], compatible: [true] };
+    }
+    const alternatives = catalogTableAlternatives(base);
+    return {
+      base,
+      selected: catalogTableChoice(item, base, alternatives),
+      alternatives,
+      compatible: alternatives.map((alt: any) => catalogTableCompatible(item, alt)),
+    };
+  });
+}
+
+export function catalogResolvedRequires(item: any): any[] {
+  return catalogRequirementSlots(item).map((slot: any) => slot.selected);
+}
+
+export function setCatalogTableChoice(baseDep: any, tableKey: string): void {
+  const item = catalogSelected();
+  if (!item || !baseDep) return;
+  const target = catalogTableAlternatives(baseDep).find(
+    (alt: any) => catalogItemKey(alt) === tableKey);
+  if (!target || !catalogTableCompatible(item, target)) return;
+  if (!state.dlForm.tableChoice) state.dlForm.tableChoice = {};
+  state.dlForm.tableChoice[catalogItemKey(baseDep)] = tableKey;
+  try {
+    localStorage.setItem("ninfer.downloadTableChoice", JSON.stringify(state.dlForm.tableChoice));
+  } catch {
+    /* storage may be unavailable in a private context; the in-memory choice still works */
+  }
+}
+
+/** A group header note when every model in the group requires the same table(s). */
+export function catalogGroupHint(items: any[]): string {
+  if (!items || items.length < 2) return "";
+  const entries = items.map((item: any) => {
+    const deps = catalogRequires(item);
+    return { deps, signature: deps.map((dep: any) => catalogItemKey(dep)).join("|") };
+  }).filter((entry: any) => entry.signature);
+  if (!entries.length) return "";
+  const signature = entries[0].signature;
+  if (!entries.every((entry: any) => entry.signature === signature)) return "";
+  const deps = entries[0].deps;
+  const prefix = entries.length === items.length ? "共用" : "部分型号需要";
+  if (deps.length === 1 && deps[0].kind === "table") {
+    const format = deps[0].format ? `${deps[0].format} · ` : "";
+    return `${prefix}必需查表权重 · ${format}${deps[0].size_gb} GB`;
+  }
+  return `${prefix} ${deps.length} 个必需数据文件`;
+}
+
+export function catalogTableWhy(table: any): string {
+  const key = String((table && table.key) || "");
+  if (key.startsWith("qwen4-35b-a3b-ngram-")) {
+    return "这是 Qwen4-35B-A3B 的必需 PLE 查表权重，约 205 亿个值（BF16 格式为 40.96 GB）；"
+      + "不是加速用的小 n-gram 表。运行时可从磁盘按需读取，不必全部放进显存。";
+  }
+  return "这是模型运行必需的查表权重，不是可选的加速组件。";
 }
 
 const CATALOG_GROUP_RULES: [RegExp, string][] = [
@@ -977,7 +1063,10 @@ export function downloadConnections(): number {
   return Math.min(max, Math.max(1, value));
 }
 
-async function requestDownload(entry: any): Promise<void> {
+async function requestDownload(
+  entry: any,
+  meta: { bundle?: string; role?: string; tableKey?: string } = {},
+): Promise<void> {
   await api("/api/downloads", {
     method: "POST",
     body: JSON.stringify({
@@ -987,6 +1076,9 @@ async function requestDownload(entry: any): Promise<void> {
       endpoint: currentEndpoint() || null,
       proxy: state.dlForm.proxyEnabled ? (state.dlForm.proxy.trim() || "") : "",
       connections: downloadConnections(),
+      ...(meta.bundle ? { bundle: meta.bundle } : {}),
+      ...(meta.role ? { role: meta.role } : {}),
+      ...(meta.tableKey ? { table_key: meta.tableKey } : {}),
     }),
   });
 }
@@ -999,49 +1091,139 @@ function parentDir(path: string): string {
     .toLowerCase();
 }
 
+function newBundleId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function catalogEntryForJob(job: any): any | null {
+  const info = state.downloads;
+  return ((info && info.catalog) || []).find(
+    (entry: any) => entry.repo === job.repo && entry.filename === job.filename) || null;
+}
+
+function downloadRootForDest(dest: any): string {
+  const info = state.downloads;
+  const files = (info && info.files) || {};
+  const directory = parentDir(String(dest || ""));
+  return Object.keys(files).find((root) => parentDir(root) === directory)
+    || String(dest || "").replace(/[\\/][^\\/]*$/, "");
+}
+
+/** Disk + task status of one catalog artifact in a save root. */
+export function downloadArtifactStatus(entry: any, root: string): any {
+  const info = state.downloads;
+  const directory = parentDir(`${root || ""}\\${(entry && entry.filename) || ""}`);
+  const jobs = (info && info.jobs) || [];
+  const job = [...jobs].reverse().find((candidate: any) =>
+    candidate.repo === entry.repo && candidate.filename === entry.filename
+    && parentDir(candidate.dest) === directory) || null;
+  const record = info && info.files && info.files[root] && info.files[root][entry.filename];
+  const expected = Number(entry.size_bytes || 0);
+  const complete = Boolean(record && record.exists
+    && (!expected || Number(record.size) === expected));
+  if (complete) return { state: "present", job, percent: 100 };
+  if (job && ["running", "queued", "paused"].includes(job.state)) {
+    return { state: job.state, job, percent: job.percent };
+  }
+  if (job && job.state === "failed") return { state: "failed", job, percent: job.percent };
+  if (job && job.state === "cancelled") return { state: "cancelled", job, percent: job.percent };
+  if (record && record.exists) return { state: "partial", job, percent: null };
+  return { state: "missing", job, percent: null };
+}
+
+export function downloadArtifactPath(entry: any, root: string): string {
+  const status = downloadArtifactStatus(entry, root);
+  if (status.job && status.job.dest) return String(status.job.dest);
+  const directory = String(root || "").replace(/[\\/]+$/, "");
+  const separator = directory.includes("\\") ? "\\" : "/";
+  return directory + separator + entry.filename;
+}
+
 /** True for a model artifact (or a custom file); false for a companion-only catalog entry. */
 export function downloadIsModel(job: any): boolean {
-  const info = state.downloads;
-  const item = ((info && info.catalog) || []).find(
-    (e: any) => e.repo === job.repo && e.filename === job.filename);
-  return catalogIsModel(item);
+  return catalogIsModel(catalogEntryForJob(job));
+}
+
+export function downloadJobRoleLabel(job: any): string {
+  const item = catalogEntryForJob(job);
+  if (!item) return job.role === "model" ? "模型文件" : "";
+  if (catalogIsModel(item)) return "模型文件";
+  if (item.kind === "table") return "必需共享表";
+  if (item.kind === "drafter") return "草稿模型";
+  if (item.kind === "adapter") return "适配器";
+  return "必需组件";
+}
+
+export function downloadJobIsShared(job: any): boolean {
+  const item = catalogEntryForJob(job);
+  return Boolean(item && item.kind === "table");
+}
+
+/** One card per started download action (model + its dependencies); legacy jobs stand alone. */
+export function downloadJobGroups(): any[] {
+  const jobs = (state.downloads && state.downloads.jobs) || [];
+  const groups = new Map<string, { id: string; jobs: any[] }>();
+  for (const job of jobs) {
+    const key = job.bundle ? `bundle:${job.bundle}` : `job:${job.id}`;
+    if (!groups.has(key)) groups.set(key, { id: key, jobs: [] });
+    groups.get(key)!.jobs.push(job);
+  }
+  return [...groups.values()].map((group) => {
+    const modelJob = group.jobs.find((job: any) => job.role === "model")
+      || group.jobs.find((job: any) => downloadIsModel(job));
+    if (modelJob) {
+      const item = catalogEntryForJob(modelJob);
+      return { ...group, kind: "model", label: item ? item.label : modelJob.filename };
+    }
+    const first = group.jobs[0];
+    const item = catalogEntryForJob(first);
+    return { ...group, kind: "component", label: item ? item.label : first.filename };
+  });
 }
 
 export async function startDownload(): Promise<void> {
   const info = state.downloads;
+  let item: any = null;
   let entries: any[] = [];
+  let chosenTableKey = "";
   if (state.dlForm.catalogKey && state.dlForm.catalogKey !== "custom") {
-    const item = info && (info.catalog || []).find((e: any) => catalogKey(e) === state.dlForm.catalogKey);
+    item = info && (info.catalog || []).find((e: any) => catalogKey(e) === state.dlForm.catalogKey);
     if (!item) return;
-    entries = [item, ...catalogRequires(item)];
+    const slots = catalogRequirementSlots(item);
+    entries = [item, ...slots.map((slot: any) => slot.selected)];
+    const tableDeps = slots.filter((slot: any) => slot.selected.kind === "table");
+    if (tableDeps.length === 1) chosenTableKey = catalogItemKey(tableDeps[0].selected);
   } else {
     const repo = state.dlForm.customRepo.trim();
     const filename = state.dlForm.customFile.trim();
     if (!repo || !filename) { toast("填写仓库 owner/name 与文件名", "err"); return; }
     entries = [{ repo, filename }];
   }
+  const bundle = newBundleId();
   try {
-    const jobs = (info && info.jobs) || [];
     const skipped: string[] = [];
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i];
       if (i > 0) {
-        const expectedDir = parentDir(`${state.dlForm.destRoot || ""}\\${entry.filename}`);
-        const existing = jobs.find((j: any) =>
-          j.repo === entry.repo && j.filename === entry.filename
-          && parentDir(j.dest) === expectedDir
-          && !["failed", "cancelled"].includes(j.state));
-        if (existing) {
+        const status = downloadArtifactStatus(entry, state.dlForm.destRoot);
+        if (["present", "running", "queued", "paused"].includes(status.state)) {
           skipped.push(entry.filename);
-          continue;  // the shared table already has a job (queued/running/paused/done)
+          continue;  // already on disk, or shared with another task that is still active
         }
       }
-      await requestDownload(entry);
+      await requestDownload(entry, {
+        bundle,
+        role: i === 0 ? "model" : "dependency",
+        tableKey: i === 0 ? chosenTableKey : "",
+      });
     }
     const label = entries[0].label || entries[0].filename;
     toast(entries.length > 1
-      ? `已开始下载 ${label}（含 ${entries.length - 1 - skipped.length} 个必需配套产物`
-        + (skipped.length ? `，${skipped.length} 个已有任务，未重复创建` : "") + "）"
+      ? `已开始下载 ${label}（含 ${entries.length - 1} 个必需数据文件`
+        + (skipped.length ? `，其中 ${skipped.length} 个已存在或已有任务，未重复创建` : "") + "）"
       : `开始下载 ${entries[0].filename}`, "ok");
     await refreshDownloads(true);
   } catch (error: any) {
@@ -1054,7 +1236,7 @@ export async function startKitDownload(): Promise<void> {
   const entry = catalogKitSelected();
   if (!entry) { toast("先选择要单独下载的配套组件", "err"); return; }
   try {
-    await requestDownload(entry);
+    await requestDownload(entry, { bundle: newBundleId(), role: "dependency" });
     toast(`开始下载 ${entry.filename}`, "ok");
     await refreshDownloads(true);
   } catch (error: any) {
@@ -1079,27 +1261,29 @@ export async function downloadAction(act: string, id: string): Promise<void> {
       const job = (state.downloads.jobs || []).find((entry: any) => entry.id === id);
       if (job) {
         const info = state.downloads;
-        const item = ((info && info.catalog) || []).find(
-          (e: any) => e.repo === job.repo && e.filename === job.filename);
+        const item = catalogEntryForJob(job);
         if (item && !catalogIsModel(item)) {
           toast("这是配套组件，不能设为当前模型", "err");
           return;
         }
-        const deps = item ? catalogRequires(item) : [];
-        const jobs = (info && info.jobs) || [];
-        const root = parentDir(job.dest);
-        const depRows = deps.map((dep: any) => {
-          const matches = jobs.filter((j: any) =>
-            j.repo === dep.repo && j.filename === dep.filename && parentDir(j.dest) === root);
-          return {
-            dep,
-            done: matches.find((j: any) => j.state === "done") || null,
-            pending: matches.length > 0 && !matches.some((j: any) => j.state === "done"),
-          };
-        });
-        const pending = depRows.filter((row: any) => !row.done && row.pending);
-        if (pending.length) {
-          toast(`配套产物尚未下载完成（${pending.map((row: any) => row.dep.filename).join("、")}），完成后才能设为当前模型`, "err");
+        let deps = item ? catalogRequires(item) : [];
+        if (job.table_key) {
+          const chosen = ((info && info.catalog) || []).find(
+            (entry: any) => catalogItemKey(entry) === job.table_key);
+          if (chosen && chosen.kind === "table") {
+            deps = [chosen, ...deps.filter((dep: any) => dep.kind !== "table")];
+          }
+        }
+        const root = downloadRootForDest(job.dest);
+        const depRows = deps.map((dep: any) => ({
+          dep, status: downloadArtifactStatus(dep, root),
+        }));
+        const unavailable = depRows.filter((row: any) => row.status.state !== "present");
+        if (unavailable.length) {
+          const active = unavailable.some((row: any) =>
+            row.status.job && ["running", "queued", "paused"].includes(row.status.job.state));
+          toast(`${active ? "必需数据尚未下载完成" : "缺少必需数据"}`
+            + `（${unavailable.map((row: any) => row.dep.filename).join("、")}），完成后才能设为当前模型`, "err");
           return;
         }
         if (item && item.preset && state.profiles.some((p: any) => p.name === item.preset)) {
@@ -1108,10 +1292,10 @@ export async function downloadAction(act: string, id: string): Promise<void> {
         }
         state.values.artifact = job.dest;
         for (const row of depRows) {
-          if (!row.done) continue;
-          if (row.dep.kind === "table") state.values.ngram_table = row.done.dest;
-          else if (row.dep.kind === "drafter" && "draft_model" in state.values) state.values.draft_model = row.done.dest;
-          else if (row.dep.kind === "adapter" && "loop_adapter" in state.values) state.values.loop_adapter = row.done.dest;
+          const path = downloadArtifactPath(row.dep, root);
+          if (row.dep.kind === "table") state.values.ngram_table = path;
+          else if (row.dep.kind === "drafter" && "draft_model" in state.values) state.values.draft_model = path;
+          else if (row.dep.kind === "adapter" && "loop_adapter" in state.values) state.values.loop_adapter = path;
         }
         await refreshArtifactInfo();
         schedulePreview();

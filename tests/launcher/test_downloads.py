@@ -378,6 +378,52 @@ def test_finished_download_is_restored_as_done(tmp_path: Path) -> None:
     asyncio.run(second_run())
 
 
+def test_download_bundle_metadata_survives_restart(tmp_path: Path) -> None:
+    state = tmp_path / "downloads.json"
+    table_key = "qwen4-35b-a3b-ngram-q8_0"
+
+    async def first_run() -> str:
+        manager = DownloadManager(transfer=FakeTransfer(), state_path=state)
+        job = manager.start(
+            "owner/repo", "model.ninfer", str(tmp_path), "https://huggingface.co",
+            bundle="bundle-1", role="model", table_key=table_key)
+        await _wait_for(lambda: manager.get(job["id"]).state == "done")
+        snapshot = manager.get(job["id"]).to_json()
+        assert snapshot["bundle"] == "bundle-1"
+        assert snapshot["role"] == "model" and snapshot["table_key"] == table_key
+        return job["id"]
+
+    job_id = asyncio.run(first_run())
+    restored = DownloadManager(transfer=FakeTransfer(), state_path=state).get(job_id)
+    assert restored is not None
+    assert restored.bundle == "bundle-1" and restored.role == "model"
+    assert restored.table_key == table_key
+
+
+def test_download_list_reports_table_presence_and_free_space(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from tools.launcher import config
+    from tools.launcher import launcher as launcher_app
+    from tools.launcher import upstream_catalog
+
+    models = tmp_path / "models"
+    models.mkdir()
+    table = next(entry for entry in upstream_catalog.CATALOG
+                 if entry["key"] == "qwen4-35b-a3b-ngram-bf16")
+    q8 = next(entry for entry in upstream_catalog.CATALOG
+              if entry["key"] == "qwen4-35b-a3b-ngram-q8_0")
+    (models / table["filename"]).write_bytes(b"x" * 123)
+    store = config.Store(tmp_path / "home")
+    store.update_settings({"models_roots": [str(models)]})
+    app = launcher_app.build_app(store, 8199)
+    client = TestClient(app)
+    data = client.get("/api/downloads").json()
+    files = data["files"][str(models)]
+    assert files[table["filename"]] == {"exists": True, "size": 123}
+    assert files[q8["filename"]] == {"exists": False, "size": None}
+    assert data["free_bytes"][str(models)] > 0
+
+
 def test_record_claiming_full_progress_without_file_is_reset(tmp_path: Path) -> None:
     """记录写着 100%，但目标文件根本不存在：续传不能从「已下完」开始。"""
 

@@ -9,6 +9,8 @@ export interface SelectOption {
   value: string;
   label: string;
   group?: string;
+  groupHint?: string;
+  tag?: string;
   disabled?: boolean;
   title?: string;
 }
@@ -133,18 +135,24 @@ onBeforeUnmount(() => {
           class="sel-opt"
           :class="{ 'is-sel': current === '' }"
           @click="pick('')"
-        >{{ emptyLabel || "（默认）" }}</div>
+        ><span class="sel-opt-label">{{ emptyLabel || "（默认）" }}</span></div>
         <template v-for="(o, index) in filtered" :key="o.value">
           <div
             v-if="o.group && (index === 0 || filtered[index - 1].group !== o.group)"
             class="sel-group"
-          >{{ o.group }}</div>
+          >
+            <span>{{ o.group }}</span>
+            <span v-if="o.groupHint" class="sel-group-hint">{{ o.groupHint }}</span>
+          </div>
           <div
             class="sel-opt"
             :class="{ 'is-sel': o.value === current, 'is-dis': o.disabled }"
             :title="o.title || ''"
             @click="!o.disabled && pick(o.value)"
-          >{{ o.label }}</div>
+          >
+            <span class="sel-opt-label">{{ o.label }}</span>
+            <span v-if="o.tag" class="sel-opt-tag">{{ o.tag }}</span>
+          </div>
         </template>
         <div v-if="!filtered.length" class="sel-empty">无匹配项</div>
       </div>

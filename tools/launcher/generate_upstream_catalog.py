@@ -123,6 +123,28 @@ NO_CONFIG = {
     "gemma4-31b-heretic": {"model_id": "gemma4-31b-heretic", "vision": True, "min_vram_gb": 24},
 }
 
+#: Row-format alternatives for one architecture's shared table. Only tables that are known to
+#: have the same geometry and hash constants belong to the same family. The tags name model
+#: labels for which that table must not be offered.
+TABLE_VARIANT_INFO = {
+    "qwen4-35b-a3b-ngram-bf16": {
+        "table_family": "qwen4-35b-a3b",
+        "format": "BF16",
+        "variant_note": "推荐；质量最好",
+    },
+    "qwen4-35b-a3b-ngram-q8_0": {
+        "table_family": "qwen4-35b-a3b",
+        "format": "Q8_0",
+        "variant_note": "仅在磁盘紧张时使用；质量可能下降",
+    },
+    "qwen4-35b-a3b-ngram-iq4_nl": {
+        "table_family": "qwen4-35b-a3b",
+        "format": "IQ4_NL",
+        "variant_note": "仅在 Q8_0 也放不下时使用；GSQ-RCO 版不可用",
+        "incompatible_tags": ["GSQ-RCO"],
+    },
+}
+
 
 def group_for(key: str) -> str:
     """Model family for the download and preset dropdowns."""
@@ -218,6 +240,7 @@ def build() -> tuple[list[dict], list[dict]]:
             "repo": repo,
             "filename": filename,
             "size_gb": round(int(size) / 1e9, 2),
+            "size_bytes": int(size),
             "preset": "",
             "group": group,
         }
@@ -226,6 +249,10 @@ def build() -> tuple[list[dict], list[dict]]:
             notes.append({"table": "n-gram/Engram 表", "drafter": "独立 drafter artifact（--draft-model）",
                           "adapter": "loop 适配器 overlay（--loop-adapter）"}.get(kind, kind))
             entry["note"] = "；".join(notes) + "；仅放在 Hugging Face，未镜像到 ModelScope"
+            variant = TABLE_VARIANT_INFO.get(key)
+            if variant:
+                for field, value in variant.items():
+                    entry[field] = list(value) if isinstance(value, (list, tuple)) else value
             catalog.append(entry)
             continue
 

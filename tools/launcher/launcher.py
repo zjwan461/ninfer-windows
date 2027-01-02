@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import collections
 import json
+import shutil
 import sys
 import threading
 import time
@@ -76,6 +77,9 @@ class DownloadBody(BaseModel):
     endpoint: str | None = None
     proxy: str | None = None
     connections: int | None = None
+    bundle: str | None = None
+    role: str | None = None
+    table_key: str | None = None
 
 
 class ChatImageBody(BaseModel):
@@ -221,6 +225,38 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
     @app.get("/api/downloads")
     async def list_downloads() -> dict[str, Any]:
         settings = store.settings
+        catalog = [dict(item) for item in config.MODEL_CATALOG]
+        required_keys = {
+            str(ref) for item in catalog for ref in (item.get("requires") or [])
+            if isinstance(ref, str)
+        }
+        checked_entries = [
+            item for item in catalog
+            if item.get("kind") == "table" or str(item.get("key") or "") in required_keys
+        ]
+        files: dict[str, dict[str, Any]] = {}
+        free_bytes: dict[str, int | None] = {}
+        for root in settings["models_roots"]:
+            base = Path(root).expanduser()
+            root_files: dict[str, Any] = {}
+            for item in checked_entries:
+                filename = str(item.get("filename") or "")
+                if not filename:
+                    continue
+                target = base / filename
+                try:
+                    present = target.is_file()
+                    root_files[filename] = {
+                        "exists": present,
+                        "size": target.stat().st_size if present else None,
+                    }
+                except OSError:
+                    root_files[filename] = {"exists": False, "size": None}
+            files[root] = root_files
+            try:
+                free_bytes[root] = int(shutil.disk_usage(base).free)
+            except OSError:
+                free_bytes[root] = None
         return {
             "endpoint": settings["hf_endpoint"],
             "proxy": settings["hf_proxy"],
@@ -228,8 +264,10 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
             "max_connections": MAX_CONNECTIONS,
             "job_concurrency": MAX_CONCURRENT,
             "mirrors": [{"value": url, "label": label} for url, label in config.HF_MIRRORS],
-            "catalog": [dict(item) for item in config.MODEL_CATALOG],
+            "catalog": catalog,
             "roots": settings["models_roots"],
+            "files": files,
+            "free_bytes": free_bytes,
             "jobs": downloads.snapshot(),
         }
 
@@ -243,7 +281,8 @@ def build_app(store: config.Store, ui_port: int) -> FastAPI:
         connections = settings["hf_connections"] if body.connections is None else body.connections
         try:
             job = downloads.start(
-                body.repo, body.filename, dest_root, endpoint, proxy, connections=connections
+                body.repo, body.filename, dest_root, endpoint, proxy, connections=connections,
+                bundle=body.bundle or "", role=body.role or "", table_key=body.table_key or "",
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"errors": [str(exc)]}) from exc

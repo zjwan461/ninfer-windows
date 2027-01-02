@@ -157,6 +157,11 @@ class DownloadJob:
     connections: int = DEFAULT_CONNECTIONS
     error: str = ""
     proxy: str = ""
+    #: Download-action and dependency metadata used by the UI to group a model bundle. Jobs
+    #: created before these fields existed keep empty values and remain standalone.
+    bundle: str = ""
+    role: str = ""
+    table_key: str = ""
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -215,6 +220,9 @@ class DownloadJob:
             "eta_s": remaining,
             "error": self.error,
             "proxy": self.proxy,
+            "bundle": self.bundle,
+            "role": self.role,
+            "table_key": self.table_key,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -223,7 +231,8 @@ class DownloadJob:
     #: 跨重启持久化的字段。刻意不含 speed_bps / 事件对象这些瞬时状态。
     _RECORD_FIELDS = (
         "id", "repo", "filename", "dest", "url", "endpoint", "state", "total", "done",
-        "parts", "connections", "error", "proxy", "created_at", "started_at", "finished_at",
+        "parts", "connections", "error", "proxy", "bundle", "role", "table_key",
+        "created_at", "started_at", "finished_at",
     )
 
     def record(self) -> dict[str, Any]:
@@ -252,6 +261,9 @@ class DownloadJob:
         except (TypeError, ValueError):
             job.connections = DEFAULT_CONNECTIONS
         job.error = str(data.get("error") or "")
+        job.bundle = str(data.get("bundle") or "")
+        job.role = str(data.get("role") or "")
+        job.table_key = str(data.get("table_key") or "")
         job.proxy = str(data.get("proxy") or "")
         job.created_at = float(data.get("created_at") or time.time())
         job.started_at = data.get("started_at")
@@ -513,6 +525,9 @@ class DownloadManager:
         endpoint: str,
         proxy: str = "",
         connections: int | None = None,
+        bundle: str = "",
+        role: str = "",
+        table_key: str = "",
     ) -> dict[str, Any]:
         repo = (repo or "").strip().strip("/")
         filename = (filename or "").strip().strip("/")
@@ -552,6 +567,9 @@ class DownloadManager:
             endpoint=endpoint,
             proxy=proxy,
             connections=connections,
+            bundle=(bundle or "").strip()[:64],
+            role=(role or "").strip() if (role or "").strip() in ("model", "dependency") else "",
+            table_key=(table_key or "").strip()[:256],
         )
         self._jobs[job.id] = job
         self._save()

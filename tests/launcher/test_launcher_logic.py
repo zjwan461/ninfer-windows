@@ -143,6 +143,7 @@ def test_upstream_catalog_covers_every_engine_model(presets):
     assert len(models) == len(upstream_catalog.PRESETS) == 80
     for entry in upstream_catalog.CATALOG:
         assert entry["repo"] and entry["filename"] and entry["size_gb"] > 0, entry["label"]
+        assert entry["size_bytes"] > 0, entry["label"]
         if entry["preset"]:
             preset = by_name[entry["preset"]]
             assert Path(preset["values"]["artifact"]).name == entry["filename"], entry["label"]
@@ -183,6 +184,13 @@ def test_upstream_catalog_bundles_required_ngram_tables():
     table = by_key["qwen4-35b-a3b-ngram-bf16"]
     assert table["repo"] == "WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all"
     assert table["size_gb"] == 40.96
+    assert table["size_bytes"] == 40_960_921_600
+    q8 = by_key["qwen4-35b-a3b-ngram-q8_0"]
+    iq4 = by_key["qwen4-35b-a3b-ngram-iq4_nl"]
+    assert table["table_family"] == q8["table_family"] == iq4["table_family"] == "qwen4-35b-a3b"
+    assert table["format"] == "BF16" and q8["format"] == "Q8_0" and iq4["format"] == "IQ4_NL"
+    assert q8["size_bytes"] == 21_760_491_520 and iq4["size_bytes"] == 11_520_262_144
+    assert iq4["incompatible_tags"] == ["GSQ-RCO"]
     # The downloadable companions are excluded from the main model list by the UI.
     assert not any(entry.get("requires") for entry in upstream_catalog.CATALOG if entry["kind"] != "model")
 
